@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const ECC_MAGIC: &[u8; 8] = b"WRIGHTEC";
@@ -1316,6 +1316,15 @@ pub struct ThermalZoneReading {
 }
 
 #[derive(Clone, Debug)]
+pub struct SensorReading {
+    pub driver: String,
+    pub label: String,
+    pub temp_c: f64,
+    pub crit_c: Option<f64>,
+    pub max_c: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
 pub struct DriftedBinary {
     pub name: String,
     pub path: String,
@@ -1329,45 +1338,219 @@ pub struct SystemProbeReport {
     pub thermal_ceiling_mc: i64,
     pub thermal_throttled: bool,
     pub thermal_zones: Vec<ThermalZoneReading>,
+    pub primary_temp_c: f64,
+    pub primary_sensor_driver: String,
+    pub primary_sensor_label: String,
+    pub primary_crit_c: Option<f64>,
+    pub hwmon_sensors: Vec<SensorReading>,
+    pub throttle_state: String,
+    pub pkg_throttle_total: Option<u64>,
+    pub pkg_throttle_delta: u64,
+    pub core_throttle_total: Option<u64>,
+    pub core_throttle_delta: u64,
+    pub cpu_cur_mhz: Option<u64>,
+    pub cpu_max_mhz: Option<u64>,
+    pub cpu_governor: Option<String>,
+    pub host_mem_total_kib: u64,
+    pub host_mem_available_kib: u64,
+    pub host_mem_used_kib: u64,
+    pub host_mem_used_pct: f64,
     pub vm_rss_kib: u64,
+    pub kernel_vm_hwm_kib: u64,
     pub open_fds: usize,
     pub shm_crc32c_errors: u64,
+    pub shm_crc_frames_checked: u64,
     pub binaries_checked: usize,
+    pub binary_check_ms: u64,
     pub drifted_binaries: Vec<DriftedBinary>,
     pub missing_binaries: Vec<String>,
 }
 
-fn read_proc_rss_and_threads(status_path: &Path) -> (u64, u32) {
-    let mut rss = 0u64;
-    let mut threads = 0u32;
+struct ProcMemStatus {
+    vm_rss_kib: u64,
+    vm_hwm_kib: u64,
+    threads: u32,
+}
+
+fn read_proc_mem_status(status_path: &Path) -> ProcMemStatus {
+    let mut out = ProcMemStatus {
+        vm_rss_kib: 0,
+        vm_hwm_kib: 0,
+        threads: 0,
+    };
     if let Ok(text) = fs::read_to_string(status_path) {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:") {
                 if let Some(num) = rest.split_whitespace().next() {
-                    rss = num.parse().unwrap_or(0);
+                    out.vm_rss_kib = num.parse().unwrap_or(0);
+                }
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                if let Some(num) = rest.split_whitespace().next() {
+                    out.vm_hwm_kib = num.parse().unwrap_or(0);
                 }
             } else if let Some(rest) = line.strip_prefix("Threads:") {
                 if let Some(num) = rest.split_whitespace().next() {
-                    threads = num.parse().unwrap_or(0);
+                    out.threads = num.parse().unwrap_or(0);
                 }
             }
         }
     }
-    (rss, threads)
+    out
+}
+
+fn read_proc_rss_and_threads(status_path: &Path) -> (u64, u32) {
+    let st = read_proc_mem_status(status_path);
+    (st.vm_rss_kib, st.threads)
 }
 
 fn count_dir_entries(dir: &Path) -> usize {
     fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
 }
 
-pub fn probe_system(
-    db_path: &Path,
-    shm_crc32c_errors: u64,
-    thermal_ceiling_mc: i64,
-    check_binaries_limit: usize,
-) -> SystemProbeReport {
+struct HostMemInfo {
+    total_kib: u64,
+    available_kib: u64,
+    used_kib: u64,
+    used_pct: f64,
+}
+
+fn read_host_meminfo() -> HostMemInfo {
+    let mut total_kib = 0u64;
+    let mut available_kib = 0u64;
+    let mut free_kib = 0u64;
+    let mut saw_available = false;
+    if let Ok(text) = fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(num) = rest.split_whitespace().next() {
+                    total_kib = num.parse().unwrap_or(0);
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(num) = rest.split_whitespace().next() {
+                    available_kib = num.parse().unwrap_or(0);
+                    saw_available = true;
+                }
+            } else if let Some(rest) = line.strip_prefix("MemFree:")
+                && let Some(num) = rest.split_whitespace().next()
+            {
+                free_kib = num.parse().unwrap_or(0);
+            }
+        }
+    }
+    if !saw_available {
+        available_kib = free_kib;
+    }
+    let used_kib = total_kib.saturating_sub(available_kib);
+    let used_pct = if total_kib > 0 {
+        (used_kib as f64 / total_kib as f64) * 100.0
+    } else {
+        0.0
+    };
+    HostMemInfo {
+        total_kib,
+        available_kib,
+        used_kib,
+        used_pct,
+    }
+}
+
+struct GroundTruthThermal {
+    primary_temp_c: f64,
+    primary_driver: String,
+    primary_label: String,
+    primary_crit_c: Option<f64>,
+    sensors: Vec<SensorReading>,
+    fallback_zones: Vec<ThermalZoneReading>,
+}
+
+fn read_trimmed_file(p: &Path) -> Option<String> {
+    fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_temp_c_file(p: &Path) -> Option<f64> {
+    let raw = read_trimmed_file(p)?;
+    let mc: i64 = raw.parse().ok()?;
+    let c = (mc as f64) / 1000.0;
+    if (-40.0..=150.0).contains(&c) {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+fn read_ground_truth_thermals() -> GroundTruthThermal {
+    let mut hwmon_sensors = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+        let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
+        dirs.sort();
+        for dir in dirs {
+            let driver = read_trimmed_file(&dir.join("name")).unwrap_or_else(|| "hwmon".to_string());
+            let Ok(files) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut inputs: Vec<(u32, PathBuf)> = Vec::new();
+            for item in files.flatten() {
+                let name = item.file_name().to_string_lossy().into_owned();
+                if let Some(rest) = name.strip_prefix("temp").and_then(|s| s.strip_suffix("_input"))
+                    && let Ok(idx) = rest.parse::<u32>()
+                {
+                    inputs.push((idx, item.path()));
+                }
+            }
+            inputs.sort_by_key(|(idx, _)| *idx);
+            for (idx, input_path) in inputs {
+                let Some(temp_c) = read_temp_c_file(&input_path) else {
+                    continue;
+                };
+                if temp_c == 0.0 {
+                    continue;
+                }
+                let prefix = format!("temp{idx}");
+                let label = read_trimmed_file(&dir.join(format!("{prefix}_label")))
+                    .unwrap_or_else(|| prefix.clone());
+                let crit_c = read_temp_c_file(&dir.join(format!("{prefix}_crit")));
+                let max_c = read_temp_c_file(&dir.join(format!("{prefix}_max")));
+                if hwmon_sensors.len() < 32 {
+                    hwmon_sensors.push(SensorReading {
+                        driver: driver.clone(),
+                        label,
+                        temp_c,
+                        crit_c,
+                        max_c,
+                    });
+                }
+            }
+        }
+    }
+
+    // Priority selection matching ksystemstats / lm_sensors:
+    // P1: coretemp + Package id 0
+    // P2: k10temp / zenpower + Tctl / Tdie
+    // P3: Any coretemp / k10temp / zenpower / cpu_thermal / x86_pkg_temp
+    let picked = hwmon_sensors
+        .iter()
+        .find(|s| s.driver == "coretemp" && s.label.eq_ignore_ascii_case("Package id 0"))
+        .or_else(|| {
+            hwmon_sensors.iter().find(|s| {
+                (s.driver == "k10temp" || s.driver == "zenpower")
+                    && (s.label.eq_ignore_ascii_case("Tctl") || s.label.eq_ignore_ascii_case("Tdie"))
+            })
+        })
+        .or_else(|| {
+            hwmon_sensors.iter().find(|s| {
+                matches!(
+                    s.driver.as_str(),
+                    "coretemp" | "k10temp" | "zenpower" | "cpu_thermal" | "x86_pkg_temp"
+                )
+            })
+        })
+        .cloned();
+
+    // Collect named thermal_zone fallback list (for backward struct fields and Priority 4 fallback)
     let mut thermal_zones = Vec::new();
-    let mut max_temp_mc = 0i64;
     if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
         let mut names: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|d| d.path()))
@@ -1383,26 +1566,166 @@ pub fn probe_system(
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let sensor_type = fs::read_to_string(zp.join("type"))
-                .unwrap_or_else(|_| "unknown".into())
-                .trim()
-                .to_string();
-            if let Ok(raw_t) = fs::read_to_string(zp.join("temp"))
-                && let Ok(mc) = raw_t.trim().parse::<i64>()
+            let sensor_type = read_trimmed_file(&zp.join("type")).unwrap_or_else(|| "unknown".into());
+            if let Some(raw_t) = read_trimmed_file(&zp.join("temp"))
+                && let Ok(mc) = raw_t.parse::<i64>()
             {
-                max_temp_mc = max_temp_mc.max(mc);
-                thermal_zones.push(ThermalZoneReading {
-                    zone: zone_name,
-                    sensor_type,
-                    temp_mc: mc,
-                });
+                let c = (mc as f64) / 1000.0;
+                if (-40.0..=150.0).contains(&c) {
+                    thermal_zones.push(ThermalZoneReading {
+                        zone: zone_name,
+                        sensor_type,
+                        temp_mc: mc,
+                    });
+                }
             }
         }
     }
 
-    let (vm_rss_kib, _) = read_proc_rss_and_threads(Path::new("/proc/self/status"));
+    if let Some(sel) = picked {
+        return GroundTruthThermal {
+            primary_temp_c: sel.temp_c,
+            primary_driver: sel.driver,
+            primary_label: sel.label,
+            primary_crit_c: sel.crit_c,
+            sensors: hwmon_sensors,
+            fallback_zones: thermal_zones,
+        };
+    }
+
+    // Priority 4 fallback: explicit x86_pkg_temp thermal_zone, else first valid hwmon sensor, else unavailability sentinel.
+    if let Some(pkg_z) = thermal_zones.iter().find(|z| z.sensor_type == "x86_pkg_temp") {
+        return GroundTruthThermal {
+            primary_temp_c: (pkg_z.temp_mc as f64) / 1000.0,
+            primary_driver: "thermal_zone".to_string(),
+            primary_label: pkg_z.sensor_type.clone(),
+            primary_crit_c: None,
+            sensors: hwmon_sensors,
+            fallback_zones: thermal_zones,
+        };
+    }
+
+    if let Some(any_hw) = hwmon_sensors.first().cloned() {
+        return GroundTruthThermal {
+            primary_temp_c: any_hw.temp_c,
+            primary_driver: any_hw.driver,
+            primary_label: any_hw.label,
+            primary_crit_c: any_hw.crit_c,
+            sensors: hwmon_sensors,
+            fallback_zones: thermal_zones,
+        };
+    }
+
+    GroundTruthThermal {
+        primary_temp_c: 0.0,
+        primary_driver: "unavailable".to_string(),
+        primary_label: "none".to_string(),
+        primary_crit_c: None,
+        sensors: hwmon_sensors,
+        fallback_zones: thermal_zones,
+    }
+}
+
+struct ThrottleAndCpuFreq {
+    pkg_total: Option<u64>,
+    pkg_delta: u64,
+    core_total: Option<u64>,
+    core_delta: u64,
+    cpu_cur_mhz: Option<u64>,
+    cpu_max_mhz: Option<u64>,
+    cpu_governor: Option<String>,
+}
+
+fn update_monotonic_delta(prev_store: &AtomicU64, current: Option<u64>) -> u64 {
+    let Some(cur) = current else {
+        return 0;
+    };
+    let prev = prev_store.swap(cur, Ordering::AcqRel);
+    if prev == u64::MAX {
+        0
+    } else {
+        cur.saturating_sub(prev)
+    }
+}
+
+fn read_hw_throttle_and_cpufreq(prev_pkg: &AtomicU64, prev_core: &AtomicU64) -> ThrottleAndCpuFreq {
+    let pkg_total = read_trimmed_file(Path::new(
+        "/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count",
+    ))
+    .and_then(|s| s.parse::<u64>().ok());
+
+    let mut core_max: Option<u64> = None;
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some(suffix) = fname.strip_prefix("cpu")
+                && !suffix.is_empty()
+                && suffix.chars().all(|c| c.is_ascii_digit())
+            {
+                let p = entry.path().join("thermal_throttle/core_throttle_count");
+                if let Some(val) = read_trimmed_file(&p).and_then(|s| s.parse::<u64>().ok()) {
+                    core_max = Some(core_max.map_or(val, |m| m.max(val)));
+                }
+            }
+        }
+    }
+
+    let pkg_delta = update_monotonic_delta(prev_pkg, pkg_total);
+    let core_delta = update_monotonic_delta(prev_core, core_max);
+
+    let cpu_cur_mhz = read_trimmed_file(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|khz| khz / 1000);
+    let cpu_max_mhz = read_trimmed_file(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|khz| khz / 1000);
+    let cpu_governor = read_trimmed_file(Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"));
+
+    ThrottleAndCpuFreq {
+        pkg_total,
+        pkg_delta,
+        core_total: core_max,
+        core_delta,
+        cpu_cur_mhz,
+        cpu_max_mhz,
+        cpu_governor,
+    }
+}
+
+pub fn probe_system_with_context(
+    db_path: &Path,
+    shm_crc32c_errors: u64,
+    shm_crc_frames_checked: u64,
+    prev_pkg_throttle: &AtomicU64,
+    prev_core_throttle: &AtomicU64,
+    thermal_ceiling_mc: i64,
+    check_binaries_limit: usize,
+) -> SystemProbeReport {
+    let therm = read_ground_truth_thermals();
+    let tf = read_hw_throttle_and_cpufreq(prev_pkg_throttle, prev_core_throttle);
+
+    let primary_temp_mc = (therm.primary_temp_c * 1000.0).round() as i64;
+    let active_by_hw_delta = tf.pkg_delta > 0 || tf.core_delta > 0;
+    let active_by_crit = therm
+        .primary_crit_c
+        .is_some_and(|crit| therm.primary_temp_c > 0.0 && therm.primary_temp_c >= crit - 2.0);
+    let thermal_throttled = active_by_hw_delta || active_by_crit;
+
+    let throttle_state = if therm.primary_driver == "unavailable" && tf.pkg_total.is_none() {
+        "UNAVAILABLE".to_string()
+    } else if thermal_throttled {
+        "THROTTLING_ACTIVE".to_string()
+    } else if therm.primary_temp_c >= 80.0 || tf.pkg_total.is_some_and(|n| n > 0) {
+        "WARM".to_string()
+    } else {
+        "NOMINAL".to_string()
+    };
+
+    let host_mem = read_host_meminfo();
+    let proc_mem = read_proc_mem_status(Path::new("/proc/self/status"));
     let open_fds = count_dir_entries(Path::new("/proc/self/fd"));
 
+    let bin_t0 = Instant::now();
     let mut binaries_checked = 0usize;
     let mut drifted_binaries = Vec::new();
     let mut missing_binaries = Vec::new();
@@ -1414,6 +1737,7 @@ pub fn probe_system(
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT name, canonical_path, sha256 FROM capabilities
                  WHERE source = 'path' AND sha256 IS NOT NULL AND sha256 != ''
+                   AND sha256 NOT LIKE 'deferred:%'
                  ORDER BY tier ASC, id ASC LIMIT ?1",
             ) {
                 if let Ok(rows) = stmt.query_map([check_binaries_limit as i64], |r| {
@@ -1446,19 +1770,59 @@ pub fn probe_system(
             }
         }
     }
+    let binary_check_ms = bin_t0.elapsed().as_millis() as u64;
 
     SystemProbeReport {
-        max_temp_mc,
+        max_temp_mc: primary_temp_mc,
         thermal_ceiling_mc,
-        thermal_throttled: max_temp_mc >= thermal_ceiling_mc && !thermal_zones.is_empty(),
-        thermal_zones,
-        vm_rss_kib,
+        thermal_throttled,
+        thermal_zones: therm.fallback_zones,
+        primary_temp_c: therm.primary_temp_c,
+        primary_sensor_driver: therm.primary_driver,
+        primary_sensor_label: therm.primary_label,
+        primary_crit_c: therm.primary_crit_c,
+        hwmon_sensors: therm.sensors,
+        throttle_state,
+        pkg_throttle_total: tf.pkg_total,
+        pkg_throttle_delta: tf.pkg_delta,
+        core_throttle_total: tf.core_total,
+        core_throttle_delta: tf.core_delta,
+        cpu_cur_mhz: tf.cpu_cur_mhz,
+        cpu_max_mhz: tf.cpu_max_mhz,
+        cpu_governor: tf.cpu_governor,
+        host_mem_total_kib: host_mem.total_kib,
+        host_mem_available_kib: host_mem.available_kib,
+        host_mem_used_kib: host_mem.used_kib,
+        host_mem_used_pct: host_mem.used_pct,
+        vm_rss_kib: proc_mem.vm_rss_kib,
+        kernel_vm_hwm_kib: proc_mem.vm_hwm_kib,
         open_fds,
         shm_crc32c_errors,
+        shm_crc_frames_checked,
         binaries_checked,
+        binary_check_ms,
         drifted_binaries,
         missing_binaries,
     }
+}
+
+pub fn probe_system(
+    db_path: &Path,
+    shm_crc32c_errors: u64,
+    thermal_ceiling_mc: i64,
+    check_binaries_limit: usize,
+) -> SystemProbeReport {
+    let dummy_pkg = AtomicU64::new(u64::MAX);
+    let dummy_core = AtomicU64::new(u64::MAX);
+    probe_system_with_context(
+        db_path,
+        shm_crc32c_errors,
+        0,
+        &dummy_pkg,
+        &dummy_core,
+        thermal_ceiling_mc,
+        check_binaries_limit,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -2090,5 +2454,51 @@ mod tests {
             t_dec[N / 2],
             t_enf[N / 2],
         );
+    }
+
+    #[test]
+    fn test_m165_hwmon_ground_truth_and_throttle() {
+        let sb = M11bSandbox::new("m165_hwmon");
+        let db_path = sb.0.join("caps.db");
+        registry::index_capabilities(&db_path, None).unwrap();
+
+        let prev_pkg = AtomicU64::new(u64::MAX);
+        let prev_core = AtomicU64::new(u64::MAX);
+        let rep = probe_system_with_context(&db_path, 0, 42, &prev_pkg, &prev_core, 88_000, 4);
+
+        assert!(rep.host_mem_total_kib > 0, "expected host MemTotal > 0");
+        assert!(
+            rep.host_mem_available_kib <= rep.host_mem_total_kib,
+            "MemAvailable exceeded MemTotal: {:?}",
+            (rep.host_mem_available_kib, rep.host_mem_total_kib)
+        );
+        assert!(rep.vm_rss_kib > 0);
+        assert_eq!(rep.shm_crc_frames_checked, 42);
+
+        let has_hwmon_cpu = rep
+            .hwmon_sensors
+            .iter()
+            .any(|s| matches!(s.driver.as_str(), "coretemp" | "k10temp" | "zenpower"));
+        if has_hwmon_cpu {
+            assert!(
+                matches!(
+                    rep.primary_sensor_driver.as_str(),
+                    "coretemp" | "k10temp" | "zenpower"
+                ),
+                "expected labeled hwmon CPU driver, got {} ({})",
+                rep.primary_sensor_driver,
+                rep.primary_sensor_label
+            );
+            assert!(rep.primary_temp_c > 0.0 && rep.primary_temp_c < 150.0);
+        }
+        // Nominal first-probe delta must be 0 -> must NEVER falsely declare THROTTLING_ACTIVE solely because ceiling=88_000
+        assert_eq!(rep.pkg_throttle_delta, 0);
+        if rep.primary_crit_c.is_none_or(|crit| rep.primary_temp_c < crit - 2.0) {
+            assert_ne!(
+                rep.throttle_state, "THROTTLING_ACTIVE",
+                "false throttle when delta=0 and temp < crit-2C: temp={} crit={:?}",
+                rep.primary_temp_c, rep.primary_crit_c
+            );
+        }
     }
 }

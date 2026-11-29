@@ -845,6 +845,36 @@ bool WrightKernelClient::connectToKernel(const QString& socketPath, int timeoutM
     return true;
 }
 
+void WrightKernelClient::clearPingHistory() {
+    recentPingRttNs_.fill(0);
+    recentPingKernelNs_.fill(0);
+    pingRingCount_ = 0;
+    pingRingCursor_ = 0;
+    lastPingRttNs_ = 0;
+}
+
+uint64_t WrightKernelClient::pingP50RttUs() const {
+    if (pingRingCount_ == 0) {
+        return lastPingRttNs_ / 1000ULL;
+    }
+    std::array<uint64_t, 16> tmp{};
+    const std::size_t n = std::min(pingRingCount_, recentPingRttNs_.size());
+    std::copy_n(recentPingRttNs_.begin(), n, tmp.begin());
+    std::sort(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(n));
+    return tmp[n / 2] / 1000ULL;
+}
+
+uint64_t WrightKernelClient::pingP50KernelUs() const {
+    if (pingRingCount_ == 0) {
+        return lastKernelNs_ / 1000ULL;
+    }
+    std::array<uint64_t, 16> tmp{};
+    const std::size_t n = std::min(pingRingCount_, recentPingKernelNs_.size());
+    std::copy_n(recentPingKernelNs_.begin(), n, tmp.begin());
+    std::sort(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(n));
+    return tmp[n / 2] / 1000ULL;
+}
+
 void WrightKernelClient::disconnectFromKernel() {
     removeShm(this);
     if (socket_.state() != QLocalSocket::UnconnectedState) {
@@ -856,6 +886,7 @@ void WrightKernelClient::disconnectFromKernel() {
     socket_.close();
     lastKernelNs_ = 0;
     lastRttNs_ = 0;
+    clearPingHistory();
 }
 
 bool WrightKernelClient::isConnected() const {
@@ -950,11 +981,25 @@ PingResult WrightKernelClient::ping(int timeoutMs) {
         {MsgValue::fromStr("method"), MsgValue::fromStr("ping")},
     });
     const auto resp = callRpc(req, timeoutMs, err);
-    return parseRpcResponse<PingResult>(resp, err, "ping", [](const MsgMap& m, PingResult& res) {
+    auto out = parseRpcResponse<PingResult>(resp, err, "ping", [](const MsgMap& m, PingResult& res) {
         res.status = asQString(mapFind(m, QStringLiteral("status")));
         res.version = asQString(mapFind(m, QStringLiteral("version")));
         res.indexedTools = asUint(mapFind(m, QStringLiteral("indexed_tools")));
+        res.canonicalPathDirs = asUint(mapFind(m, QStringLiteral("canonical_path_dirs")));
+        res.duplicatePathDirsSkipped = asUint(mapFind(m, QStringLiteral("duplicate_path_dirs_skipped")));
+        res.rawPathEntriesSkipped = asUint(mapFind(m, QStringLiteral("raw_path_entries_skipped")));
+        res.uniqueInodes = asUint(mapFind(m, QStringLiteral("unique_inodes")));
     });
+    if (out.ok) {
+        lastPingRttNs_ = lastRttNs_;
+        recentPingRttNs_[pingRingCursor_] = lastRttNs_;
+        recentPingKernelNs_[pingRingCursor_] = lastKernelNs_;
+        pingRingCursor_ = (pingRingCursor_ + 1) % recentPingRttNs_.size();
+        if (pingRingCount_ < recentPingRttNs_.size()) {
+            ++pingRingCount_;
+        }
+    }
+    return out;
 }
 
 OpenBufferResult WrightKernelClient::openBuffer(const QString& path, int timeoutMs) {
@@ -1813,10 +1858,54 @@ SystemProbeResult WrightKernelClient::probeSystem(
         res.maxTempMc = asInt(mapFind(m, QStringLiteral("max_temp_mc")));
         res.thermalCeilingMc = asInt(mapFind(m, QStringLiteral("thermal_ceiling_mc")), 88000);
         res.thermalThrottled = asBool(mapFind(m, QStringLiteral("thermal_throttled")));
+        const int64_t pMc = asInt(mapFind(m, QStringLiteral("primary_temp_mc")), res.maxTempMc);
+        res.primaryTempC = static_cast<double>(pMc) / 1000.0;
+        res.primarySensorDriver = asQString(mapFind(m, QStringLiteral("primary_sensor_driver")));
+        res.primarySensorLabel = asQString(mapFind(m, QStringLiteral("primary_sensor_label")));
+        if (const auto* critV = mapFind(m, QStringLiteral("primary_crit_mc"))) {
+            res.primaryCritC = static_cast<double>(asInt(critV)) / 1000.0;
+        }
+        if (const auto* hv = mapFind(m, QStringLiteral("hwmon_sensors"))) {
+            if (const auto* arr = std::get_if<MsgArray>(&hv->data)) {
+                for (const auto& item : *arr) {
+                    const auto* hm = std::get_if<MsgMap>(&item.data);
+                    if (!hm) continue;
+                    HwmonSensorInfo si;
+                    si.driver = asQString(mapFind(*hm, QStringLiteral("driver")));
+                    si.label = asQString(mapFind(*hm, QStringLiteral("label")));
+                    si.tempMc = asInt(mapFind(*hm, QStringLiteral("temp_mc")));
+                    if (const auto* cv = mapFind(*hm, QStringLiteral("crit_mc"))) si.critMc = asInt(cv);
+                    if (const auto* mv = mapFind(*hm, QStringLiteral("max_mc"))) si.maxMc = asInt(mv);
+                    res.hwmonSensors.push_back(std::move(si));
+                }
+            }
+        }
+        const QString tState = asQString(mapFind(m, QStringLiteral("throttle_state")));
+        res.throttleState = tState.isEmpty()
+                                ? (res.thermalThrottled ? QStringLiteral("THROTTLING_ACTIVE") : QStringLiteral("NOMINAL"))
+                                : tState;
+        if (const auto* pt = mapFind(m, QStringLiteral("pkg_throttle_total"))) res.pkgThrottleTotal = asUint(pt);
+        res.pkgThrottleDelta = asUint(mapFind(m, QStringLiteral("pkg_throttle_delta")));
+        if (const auto* ct = mapFind(m, QStringLiteral("core_throttle_total"))) res.coreThrottleTotal = asUint(ct);
+        res.coreThrottleDelta = asUint(mapFind(m, QStringLiteral("core_throttle_delta")));
+        if (const auto* cf = mapFind(m, QStringLiteral("cpu_cur_mhz"))) res.cpuCurMhz = asUint(cf);
+        if (const auto* mf = mapFind(m, QStringLiteral("cpu_max_mhz"))) res.cpuMaxMhz = asUint(mf);
+        res.cpuGovernor = asQString(mapFind(m, QStringLiteral("cpu_governor")));
+
+        res.hostMemTotalKib = asUint(mapFind(m, QStringLiteral("host_mem_total_kib")));
+        res.hostMemAvailableKib = asUint(mapFind(m, QStringLiteral("host_mem_available_kib")));
+        res.hostMemUsedKib = asUint(mapFind(m, QStringLiteral("host_mem_used_kib")));
+        res.hostMemUsedPct = static_cast<double>(asUint(mapFind(m, QStringLiteral("host_mem_used_pct_x10")))) / 10.0;
         res.vmRssKib = asUint(mapFind(m, QStringLiteral("vm_rss_kib")));
+        res.kernelVmHwmKib = asUint(mapFind(m, QStringLiteral("kernel_vm_hwm_kib")));
         res.openFds = asUint(mapFind(m, QStringLiteral("open_fds")));
         res.shmCrc32cErrors = asUint(mapFind(m, QStringLiteral("shm_crc32c_errors")));
+        res.shmCrcFramesChecked = asUint(mapFind(m, QStringLiteral("shm_crc_frames_checked")));
         res.binariesChecked = asUint(mapFind(m, QStringLiteral("binaries_checked")));
+        res.binaryCheckMs = asUint(mapFind(m, QStringLiteral("binary_check_ms")));
+        res.indexedTools = asUint(mapFind(m, QStringLiteral("indexed_tools")));
+        res.canonicalPathDirs = asUint(mapFind(m, QStringLiteral("canonical_path_dirs")));
+        res.duplicatePathDirsSkipped = asUint(mapFind(m, QStringLiteral("duplicate_path_dirs_skipped")));
         if (const auto* tv = mapFind(m, QStringLiteral("thermal_zones"))) {
             if (const auto* arr = std::get_if<MsgArray>(&tv->data)) {
                 for (const auto& item : *arr) {
@@ -2668,10 +2757,25 @@ bool runFalsification7CrcBitFlipAndM11b(wright::ipc::WrightKernelClient& client)
     }
 
     const auto sysProbe = client.probeSystem(88000, 10);
-    if (!sysProbe.ok || sysProbe.shmCrc32cErrors < 1 || sysProbe.vmRssKib == 0 || sysProbe.openFds == 0) {
-        std::cerr << "FAIL F7: probeSystem expected shmCrc32cErrors >= 1, got " << sysProbe.shmCrc32cErrors << "\n";
+    if (!sysProbe.ok || sysProbe.shmCrc32cErrors < 1 || sysProbe.shmCrcFramesChecked == 0 ||
+        sysProbe.vmRssKib == 0 || sysProbe.openFds == 0 || sysProbe.hostMemTotalKib == 0) {
+        std::cerr << "FAIL F7: probeSystem invalid telemetry: errs=" << sysProbe.shmCrc32cErrors
+                  << " frames=" << sysProbe.shmCrcFramesChecked
+                  << " host_ram=" << sysProbe.hostMemTotalKib << "\n";
         return false;
     }
+    std::cout << "PROBE_OS_GROUND_TRUTH: temp_c=" << sysProbe.primaryTempC
+              << " driver=" << sysProbe.primarySensorDriver.toStdString()
+              << " label=" << sysProbe.primarySensorLabel.toStdString()
+              << " throttle=" << sysProbe.throttleState.toStdString()
+              << " host_mem_total_kib=" << sysProbe.hostMemTotalKib
+              << " host_mem_avail_kib=" << sysProbe.hostMemAvailableKib
+              << " kernel_rss_kib=" << sysProbe.vmRssKib
+              << " crc_frames=" << sysProbe.shmCrcFramesChecked
+              << " crc_errs=" << sysProbe.shmCrc32cErrors
+              << " indexed_tools=" << sysProbe.indexedTools
+              << " canon_dirs=" << sysProbe.canonicalPathDirs
+              << " dup_dirs_skipped=" << sysProbe.duplicatePathDirsSkipped << "\n";
 
     // 2. Live C++20 <-> kerneld M11B RPC coverage inside isolated RAII /tmp/wright-m11b-* sandbox
     struct M11bSandbox {
@@ -2920,7 +3024,9 @@ int main(int argc, char** argv) {
         const PingResult p = client.ping();
         if (!p.ok || p.status != QStringLiteral("ok") || p.indexedTools <= 100) return 1;
         std::cout << "PASS: ping -> version=" << p.version.toStdString()
-                  << " indexed_tools=" << p.indexedTools << "\n";
+                  << " indexed_tools=" << p.indexedTools
+                  << " canon_dirs=" << p.canonicalPathDirs
+                  << " dup_dirs_skipped=" << p.duplicatePathDirsSkipped << "\n";
 
         const SearchCapabilitiesResult s = client.searchCapabilities(QStringLiteral("rg"), 0, 5);
         if (!s.ok || s.results.empty()) return 1;

@@ -6,6 +6,7 @@
 #include <QClipboard>
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontMetrics>
@@ -25,6 +26,27 @@
 #include <set>
 
 namespace wright::ui {
+
+void readUiProcessMemStatus(uint64_t& vmRssKib, uint64_t& vmHwmKib) {
+    vmRssKib = 0;
+    vmHwmKib = 0;
+    QFile f(QStringLiteral("/proc/self/status"));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QByteArray data = f.readAll();
+    const QList<QByteArray> lines = data.split('\n');
+    for (const QByteArray& line : lines) {
+        if (line.startsWith("VmRSS:")) {
+            const auto parts = line.mid(6).trimmed().split(' ');
+            if (!parts.isEmpty()) vmRssKib = parts.first().toULongLong();
+        } else if (line.startsWith("VmHWM:")) {
+            const auto parts = line.mid(6).trimmed().split(' ');
+            if (!parts.isEmpty()) vmHwmKib = parts.first().toULongLong();
+        }
+    }
+}
+
 namespace {
 
 bool isIgnoredDirName(const QString& name) {
@@ -1282,11 +1304,13 @@ SynthesisTelemetryPanel::SynthesisTelemetryPanel(ipc::WrightKernelClient& client
     telemetryTree_ = new QTreeWidget(this);
     telemetryTree_->setHeaderLabels({QStringLiteral("Metric"), QStringLiteral("Status"), QStringLiteral("Detail")});
     telemetryTree_->setRootIsDecorated(false);
-    telemetryTree_->setIndentation(4);
-    telemetryTree_->header()->setStretchLastSection(false);
+    telemetryTree_->setIndentation(0);
+    telemetryTree_->setTextElideMode(Qt::ElideNone);
+    telemetryTree_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    telemetryTree_->header()->setStretchLastSection(true);
     telemetryTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     telemetryTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    telemetryTree_->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+    telemetryTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
 
     layout->addWidget(astSectionLbl);
     layout->addLayout(astForm);
@@ -1325,7 +1349,8 @@ void SynthesisTelemetryPanel::upsertTelemetryRow(
     const QString& checkName,
     const QString& status,
     const QString& detail,
-    const QColor& statusColor) {
+    const QColor& statusColor,
+    const QString& tooltip) {
     QTreeWidgetItem* target = nullptr;
     for (int i = 0; i < telemetryTree_->topLevelItemCount(); ++i) {
         QTreeWidgetItem* cur = telemetryTree_->topLevelItem(i);
@@ -1343,7 +1368,7 @@ void SynthesisTelemetryPanel::upsertTelemetryRow(
     target->setForeground(1, QBrush(statusColor));
     target->setText(2, detail);
     target->setToolTip(0, checkName);
-    target->setToolTip(2, detail);
+    target->setToolTip(2, tooltip.isEmpty() ? detail : tooltip);
 }
 
 ipc::QuarantinedPatchResult SynthesisTelemetryPanel::runAstSynthesis(
@@ -1571,37 +1596,162 @@ ipc::SystemProbeResult SynthesisTelemetryPanel::runSystemProbe() {
         return lastSysProbe_;
     }
 
-    const double rssMiB = static_cast<double>(lastSysProbe_.vmRssKib) / 1024.0;
-    const double tempC = static_cast<double>(lastSysProbe_.maxTempMc) / 1000.0;
-    const QColor thermColor = lastSysProbe_.thermalThrottled ? QColor(0xf5, 0x9e, 0x0b) : QColor(0x22, 0xc5, 0x5e);
-
+    // 1. CPU Thermal (<driver> · <label> · cur/max MHz) + full hwmon sensor tooltip
+    const double tempC = lastSysProbe_.primaryTempC;
+    const QString thermState = lastSysProbe_.throttleState;
+    const QString thermBadge =
+        (thermState == QStringLiteral("THROTTLING_ACTIVE"))
+            ? QStringLiteral("THROTTLE")
+            : thermState;
+    const QColor thermColor =
+        (thermState == QStringLiteral("THROTTLING_ACTIVE"))
+            ? QColor(0xef, 0x44, 0x44)
+            : (thermState == QStringLiteral("WARM") ? QColor(0xf5, 0x9e, 0x0b) : QColor(0x22, 0xc5, 0x5e));
+    const QString sensorSrc = !lastSysProbe_.primarySensorDriver.isEmpty()
+                                  ? QStringLiteral("%1 · %2").arg(lastSysProbe_.primarySensorDriver, lastSysProbe_.primarySensorLabel)
+                                  : QStringLiteral("unavailable");
+    QString freqSuffix;
+    if (lastSysProbe_.cpuCurMhz.has_value() && lastSysProbe_.cpuMaxMhz.has_value()) {
+        freqSuffix = QStringLiteral(" · %1/%2 MHz").arg(*lastSysProbe_.cpuCurMhz).arg(*lastSysProbe_.cpuMaxMhz);
+    } else if (lastSysProbe_.cpuCurMhz.has_value()) {
+        freqSuffix = QStringLiteral(" · %1 MHz").arg(*lastSysProbe_.cpuCurMhz);
+    }
+    QString hwmonTip = QStringLiteral("Primary: %1 °C (%2)").arg(tempC, 0, 'f', 1).arg(sensorSrc);
+    if (lastSysProbe_.primaryCritC.has_value()) {
+        hwmonTip += QStringLiteral(" · crit=%1 °C").arg(*lastSysProbe_.primaryCritC, 0, 'f', 1);
+    }
+    if (!lastSysProbe_.hwmonSensors.empty()) {
+        hwmonTip += QStringLiteral("\nAll hwmon sensors:");
+        for (const auto& s : lastSysProbe_.hwmonSensors) {
+            hwmonTip += QStringLiteral("\n  %1 / %2: %3 °C")
+                            .arg(s.driver, s.label)
+                            .arg(static_cast<double>(s.tempMc) / 1000.0, 0, 'f', 1);
+            if (s.critMc.has_value()) {
+                hwmonTip += QStringLiteral(" (crit %1 °C)").arg(static_cast<double>(*s.critMc) / 1000.0, 0, 'f', 1);
+            }
+        }
+    }
     upsertTelemetryRow(
         QStringLiteral("probe.sys.thermal"),
-        QStringLiteral("Thermal"),
-        lastSysProbe_.thermalThrottled ? QStringLiteral("THROTTLED") : QStringLiteral("NOMINAL"),
-        QStringLiteral("%1 °C (max %2 zones)").arg(tempC, 0, 'f', 1).arg(lastSysProbe_.thermalZones.size()),
-        thermColor);
+        QStringLiteral("CPU Thermal"),
+        thermBadge,
+        QStringLiteral("%1 °C (%2)%3").arg(tempC, 0, 'f', 1).arg(sensorSrc, freqSuffix),
+        thermColor,
+        hwmonTip);
+
+    // 2. HW Throttle (thermal_throttle delta vs boot_total + cpufreq governor)
+    const bool hwThrottlingNow = (lastSysProbe_.pkgThrottleDelta > 0 || lastSysProbe_.coreThrottleDelta > 0);
+    const QString hwStatus = !lastSysProbe_.pkgThrottleTotal.has_value()
+                                 ? QStringLiteral("UNAVAILABLE")
+                                 : (hwThrottlingNow ? QStringLiteral("ACTIVE") : QStringLiteral("0 active"));
+    const QColor hwColor = !lastSysProbe_.pkgThrottleTotal.has_value()
+                               ? QColor(0x94, 0xa3, 0xb8)
+                               : (hwThrottlingNow ? QColor(0xef, 0x44, 0x44) : QColor(0x22, 0xc5, 0x5e));
+    QString hwDetail = lastSysProbe_.pkgThrottleTotal.has_value()
+                           ? QStringLiteral("pkg_delta=%1 (boot_total=%2)")
+                                 .arg(lastSysProbe_.pkgThrottleDelta)
+                                 .arg(*lastSysProbe_.pkgThrottleTotal)
+                           : QStringLiteral("thermal_throttle sysfs absent");
+    if (!lastSysProbe_.cpuGovernor.isEmpty()) {
+        hwDetail += QStringLiteral(" · gov=%1").arg(lastSysProbe_.cpuGovernor);
+    }
+    QString hwTip = hwDetail;
+    if (lastSysProbe_.coreThrottleTotal.has_value()) {
+        hwTip += QStringLiteral("\ncore_delta=%1 (core_boot_total=%2)")
+                     .arg(lastSysProbe_.coreThrottleDelta)
+                     .arg(*lastSysProbe_.coreThrottleTotal);
+    }
+    upsertTelemetryRow(QStringLiteral("probe.sys.throttle"), QStringLiteral("HW Throttle"), hwStatus, hwDetail, hwColor, hwTip);
+
+    // 3. Host RAM (/proc/meminfo MemTotal & MemAvailable)
+    const double hostUsedGiB = static_cast<double>(lastSysProbe_.hostMemUsedKib) / (1024.0 * 1024.0);
+    const double hostTotalGiB = static_cast<double>(lastSysProbe_.hostMemTotalKib) / (1024.0 * 1024.0);
+    const double hostAvailGiB = static_cast<double>(lastSysProbe_.hostMemAvailableKib) / (1024.0 * 1024.0);
+    const QString ramStatus = QStringLiteral("%1%").arg(lastSysProbe_.hostMemUsedPct, 0, 'f', 1);
+    const QString ramDetail = QStringLiteral("%1 / %2 GiB (avail %3 GiB)")
+                                  .arg(hostUsedGiB, 0, 'f', 1)
+                                  .arg(hostTotalGiB, 0, 'f', 1)
+                                  .arg(hostAvailGiB, 0, 'f', 1);
+    const QString ramTip = QStringLiteral("/proc/meminfo: MemTotal=%1 KiB · MemAvailable=%2 KiB · Used=%3 KiB (%4%)")
+                               .arg(lastSysProbe_.hostMemTotalKib)
+                               .arg(lastSysProbe_.hostMemAvailableKib)
+                               .arg(lastSysProbe_.hostMemUsedKib)
+                               .arg(lastSysProbe_.hostMemUsedPct, 0, 'f', 1);
+    const QColor ramColor = lastSysProbe_.hostMemUsedPct >= 90.0 ? QColor(0xf5, 0x9e, 0x0b) : QColor(0x38, 0xbd, 0xf8);
+    upsertTelemetryRow(QStringLiteral("probe.sys.hostram"), QStringLiteral("Host RAM"), ramStatus, ramDetail, ramColor, ramTip);
+
+    // 4. Kernel RSS (wright-kerneld /proc/self/status)
+    const double kernRssMiB = static_cast<double>(lastSysProbe_.vmRssKib) / 1024.0;
+    const double kernHwmMiB = static_cast<double>(lastSysProbe_.kernelVmHwmKib) / 1024.0;
     upsertTelemetryRow(
-        QStringLiteral("probe.sys.rss"),
-        QStringLiteral("Kernel VmRSS"),
-        QStringLiteral("%1 MiB").arg(rssMiB, 0, 'f', 1),
-        QStringLiteral("%1 KiB · %2 open FDs").arg(lastSysProbe_.vmRssKib).arg(lastSysProbe_.openFds),
-        QColor(0x38, 0xbd, 0xf8));
+        QStringLiteral("probe.sys.kernelrss"),
+        QStringLiteral("Kernel RSS"),
+        QStringLiteral("%1 MiB").arg(kernRssMiB, 0, 'f', 1),
+        QStringLiteral("wright-kerneld · %1 open FDs").arg(lastSysProbe_.openFds),
+        QColor(0x38, 0xbd, 0xf8),
+        QStringLiteral("wright-kerneld: VmRSS=%1 KiB · VmHWM=%2 MiB · %3 open FDs")
+            .arg(lastSysProbe_.vmRssKib)
+            .arg(kernHwmMiB, 0, 'f', 1)
+            .arg(lastSysProbe_.openFds));
+
+    // 5. UI RSS (wright-ui /proc/self/status)
+    uint64_t uiRssKib = 0;
+    uint64_t uiHwmKib = 0;
+    readUiProcessMemStatus(uiRssKib, uiHwmKib);
+    const double uiRssMiB = static_cast<double>(uiRssKib) / 1024.0;
+    const double uiHwmMiB = static_cast<double>(uiHwmKib) / 1024.0;
     upsertTelemetryRow(
-        QStringLiteral("probe.sys.crc"),
-        QStringLiteral("SHM CRC32C"),
-        lastSysProbe_.shmCrc32cErrors == 0 ? QStringLiteral("CLEAN") : QStringLiteral("ERRORS"),
-        QStringLiteral("%1 errors · %2 binaries (%3 drifted)")
-            .arg(lastSysProbe_.shmCrc32cErrors)
-            .arg(lastSysProbe_.binariesChecked)
-            .arg(lastSysProbe_.driftedBinaries.size()),
-        lastSysProbe_.shmCrc32cErrors == 0 ? QColor(0x22, 0xc5, 0x5e) : QColor(0xef, 0x44, 0x44));
+        QStringLiteral("probe.sys.uirss"),
+        QStringLiteral("UI RSS"),
+        QStringLiteral("%1 MiB").arg(uiRssMiB, 0, 'f', 1),
+        QStringLiteral("wright-ui · peak %1 MiB").arg(uiHwmMiB, 0, 'f', 1),
+        QColor(0x38, 0xbd, 0xf8),
+        QStringLiteral("wright-ui: VmRSS=%1 KiB · VmHWM=%2 KiB").arg(uiRssKib).arg(uiHwmKib));
+
+    // 6. SHM Ring CRC32C (strictly SHM transport frames & CRC errors — zero binary mix-up)
+    const bool shmClean = (lastSysProbe_.shmCrc32cErrors == 0);
+    const QString shmDetail = QStringLiteral("%1 errors · %2 frames verified")
+                                  .arg(lastSysProbe_.shmCrc32cErrors)
+                                  .arg(lastSysProbe_.shmCrcFramesChecked);
+    upsertTelemetryRow(
+        QStringLiteral("probe.sys.shmcrc"),
+        QStringLiteral("SHM Ring CRC32C"),
+        shmClean ? QStringLiteral("CLEAN") : QStringLiteral("ERROR"),
+        shmDetail,
+        shmClean ? QColor(0x22, 0xc5, 0x5e) : QColor(0xef, 0x44, 0x44),
+        QStringLiteral("SSE4.2 CRC32C SHM slot guard: %1").arg(shmDetail));
+
+    // 7. Binary Integrity (separate verified local binary checksum check)
+    const bool binClean = lastSysProbe_.driftedBinaries.empty() && lastSysProbe_.missingBinaries.isEmpty();
+    const QString binDetail = binClean
+                                  ? QStringLiteral("%1 binaries checked (%2 ms)")
+                                        .arg(lastSysProbe_.binariesChecked)
+                                        .arg(lastSysProbe_.binaryCheckMs)
+                                  : QStringLiteral("%1 checked · %2 drifted · %3 missing (%4 ms)")
+                                        .arg(lastSysProbe_.binariesChecked)
+                                        .arg(lastSysProbe_.driftedBinaries.size())
+                                        .arg(lastSysProbe_.missingBinaries.size())
+                                        .arg(lastSysProbe_.binaryCheckMs);
+    QString binTip = binDetail;
+    for (const auto& d : lastSysProbe_.driftedBinaries) {
+        binTip += QStringLiteral("\nDRIFT: %1 (%2)").arg(d.name, d.path);
+    }
+    upsertTelemetryRow(
+        QStringLiteral("probe.sys.binint"),
+        QStringLiteral("Binary Integrity"),
+        binClean ? QStringLiteral("CLEAN") : QStringLiteral("DRIFT"),
+        binDetail,
+        binClean ? QColor(0x22, 0xc5, 0x5e) : QColor(0xf5, 0x9e, 0x0b),
+        binTip);
 
     summaryLabel_->setText(
-        QStringLiteral("System Probe: VmRSS=%1 MiB | CRC_err=%2 | Temp=%3 °C")
-            .arg(rssMiB, 0, 'f', 1)
-            .arg(lastSysProbe_.shmCrc32cErrors)
-            .arg(tempC, 0, 'f', 1));
+        QStringLiteral("Host RAM %1/%2 GiB | CPU %3 °C (%4) | Kernel %5 MiB | UI %6 MiB")
+            .arg(hostUsedGiB, 0, 'f', 1)
+            .arg(hostTotalGiB, 0, 'f', 1)
+            .arg(tempC, 0, 'f', 1)
+            .arg(lastSysProbe_.primarySensorDriver.isEmpty() ? QStringLiteral("hwmon") : lastSysProbe_.primarySensorDriver)
+            .arg(kernRssMiB, 0, 'f', 1)
+            .arg(uiRssMiB, 0, 'f', 1));
     summaryLabel_->setStyleSheet(QStringLiteral("color: #38BDF8; font-size: 11px;"));
     emit operationCompleted(QStringLiteral("System Probe"), static_cast<uint64_t>(client_.lastRttUs()));
     return lastSysProbe_;

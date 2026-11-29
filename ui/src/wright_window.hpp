@@ -38,6 +38,8 @@
 
 namespace wright::ui {
 
+void readUiProcessMemStatus(uint64_t& vmRssKib, uint64_t& vmHwmKib);
+
 class MmapCodeView;
 
 class WrightSyntaxHighlighter final : public QSyntaxHighlighter {
@@ -217,7 +219,10 @@ public:
         const QString& kernelVersion,
         int64_t pid,
         uint64_t transportRttUs,
+        uint64_t transportLastRttUs,
         uint64_t toolsCount,
+        uint64_t canonicalPathDirs,
+        uint64_t duplicateDirsSkipped,
         const QString& workspaceRoot,
         uint64_t indexedFiles,
         uint64_t indexedSymbols,
@@ -280,11 +285,15 @@ public:
 
     void setWorkspaceRoot(const QString& root);
     void setSaveState(bool hasFile, bool dirty);
+    void setToolsCount(uint64_t uniqueTools);
     void setConnectionState(
         bool connected,
         const QString& transport,
         const QString& version,
-        uint64_t transportRttUs,
+        uint64_t p50RttUs,
+        uint64_t lastRttUs,
+        uint64_t p50KernelUs,
+        std::size_t sampleCount,
         const QString& lastOpName,
         uint64_t lastOpDurationUs);
 
@@ -605,7 +614,8 @@ private:
         const QString& checkName,
         const QString& status,
         const QString& detail,
-        const QColor& statusColor);
+        const QColor& statusColor,
+        const QString& tooltip = {});
 
     ipc::WrightKernelClient& client_;
     QString workspaceRoot_;
@@ -842,6 +852,8 @@ private:
     QProcess* ownedDaemon_{nullptr};
     QString ownedShmName_;
     uint64_t indexedTools_{0};
+    uint64_t canonicalPathDirs_{0};
+    uint64_t duplicatePathDirsSkipped_{0};
     uint64_t graphFiles_{0};
     uint64_t graphSymbols_{0};
     uint64_t graphFfi_{0};

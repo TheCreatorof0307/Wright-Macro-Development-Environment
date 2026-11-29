@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_SYNC_HASH_BYTES: u64 = 16 * 1024 * 1024;
+pub const CAP_CACHE_VERSION: &str = "1.3.1-dedup";
 
 #[derive(Debug)]
 pub enum RegistryError {
@@ -66,6 +67,11 @@ pub struct CapabilityRecord {
 #[derive(Clone, Debug, Default)]
 pub struct IndexStats {
     pub total_indexed: usize,
+    pub unique_tools: usize,
+    pub unique_inodes: usize,
+    pub canonical_path_dirs: usize,
+    pub duplicate_path_dirs_skipped: usize,
+    pub raw_path_entries_skipped: usize,
     pub tier0_count: usize,
     pub tier1_count: usize,
     pub tier2_count: usize,
@@ -74,6 +80,15 @@ pub struct IndexStats {
     pub collision_entries: usize,
     pub bound_backends: usize,
     pub elapsed_ms: u128,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RegistrySummary {
+    pub unique_tools: usize,
+    pub unique_inodes: usize,
+    pub canonical_path_dirs: usize,
+    pub duplicate_path_dirs_skipped: usize,
+    pub raw_path_entries_skipped: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -214,7 +229,7 @@ fn init_schema(conn: &Connection) -> Result<(), RegistryError> {
     Ok(())
 }
 
-/// Checks if `db_path` already exists, is non-empty, and was indexed within `max_age`.
+/// Checks if `db_path` already exists, matches `CAP_CACHE_VERSION`, and was indexed within `max_age`.
 pub fn is_index_fresh(db_path: &Path, max_age: Duration) -> Option<usize> {
     if !db_path.exists() {
         return None;
@@ -224,6 +239,16 @@ pub fn is_index_fresh(db_path: &Path, max_age: Duration) -> Option<usize> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
+    let cache_ver: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'cache_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if cache_ver != CAP_CACHE_VERSION {
+        return None;
+    }
     let epoch_str: String = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'last_indexed_epoch'",
@@ -236,14 +261,55 @@ pub fn is_index_fresh(db_path: &Path, max_age: Duration) -> Option<usize> {
     if now_epoch.saturating_sub(indexed_epoch) > max_age.as_secs() {
         return None;
     }
+    if let Ok(u_str) = conn.query_row::<String, _, _>(
+        "SELECT value FROM meta WHERE key = 'unique_tools'",
+        [],
+        |r| r.get(0),
+    ) && let Ok(u) = u_str.parse::<usize>()
+        && u > 0
+    {
+        return Some(u);
+    }
     let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM capabilities", [], |r| r.get(0))
+        .query_row("SELECT COUNT(DISTINCT name) FROM capabilities", [], |r| r.get(0))
         .ok()?;
     if count > 0 {
         Some(count as usize)
     } else {
         None
     }
+}
+
+pub fn read_registry_summary_ro(db_path: &Path) -> Option<RegistrySummary> {
+    if !db_path.exists() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let read_meta = |key: &str| -> Option<usize> {
+        conn.query_row::<String, _, _>("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .ok()
+            .and_then(|v| v.parse().ok())
+    };
+    let unique_tools = read_meta("unique_tools").unwrap_or_else(|| {
+        conn.query_row::<i64, _, _>(
+            "SELECT COUNT(DISTINCT name) FROM capabilities WHERE source = 'path'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+    });
+    Some(RegistrySummary {
+        unique_tools,
+        unique_inodes: read_meta("unique_inodes").unwrap_or(0),
+        canonical_path_dirs: read_meta("canonical_path_dirs").unwrap_or(0),
+        duplicate_path_dirs_skipped: read_meta("duplicate_path_dirs_skipped").unwrap_or(0),
+        raw_path_entries_skipped: read_meta("raw_path_entries_skipped").unwrap_or(0),
+    })
 }
 
 /// Probes `127.0.0.1:8792/api/bound/health` with a strict 300ms timeout (never touches honeypots).
@@ -332,13 +398,33 @@ pub fn index_capabilities(db_path: &Path, path_env: Option<&str>) -> Result<Inde
 
     let mut seen_dirs = HashSet::new();
     let mut path_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut duplicate_path_dirs_skipped = 0usize;
+    let mut raw_path_entries_skipped = 0usize;
     for dir in raw_path.split(':').filter(|s| !s.is_empty()) {
         let p = PathBuf::from(dir);
-        let dir_canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let Ok(dir_canon) = fs::canonicalize(&p) else {
+            continue;
+        };
+        if !dir_canon.is_dir() {
+            continue;
+        }
         if seen_dirs.insert(dir_canon.clone()) {
-            path_dirs.push((p, dir_canon));
+            path_dirs.push((dir_canon.clone(), dir_canon));
+        } else {
+            duplicate_path_dirs_skipped += 1;
+            if let Ok(rd) = fs::read_dir(&p) {
+                raw_path_entries_skipped += rd
+                    .flatten()
+                    .filter(|item| {
+                        item.path()
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                    })
+                    .count();
+            }
         }
     }
+    let canonical_path_dirs = path_dirs.len();
 
     struct RawEntry {
         name: String,
@@ -353,6 +439,7 @@ pub fn index_capabilities(db_path: &Path, path_env: Option<&str>) -> Result<Inde
 
     let mut entries = Vec::with_capacity(8500);
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(8500);
+    let mut unique_inodes_set: HashSet<(u64, u64)> = HashSet::with_capacity(8000);
     let mut seen_paths = HashSet::with_capacity(8500);
 
     for (dir, dir_canon) in path_dirs {
@@ -400,6 +487,7 @@ pub fn index_capabilities(db_path: &Path, path_env: Option<&str>) -> Result<Inde
             };
 
             let tier = classify_tier(&name);
+            unique_inodes_set.insert((meta.dev(), meta.ino()));
             let idx = entries.len();
             by_name.entry(name.clone()).or_default().push(idx);
             entries.push(RawEntry {
@@ -457,7 +545,14 @@ pub fn index_capabilities(db_path: &Path, path_env: Option<&str>) -> Result<Inde
 
     let bound_backends = probe_bound_health();
 
+    let unique_tools = by_name.len();
+    let unique_inodes = unique_inodes_set.len();
     let mut stats = IndexStats {
+        unique_tools,
+        unique_inodes,
+        canonical_path_dirs,
+        duplicate_path_dirs_skipped,
+        raw_path_entries_skipped,
         collision_names,
         collision_entries,
         bound_backends: bound_backends.len(),
@@ -529,17 +624,51 @@ pub fn index_capabilities(db_path: &Path, path_env: Option<&str>) -> Result<Inde
         "INSERT OR REPLACE INTO meta(key, value) VALUES ('last_indexed_epoch', ?1)",
         params![now_epoch.to_string()],
     )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('cache_version', ?1)",
+        params![CAP_CACHE_VERSION],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('unique_tools', ?1)",
+        params![stats.unique_tools.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('unique_inodes', ?1)",
+        params![stats.unique_inodes.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('canonical_path_dirs', ?1)",
+        params![stats.canonical_path_dirs.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('duplicate_path_dirs_skipped', ?1)",
+        params![stats.duplicate_path_dirs_skipped.to_string()],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('raw_path_entries_skipped', ?1)",
+        params![stats.raw_path_entries_skipped.to_string()],
+    )?;
     tx.commit()?;
 
     Ok(stats)
 }
 
+/// Counts unique command names indexed from canonical `$PATH` directories.
 pub fn count_capabilities_ro(db_path: &Path) -> Result<usize, RegistryError> {
+    if let Some(summary) = read_registry_summary_ro(db_path)
+        && summary.unique_tools > 0
+    {
+        return Ok(summary.unique_tools);
+    }
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM capabilities", [], |r| r.get(0))?;
+    let cnt: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT name) FROM capabilities WHERE source = 'path'",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(cnt.max(0) as usize)
 }
 
@@ -777,4 +906,68 @@ pub fn exec_capability(
         sha256,
         tier,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct M165Sandbox(PathBuf);
+
+    impl M165Sandbox {
+        fn new(tag: &str) -> Self {
+            let ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = PathBuf::from(format!("/tmp/wright-m165-{tag}-{ns}"));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for M165Sandbox {
+        fn drop(&mut self) {
+            if self.0.to_string_lossy().starts_with("/tmp/wright-m165-") {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_m165_path_symlink_deduplication() {
+        let sb = M165Sandbox::new("path_dedup");
+        let real_bin = sb.0.join("real_bin");
+        let alias_bin = sb.0.join("alias_bin");
+        fs::create_dir_all(&real_bin).unwrap();
+        for tool in ["alpha_tool", "beta_tool", "gamma_tool"] {
+            let p = real_bin.join(tool);
+            fs::write(&p, b"#!/bin/sh\necho ok\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(&real_bin, &alias_bin).unwrap();
+
+        let path_env = format!(
+            "{}:{}:{}",
+            real_bin.display(),
+            alias_bin.display(),
+            real_bin.display()
+        );
+        let db_path = sb.0.join("caps.db");
+        let stats = index_capabilities(&db_path, Some(&path_env)).unwrap();
+
+        assert_eq!(stats.unique_tools, 3, "expected 3 unique tools, got {stats:?}");
+        assert_eq!(stats.canonical_path_dirs, 1, "expected 1 canonical dir, got {stats:?}");
+        assert_eq!(stats.duplicate_path_dirs_skipped, 2, "expected 2 duplicate dirs skipped, got {stats:?}");
+        assert_eq!(stats.raw_path_entries_skipped, 6, "expected 6 duplicate entries skipped, got {stats:?}");
+        assert_eq!(count_capabilities_ro(&db_path).unwrap(), 3);
+        assert_eq!(is_index_fresh(&db_path, Duration::from_secs(300)), Some(3));
+
+        // Legacy cache_version invalidation check
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE meta SET value = '1.3.0' WHERE key = 'cache_version'", []).unwrap();
+        drop(conn);
+        assert_eq!(is_index_fresh(&db_path, Duration::from_secs(300)), None);
+    }
 }

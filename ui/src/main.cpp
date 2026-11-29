@@ -18,6 +18,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QScreen>
+#include <QScrollArea>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QStyleFactory>
@@ -644,15 +645,29 @@ QString EditorTabPage::currentPath() const {
 WelcomeSurface::WelcomeSurface(QWidget* parent)
     : QFrame(parent) {
     setObjectName(QStringLiteral("WelcomeSurface"));
-    auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(28, 22, 28, 22);
+    auto* rootV = new QVBoxLayout(this);
+    rootV->setContentsMargins(0, 0, 0, 0);
+    rootV->setSpacing(0);
+
+    auto* scrollArea = new QScrollArea(this);
+    scrollArea->setWidgetResizable(true);
+    scrollArea->setFrameShape(QFrame::NoFrame);
+    scrollArea->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+    rootV->addWidget(scrollArea, 1);
+
+    auto* page = new QWidget(scrollArea);
+    page->setStyleSheet(QStringLiteral("background: transparent;"));
+    scrollArea->setWidget(page);
+
+    auto* outer = new QVBoxLayout(page);
+    outer->setContentsMargins(20, 14, 20, 14);
     outer->addStretch(1);
 
-    auto* centerBox = new QWidget(this);
+    auto* centerBox = new QWidget(page);
     centerBox->setMaximumWidth(740);
     auto* v = new QVBoxLayout(centerBox);
     v->setContentsMargins(0, 0, 0, 0);
-    v->setSpacing(16);
+    v->setSpacing(12);
 
     auto* hdrRow = new QHBoxLayout();
     hdrRow->setSpacing(14);
@@ -662,7 +677,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(3);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.3.0"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.3.1"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 21px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -682,11 +697,11 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     auto makeCard = [centerBox](const QString& title, const QString& initialVal, QLabel*& outVal, icons::IconId ico, const QColor& tint) {
         auto* card = new QFrame(centerBox);
         card->setObjectName(QStringLiteral("TelemetryCard"));
-        card->setMinimumHeight(98);
+        card->setMinimumHeight(86);
         card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
         auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(14, 12, 14, 14);
-        cl->setSpacing(6);
+        cl->setContentsMargins(12, 10, 12, 10);
+        cl->setSpacing(5);
 
         auto* top = new QHBoxLayout();
         top->setSpacing(6);
@@ -703,7 +718,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
         outVal = new QLabel(initialVal, card);
         outVal->setTextFormat(Qt::PlainText);
         outVal->setWordWrap(true);
-        outVal->setMinimumHeight(38);
+        outVal->setMinimumHeight(34);
         outVal->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::MinimumExpanding);
         outVal->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         outVal->setStyleSheet(QStringLiteral("color: #E2E8F0; font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; background: transparent;"));
@@ -771,7 +786,10 @@ void WelcomeSurface::updateTelemetry(
     const QString& kernelVersion,
     int64_t pid,
     uint64_t transportRttUs,
+    uint64_t transportLastRttUs,
     uint64_t toolsCount,
+    uint64_t canonicalPathDirs,
+    uint64_t duplicateDirsSkipped,
     const QString& workspaceRoot,
     uint64_t indexedFiles,
     uint64_t indexedSymbols,
@@ -779,15 +797,26 @@ void WelcomeSurface::updateTelemetry(
     bool agentsEnabled) {
     if (!connected) {
         transportVal_->setText(QStringLiteral("OFFLINE · Click Reconnect"));
+        transportVal_->setToolTip(QString());
         toolsVal_->setText(QStringLiteral("Unavailable until connected"));
+        toolsVal_->setToolTip(QString());
     } else {
         const QString pidStr = pid > 0 ? QStringLiteral(" · pid %1").arg(pid) : QString();
         transportVal_->setText(
-            QStringLiteral("● %1 v%2 · %3 µs RTT%4")
+            QStringLiteral("● %1 v%2 · %3 µs p50%4")
                 .arg(transport, kernelVersion)
                 .arg(transportRttUs)
                 .arg(pidStr));
-        toolsVal_->setText(QStringLiteral("%1 PATH capabilities indexed").arg(toolsCount));
+        transportVal_->setToolTip(
+            QStringLiteral("Transport: %1 | Steady-state p50: %2 µs · Last ping: %3 µs")
+                .arg(transport)
+                .arg(transportRttUs)
+                .arg(transportLastRttUs));
+        toolsVal_->setText(QStringLiteral("%1 unique PATH capabilities").arg(toolsCount));
+        toolsVal_->setToolTip(
+            QStringLiteral("Canonical $PATH dirs: %1 · Duplicate symlink/repeated dirs skipped: %2")
+                .arg(canonicalPathDirs)
+                .arg(duplicateDirsSkipped));
     }
 
     if (workspaceRoot.isEmpty()) {
@@ -905,7 +934,7 @@ CommandHeader::CommandHeader(QWidget* parent)
     workspaceBtn_->setToolTip(QStringLiteral("Switch Workspace Folder (Ctrl+Shift+O)"));
 
     paletteBtn_ = new QPushButton(
-        QStringLiteral("  Search files, 8,400+ tools, commands...   Ctrl+K"),
+        QStringLiteral("  Search files, PATH tools, commands...   Ctrl+K"),
         this);
     paletteBtn_->setObjectName(QStringLiteral("CommandPaletteTrigger"));
     paletteBtn_->setIcon(icons::makeIcon(icons::IconId::SearchMagnifier, 14, QColor(0x64, 0x74, 0x8b)));
@@ -980,23 +1009,39 @@ void CommandHeader::setSaveState(bool hasFile, bool dirty) {
     saveBtn_->setText(dirty ? QStringLiteral("Save Verified *") : QStringLiteral("Save Verified"));
 }
 
+void CommandHeader::setToolsCount(uint64_t uniqueTools) {
+    if (uniqueTools > 0) {
+        paletteBtn_->setText(
+            QStringLiteral("  Search files, %1 tools, commands...   Ctrl+K").arg(uniqueTools));
+    }
+}
+
 void CommandHeader::setConnectionState(
     bool connected,
     const QString& transport,
     const QString& version,
-    uint64_t transportRttUs,
+    uint64_t p50RttUs,
+    uint64_t lastRttUs,
+    uint64_t p50KernelUs,
+    std::size_t sampleCount,
     const QString& lastOpName,
     uint64_t lastOpDurationUs) {
     reconnectBtn_->setVisible(!connected);
     if (!connected) {
         transportPill_->setText(QStringLiteral("○ OFFLINE"));
+        transportPill_->setToolTip(QStringLiteral("Disconnected from wright-kerneld (click to reconnect)"));
         transportPill_->setStyleSheet(QStringLiteral(
             "background: #2C0B10; color: #FCA5A5; border: 1px solid #EF4444; border-radius: 11px; padding: 3px 10px; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;"));
         return;
     }
     const bool isShm = (transport == QStringLiteral("SHM"));
-    transportPill_->setText(QStringLiteral("● %1 %2 µs").arg(transport).arg(transportRttUs));
-    QString tip = QStringLiteral("wright-kerneld v%1 via %2 (RTT: %3 µs)").arg(version, transport).arg(transportRttUs);
+    transportPill_->setText(QStringLiteral("● %1 %2 µs").arg(transport).arg(p50RttUs));
+    QString tip = QStringLiteral("wright-kerneld v%1 via %2 (Last: %3 µs · p50: %4 µs · Kernel: %5 µs · Samples: %6)")
+                      .arg(version, transport)
+                      .arg(lastRttUs)
+                      .arg(p50RttUs)
+                      .arg(p50KernelUs)
+                      .arg(sampleCount);
     if (!lastOpName.isEmpty()) {
         tip += QStringLiteral("\nLast %1: %2").arg(lastOpName, formatOpDuration(lastOpDurationUs));
     }
@@ -1295,14 +1340,14 @@ bool PatchStagingPanel::validateCurrentDiff() {
 }
 
 // ============================================================================
-// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.3.0)
+// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.3.1)
 // ============================================================================
 
 WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QWidget* parent)
     : QMainWindow(parent),
       socketPath_(std::move(socketPath)),
       workspaceRoot_(std::move(workspaceRoot)) {
-    setWindowTitle(QStringLiteral("Wright SDE v1.3.0"));
+    setWindowTitle(QStringLiteral("Wright SDE v1.3.1"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -1820,10 +1865,10 @@ void WrightMainWindow::buildDefaultBspLayout() {
         bottomSp->setSizes({610, 220});
     }
     if (auto* rightSp = qobject_cast<QSplitter*>(rightGrp->parentWidget())) {
-        rightSp->setSizes({790, 380});
+        rightSp->setSizes({710, 485});
     }
     if (auto* leftSp = qobject_cast<QSplitter*>(leftGrp->parentWidget())) {
-        leftSp->setSizes({270, 1170});
+        leftSp->setSizes({245, 1195});
     }
 
     defaultLayoutJson_ = dockHost_->saveLayoutJson();
@@ -2048,8 +2093,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright SDE v1.3.0")
-                : QStringLiteral("Wright SDE v1.3.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright SDE v1.3.1")
+                : QStringLiteral("Wright SDE v1.3.1 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2068,7 +2113,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setActiveBuffer({}, {}, {});
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright SDE v1.3.0 — %1 [Read-Only]").arg(absPath));
+        setWindowTitle(QStringLiteral("Wright SDE v1.3.1 — %1 [Read-Only]").arg(absPath));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2106,7 +2151,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
     setWindowTitle(
-        QStringLiteral("Wright SDE v1.3.0 (Kernel v%1) — %2%3")
+        QStringLiteral("Wright SDE v1.3.1 (Kernel v%1) — %2%3")
             .arg(kernelVersion_, absPath, cv->isDirty() ? QStringLiteral(" •") : QString()));
     updateStatusBar(transportKernelUs_, transportRttUs_);
 }
@@ -2178,14 +2223,26 @@ void WrightMainWindow::refreshWelcomeDashboard() {
         kernelVersion_,
         ownedDaemonPid(),
         transportRttUs_,
+        client_.lastPingRttUs(),
         indexedTools_,
+        canonicalPathDirs_,
+        duplicatePathDirsSkipped_,
         workspaceRoot_,
         graphFiles_,
         graphSymbols_,
         graphFfi_,
         agentsEnabled);
+    commandHeader_->setToolsCount(indexedTools_);
     commandHeader_->setConnectionState(
-        client_.isConnected(), transport, kernelVersion_, transportRttUs_, lastOpName_, lastOpDurationUs_);
+        client_.isConnected(),
+        transport,
+        kernelVersion_,
+        transportRttUs_,
+        client_.lastPingRttUs(),
+        transportKernelUs_,
+        client_.pingSampleCount(),
+        lastOpName_,
+        lastOpDurationUs_);
 }
 
 bool WrightMainWindow::connectKernel() {
@@ -2197,15 +2254,24 @@ bool WrightMainWindow::connectKernel() {
     const auto p = client_.ping();
     if (p.ok) {
         indexedTools_ = p.indexedTools;
+        canonicalPathDirs_ = p.canonicalPathDirs;
+        duplicatePathDirsSkipped_ = p.duplicatePathDirsSkipped;
         kernelVersion_ = p.version;
-        setWindowTitle(QStringLiteral("Wright SDE v1.3.0 (Kernel v%1)").arg(kernelVersion_));
-        transportKernelUs_ = static_cast<uint64_t>(client_.lastKernelUs());
-        transportRttUs_ = static_cast<uint64_t>(client_.lastRttUs());
+        if (client_.isShmAttached()) {
+            // Bounded 3-sample warmup on attach (strictly on-demand, 0 polling) so cold jitter does not dominate p50.
+            for (int i = 0; i < 3; ++i) {
+                (void)client_.ping();
+            }
+        }
+        setWindowTitle(QStringLiteral("Wright SDE v1.3.1 (Kernel v%1)").arg(kernelVersion_));
+        transportKernelUs_ = client_.pingP50KernelUs();
+        transportRttUs_ = client_.pingP50RttUs();
         updateStatusBar(transportKernelUs_, transportRttUs_);
         ptyCtrl_->appendKernelEvent(
-            QStringLiteral("Connected to wright-kerneld v%1 (%2, %3 tools, RTT=%4 µs)")
+            QStringLiteral("Connected to wright-kerneld v%1 (%2, %3 unique tools / %4 dup PATH dirs skipped, p50 RTT=%5 µs)")
                 .arg(kernelVersion_, client_.transportLabel())
                 .arg(indexedTools_)
+                .arg(duplicatePathDirsSkipped_)
                 .arg(transportRttUs_));
         if (!workspaceRoot_.isEmpty()) {
             setWorkspaceRoot(workspaceRoot_);
@@ -2512,7 +2578,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.3.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.3.1 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -2555,7 +2621,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setText(QStringLiteral("Agents: %1").arg(agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright SDE v1.3.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | Agents: %8")
+        QStringLiteral("Wright SDE v1.3.1 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | Agents: %8")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -2564,7 +2630,15 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
             .arg(indexedTools_)
             .arg(agentState);
     commandHeader_->setConnectionState(
-        connected, transport, kernelVersion_, transportRttUs_, lastOpName_, lastOpDurationUs_);
+        connected,
+        transport,
+        kernelVersion_,
+        transportRttUs_,
+        client_.lastPingRttUs(),
+        transportKernelUs_,
+        client_.pingSampleCount(),
+        lastOpName_,
+        lastOpDurationUs_);
 }
 
 void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
@@ -2842,14 +2916,78 @@ int runRealRepoFalsification(const QString& socketPath) {
         }
     }
 
-    // 2. Focus Synth panel + trigger System Probe twice -> verify zero duplicate THROTTLED rows + Welcome card non-clipping
+    // 2. Focus Synth panel + trigger System Probe twice -> verify idempotency, unconflated 7-row attribution, and OS ground-truth parity (F12)
     (void)win.dockHost()->focusPanel(QStringLiteral("panel.synth"));
-    (void)win.synthesisPanel()->runSystemProbe();
+    const auto sys1 = win.synthesisPanel()->runSystemProbe();
     const int probeRows1 = win.synthesisPanel()->telemetryRowCount();
-    (void)win.synthesisPanel()->runSystemProbe();
+    const auto sys2 = win.synthesisPanel()->runSystemProbe();
     const int probeRows2 = win.synthesisPanel()->telemetryRowCount();
-    if (probeRows1 == 0 || probeRows1 != probeRows2) {
-        std::cerr << "FAIL F11: System Probe rows duplicated on repeat run (" << probeRows1 << " vs " << probeRows2 << ")\n";
+    if (!sys1.ok || !sys2.ok || probeRows1 != 7 || probeRows1 != probeRows2) {
+        std::cerr << "FAIL F12: expected 7 unconflated System Probe rows without duplicates (rows1="
+                  << probeRows1 << ", rows2=" << probeRows2 << ")\n";
+        return 1;
+    }
+
+    QTreeWidget* tree = win.synthesisPanel()->telemetryTree();
+    QMap<QString, QPair<QString, QString>> rowByMetric;
+    for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+        QTreeWidgetItem* it = tree->topLevelItem(i);
+        if (it) {
+            rowByMetric.insert(it->text(0), qMakePair(it->text(1), it->text(2)));
+        }
+    }
+    const QStringList expectedMetrics{
+        QStringLiteral("CPU Thermal"),
+        QStringLiteral("HW Throttle"),
+        QStringLiteral("Host RAM"),
+        QStringLiteral("Kernel RSS"),
+        QStringLiteral("UI RSS"),
+        QStringLiteral("SHM Ring CRC32C"),
+        QStringLiteral("Binary Integrity"),
+    };
+    for (const QString& m : expectedMetrics) {
+        if (!rowByMetric.contains(m)) {
+            std::cerr << "FAIL F12: missing telemetry row '" << m.toStdString() << "'\n";
+            return 1;
+        }
+    }
+    const QString& cpuDetail = rowByMetric[QStringLiteral("CPU Thermal")].second;
+    if (cpuDetail.contains(QStringLiteral("max 8 zones")) ||
+        sys2.primarySensorDriver.isEmpty() ||
+        !cpuDetail.contains(sys2.primarySensorDriver)) {
+        std::cerr << "FAIL F12: invalid CPU Thermal attribution: '" << cpuDetail.toStdString() << "'\n";
+        return 1;
+    }
+    const QString& shmDetail = rowByMetric[QStringLiteral("SHM Ring CRC32C")].second;
+    if (shmDetail.contains(QStringLiteral("binaries"), Qt::CaseInsensitive) ||
+        !shmDetail.contains(QStringLiteral("frames verified"))) {
+        std::cerr << "FAIL F12: SHM Ring CRC32C row conflated with binaries: '" << shmDetail.toStdString() << "'\n";
+        return 1;
+    }
+    if (rowByMetric[QStringLiteral("Binary Integrity")].first != QStringLiteral("CLEAN")) {
+        std::cerr << "FAIL F12: expected Binary Integrity CLEAN on real repo, got '"
+                  << rowByMetric[QStringLiteral("Binary Integrity")].first.toStdString() << "' ("
+                  << rowByMetric[QStringLiteral("Binary Integrity")].second.toStdString() << ")\n";
+        return 1;
+    }
+
+    // F12 Cross-check /proc/meminfo MemTotal exact KiB & live canonical $PATH unique command parity
+    uint64_t osMemTotalKib = 0;
+    {
+        QFile mf(QStringLiteral("/proc/meminfo"));
+        if (mf.open(QIODevice::ReadOnly)) {
+            for (const QByteArray& line : mf.readAll().split('\n')) {
+                if (line.startsWith("MemTotal:")) {
+                    const auto parts = line.mid(9).trimmed().split(' ');
+                    if (!parts.isEmpty()) osMemTotalKib = parts.first().toULongLong();
+                    break;
+                }
+            }
+        }
+    }
+    if (osMemTotalKib == 0 || sys2.hostMemTotalKib != osMemTotalKib) {
+        std::cerr << "FAIL F12: Host RAM MemTotal mismatch (probe=" << sys2.hostMemTotalKib
+                  << " vs /proc/meminfo=" << osMemTotalKib << ")\n";
         return 1;
     }
 
@@ -2865,24 +3003,30 @@ int runRealRepoFalsification(const QString& socketPath) {
         return 1;
     }
 
-    // 4. Verify decoupled SHM Transport RTT (< 100 us) after full real-repo index (~500ms)
-    if (win.transportRttUs() >= 100 || win.lastOpDurationUs() == 0) {
-        std::cerr << "FAIL F11: telemetry coupling regression (transportRttUs=" << win.transportRttUs()
-                  << ", lastOpDurationUs=" << win.lastOpDurationUs() << ")\n";
+    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.3.1 status
+    if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.3.1 (Kernel v1.3.1)"))) {
+        std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
+                  << ", lastOpDurationUs=" << win.lastOpDurationUs()
+                  << ", status='" << win.statusBarText().toStdString() << "')\n";
         return 1;
     }
 
     win.resize(1440, 900);
     QCoreApplication::processEvents();
     const QPixmap welcomeShot = win.grab();
-    const QString welcomePath = QStringLiteral("/mnt/kira1/build/wright-sde/m16_real_repo_welcome.png");
-    if (!welcomeShot.save(welcomePath, "PNG")) {
-        std::cerr << "FAIL F11: failed saving " << welcomePath.toStdString() << "\n";
+    const QString truthPath = QStringLiteral("/mnt/kira1/build/wright-sde/m165_telemetry_truth.png");
+    if (!welcomeShot.save(truthPath, "PNG")) {
+        std::cerr << "FAIL F12: failed saving " << truthPath.toStdString() << "\n";
         return 1;
     }
-    std::cout << "VISUAL_CAPTURE_1: " << welcomePath.toStdString()
+    std::cout << "VISUAL_CAPTURE_M165: " << truthPath.toStdString()
               << " (" << welcomeShot.width() << "x" << welcomeShot.height()
-              << ", " << QFileInfo(welcomePath).size() << " bytes)\n";
+              << ", " << QFileInfo(truthPath).size() << " bytes)\n";
+    std::cout << "PASS F12: Telemetry Truth 7-Row Parity + MemTotalExact(" << osMemTotalKib
+              << " KiB) + Sensor(" << sys2.primarySensorDriver.toStdString() << "/"
+              << sys2.primarySensorLabel.toStdString() << "=" << sys2.primaryTempC
+              << "C) + SteadyP50(" << win.transportRttUs() << "us) + Tools(" << sys2.indexedTools << ") OK\n";
 
     // 5. Capture real-repo side-by-side split editors with Explorer expanded into crates/wright-kerneld/src
     (void)win.workspacePanel()->expandRelativeDirectory(QStringLiteral("crates/wright-kerneld/src"));
@@ -2942,8 +3086,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("1.3.0")) {
-        std::cerr << "FAIL: expected kernel version 1.3.0, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("1.3.1")) {
+        std::cerr << "FAIL: expected kernel version 1.3.1, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -2965,7 +3109,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 8 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.3.0 (Kernel v1.3.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.3.1 (Kernel v1.3.1)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }

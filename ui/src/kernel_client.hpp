@@ -6,6 +6,7 @@
 #include <QString>
 #include <QStringList>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -67,6 +68,10 @@ struct PingResult {
     QString status;
     QString version;
     uint64_t indexedTools{0};
+    uint64_t canonicalPathDirs{0};
+    uint64_t duplicatePathDirsSkipped{0};
+    uint64_t rawPathEntriesSkipped{0};
+    uint64_t uniqueInodes{0};
     QString error;
 };
 
@@ -491,6 +496,14 @@ struct ThermalZoneInfo {
     int64_t tempMc{0};
 };
 
+struct HwmonSensorInfo {
+    QString driver;
+    QString label;
+    int64_t tempMc{0};
+    std::optional<int64_t> critMc;
+    std::optional<int64_t> maxMc;
+};
+
 struct DriftedBinaryInfo {
     QString name;
     QString path;
@@ -504,10 +517,33 @@ struct SystemProbeResult {
     int64_t thermalCeilingMc{88000};
     bool thermalThrottled{false};
     std::vector<ThermalZoneInfo> thermalZones;
+    double primaryTempC{0.0};
+    QString primarySensorDriver;
+    QString primarySensorLabel;
+    std::optional<double> primaryCritC;
+    std::vector<HwmonSensorInfo> hwmonSensors;
+    QString throttleState{QStringLiteral("NOMINAL")};
+    std::optional<uint64_t> pkgThrottleTotal;
+    uint64_t pkgThrottleDelta{0};
+    std::optional<uint64_t> coreThrottleTotal;
+    uint64_t coreThrottleDelta{0};
+    std::optional<uint64_t> cpuCurMhz;
+    std::optional<uint64_t> cpuMaxMhz;
+    QString cpuGovernor;
+    uint64_t hostMemTotalKib{0};
+    uint64_t hostMemAvailableKib{0};
+    uint64_t hostMemUsedKib{0};
+    double hostMemUsedPct{0.0};
     uint64_t vmRssKib{0};
+    uint64_t kernelVmHwmKib{0};
     uint64_t openFds{0};
     uint64_t shmCrc32cErrors{0};
+    uint64_t shmCrcFramesChecked{0};
     uint64_t binariesChecked{0};
+    uint64_t binaryCheckMs{0};
+    uint64_t indexedTools{0};
+    uint64_t canonicalPathDirs{0};
+    uint64_t duplicatePathDirsSkipped{0};
     std::vector<DriftedBinaryInfo> driftedBinaries;
     QStringList missingBinaries;
     QString error;
@@ -593,6 +629,11 @@ public:
     [[nodiscard]] uint64_t lastKernelNs() const { return lastKernelNs_; }
     [[nodiscard]] double lastKernelUs() const { return static_cast<double>(lastKernelNs_) / 1000.0; }
     [[nodiscard]] double lastRttUs() const { return static_cast<double>(lastRttNs_) / 1000.0; }
+    [[nodiscard]] uint64_t pingP50RttUs() const;
+    [[nodiscard]] uint64_t pingP50KernelUs() const;
+    [[nodiscard]] uint64_t lastPingRttUs() const { return lastPingRttNs_ / 1000ULL; }
+    [[nodiscard]] std::size_t pingSampleCount() const { return pingRingCount_; }
+    void clearPingHistory();
 
     // M1-M5 RPCs
     [[nodiscard]] PingResult ping(int timeoutMs = 3000);
@@ -773,6 +814,11 @@ private:
     QString lastError_;
     uint64_t lastKernelNs_{0};
     uint64_t lastRttNs_{0};
+    std::array<uint64_t, 16> recentPingRttNs_{};
+    std::array<uint64_t, 16> recentPingKernelNs_{};
+    std::size_t pingRingCount_{0};
+    std::size_t pingRingCursor_{0};
+    uint64_t lastPingRttNs_{0};
 };
 
 }  // namespace wright::ipc

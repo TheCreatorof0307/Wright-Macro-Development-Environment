@@ -19,11 +19,11 @@ use wright_kerneld::ffi_arena::{
     atomic_write_synced, detect_language, extract_fallback_proximity,
 };
 use wright_kerneld::registry::{
-    CapabilityRecord, compute_confirm_token, count_capabilities_ro, exec_capability,
-    index_capabilities, is_index_fresh,
+    CapabilityRecord, RegistrySummary, compute_confirm_token, count_capabilities_ro,
+    exec_capability, index_capabilities, is_index_fresh, read_registry_summary_ro,
 };
 use wright_kerneld::integrity::{
-    crc32c_hw, ecc_scrub_repo, enforce_types, probe_airgap, probe_job, probe_system,
+    crc32c_hw, ecc_scrub_repo, enforce_types, probe_airgap, probe_job, probe_system_with_context,
 };
 use wright_kerneld::semantic::{
     AstQueryEngine, AttestOutcome, SemanticGraph, is_binary_or_media, is_unbounded_workspace_root,
@@ -394,6 +394,7 @@ struct SharedKernelContext {
     db_path: PathBuf,
     confirm_secret: [u8; 32],
     caps_cache: Vec<CachedCap>,
+    registry_summary: RegistrySummary,
     bigram_index: HashMap<u16, Vec<u32>>,
     premise_rules: Vec<PremiseRule>,
     premise_sha256_hex: String,
@@ -401,12 +402,16 @@ struct SharedKernelContext {
     watcher: Option<InotifyWatcher>,
     shm: Option<Arc<ShmArena>>,
     shm_lease: Mutex<ShmLease>,
+    shm_crc_frames_checked: AtomicU64,
+    prev_pkg_throttle: AtomicU64,
+    prev_core_throttle: AtomicU64,
     supervisor: JobSupervisor,
 }
 
 impl SharedKernelContext {
     fn load(db_path: PathBuf, premise_path: &Path, confirm_secret: [u8; 32], shm: Option<Arc<ShmArena>>) -> Arc<Self> {
         let caps_cache = load_caps_cache(&db_path);
+        let registry_summary = read_registry_summary_ro(&db_path).unwrap_or_default();
         let bigram_index = build_bigram_index(&caps_cache);
         let premise_rules = load_or_init_premise_rules(premise_path);
         let premise_bytes = fs::read(premise_path)
@@ -418,6 +423,7 @@ impl SharedKernelContext {
             db_path,
             confirm_secret,
             caps_cache,
+            registry_summary,
             bigram_index,
             premise_rules,
             premise_sha256_hex,
@@ -428,6 +434,9 @@ impl SharedKernelContext {
                 owner_fd: None,
                 generation: 0,
             }),
+            shm_crc_frames_checked: AtomicU64::new(0),
+            prev_pkg_throttle: AtomicU64::new(u64::MAX),
+            prev_core_throttle: AtomicU64::new(u64::MAX),
             supervisor,
         })
     }
@@ -942,16 +951,32 @@ fn dispatch_rpc(
     let resp = match method {
         "ping" => {
             state.sync_fs_generation();
-            let count = if !state.shared.caps_cache.is_empty() {
-                state.shared.caps_cache.len() as u64
+            let count = if state.shared.registry_summary.unique_tools > 0 {
+                state.shared.registry_summary.unique_tools as u64
             } else {
                 count_capabilities_ro(&state.shared.db_path).unwrap_or(0) as u64
             };
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("1.3.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("1.3.1".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
+                (
+                    MsgValue::Str("canonical_path_dirs".into()),
+                    MsgValue::Uint(state.shared.registry_summary.canonical_path_dirs as u64),
+                ),
+                (
+                    MsgValue::Str("duplicate_path_dirs_skipped".into()),
+                    MsgValue::Uint(state.shared.registry_summary.duplicate_path_dirs_skipped as u64),
+                ),
+                (
+                    MsgValue::Str("raw_path_entries_skipped".into()),
+                    MsgValue::Uint(state.shared.registry_summary.raw_path_entries_skipped as u64),
+                ),
+                (
+                    MsgValue::Str("unique_inodes".into()),
+                    MsgValue::Uint(state.shared.registry_summary.unique_inodes as u64),
+                ),
                 (
                     MsgValue::Str("fs_generation".into()),
                     MsgValue::Uint(state.shared.fs_generation.load(Ordering::Acquire)),
@@ -2564,7 +2589,16 @@ fn dispatch_rpc(
                 .as_ref()
                 .map(|a| a.crc32c_errors())
                 .unwrap_or(0);
-            let rep = probe_system(&state.shared.db_path, shm_errs, ceiling, bin_limit);
+            let shm_frames = state.shared.shm_crc_frames_checked.load(Ordering::Acquire);
+            let rep = probe_system_with_context(
+                &state.shared.db_path,
+                shm_errs,
+                shm_frames,
+                &state.shared.prev_pkg_throttle,
+                &state.shared.prev_core_throttle,
+                ceiling,
+                bin_limit,
+            );
             let zones: Vec<MsgValue> = rep
                 .thermal_zones
                 .into_iter()
@@ -2574,6 +2608,24 @@ fn dispatch_rpc(
                         (MsgValue::Str("sensor_type".into()), MsgValue::Str(z.sensor_type)),
                         (MsgValue::Str("temp_mc".into()), MsgValue::Int(z.temp_mc)),
                     ])
+                })
+                .collect();
+            let hwmon_list: Vec<MsgValue> = rep
+                .hwmon_sensors
+                .into_iter()
+                .map(|s| {
+                    let mut m = vec![
+                        (MsgValue::Str("driver".into()), MsgValue::Str(s.driver)),
+                        (MsgValue::Str("label".into()), MsgValue::Str(s.label)),
+                        (MsgValue::Str("temp_mc".into()), MsgValue::Int((s.temp_c * 1000.0).round() as i64)),
+                    ];
+                    if let Some(c) = s.crit_c {
+                        m.push((MsgValue::Str("crit_mc".into()), MsgValue::Int((c * 1000.0).round() as i64)));
+                    }
+                    if let Some(mx) = s.max_c {
+                        m.push((MsgValue::Str("max_mc".into()), MsgValue::Int((mx * 1000.0).round() as i64)));
+                    }
+                    MsgValue::Map(m)
                 })
                 .collect();
             let drifted: Vec<MsgValue> = rep
@@ -2588,22 +2640,63 @@ fn dispatch_rpc(
                     ])
                 })
                 .collect();
-            MsgValue::Map(vec![
+            let reg_tools = if state.shared.registry_summary.unique_tools > 0 {
+                state.shared.registry_summary.unique_tools as u64
+            } else {
+                count_capabilities_ro(&state.shared.db_path).unwrap_or(0) as u64
+            };
+            let mut out = vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("max_temp_mc".into()), MsgValue::Int(rep.max_temp_mc)),
                 (MsgValue::Str("thermal_ceiling_mc".into()), MsgValue::Int(rep.thermal_ceiling_mc)),
                 (MsgValue::Str("thermal_throttled".into()), MsgValue::Bool(rep.thermal_throttled)),
                 (MsgValue::Str("thermal_zones".into()), MsgValue::Array(zones)),
+                (MsgValue::Str("primary_temp_mc".into()), MsgValue::Int((rep.primary_temp_c * 1000.0).round() as i64)),
+                (MsgValue::Str("primary_sensor_driver".into()), MsgValue::Str(rep.primary_sensor_driver)),
+                (MsgValue::Str("primary_sensor_label".into()), MsgValue::Str(rep.primary_sensor_label)),
+                (MsgValue::Str("hwmon_sensors".into()), MsgValue::Array(hwmon_list)),
+                (MsgValue::Str("throttle_state".into()), MsgValue::Str(rep.throttle_state)),
+                (MsgValue::Str("pkg_throttle_delta".into()), MsgValue::Uint(rep.pkg_throttle_delta)),
+                (MsgValue::Str("core_throttle_delta".into()), MsgValue::Uint(rep.core_throttle_delta)),
+                (MsgValue::Str("host_mem_total_kib".into()), MsgValue::Uint(rep.host_mem_total_kib)),
+                (MsgValue::Str("host_mem_available_kib".into()), MsgValue::Uint(rep.host_mem_available_kib)),
+                (MsgValue::Str("host_mem_used_kib".into()), MsgValue::Uint(rep.host_mem_used_kib)),
+                (MsgValue::Str("host_mem_used_pct_x10".into()), MsgValue::Uint((rep.host_mem_used_pct * 10.0).round() as u64)),
                 (MsgValue::Str("vm_rss_kib".into()), MsgValue::Uint(rep.vm_rss_kib)),
+                (MsgValue::Str("kernel_vm_hwm_kib".into()), MsgValue::Uint(rep.kernel_vm_hwm_kib)),
                 (MsgValue::Str("open_fds".into()), MsgValue::Uint(rep.open_fds as u64)),
                 (MsgValue::Str("shm_crc32c_errors".into()), MsgValue::Uint(rep.shm_crc32c_errors)),
+                (MsgValue::Str("shm_crc_frames_checked".into()), MsgValue::Uint(rep.shm_crc_frames_checked)),
                 (MsgValue::Str("binaries_checked".into()), MsgValue::Uint(rep.binaries_checked as u64)),
+                (MsgValue::Str("binary_check_ms".into()), MsgValue::Uint(rep.binary_check_ms)),
+                (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(reg_tools)),
+                (MsgValue::Str("canonical_path_dirs".into()), MsgValue::Uint(state.shared.registry_summary.canonical_path_dirs as u64)),
+                (MsgValue::Str("duplicate_path_dirs_skipped".into()), MsgValue::Uint(state.shared.registry_summary.duplicate_path_dirs_skipped as u64)),
                 (MsgValue::Str("drifted_binaries".into()), MsgValue::Array(drifted)),
                 (
                     MsgValue::Str("missing_binaries".into()),
                     MsgValue::Array(rep.missing_binaries.into_iter().map(MsgValue::Str).collect()),
                 ),
-            ])
+            ];
+            if let Some(crit) = rep.primary_crit_c {
+                out.push((MsgValue::Str("primary_crit_mc".into()), MsgValue::Int((crit * 1000.0).round() as i64)));
+            }
+            if let Some(pt) = rep.pkg_throttle_total {
+                out.push((MsgValue::Str("pkg_throttle_total".into()), MsgValue::Uint(pt)));
+            }
+            if let Some(ct) = rep.core_throttle_total {
+                out.push((MsgValue::Str("core_throttle_total".into()), MsgValue::Uint(ct)));
+            }
+            if let Some(cur) = rep.cpu_cur_mhz {
+                out.push((MsgValue::Str("cpu_cur_mhz".into()), MsgValue::Uint(cur)));
+            }
+            if let Some(mx) = rep.cpu_max_mhz {
+                out.push((MsgValue::Str("cpu_max_mhz".into()), MsgValue::Uint(mx)));
+            }
+            if let Some(gov) = rep.cpu_governor {
+                out.push((MsgValue::Str("cpu_governor".into()), MsgValue::Str(gov)));
+            }
+            MsgValue::Map(out)
         }
         "probe_job" => {
             let Some(job_id) = as_u64(map_get(params, "job_id")) else {
@@ -2839,6 +2932,7 @@ fn spawn_shm_worker(shared: Arc<SharedKernelContext>) -> Option<std::thread::Joi
         loop {
             match arena.wait_slot_epoch(arena.req_slot(), expected_seq, seen_epoch) {
                 SlotWait::Ready(seq) => {
+                    state.shared.shm_crc_frames_checked.fetch_add(1, Ordering::Relaxed);
                     let expected_crc = arena.req_slot().payload_crc32c;
                     let len = arena.req_slot().payload_len as usize;
                     let raw_req = arena.req_payload(len);
@@ -3123,7 +3217,7 @@ fn main() {
             Ok(stats) => {
                 println!(
                     "indexed {} capabilities in {} ms (Tier0={}, Tier1={}, Tier2={}, Tier3={}, collisions={}/{}, bound={})",
-                    stats.total_indexed,
+                    stats.unique_tools,
                     stats.elapsed_ms,
                     stats.tier0_count,
                     stats.tier1_count,
@@ -3229,7 +3323,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.3.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.3.1".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -3538,7 +3632,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("1.3.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("1.3.1"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -3588,7 +3682,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("1.3.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("1.3.1"));
 
         drop(shm_c);
         drop(client_c);
@@ -3929,7 +4023,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("1.3.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("1.3.1"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 
