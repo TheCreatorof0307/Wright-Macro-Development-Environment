@@ -1,0 +1,4 @@
+[build]
+target-dir = "/mnt/kira1/build/wright-sde/cargo"
+jobs = 2
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

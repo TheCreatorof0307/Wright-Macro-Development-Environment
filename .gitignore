@@ -1,0 +1,12 @@
+# Local IDE / build artifacts
+compile_commands.json
+/target/
+/build/
+/_archive/
+/.wright/
+
+# Runtime SQLite state & compiled grammar shared libraries
+data/capabilities.db
+data/capabilities.db-shm
+data/capabilities.db-wal
+data/grammars/*.so

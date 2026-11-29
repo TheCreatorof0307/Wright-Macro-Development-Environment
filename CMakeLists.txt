@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.24)
+project(wright_sde VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(WRIGHT_ENABLE_AGENTS "Enable optional synthesis plugin loader" OFF)
+
+add_link_options(-fuse-ld=lld)
+
+find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Widgets Network Sql)
+set(CMAKE_AUTOMOC ON)
+
+add_library(wright_abi INTERFACE)
+target_include_directories(wright_abi INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_definitions(wright_abi INTERFACE
+    WRIGHT_ENABLE_AGENTS=$<BOOL:${WRIGHT_ENABLE_AGENTS}>
+)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.cpp")
+    add_library(wright_ipc STATIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.hpp"
+    )
+    target_include_directories(wright_ipc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui/src")
+    target_compile_options(wright_ipc PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(wright_ipc PUBLIC wright_abi Qt6::Core Qt6::Network)
+
+    add_executable(wright-ipc-test
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.hpp"
+    )
+    target_compile_definitions(wright-ipc-test PRIVATE WRIGHT_IPC_TEST_MAIN=1)
+    target_compile_options(wright-ipc-test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(wright-ipc-test PRIVATE wright_abi Qt6::Core Qt6::Network)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
+    add_executable(wright-ui
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/sde_docks.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
+    )
+    target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(wright-ui PRIVATE
+        wright_ipc
+        Qt6::Widgets
+        Qt6::Gui
+        Qt6::Sql
+    )
+    if(WRIGHT_ENABLE_AGENTS)
+        target_link_libraries(wright-ui PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+endif()

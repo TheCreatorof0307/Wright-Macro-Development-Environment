@@ -1,0 +1,15 @@
+[package]
+name = "wright-kerneld"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[lib]
+name = "wright_kerneld"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"
+memmap2 = "0.9"
+rusqlite = "0.31"
+sha2 = "0.10"

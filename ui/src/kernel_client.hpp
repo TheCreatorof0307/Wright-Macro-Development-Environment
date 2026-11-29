@@ -1,0 +1,778 @@
+#pragma once
+
+#include <QByteArray>
+#include <QLocalSocket>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace wright::ipc {
+
+inline constexpr std::size_t kMaxFrameBytes = 16u * 1024u * 1024u;
+inline constexpr std::size_t kShmMaxPayloadBytes = (2u * 1024u * 1024u) - 4096u - 64u;
+inline constexpr std::size_t kMaxDecodeDepth = 32u;
+
+struct MsgValue;
+using MsgArray = std::vector<MsgValue>;
+using MsgMap = std::vector<std::pair<MsgValue, MsgValue>>;
+
+struct MsgValue {
+    using Storage = std::variant<
+        std::nullptr_t,
+        bool,
+        int64_t,
+        uint64_t,
+        QString,
+        QByteArray,
+        MsgArray,
+        MsgMap>;
+
+    Storage data{nullptr};
+
+    MsgValue() = default;
+    MsgValue(std::nullptr_t) : data(nullptr) {}
+    MsgValue(bool v) : data(v) {}
+    MsgValue(int64_t v) : data(v) {}
+    MsgValue(uint64_t v) : data(v) {}
+    MsgValue(QString v) : data(std::move(v)) {}
+    MsgValue(QByteArray v) : data(std::move(v)) {}
+    MsgValue(MsgArray v) : data(std::move(v)) {}
+    MsgValue(MsgMap v) : data(std::move(v)) {}
+
+    static MsgValue fromStr(const char* s) { return MsgValue(QString::fromUtf8(s)); }
+
+    bool operator==(const MsgValue& other) const = default;
+};
+
+[[nodiscard]] std::optional<QByteArray> encodeFrame(const MsgValue& val);
+[[nodiscard]] std::optional<MsgValue> decodeFrame(const QByteArray& framed);
+
+struct ProximitySpan {
+    QString kind;
+    uint32_t startByte{0};
+    uint32_t endByte{0};
+    uint8_t hop{0};
+    QString sha256;
+};
+
+struct PingResult {
+    bool ok{false};
+    QString status;
+    QString version;
+    uint64_t indexedTools{0};
+    QString error;
+};
+
+struct OpenBufferResult {
+    bool ok{false};
+    QString path;
+    uint64_t byteLen{0};
+    uint64_t lineCount{0};
+    QString sha256;
+    std::vector<ProximitySpan> spans;
+    QString error;
+};
+
+struct ProximityResult {
+    bool ok{false};
+    QString path;
+    uint32_t byteOffset{0};
+    std::vector<ProximitySpan> localBody;
+    std::vector<ProximitySpan> moduleSig;
+    QString error;
+};
+
+struct PremiseViolation {
+    QString kind;
+    QString detail;
+};
+
+struct PremiseResult {
+    bool ok{false};
+    std::vector<PremiseViolation> violations;
+    QString error;
+};
+
+struct CapabilityEntry {
+    QString name;
+    QString path;
+    QString canonicalPath;
+    uint8_t tier{2};
+    bool shadowed{false};
+    QString sha256;
+    QString source;
+};
+
+struct SearchCapabilitiesResult {
+    bool ok{false};
+    std::vector<CapabilityEntry> results;
+    QString error;
+};
+
+struct ExecCapabilityResult {
+    bool ok{false};
+    int64_t exitCode{-1};
+    QString stdoutText;
+    QString stderrText;
+    QString sha256;
+    uint8_t tier{2};
+    QString error;
+};
+
+struct VcsOperation {
+    int64_t seq{0};
+    QString opHash;
+    QString parentOpHash;
+    QString kind;
+    QString treeHash;
+    QString astMerkleHash;
+    QString premiseReceiptHash;
+    QString message;
+    int64_t timestampNs{0};
+};
+
+struct VcsInitResult {
+    bool ok{false};
+    VcsOperation op;
+    QString opHash;
+    QString treeHash;
+    QString astMerkleHash;
+    QString error;
+};
+
+struct VcsSnapshotResult {
+    bool ok{false};
+    VcsOperation op;
+    QString opHash;
+    QString treeHash;
+    QString astMerkleHash;
+    uint64_t fileCount{0};
+    uint64_t totalChunks{0};
+    uint64_t newChunks{0};
+    uint64_t reusedChunks{0};
+    uint64_t bytesIngested{0};
+    QString error;
+};
+
+struct VcsSymbolDelta {
+    QString path;
+    QString kind;
+    QString symbol;
+    QString status;  // ADDED | REMOVED | MODIFIED | REORDERED | FORMATTED_ONLY
+    std::optional<uint64_t> oldOrdinal;
+    std::optional<uint64_t> newOrdinal;
+};
+
+struct VcsDiffSummary {
+    uint64_t added{0};
+    uint64_t removed{0};
+    uint64_t modified{0};
+    uint64_t reordered{0};
+    uint64_t formattedOnly{0};
+};
+
+struct VcsDiffResult {
+    bool ok{false};
+    QString baseOp;
+    QString targetOp;
+    VcsDiffSummary summary;
+    std::vector<VcsSymbolDelta> deltas;
+    QString error;
+};
+
+struct VcsCommitResult {
+    bool ok{false};
+    VcsOperation op;
+    QString opHash;
+    QString premiseReceiptHash;
+    QString treeHash;
+    QString astMerkleHash;
+    std::vector<PremiseViolation> violations;
+    QString error;
+};
+
+struct VcsLogResult {
+    bool ok{false};
+    std::vector<VcsOperation> entries;
+    QString error;
+};
+
+struct VcsRestoreResult {
+    bool ok{false};
+    VcsOperation op;
+    QString opHash;
+    QString restoredFrom;
+    uint64_t filesWritten{0};
+    uint64_t filesRemoved{0};
+    uint64_t chunksVerified{0};
+    QString error;
+};
+
+struct VcsMergeConflict {
+    QString path;
+    QString symbolName;
+    QString nodeKind;
+    QString reason;
+    QString preview;
+};
+
+struct VcsMergeResult {
+    bool ok{false};
+    QString status;  // CLEAN | CONFLICT | PREMISE_REJECTED
+    std::vector<VcsMergeConflict> conflicts;
+    std::vector<PremiseViolation> violations;
+    uint64_t mergedFiles{0};
+    uint64_t autoMergedSymbols{0};
+    QString opHash;
+    std::optional<VcsOperation> op;
+    QString error;
+};
+
+struct VcsGitExportResult {
+    bool ok{false};
+    uint64_t exportedCommits{0};
+    QString headGitOid;
+    QString branch;
+    QString error;
+};
+
+struct VcsGitImportResult {
+    bool ok{false};
+    uint64_t importedCommits{0};
+    QString headOpHash;
+    QString treeHash;
+    QString astMerkleHash;
+    QString error;
+};
+
+struct WatchWorkspaceResult {
+    bool ok{false};
+    uint64_t watchedDirs{0};
+    uint64_t ignoreRules{0};
+    uint64_t fsGeneration{0};
+    QString error;
+};
+
+struct TransactionFileWrite {
+    QString path;
+    QString newContent;
+};
+
+struct VerifiedTransactionResult {
+    bool ok{false};
+    bool applied{false};
+    QString status;  // APPLIED | PREMISE_REJECTED | PATH_REJECTED
+    uint64_t filesWritten{0};
+    QString snapshotOpHash;
+    std::vector<PremiseViolation> violations;
+    QString error;
+};
+
+struct IndexWorkspaceGraphResult {
+    bool ok{false};
+    uint64_t filesIndexed{0};
+    uint64_t symbols{0};
+    uint64_t refEdges{0};
+    uint64_t ffiEdges{0};
+    uint64_t indexUs{0};
+    QString error;
+};
+
+struct SemanticNode {
+    QString relPath;
+    QString language;
+    QString symbolName;
+    QString nodeKind;
+    uint64_t lineStart{0};
+    uint64_t lineEnd{0};
+    bool crossFfi{false};
+};
+
+struct NhopProximityResult {
+    bool ok{false};
+    bool ffiBoundaryCrossed{false};
+    uint64_t totalBlastRadius{0};
+    std::vector<std::vector<SemanticNode>> hops;
+    QString error;
+};
+
+struct SymbolDefinition {
+    QString relPath;
+    QString language;
+    QString symbolName;
+    QString nodeKind;
+    uint64_t lineStart{0};
+    uint64_t lineEnd{0};
+    bool isFfiBoundary{false};
+};
+
+struct SymbolReference {
+    QString relPath;
+    QString enclosingSymbol;
+    QString targetName;
+    uint64_t byteStart{0};
+    uint64_t line{0};
+    uint64_t col{0};
+};
+
+struct FindReferencesResult {
+    bool ok{false};
+    std::vector<SymbolDefinition> definitions;
+    std::vector<SymbolReference> references;
+    QString error;
+};
+
+struct TsQueryHit {
+    QString captureName;
+    QString nodeType;
+    uint64_t startRow{0};
+    uint64_t endRow{0};
+    uint64_t startByte{0};
+    uint64_t endByte{0};
+    QString text;
+};
+
+struct PremiseAstResult {
+    bool ok{false};
+    QString lang;
+    QString astPremiseHash;
+    std::vector<PremiseViolation> violations;
+    std::vector<TsQueryHit> queryHits;
+    QString error;
+};
+
+struct VerifyAndAttestResult {
+    bool ok{false};
+    bool attested{false};
+    QString status;  // ATTESTED | PREMISE_REJECTED | POLICY_BLOCKED | EXEC_PROOF_FAILED
+    QString execProofHash;
+    QString opHash;
+    int64_t exitCode{-1};
+    QString stdoutText;
+    QString stderrText;
+    std::vector<PremiseViolation> violations;
+    QString error;
+};
+
+struct JobSpawnResult {
+    bool ok{false};
+    uint64_t jobId{0};
+    int64_t pid{0};
+    QString tool;
+    uint8_t tier{2};
+    QString sha256;
+    bool usePty{false};
+    QString code;
+    QString error;
+};
+
+struct JobReadResult {
+    bool ok{false};
+    uint64_t jobId{0};
+    QString state;  // running | exited | cancelled | timed_out
+    bool running{false};
+    bool exited{false};
+    std::optional<int64_t> exitCode;
+    std::optional<int64_t> signal;
+    QString chunk;
+    uint64_t nextOffset{0};
+    uint64_t streamOffset{0};
+    uint64_t headOffset{0};
+    uint64_t droppedBytes{0};
+    QString error;
+};
+
+struct JobWriteResult {
+    bool ok{false};
+    uint64_t bytesWritten{0};
+    QString error;
+};
+
+struct JobResizeResult {
+    bool ok{false};
+    QString error;
+};
+
+struct JobCancelResult {
+    bool ok{false};
+    bool reaped{false};
+    std::optional<int64_t> exitCode;
+    QString error;
+};
+
+struct DiagnosticItem {
+    QString file;
+    uint64_t line{0};
+    uint64_t col{0};
+    QString severity;
+    QString code;
+    QString tool;
+    QString message;
+};
+
+struct JobDiagnosticsResult {
+    bool ok{false};
+    std::vector<DiagnosticItem> diagnostics;
+    QString error;
+};
+
+struct JobSummaryItem {
+    uint64_t jobId{0};
+    int64_t pid{0};
+    QString tool;
+    QString tier;
+    QString sha256;
+    bool usePty{false};
+    QString state;
+    std::optional<int64_t> exitCode;
+    uint64_t streamOffset{0};
+    uint64_t droppedBytes{0};
+    uint64_t diagCount{0};
+};
+
+struct JobListResult {
+    bool ok{false};
+    std::vector<JobSummaryItem> jobs;
+    QString error;
+};
+
+struct EccScrubResult {
+    bool ok{false};
+    uint64_t scanned{0};
+    uint64_t healthy{0};
+    uint64_t healed{0};
+    uint64_t uncorrectable{0};
+    uint64_t missingParity{0};
+    QStringList healedHashes;
+    QStringList uncorrectableHashes;
+    uint64_t scrubUs{0};
+    QString error;
+};
+
+struct AbiTypeViolation {
+    QString file;
+    uint64_t line{0};
+    QString symbol;
+    QString violationKind;
+    QString expectedAbi;
+    QString actualAbi;
+};
+
+struct CompilerCheckStatus {
+    QString language;
+    QString tool;
+    QString target;
+    bool ok{false};
+    int64_t exitCode{-1};
+    QString diagnostics;
+};
+
+struct EnforceTypesResult {
+    bool ok{false};
+    uint64_t filesChecked{0};
+    uint64_t ffiPairsChecked{0};
+    std::vector<AbiTypeViolation> violations;
+    std::vector<CompilerCheckStatus> compilerChecks;
+    QString typeReceiptHash;
+    uint64_t enforceUs{0};
+    QString error;
+};
+
+struct ThermalZoneInfo {
+    QString zone;
+    QString sensorType;
+    int64_t tempMc{0};
+};
+
+struct DriftedBinaryInfo {
+    QString name;
+    QString path;
+    QString expectedSha256;
+    QString actualSha256;
+};
+
+struct SystemProbeResult {
+    bool ok{false};
+    int64_t maxTempMc{0};
+    int64_t thermalCeilingMc{88000};
+    bool thermalThrottled{false};
+    std::vector<ThermalZoneInfo> thermalZones;
+    uint64_t vmRssKib{0};
+    uint64_t openFds{0};
+    uint64_t shmCrc32cErrors{0};
+    uint64_t binariesChecked{0};
+    std::vector<DriftedBinaryInfo> driftedBinaries;
+    QStringList missingBinaries;
+    QString error;
+};
+
+struct JobProbeResult {
+    bool ok{false};
+    uint64_t jobId{0};
+    int64_t pid{0};
+    bool running{false};
+    uint64_t vmRssKib{0};
+    uint64_t threads{0};
+    uint64_t openFds{0};
+    uint64_t readBytes{0};
+    uint64_t writeBytes{0};
+    QString error;
+};
+
+struct AirgapProbeResult {
+    bool ok{false};
+    bool isolated{false};
+    QString isolationMode;
+    int64_t exitCode{-1};
+    bool networkBlocked{false};
+    QStringList networkEvents;
+    QString stdoutText;
+    QString stderrText;
+    QString error;
+};
+
+struct SynthesisViolationItem {
+    QString kind;
+    QString detail;
+};
+
+struct QuarantinedPatchResult {
+    bool ok{false};
+    QString patchId;
+    QString targetPath;
+    QString unifiedDiff;
+    QString synthesizedContent;
+    bool premiseOk{false};
+    bool typeCheckOk{false};
+    std::vector<SynthesisViolationItem> violations;
+    QString patchSha256;
+    bool requiresOperatorCommit{true};
+    uint64_t synthUs{0};
+    QString error;
+};
+
+struct SynthesisPluginResult {
+    bool ok{false};
+    QString code;
+    bool seccompEnforced{false};
+    bool networkBlocked{false};
+    QStringList blockedSyscalls;
+    int64_t exitCode{-1};
+    bool timedOut{false};
+    bool outputTruncated{false};
+    QString stdoutText;
+    QString stderrText;
+    std::optional<QuarantinedPatchResult> patch;
+    uint64_t elapsedUs{0};
+    QString error;
+};
+
+class WrightKernelClient : public QObject {
+    Q_OBJECT
+
+public:
+    explicit WrightKernelClient(QObject* parent = nullptr);
+    ~WrightKernelClient() override;
+
+    [[nodiscard]] static QString defaultSocketPath();
+
+    bool connectToKernel(const QString& socketPath = defaultSocketPath(), int timeoutMs = 3000);
+    void disconnectFromKernel();
+    [[nodiscard]] bool isConnected() const;
+    [[nodiscard]] bool isShmAttached() const;
+    [[nodiscard]] QString transportLabel() const;
+    [[nodiscard]] const QString& lastError() const { return lastError_; }
+    [[nodiscard]] const QString& connectedSocketPath() const { return socketPath_; }
+    [[nodiscard]] uint64_t lastKernelNs() const { return lastKernelNs_; }
+    [[nodiscard]] double lastKernelUs() const { return static_cast<double>(lastKernelNs_) / 1000.0; }
+    [[nodiscard]] double lastRttUs() const { return static_cast<double>(lastRttNs_) / 1000.0; }
+
+    // M1-M5 RPCs
+    [[nodiscard]] PingResult ping(int timeoutMs = 3000);
+    [[nodiscard]] OpenBufferResult openBuffer(const QString& path, int timeoutMs = 5000);
+    [[nodiscard]] ProximityResult queryProximity(const QString& path, uint32_t byteOffset, int timeoutMs = 5000);
+    [[nodiscard]] PremiseResult validatePremise(const QString& patchText, int timeoutMs = 5000);
+    [[nodiscard]] SearchCapabilitiesResult searchCapabilities(
+        const QString& query,
+        uint8_t maxTier = 2,
+        uint32_t limit = 50,
+        int timeoutMs = 5000);
+    [[nodiscard]] ExecCapabilityResult execCapability(
+        const QString& nameOrPath,
+        const QStringList& args,
+        const QString& cwd = {},
+        const QString& confirmToken = {},
+        int timeoutMs = 30000);
+
+    // M6 WrightVCS Core & Bridge (9 RPCs)
+    [[nodiscard]] VcsInitResult vcsInit(const QString& repoRoot, int timeoutMs = 10000);
+    [[nodiscard]] VcsSnapshotResult vcsSnapshot(
+        const QString& repoRoot,
+        const QString& note = QStringLiteral("snapshot"),
+        int timeoutMs = 30000);
+    [[nodiscard]] VcsDiffResult vcsDiff(
+        const QString& repoRoot,
+        const QString& fromOp = {},
+        const QString& toOp = {},
+        int timeoutMs = 15000);
+    [[nodiscard]] VcsCommitResult vcsCommit(
+        const QString& repoRoot,
+        const QString& message = QStringLiteral("commit"),
+        int timeoutMs = 30000);
+    [[nodiscard]] VcsLogResult vcsLog(const QString& repoRoot, uint32_t limit = 50, int timeoutMs = 10000);
+    [[nodiscard]] VcsRestoreResult vcsRestore(
+        const QString& repoRoot,
+        const QString& targetOp,
+        int timeoutMs = 30000);
+    [[nodiscard]] VcsMergeResult vcsMerge(
+        const QString& repoRoot,
+        const QString& baseOp,
+        const QString& oursOp,
+        const QString& theirsOp,
+        const QString& message = QStringLiteral("merge"),
+        int timeoutMs = 30000);
+    [[nodiscard]] VcsGitExportResult vcsGitExport(
+        const QString& repoRoot,
+        const QString& gitDir,
+        const QString& branch = QStringLiteral("main"),
+        int timeoutMs = 30000);
+    [[nodiscard]] VcsGitImportResult vcsGitImport(
+        const QString& repoRoot,
+        const QString& gitDir,
+        const QString& branch = QStringLiteral("main"),
+        int timeoutMs = 30000);
+
+    // M7 Workspace Storage & Verified Transactions (2 RPCs)
+    [[nodiscard]] WatchWorkspaceResult watchWorkspace(const QString& workspaceRoot, int timeoutMs = 10000);
+    [[nodiscard]] VerifiedTransactionResult applyVerifiedTransaction(
+        const QString& repoRoot,
+        const std::vector<TransactionFileWrite>& files,
+        const QString& message = QStringLiteral("verified transaction"),
+        bool autoSnapshot = false,
+        int timeoutMs = 30000);
+
+    // M8 Cross-File Semantic Graph, Structural AST Premise & Attestation (5 RPCs)
+    [[nodiscard]] IndexWorkspaceGraphResult indexWorkspaceGraph(
+        const QString& workspaceRoot,
+        int timeoutMs = 30000);
+    [[nodiscard]] NhopProximityResult queryNhopProximity(
+        const QString& workspaceRoot,
+        const QString& path,
+        uint32_t byteOffset,
+        uint32_t maxHops = 2,
+        int timeoutMs = 15000);
+    [[nodiscard]] FindReferencesResult findReferences(
+        const QString& workspaceRoot,
+        const QString& symbolName,
+        int timeoutMs = 15000);
+    [[nodiscard]] PremiseAstResult validatePremiseAst(
+        const QString& path,
+        const QString& beforeContent,
+        const QString& afterContent,
+        const QStringList& tsQueries = {},
+        int timeoutMs = 15000);
+    [[nodiscard]] VerifyAndAttestResult verifyAndAttest(
+        const QString& repoRoot,
+        const QString& checkTool,
+        const QStringList& checkArgs,
+        const QString& message = QStringLiteral("verified commit"),
+        int timeoutMs = 30000);
+
+    // M9 Async Job Supervisor, POSIX PTY & Structured Diagnostics (7 RPCs)
+    [[nodiscard]] JobSpawnResult jobSpawn(
+        const QString& nameOrPath,
+        const QStringList& args,
+        const QString& cwd = {},
+        bool usePty = false,
+        uint16_t cols = 80,
+        uint16_t rows = 24,
+        const QString& confirmToken = {},
+        std::optional<uint64_t> timeoutMsArg = std::nullopt,
+        int rpcTimeoutMs = 10000);
+    [[nodiscard]] JobReadResult jobRead(
+        uint64_t jobId,
+        uint64_t sinceOffset = 0,
+        uint32_t maxBytes = 65536,
+        int timeoutMs = 5000);
+    [[nodiscard]] JobWriteResult jobWrite(
+        uint64_t jobId,
+        const QByteArray& data,
+        int timeoutMs = 5000);
+    [[nodiscard]] JobResizeResult jobResize(
+        uint64_t jobId,
+        uint16_t cols,
+        uint16_t rows,
+        int timeoutMs = 5000);
+    [[nodiscard]] JobCancelResult jobCancel(
+        uint64_t jobId,
+        bool force = false,
+        int timeoutMs = 10000);
+    [[nodiscard]] JobDiagnosticsResult jobDiagnostics(uint64_t jobId, int timeoutMs = 5000);
+    [[nodiscard]] JobListResult jobList(int timeoutMs = 5000);
+
+    // M11B ECC Self-Healing, Type-Enforcers & Probing Infrastructure (5 RPCs)
+    [[nodiscard]] EccScrubResult eccScrub(
+        const QString& repoRoot,
+        bool heal = true,
+        int timeoutMs = 30000);
+    [[nodiscard]] EnforceTypesResult enforceTypes(
+        const QString& workspaceRoot,
+        bool runCompilerGate = false,
+        int timeoutMs = 30000);
+    [[nodiscard]] SystemProbeResult probeSystem(
+        int64_t thermalCeilingMc = 88000,
+        uint32_t checkBinariesLimit = 25,
+        int timeoutMs = 10000);
+    [[nodiscard]] JobProbeResult probeJob(uint64_t jobId, int timeoutMs = 5000);
+    [[nodiscard]] AirgapProbeResult probeAirgap(
+        const QString& nameOrPath,
+        const QStringList& args,
+        const QString& cwd = {},
+        uint64_t timeoutMsArg = 5000,
+        int rpcTimeoutMs = 15000);
+
+    // M11C Deterministic Synthesis Engine & Seccomp BPF Plugin Host (3 RPCs)
+    [[nodiscard]] QuarantinedPatchResult synthesizeTransform(
+        const QString& targetPath,
+        const QString& transformKind,
+        const QString& workspaceRoot = {},
+        const QString& symbolName = {},
+        const QString& guardExpr = {},
+        const QString& baseContent = {},
+        const QString& candidateContent = {},
+        int timeoutMs = 15000);
+    [[nodiscard]] QuarantinedPatchResult synthesizeFfiShim(
+        const QString& targetPath,
+        const QString& cDeclaration,
+        const QString& workspaceRoot = {},
+        const QString& baseContent = {},
+        int timeoutMs = 15000);
+    [[nodiscard]] SynthesisPluginResult runSynthesisPlugin(
+        const QString& pluginPath,
+        const QStringList& args = {},
+        const QString& workspaceRoot = {},
+        const QString& targetPath = {},
+        const QString& baseContent = {},
+        bool allowAgents = false,
+        uint64_t timeoutMsArg = 5000,
+        int rpcTimeoutMs = 15000);
+
+private:
+    std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);
+    std::optional<MsgValue> callUdsRpc(const MsgValue& request, int timeoutMs, QString& errOut);
+
+    QLocalSocket socket_;
+    QString socketPath_;
+    QString lastError_;
+    uint64_t lastKernelNs_{0};
+    uint64_t lastRttNs_{0};
+};
+
+}  // namespace wright::ipc

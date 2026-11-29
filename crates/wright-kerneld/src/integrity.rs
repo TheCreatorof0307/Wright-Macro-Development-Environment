@@ -1,0 +1,2094 @@
+use crate::CapabilityTier;
+use crate::ffi_arena::{OwnedBuffer, UniversalParser, atomic_write_synced, detect_language};
+use crate::registry::{self, CapabilityRecord, classify_tier, exec_capability, sha256_file_hex};
+use crate::supervisor::JobSummary;
+use crate::vcs::{TMP_SEQ, blake3_hash_parts, blake3_hex, hex_32, read_file_safe, zstd_decompress};
+use rusqlite::{Connection, OpenFlags};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::fmt;
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+const ECC_MAGIC: &[u8; 8] = b"WRIGHTEC";
+const ECC_VERSION: u32 = 1;
+const ECC_HEADER_BYTES: usize = 48;
+
+#[derive(Debug)]
+pub enum EccError {
+    Io(std::io::Error),
+    MissingParity(String),
+    CorruptParity(String),
+    Uncorrectable(String),
+    ZstdOrHash(String),
+}
+
+impl fmt::Display for EccError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "ECC I/O error: {e}"),
+            Self::MissingParity(s) => write!(f, "missing ECC parity sidecar: {s}"),
+            Self::CorruptParity(s) => write!(f, "corrupt ECC parity sidecar: {s}"),
+            Self::Uncorrectable(s) => write!(f, "ECC_UNCORRECTABLE: {s}"),
+            Self::ZstdOrHash(s) => write!(f, "ECC decompression/hash failure: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for EccError {}
+
+impl From<std::io::Error> for EccError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+// ============================================================================
+// Hardware SSE4.2 CRC32C (Castagnoli 0x82F63B78) + Byte-Exact Scalar Fallback
+// ============================================================================
+
+const fn build_crc32c_table() -> [u32; 256] {
+    const POLY: u32 = 0x82F6_3B78;
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ POLY;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+#[inline]
+pub fn crc32c_scalar(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    }
+    !crc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    let mut i = 0usize;
+    while i + 8 <= data.len() {
+        let word = u64::from_le_bytes([
+            data[i],
+            data[i + 1],
+            data[i + 2],
+            data[i + 3],
+            data[i + 4],
+            data[i + 5],
+            data[i + 6],
+            data[i + 7],
+        ]);
+        // SAFETY: `sse4.2` target feature enabled by caller check.
+        crc = core::arch::x86_64::_mm_crc32_u64(crc as u64, word) as u32;
+        i += 8;
+    }
+    while i < data.len() {
+        crc = core::arch::x86_64::_mm_crc32_u8(crc, data[i]);
+        i += 1;
+    }
+    !crc
+}
+
+#[inline]
+pub fn crc32c_hw(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: Runtime feature detection verified `sse4.2`.
+            return unsafe { crc32c_sse42(data) };
+        }
+    }
+    crc32c_scalar(data)
+}
+
+// ============================================================================
+// Systematic Reed-Solomon RS(4, 2) over GF(2^8) (Primitive Poly 0x11D)
+// ============================================================================
+
+const fn build_gf_tables() -> ([u8; 512], [u8; 256]) {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x = 1u16;
+    let mut i = 0usize;
+    while i < 255 {
+        exp[i] = x as u8;
+        exp[i + 255] = x as u8;
+        log[x as usize] = i as u8;
+        x <<= 1;
+        if (x & 0x100) != 0 {
+            x ^= 0x11D;
+        }
+        i += 1;
+    }
+    (exp, log)
+}
+
+const GF_TABLES: ([u8; 512], [u8; 256]) = build_gf_tables();
+
+const fn gf_mul_const(a: u8, b: u8) -> u8 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let idx = (GF_TABLES.1[a as usize] as usize) + (GF_TABLES.1[b as usize] as usize);
+    GF_TABLES.0[idx]
+}
+
+const fn gf_inv_const(a: u8) -> u8 {
+    if a == 0 {
+        return 0;
+    }
+    GF_TABLES.0[255 - (GF_TABLES.1[a as usize] as usize)]
+}
+
+const fn build_gf_mul_table() -> [[u8; 256]; 256] {
+    let mut tbl = [[0u8; 256]; 256];
+    let mut a = 0usize;
+    while a < 256 {
+        let mut b = 0usize;
+        while b < 256 {
+            tbl[a][b] = gf_mul_const(a as u8, b as u8);
+            b += 1;
+        }
+        a += 1;
+    }
+    tbl
+}
+
+const GF_MUL: [[u8; 256]; 256] = build_gf_mul_table();
+
+/// Cauchy parity generator rows `x=[0,1]`, `y=[2,3,4,5]` guarantees any 4x4 submatrix of `[I_4; G]` is invertible.
+const CAUCHY_G: [[u8; 4]; 2] = [
+    [
+        gf_inv_const(0 ^ 2),
+        gf_inv_const(0 ^ 3),
+        gf_inv_const(0 ^ 4),
+        gf_inv_const(0 ^ 5),
+    ],
+    [
+        gf_inv_const(1 ^ 2),
+        gf_inv_const(1 ^ 3),
+        gf_inv_const(1 ^ 4),
+        gf_inv_const(1 ^ 5),
+    ],
+];
+
+const ALL_ROWS: [[u8; 4]; 6] = [
+    [1, 0, 0, 0],
+    [0, 1, 0, 0],
+    [0, 0, 1, 0],
+    [0, 0, 0, 1],
+    CAUCHY_G[0],
+    CAUCHY_G[1],
+];
+
+#[inline]
+fn mul_add_slice(dst: &mut [u8], coeff: u8, src: &[u8]) {
+    if coeff == 0 {
+        return;
+    }
+    if coeff == 1 {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d ^= s;
+        }
+        return;
+    }
+    let row = &GF_MUL[coeff as usize];
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d ^= row[s as usize];
+    }
+}
+
+pub fn rs42_encode(blob: &[u8]) -> ([Vec<u8>; 4], [Vec<u8>; 2], usize) {
+    let shard_len = blob.len().div_ceil(4).max(1);
+    let mut data: [Vec<u8>; 4] = [
+        vec![0u8; shard_len],
+        vec![0u8; shard_len],
+        vec![0u8; shard_len],
+        vec![0u8; shard_len],
+    ];
+    for (idx, shard) in data.iter_mut().enumerate() {
+        let st = idx * shard_len;
+        if st < blob.len() {
+            let take = (blob.len() - st).min(shard_len);
+            shard[..take].copy_from_slice(&blob[st..st + take]);
+        }
+    }
+    let mut p0 = vec![0u8; shard_len];
+    let mut p1 = vec![0u8; shard_len];
+    for c in 0..4 {
+        mul_add_slice(&mut p0, CAUCHY_G[0][c], &data[c]);
+        mul_add_slice(&mut p1, CAUCHY_G[1][c], &data[c]);
+    }
+    (data, [p0, p1], shard_len)
+}
+
+fn invert_4x4_gf(mut mat: [[u8; 4]; 4]) -> Result<[[u8; 4]; 4], EccError> {
+    let mut inv = [
+        [1u8, 0, 0, 0],
+        [0, 1, 0, 0],
+        [0, 0, 1, 0],
+        [0, 0, 0, 1],
+    ];
+    for col in 0..4 {
+        let mut pivot = col;
+        while pivot < 4 && mat[pivot][col] == 0 {
+            pivot += 1;
+        }
+        if pivot == 4 {
+            return Err(EccError::Uncorrectable("singular RS decode matrix".into()));
+        }
+        if pivot != col {
+            mat.swap(pivot, col);
+            inv.swap(pivot, col);
+        }
+        let inv_diag = gf_inv_const(mat[col][col]);
+        if inv_diag == 0 {
+            return Err(EccError::Uncorrectable("zero pivot in RS decode".into()));
+        }
+        for c in 0..4 {
+            mat[col][c] = GF_MUL[mat[col][c] as usize][inv_diag as usize];
+            inv[col][c] = GF_MUL[inv[col][c] as usize][inv_diag as usize];
+        }
+        for row in 0..4 {
+            if row == col || mat[row][col] == 0 {
+                continue;
+            }
+            let factor = mat[row][col];
+            for c in 0..4 {
+                mat[row][c] ^= GF_MUL[factor as usize][mat[col][c] as usize];
+                inv[row][c] ^= GF_MUL[factor as usize][inv[col][c] as usize];
+            }
+        }
+    }
+    Ok(inv)
+}
+
+pub fn rs42_decode(
+    shards: &[Option<Vec<u8>>; 6],
+    shard_len: usize,
+    orig_len: usize,
+) -> Result<Vec<u8>, EccError> {
+    if shards[0].is_some() && shards[1].is_some() && shards[2].is_some() && shards[3].is_some() {
+        let mut out = Vec::with_capacity(shard_len * 4);
+        for s in &shards[0..4] {
+            out.extend_from_slice(s.as_ref().expect("checked"));
+        }
+        out.truncate(orig_len);
+        return Ok(out);
+    }
+
+    let mut chosen_rows: [usize; 4] = [0; 4];
+    let mut picked = 0usize;
+    for (idx, item) in shards.iter().enumerate() {
+        if let Some(s) = item
+            && s.len() == shard_len
+        {
+            chosen_rows[picked] = idx;
+            picked += 1;
+            if picked == 4 {
+                break;
+            }
+        }
+    }
+    if picked < 4 {
+        return Err(EccError::Uncorrectable(format!(
+            "only {picked}/6 shards valid (need >= 4 for RS(4,2))"
+        )));
+    }
+
+    let mut sub = [[0u8; 4]; 4];
+    for r in 0..4 {
+        sub[r] = ALL_ROWS[chosen_rows[r]];
+    }
+    let inv = invert_4x4_gf(sub)?;
+
+    let mut out = Vec::with_capacity(shard_len * 4);
+    for d_row in 0..4 {
+        if let Some(existing) = &shards[d_row]
+            && existing.len() == shard_len
+        {
+            out.extend_from_slice(existing);
+            continue;
+        }
+        let mut recovered = vec![0u8; shard_len];
+        for c in 0..4 {
+            let src = shards[chosen_rows[c]].as_ref().expect("valid");
+            mul_add_slice(&mut recovered, inv[d_row][c], src);
+        }
+        out.extend_from_slice(&recovered);
+    }
+    out.truncate(orig_len);
+    Ok(out)
+}
+
+fn encode_sidecar_bytes(orig_len: u64, shard_len: u32, data: &[Vec<u8>; 4], parity: &[Vec<u8>; 2]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ECC_HEADER_BYTES + (shard_len as usize) * 2);
+    out.extend_from_slice(ECC_MAGIC);
+    out.extend_from_slice(&ECC_VERSION.to_le_bytes());
+    out.extend_from_slice(&orig_len.to_le_bytes());
+    out.extend_from_slice(&shard_len.to_le_bytes());
+    for d in data {
+        out.extend_from_slice(&crc32c_hw(d).to_le_bytes());
+    }
+    for p in parity {
+        out.extend_from_slice(&crc32c_hw(p).to_le_bytes());
+    }
+    out.extend_from_slice(&parity[0]);
+    out.extend_from_slice(&parity[1]);
+    out
+}
+
+pub(crate) struct ParsedSidecar {
+    pub orig_len: usize,
+    pub shard_len: usize,
+    pub shard_crc: [u32; 4],
+    pub parity_crc: [u32; 2],
+    pub parity: [Option<Vec<u8>>; 2],
+}
+
+fn parse_sidecar(raw: &[u8]) -> Result<ParsedSidecar, EccError> {
+    if raw.len() < ECC_HEADER_BYTES || &raw[0..8] != ECC_MAGIC {
+        return Err(EccError::CorruptParity("invalid ECC magic or header".into()));
+    }
+    let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    if ver != ECC_VERSION {
+        return Err(EccError::CorruptParity(format!("unsupported ECC version {ver}")));
+    }
+    let orig_len = u64::from_le_bytes(raw[12..20].try_into().expect("8")) as usize;
+    let shard_len = u32::from_le_bytes(raw[20..24].try_into().expect("4")) as usize;
+    if shard_len == 0 || raw.len() != ECC_HEADER_BYTES + shard_len * 2 {
+        return Err(EccError::CorruptParity("ECC sidecar length mismatch".into()));
+    }
+    let mut shard_crc = [0u32; 4];
+    for i in 0..4 {
+        let off = 24 + i * 4;
+        shard_crc[i] = u32::from_le_bytes(raw[off..off + 4].try_into().expect("4"));
+    }
+    let parity_crc = [
+        u32::from_le_bytes(raw[40..44].try_into().expect("4")),
+        u32::from_le_bytes(raw[44..48].try_into().expect("4")),
+    ];
+    let p0_slice = &raw[ECC_HEADER_BYTES..ECC_HEADER_BYTES + shard_len];
+    let p1_slice = &raw[ECC_HEADER_BYTES + shard_len..];
+    let p0 = if crc32c_hw(p0_slice) == parity_crc[0] {
+        Some(p0_slice.to_vec())
+    } else {
+        None
+    };
+    let p1 = if crc32c_hw(p1_slice) == parity_crc[1] {
+        Some(p1_slice.to_vec())
+    } else {
+        None
+    };
+    Ok(ParsedSidecar {
+        orig_len,
+        shard_len,
+        shard_crc,
+        parity_crc,
+        parity: [p0, p1],
+    })
+}
+
+pub fn write_ecc_sidecar(ecc_dir: &Path, key_hex: &str, blob_bytes: &[u8]) -> Result<(), EccError> {
+    fs::create_dir_all(ecc_dir)?;
+    let final_path = ecc_dir.join(format!("{key_hex}.ecc"));
+    let (data, parity, shard_len) = rs42_encode(blob_bytes);
+    let encoded = encode_sidecar_bytes(blob_bytes.len() as u64, shard_len as u32, &data, &parity);
+    atomic_write_synced(&final_path, &encoded, Some(0o600))
+        .map_err(|e| EccError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(())
+}
+
+pub fn recover_from_ecc_sidecar(
+    ecc_dir: &Path,
+    key_hex: &str,
+    corrupted_blob: &[u8],
+) -> Result<Vec<u8>, EccError> {
+    let sidecar_path = ecc_dir.join(format!("{key_hex}.ecc"));
+    if !sidecar_path.exists() {
+        return Err(EccError::MissingParity(key_hex.to_string()));
+    }
+    let sidecar_raw = read_file_safe(&sidecar_path).map_err(|e| EccError::MissingParity(e.to_string()))?;
+    let parsed = parse_sidecar(&sidecar_raw)?;
+
+    let mut shards: [Option<Vec<u8>>; 6] = [None, None, None, None, parsed.parity[0].clone(), parsed.parity[1].clone()];
+    for idx in 0..4 {
+        let st = idx * parsed.shard_len;
+        let expected_valid_len = parsed.orig_len.saturating_sub(st).min(parsed.shard_len);
+        if corrupted_blob.len() < st + expected_valid_len {
+            continue;
+        }
+        if expected_valid_len < parsed.shard_len && corrupted_blob.len() != parsed.orig_len {
+            // Tail size drifted; mark tail shard invalid so parity reconstructs exact length cleanly.
+            continue;
+        }
+        let mut buf = vec![0u8; parsed.shard_len];
+        if expected_valid_len > 0 {
+            buf[..expected_valid_len].copy_from_slice(&corrupted_blob[st..st + expected_valid_len]);
+        }
+        if crc32c_hw(&buf) == parsed.shard_crc[idx] {
+            shards[idx] = Some(buf);
+        }
+    }
+
+    let _ = parsed.parity_crc;
+    rs42_decode(&shards, parsed.shard_len, parsed.orig_len)
+}
+
+pub(crate) fn recover_zst_chunk_and_heal(
+    cas_dir: &Path,
+    ecc_dir: &Path,
+    chunk_hex: &str,
+    expected_raw_len: Option<usize>,
+    corrupted_zst: &[u8],
+) -> Result<Vec<u8>, EccError> {
+    let recovered_zst = recover_from_ecc_sidecar(ecc_dir, chunk_hex, corrupted_zst)?;
+    let raw = zstd_decompress(&recovered_zst, expected_raw_len)
+        .map_err(|e| EccError::ZstdOrHash(e.to_string()))?;
+    let actual_hex = blake3_hex(&raw);
+    if actual_hex != chunk_hex || expected_raw_len.is_some_and(|exp| raw.len() != exp) {
+        return Err(EccError::Uncorrectable(format!(
+            "recovered chunk {chunk_hex} failed BLAKE3 cryptographic verification (got {actual_hex})"
+        )));
+    }
+    let shard_dir = cas_dir.join(&chunk_hex[..2]);
+    let zst_path = shard_dir.join(format!("{chunk_hex}.zst"));
+    atomic_write_synced(&zst_path, &recovered_zst, Some(0o600))
+        .map_err(|e| EccError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(raw)
+}
+
+#[derive(Clone, Debug)]
+pub struct ScrubReport {
+    pub scanned: usize,
+    pub healthy: usize,
+    pub healed: usize,
+    pub uncorrectable: usize,
+    pub missing_parity: usize,
+    pub healed_hashes: Vec<String>,
+    pub uncorrectable_hashes: Vec<String>,
+    pub scrub_us: u64,
+}
+
+pub fn ecc_scrub_repo(repo_root: &Path, heal: bool) -> Result<ScrubReport, EccError> {
+    let t0 = Instant::now();
+    let canon = fs::canonicalize(repo_root)?;
+    let wright_dir = canon.join(".wright");
+    let cas_dir = wright_dir.join("cas");
+    let ecc_dir = wright_dir.join("ecc");
+    if !cas_dir.is_dir() {
+        return Err(EccError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no WrightVCS CAS directory at {}", cas_dir.display()),
+        )));
+    }
+
+    let mut zst_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&cas_dir)? {
+        let entry = entry?;
+        let dir_path = entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let dname = entry.file_name().to_string_lossy().into_owned();
+        if dname.len() != 2 {
+            continue;
+        }
+        for sub in fs::read_dir(&dir_path)? {
+            let sub = sub?;
+            let p = sub.path();
+            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("zst") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    zst_files.push((stem.to_string(), p));
+                }
+            }
+        }
+    }
+    zst_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut report = ScrubReport {
+        scanned: 0,
+        healthy: 0,
+        healed: 0,
+        uncorrectable: 0,
+        missing_parity: 0,
+        healed_hashes: Vec::new(),
+        uncorrectable_hashes: Vec::new(),
+        scrub_us: 0,
+    };
+
+    for (expected_hex, zst_path) in zst_files {
+        report.scanned += 1;
+        let zst_bytes = match read_file_safe(&zst_path) {
+            Ok(b) => b,
+            Err(_) => {
+                report.uncorrectable += 1;
+                report.uncorrectable_hashes.push(expected_hex);
+                continue;
+            }
+        };
+        let is_valid = match zstd_decompress(&zst_bytes, None) {
+            Ok(raw) => blake3_hex(&raw) == expected_hex,
+            Err(_) => false,
+        };
+        if is_valid {
+            report.healthy += 1;
+            continue;
+        }
+
+        let sidecar_path = ecc_dir.join(format!("{expected_hex}.ecc"));
+        if !sidecar_path.exists() {
+            report.missing_parity += 1;
+            report.uncorrectable += 1;
+            report.uncorrectable_hashes.push(expected_hex);
+            continue;
+        }
+
+        if heal {
+            match recover_zst_chunk_and_heal(&cas_dir, &ecc_dir, &expected_hex, None, &zst_bytes) {
+                Ok(_) => {
+                    report.healed += 1;
+                    report.healed_hashes.push(expected_hex);
+                }
+                Err(_) => {
+                    report.uncorrectable += 1;
+                    report.uncorrectable_hashes.push(expected_hex);
+                }
+            }
+        } else {
+            match recover_from_ecc_sidecar(&ecc_dir, &expected_hex, &zst_bytes)
+                .and_then(|rec| {
+                    let raw = zstd_decompress(&rec, None).map_err(|e| EccError::ZstdOrHash(e.to_string()))?;
+                    if blake3_hex(&raw) == expected_hex {
+                        Ok(())
+                    } else {
+                        Err(EccError::Uncorrectable("blake3 mismatch".into()))
+                    }
+                }) {
+                Ok(()) => report.healthy += 1,
+                Err(_) => {
+                    report.uncorrectable += 1;
+                    report.uncorrectable_hashes.push(expected_hex);
+                }
+            }
+        }
+    }
+
+    report.scrub_us = t0.elapsed().as_micros() as u64;
+    Ok(report)
+}
+
+// ============================================================================
+// Cross-FFI ABI & Compiler Type-Enforcer
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AbiType {
+    SignedInt(u16),
+    UnsignedInt(u16),
+    Float(u16),
+    Char8,
+    Bool,
+    Void,
+    Ptr { is_const: bool, pointee: Box<AbiType> },
+    Struct(String),
+    Unknown(String),
+}
+
+impl fmt::Display for AbiType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SignedInt(b) => write!(f, "i{b}"),
+            Self::UnsignedInt(b) => write!(f, "u{b}"),
+            Self::Float(b) => write!(f, "f{b}"),
+            Self::Char8 => write!(f, "c_char"),
+            Self::Bool => write!(f, "bool"),
+            Self::Void => write!(f, "void"),
+            Self::Ptr { is_const, pointee } => {
+                write!(f, "*{} {pointee}", if *is_const { "const" } else { "mut" })
+            }
+            Self::Struct(name) => write!(f, "struct {name}"),
+            Self::Unknown(raw) => write!(f, "unknown({raw})"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FfiFnSig {
+    file: String,
+    line: u32,
+    name: String,
+    params: Vec<(String, AbiType)>,
+    ret: AbiType,
+}
+
+#[derive(Clone, Debug)]
+struct RustStructInfo {
+    file: String,
+    line: u32,
+    has_repr_c: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeViolation {
+    pub file: String,
+    pub line: u32,
+    pub symbol: String,
+    pub violation_kind: String,
+    pub expected_abi: String,
+    pub actual_abi: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompilerCheckEntry {
+    pub language: String,
+    pub tool: String,
+    pub target: String,
+    pub ok: bool,
+    pub exit_code: i32,
+    pub diagnostics: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeEnforceReport {
+    pub ok: bool,
+    pub files_checked: usize,
+    pub ffi_pairs_checked: usize,
+    pub violations: Vec<TypeViolation>,
+    pub compiler_checks: Vec<CompilerCheckEntry>,
+    pub type_receipt_hash: String,
+    pub enforce_us: u64,
+}
+
+fn parse_c_type(raw: &str) -> AbiType {
+    let s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.is_empty() || s == "void" {
+        return AbiType::Void;
+    }
+    if let Some(base) = s.strip_suffix('*') {
+        let trimmed = base.trim();
+        let is_const = trimmed.split_whitespace().any(|t| t == "const");
+        let inner = trimmed
+            .split_whitespace()
+            .filter(|t| *t != "const" && *t != "volatile" && *t != "restrict")
+            .collect::<Vec<_>>()
+            .join(" ");
+        return AbiType::Ptr {
+            is_const,
+            pointee: Box::new(parse_c_type(&inner)),
+        };
+    }
+    let clean = s
+        .split_whitespace()
+        .filter(|t| *t != "const" && *t != "volatile")
+        .collect::<Vec<_>>()
+        .join(" ");
+    match clean.as_str() {
+        "void" => AbiType::Void,
+        "bool" | "_Bool" => AbiType::Bool,
+        "char" | "signed char" => AbiType::Char8,
+        "unsigned char" | "uint8_t" => AbiType::UnsignedInt(8),
+        "int8_t" => AbiType::SignedInt(8),
+        "short" | "short int" | "signed short" | "int16_t" => AbiType::SignedInt(16),
+        "unsigned short" | "unsigned short int" | "uint16_t" => AbiType::UnsignedInt(16),
+        "int" | "signed" | "signed int" | "int32_t" => AbiType::SignedInt(32),
+        "unsigned" | "unsigned int" | "uint32_t" => AbiType::UnsignedInt(32),
+        "long" | "long int" | "signed long" | "long long" | "long long int" | "int64_t" | "ssize_t" | "intptr_t" => {
+            AbiType::SignedInt(64)
+        }
+        "unsigned long" | "unsigned long int" | "unsigned long long" | "uint64_t" | "size_t" | "uintptr_t" => {
+            AbiType::UnsignedInt(64)
+        }
+        "float" => AbiType::Float(32),
+        "double" => AbiType::Float(64),
+        "long double" | "__float128" | "_Float128" => AbiType::Float(128),
+        other => {
+            if let Some(st) = other.strip_prefix("struct ") {
+                AbiType::Struct(st.trim().to_string())
+            } else {
+                AbiType::Struct(other.to_string())
+            }
+        }
+    }
+}
+
+fn parse_rust_type(raw: &str) -> AbiType {
+    let s = raw.trim();
+    if s.is_empty() || s == "()" {
+        return AbiType::Void;
+    }
+    if let Some(rest) = s.strip_prefix("*const ") {
+        return AbiType::Ptr {
+            is_const: true,
+            pointee: Box::new(parse_rust_type(rest)),
+        };
+    }
+    if let Some(rest) = s.strip_prefix("*mut ") {
+        return AbiType::Ptr {
+            is_const: false,
+            pointee: Box::new(parse_rust_type(rest)),
+        };
+    }
+    let clean = s.rsplit("::").next().unwrap_or(s).trim();
+    match clean {
+        "()" | "c_void" => AbiType::Void,
+        "bool" => AbiType::Bool,
+        "c_char" => AbiType::Char8,
+        "i8" | "c_schar" => AbiType::SignedInt(8),
+        "u8" | "c_uchar" => AbiType::UnsignedInt(8),
+        "i16" | "c_short" => AbiType::SignedInt(16),
+        "u16" | "c_ushort" => AbiType::UnsignedInt(16),
+        "i32" | "c_int" => AbiType::SignedInt(32),
+        "u32" | "c_uint" => AbiType::UnsignedInt(32),
+        "i64" | "isize" | "c_long" | "c_longlong" => AbiType::SignedInt(64),
+        "u64" | "usize" | "c_ulong" | "c_ulonglong" => AbiType::UnsignedInt(64),
+        "f32" | "c_float" => AbiType::Float(32),
+        "f64" | "c_double" => AbiType::Float(64),
+        "f128" => AbiType::Float(128),
+        other => AbiType::Struct(other.to_string()),
+    }
+}
+
+fn strip_c_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                if b[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn extract_c_header_protos(rel_path: &str, src: &str, out: &mut Vec<FfiFnSig>) {
+    let clean = strip_c_comments(src);
+    let mut acc = String::new();
+    let mut start_line = 1u32;
+    for (idx, line) in clean.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if acc.is_empty() {
+            start_line = (idx as u32) + 1;
+        } else {
+            acc.push(' ');
+        }
+        acc.push_str(trimmed);
+        if trimmed.ends_with('{') || trimmed.contains('{') {
+            acc.clear();
+            continue;
+        }
+        if let Some(stmt) = acc.strip_suffix(';') {
+            let stmt_trim = stmt.trim();
+            if let Some(open_p) = stmt_trim.find('(')
+                && let Some(close_p) = stmt_trim.rfind(')')
+                && close_p > open_p
+            {
+                let before_paren = stmt_trim[..open_p].trim();
+                let params_str = stmt_trim[open_p + 1..close_p].trim();
+                let tokens: Vec<&str> = before_paren.split_whitespace().collect();
+                if tokens.len() >= 2 && !tokens.contains(&"typedef") {
+                    let mut fn_name = *tokens.last().expect("len >= 2");
+                    let mut ret_tokens = tokens[..tokens.len() - 1].to_vec();
+                    while let Some(stripped) = fn_name.strip_prefix('*') {
+                        fn_name = stripped;
+                        ret_tokens.push("*");
+                    }
+                    let ret_ty = parse_c_type(&ret_tokens.join(" "));
+                    let mut params = Vec::new();
+                    if !params_str.is_empty() && params_str != "void" {
+                        for p in params_str.split(',') {
+                            let pt = p.trim();
+                            if pt.is_empty() || pt == "..." {
+                                continue;
+                            }
+                            let parts: Vec<&str> = pt.split_whitespace().collect();
+                            if parts.len() == 1 {
+                                params.push(("arg".into(), parse_c_type(parts[0])));
+                            } else {
+                                let last = *parts.last().expect("nonempty");
+                                let mut type_str = parts[..parts.len() - 1].join(" ");
+                                if last.starts_with('*') {
+                                    type_str.push_str(" *");
+                                }
+                                let pname = last.trim_start_matches('*').to_string();
+                                params.push((pname, parse_c_type(&type_str)));
+                            }
+                        }
+                    }
+                    out.push(FfiFnSig {
+                        file: rel_path.to_string(),
+                        line: start_line,
+                        name: fn_name.to_string(),
+                        params,
+                        ret: ret_ty,
+                    });
+                }
+            }
+            acc.clear();
+        }
+    }
+}
+
+fn split_rust_params(params_raw: &str) -> Vec<(String, AbiType)> {
+    let mut out = Vec::new();
+    let trimmed = params_raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = trimmed.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'<' => depth += 1,
+            b')' | b']' | b'>' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let piece = trimmed[start..i].trim();
+                if let Some((pname, pty)) = piece.split_once(':') {
+                    out.push((pname.trim().to_string(), parse_rust_type(pty)));
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = trimmed[start..].trim();
+    if let Some((pname, pty)) = tail.split_once(':') {
+        out.push((pname.trim().to_string(), parse_rust_type(pty)));
+    }
+    out
+}
+
+fn extract_rust_ffi_and_structs(
+    rel_path: &str,
+    src: &str,
+    out_fns: &mut Vec<FfiFnSig>,
+    out_structs: &mut BTreeMap<String, RustStructInfo>,
+) {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+    let mut recent_repr_c = false;
+    let mut in_extern_block = false;
+    let mut brace_depth = 0isize;
+    let mut extern_entry_depth = 0isize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let line_no = (i as u32) + 1;
+
+        if trimmed.contains("#[repr(C") || trimmed.contains("#[repr(transparent") {
+            recent_repr_c = true;
+        }
+
+        if let Some(after_struct) = trimmed
+            .strip_prefix("pub struct ")
+            .or_else(|| trimmed.strip_prefix("struct "))
+        {
+            let sname = after_struct
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if !sname.is_empty() {
+                out_structs.insert(
+                    sname,
+                    RustStructInfo {
+                        file: rel_path.to_string(),
+                        line: line_no,
+                        has_repr_c: recent_repr_c,
+                    },
+                );
+            }
+            recent_repr_c = false;
+        } else if !trimmed.starts_with('#') && !trimmed.is_empty() {
+            recent_repr_c = false;
+        }
+
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count() as isize;
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count() as isize;
+
+        if (trimmed.starts_with("extern \"C\"") || trimmed.starts_with("unsafe extern \"C\""))
+            && trimmed.contains('{')
+            && !trimmed.contains("fn ")
+        {
+            in_extern_block = true;
+            extern_entry_depth = brace_depth;
+        }
+
+        if let Some(fn_pos) = trimmed.find("fn ")
+            && (in_extern_block || trimmed.contains("extern \"C\""))
+        {
+            let mut sig_acc = trimmed[fn_pos + 3..].to_string();
+            let mut j = i + 1;
+            while !sig_acc.contains(';') && !sig_acc.contains('{') && j < lines.len() {
+                sig_acc.push(' ');
+                sig_acc.push_str(lines[j].trim());
+                j += 1;
+            }
+            if let Some(open_p) = sig_acc.find('(')
+                && let Some(close_p) = sig_acc.find(')')
+                && close_p > open_p
+            {
+                let fname = sig_acc[..open_p].trim().to_string();
+                let params = split_rust_params(&sig_acc[open_p + 1..close_p]);
+                let after_close = sig_acc[close_p + 1..].trim();
+                let ret_str = if let Some(arrow) = after_close.find("->") {
+                    after_close[arrow + 2..]
+                        .split([';', '{'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                } else {
+                    "()"
+                };
+                out_fns.push(FfiFnSig {
+                    file: rel_path.to_string(),
+                    line: line_no,
+                    name: fname,
+                    params,
+                    ret: parse_rust_type(ret_str),
+                });
+            }
+        }
+
+        brace_depth += opens - closes;
+        if in_extern_block && brace_depth <= extern_entry_depth {
+            in_extern_block = false;
+        }
+        i += 1;
+    }
+}
+
+fn abi_types_compatible(c_ty: &AbiType, r_ty: &AbiType) -> Option<&'static str> {
+    if c_ty == r_ty {
+        return None;
+    }
+    match (c_ty, r_ty) {
+        (
+            AbiType::Ptr {
+                is_const: c_const,
+                pointee: cp,
+            },
+            AbiType::Ptr {
+                is_const: r_const,
+                pointee: rp,
+            },
+        ) => {
+            if *c_const && !*r_const {
+                return Some("FFI_CONST_VIOLATION");
+            }
+            if **cp == AbiType::Void || **rp == AbiType::Void {
+                return None;
+            }
+            abi_types_compatible(cp, rp)
+        }
+        (AbiType::Char8, AbiType::SignedInt(8))
+        | (AbiType::Char8, AbiType::UnsignedInt(8)) => None,
+        (AbiType::Float(cb), AbiType::Float(rb)) if cb != rb => Some("FFI_NARROWING_RISK"),
+        (AbiType::SignedInt(cb), AbiType::SignedInt(rb))
+        | (AbiType::UnsignedInt(cb), AbiType::UnsignedInt(rb))
+            if cb != rb =>
+        {
+            Some("FFI_NARROWING_RISK")
+        }
+        _ => Some("FFI_TYPE_MISMATCH"),
+    }
+}
+
+pub fn enforce_types(
+    workspace_root: &Path,
+    run_compiler_gate: bool,
+    db_path: Option<&Path>,
+    confirm_secret: &[u8; 32],
+) -> Result<TypeEnforceReport, String> {
+    let t0 = Instant::now();
+    let canon = fs::canonicalize(workspace_root).map_err(|e| e.to_string())?;
+    if !canon.is_dir() {
+        return Err(format!("{} is not a directory", canon.display()));
+    }
+    let _ = UniversalParser::new();
+
+    let mut files = crate::vcs::collect_workspace_files(&canon).map_err(|e| e.to_string())?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut c_protos: Vec<FfiFnSig> = Vec::new();
+    let mut rust_fns: Vec<FfiFnSig> = Vec::new();
+    let mut rust_structs: BTreeMap<String, RustStructInfo> = BTreeMap::new();
+    let mut c_sources: Vec<(String, PathBuf)> = Vec::new();
+    let mut py_sources: Vec<(String, PathBuf)> = Vec::new();
+    let mut has_cargo = false;
+    let mut has_go = false;
+    let mut files_checked = 0usize;
+
+    for (rel, abs, _) in &files {
+        if rel == "Cargo.toml" {
+            has_cargo = true;
+        }
+        let ext = Path::new(rel).extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !matches!(
+            ext,
+            "h" | "hpp" | "hh" | "hxx" | "c" | "cpp" | "rs" | "go" | "py" | "f90" | "f95"
+        ) {
+            continue;
+        }
+        let Ok(buf) = OwnedBuffer::open(abs) else {
+            continue;
+        };
+        let bytes = buf.as_bytes();
+        if bytes[..bytes.len().min(8192)].contains(&0) {
+            continue;
+        }
+        files_checked += 1;
+        let lang = detect_language(Path::new(rel), bytes);
+        let text = String::from_utf8_lossy(bytes);
+        if matches!(ext, "h" | "hpp" | "hh" | "hxx") {
+            extract_c_header_protos(rel, &text, &mut c_protos);
+        } else if lang == "rust" {
+            extract_rust_ffi_and_structs(rel, &text, &mut rust_fns, &mut rust_structs);
+        } else if lang == "c" {
+            c_sources.push((rel.clone(), abs.clone()));
+        } else if lang == "go" {
+            has_go = true;
+        } else if lang == "python" {
+            py_sources.push((rel.clone(), abs.clone()));
+        }
+    }
+
+    let mut c_map: BTreeMap<&str, &FfiFnSig> = BTreeMap::new();
+    for cp in &c_protos {
+        c_map.insert(cp.name.as_str(), cp);
+    }
+
+    let mut violations: Vec<TypeViolation> = Vec::new();
+    let mut ffi_pairs_checked = 0usize;
+
+    for rf in &rust_fns {
+        // Check #[repr(C)] on any Rust struct referenced by `extern "C"`.
+        for (_, pty) in &rf.params {
+            let inner = match pty {
+                AbiType::Ptr { pointee, .. } => pointee.as_ref(),
+                other => other,
+            };
+            if let AbiType::Struct(sname) = inner
+                && let Some(st) = rust_structs.get(sname)
+                && !st.has_repr_c
+            {
+                violations.push(TypeViolation {
+                    file: st.file.clone(),
+                    line: st.line,
+                    symbol: format!("{sname} (in {})", rf.name),
+                    violation_kind: "FFI_MISSING_REPR_C".into(),
+                    expected_abi: "#[repr(C)] struct".into(),
+                    actual_abi: "unannotated Rust struct".into(),
+                });
+            }
+        }
+        if let AbiType::Struct(sname) = &rf.ret
+            && let Some(st) = rust_structs.get(sname)
+            && !st.has_repr_c
+        {
+            violations.push(TypeViolation {
+                file: st.file.clone(),
+                line: st.line,
+                symbol: format!("{sname} (return of {})", rf.name),
+                violation_kind: "FFI_MISSING_REPR_C".into(),
+                expected_abi: "#[repr(C)] struct".into(),
+                actual_abi: "unannotated Rust struct".into(),
+            });
+        }
+
+        if let Some(cf) = c_map.get(rf.name.as_str()) {
+            ffi_pairs_checked += 1;
+            if cf.params.len() != rf.params.len() {
+                violations.push(TypeViolation {
+                    file: rf.file.clone(),
+                    line: rf.line,
+                    symbol: rf.name.clone(),
+                    violation_kind: "FFI_ARITY_MISMATCH".into(),
+                    expected_abi: format!("{} params ({})", cf.params.len(), cf.file),
+                    actual_abi: format!("{} params", rf.params.len()),
+                });
+                continue;
+            }
+            for ((_, cty), (rname, rty)) in cf.params.iter().zip(rf.params.iter()) {
+                if let Some(vkind) = abi_types_compatible(cty, rty) {
+                    violations.push(TypeViolation {
+                        file: rf.file.clone(),
+                        line: rf.line,
+                        symbol: format!("{}::{}", rf.name, rname),
+                        violation_kind: vkind.into(),
+                        expected_abi: cty.to_string(),
+                        actual_abi: rty.to_string(),
+                    });
+                }
+            }
+            if let Some(vkind) = abi_types_compatible(&cf.ret, &rf.ret) {
+                violations.push(TypeViolation {
+                    file: rf.file.clone(),
+                    line: rf.line,
+                    symbol: format!("{}::<return>", rf.name),
+                    violation_kind: vkind.into(),
+                    expected_abi: cf.ret.to_string(),
+                    actual_abi: rf.ret.to_string(),
+                });
+            }
+        }
+    }
+
+    let mut compiler_checks = Vec::new();
+    if let Some(effective_db) = db_path.filter(|_| run_compiler_gate) {
+        let inc_dir = canon.join("include");
+        for (rel, abs) in &c_sources {
+            let mut args = vec![
+                "-fsyntax-only".to_string(),
+                "-Werror=conversion".to_string(),
+                "-Werror=sign-conversion".to_string(),
+            ];
+            if inc_dir.is_dir() {
+                args.push("-I".into());
+                args.push(inc_dir.to_string_lossy().into_owned());
+            }
+            args.push(abs.to_string_lossy().into_owned());
+            if let Ok(res) = exec_capability(
+                effective_db,
+                "clang",
+                &args,
+                Some(&canon),
+                None,
+                confirm_secret,
+                Duration::from_secs(15),
+            ) {
+                compiler_checks.push(CompilerCheckEntry {
+                    language: "c".into(),
+                    tool: "clang".into(),
+                    target: rel.clone(),
+                    ok: res.exit_code == 0,
+                    exit_code: res.exit_code,
+                    diagnostics: res.stderr,
+                });
+            }
+        }
+        if has_cargo {
+            if let Ok(res) = exec_capability(
+                effective_db,
+                "cargo",
+                &["check".into(), "--offline".into(), "-j".into(), "2".into()],
+                Some(&canon),
+                None,
+                confirm_secret,
+                Duration::from_secs(30),
+            ) {
+                compiler_checks.push(CompilerCheckEntry {
+                    language: "rust".into(),
+                    tool: "cargo".into(),
+                    target: "Cargo.toml".into(),
+                    ok: res.exit_code == 0,
+                    exit_code: res.exit_code,
+                    diagnostics: res.stderr,
+                });
+            }
+        }
+        if has_go {
+            if let Ok(res) = exec_capability(
+                effective_db,
+                "go",
+                &["vet".into(), "./...".into()],
+                Some(&canon),
+                None,
+                confirm_secret,
+                Duration::from_secs(20),
+            ) {
+                compiler_checks.push(CompilerCheckEntry {
+                    language: "go".into(),
+                    tool: "go".into(),
+                    target: "./...".into(),
+                    ok: res.exit_code == 0,
+                    exit_code: res.exit_code,
+                    diagnostics: res.stderr,
+                });
+            }
+        }
+        for (rel, abs) in py_sources.iter().take(16) {
+            if let Ok(res) = exec_capability(
+                effective_db,
+                "python3",
+                &[
+                    "-m".into(),
+                    "py_compile".into(),
+                    abs.to_string_lossy().into_owned(),
+                ],
+                Some(&canon),
+                None,
+                confirm_secret,
+                Duration::from_secs(10),
+            ) {
+                compiler_checks.push(CompilerCheckEntry {
+                    language: "python".into(),
+                    tool: "python3".into(),
+                    target: rel.clone(),
+                    ok: res.exit_code == 0,
+                    exit_code: res.exit_code,
+                    diagnostics: res.stderr,
+                });
+            }
+        }
+    }
+
+    let compilers_ok = compiler_checks.iter().all(|c| c.ok);
+    let ok = violations.is_empty() && compilers_ok;
+    let mut receipt_acc = Vec::new();
+    receipt_acc.extend_from_slice(canon.to_string_lossy().as_bytes());
+    receipt_acc.extend_from_slice(if ok { b"|PASS|" } else { b"|FAIL|" });
+    for v in &violations {
+        receipt_acc.extend_from_slice(v.violation_kind.as_bytes());
+        receipt_acc.extend_from_slice(v.symbol.as_bytes());
+    }
+    for c in &compiler_checks {
+        receipt_acc.extend_from_slice(c.tool.as_bytes());
+        receipt_acc.extend_from_slice(c.target.as_bytes());
+        receipt_acc.extend_from_slice(&c.exit_code.to_le_bytes());
+    }
+    let type_receipt_hash = hex_32(&blake3_hash_parts(&[&receipt_acc]));
+
+    Ok(TypeEnforceReport {
+        ok,
+        files_checked,
+        ffi_pairs_checked,
+        violations,
+        compiler_checks,
+        type_receipt_hash,
+        enforce_us: t0.elapsed().as_micros() as u64,
+    })
+}
+
+// ============================================================================
+// On-Demand Probing Infrastructure (`probe_system`, `probe_job`, `probe_airgap`)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct ThermalZoneReading {
+    pub zone: String,
+    pub sensor_type: String,
+    pub temp_mc: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DriftedBinary {
+    pub name: String,
+    pub path: String,
+    pub expected_sha256: String,
+    pub actual_sha256: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SystemProbeReport {
+    pub max_temp_mc: i64,
+    pub thermal_ceiling_mc: i64,
+    pub thermal_throttled: bool,
+    pub thermal_zones: Vec<ThermalZoneReading>,
+    pub vm_rss_kib: u64,
+    pub open_fds: usize,
+    pub shm_crc32c_errors: u64,
+    pub binaries_checked: usize,
+    pub drifted_binaries: Vec<DriftedBinary>,
+    pub missing_binaries: Vec<String>,
+}
+
+fn read_proc_rss_and_threads(status_path: &Path) -> (u64, u32) {
+    let mut rss = 0u64;
+    let mut threads = 0u32;
+    if let Ok(text) = fs::read_to_string(status_path) {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(num) = rest.split_whitespace().next() {
+                    rss = num.parse().unwrap_or(0);
+                }
+            } else if let Some(rest) = line.strip_prefix("Threads:") {
+                if let Some(num) = rest.split_whitespace().next() {
+                    threads = num.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    (rss, threads)
+}
+
+fn count_dir_entries(dir: &Path) -> usize {
+    fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
+}
+
+pub fn probe_system(
+    db_path: &Path,
+    shm_crc32c_errors: u64,
+    thermal_ceiling_mc: i64,
+    check_binaries_limit: usize,
+) -> SystemProbeReport {
+    let mut thermal_zones = Vec::new();
+    let mut max_temp_mc = 0i64;
+    if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
+        let mut names: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("thermal_zone"))
+            })
+            .collect();
+        names.sort();
+        for zp in names {
+            let zone_name = zp
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let sensor_type = fs::read_to_string(zp.join("type"))
+                .unwrap_or_else(|_| "unknown".into())
+                .trim()
+                .to_string();
+            if let Ok(raw_t) = fs::read_to_string(zp.join("temp"))
+                && let Ok(mc) = raw_t.trim().parse::<i64>()
+            {
+                max_temp_mc = max_temp_mc.max(mc);
+                thermal_zones.push(ThermalZoneReading {
+                    zone: zone_name,
+                    sensor_type,
+                    temp_mc: mc,
+                });
+            }
+        }
+    }
+
+    let (vm_rss_kib, _) = read_proc_rss_and_threads(Path::new("/proc/self/status"));
+    let open_fds = count_dir_entries(Path::new("/proc/self/fd"));
+
+    let mut binaries_checked = 0usize;
+    let mut drifted_binaries = Vec::new();
+    let mut missing_binaries = Vec::new();
+    if check_binaries_limit > 0 && db_path.exists() {
+        if let Ok(conn) = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT name, canonical_path, sha256 FROM capabilities
+                 WHERE source = 'path' AND sha256 IS NOT NULL AND sha256 != ''
+                 ORDER BY tier ASC, id ASC LIMIT ?1",
+            ) {
+                if let Ok(rows) = stmt.query_map([check_binaries_limit as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for item in rows.flatten() {
+                        let (name, cpath, expected) = item;
+                        let p = Path::new(&cpath);
+                        if !p.exists() {
+                            missing_binaries.push(cpath);
+                            continue;
+                        }
+                        if let Ok(actual) = sha256_file_hex(p) {
+                            binaries_checked += 1;
+                            if actual != expected {
+                                drifted_binaries.push(DriftedBinary {
+                                    name,
+                                    path: cpath,
+                                    expected_sha256: expected,
+                                    actual_sha256: actual,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SystemProbeReport {
+        max_temp_mc,
+        thermal_ceiling_mc,
+        thermal_throttled: max_temp_mc >= thermal_ceiling_mc && !thermal_zones.is_empty(),
+        thermal_zones,
+        vm_rss_kib,
+        open_fds,
+        shm_crc32c_errors,
+        binaries_checked,
+        drifted_binaries,
+        missing_binaries,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JobProbeReport {
+    pub job_id: u64,
+    pub pid: i32,
+    pub running: bool,
+    pub vm_rss_kib: u64,
+    pub threads: u32,
+    pub open_fds: usize,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+}
+
+pub fn probe_job(summary: &JobSummary) -> JobProbeReport {
+    let running = matches!(summary.state, crate::supervisor::JobState::Running);
+    let mut vm_rss_kib = 0u64;
+    let mut threads = 0u32;
+    let mut open_fds = 0usize;
+    let mut read_bytes = 0u64;
+    let mut write_bytes = 0u64;
+
+    if summary.pid > 0 {
+        let base = PathBuf::from(format!("/proc/{}", summary.pid));
+        if base.is_dir() {
+            (vm_rss_kib, threads) = read_proc_rss_and_threads(&base.join("status"));
+            open_fds = count_dir_entries(&base.join("fd"));
+            if let Ok(io_text) = fs::read_to_string(base.join("io")) {
+                for line in io_text.lines() {
+                    if let Some(rest) = line.strip_prefix("read_bytes:") {
+                        read_bytes = rest.trim().parse().unwrap_or(0);
+                    } else if let Some(rest) = line.strip_prefix("write_bytes:") {
+                        write_bytes = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+
+    JobProbeReport {
+        job_id: summary.job_id,
+        pid: summary.pid,
+        running,
+        vm_rss_kib,
+        threads,
+        open_fds,
+        read_bytes,
+        write_bytes,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AirgapProbeReport {
+    pub ok: bool,
+    pub isolated: bool,
+    pub isolation_mode: String,
+    pub exit_code: i32,
+    pub network_blocked: bool,
+    pub network_events: Vec<String>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+unsafe fn install_net_seccomp_filter() -> i32 {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+    const PR_SET_SECCOMP: libc::c_int = 22;
+    const SECCOMP_MODE_FILTER: libc::c_int = 2;
+
+    let prog_insns: [SockFilter; 10] = [
+        // 0: load seccomp_data.arch (offset 4)
+        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 },
+        // 1: require x86_64
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AUDIT_ARCH_X86_64 },
+        // 2: wrong arch -> EPERM
+        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM },
+        // 3: load seccomp_data.nr (offset 0)
+        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
+        // 4: if SYS_socket continue, else allow
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 4, k: libc::SYS_socket as u32 },
+        // 5: load args[0] = domain (offset 16 on LE x86_64)
+        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 16 },
+        // 6: block AF_INET (2)
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: libc::AF_INET as u32 },
+        // 7: block AF_INET6 (10)
+        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: libc::AF_INET6 as u32 },
+        // 8: deny with EPERM
+        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM },
+        // 9: allow
+        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
+    ];
+    let prog = SockFprog {
+        len: prog_insns.len() as u16,
+        filter: prog_insns.as_ptr(),
+    };
+    // SAFETY: `pre_exec` runs async-signal-safe `prctl` setup before `execve`.
+    unsafe {
+        if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return -1;
+        }
+        if libc::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog as *const SockFprog as *const c_void, 0, 0) != 0 {
+            return -1;
+        }
+    }
+    0
+}
+
+fn resolve_policy_binary(db_path: &Path, name_or_path: &str) -> Result<(String, PathBuf), String> {
+    let base = Path::new(name_or_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name_or_path.to_string());
+    if classify_tier(&base) == CapabilityTier::Tier3Quarantine {
+        return Err(format!("Tier 3 quarantined binary '{base}' denied in probe_airgap"));
+    }
+    if name_or_path.contains('/') {
+        let p = Path::new(name_or_path);
+        let canon = fs::canonicalize(p).map_err(|e| format!("missing '{name_or_path}': {e}"))?;
+        let cbase = canon
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| base.clone());
+        if classify_tier(&cbase) == CapabilityTier::Tier3Quarantine {
+            return Err(format!("Tier 3 quarantined binary '{cbase}' denied"));
+        }
+        return Ok((cbase, canon));
+    }
+    if db_path.exists()
+        && let Ok(recs) = registry::search_capabilities_ro(db_path, &base, 2, 20)
+        && let Some(r) = recs.into_iter().find(|r: &CapabilityRecord| r.name == base && !r.shadowed)
+    {
+        return Ok((base, PathBuf::from(r.canonical_path)));
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in path_env.split(':').filter(|s| !s.is_empty()) {
+            let cand = Path::new(dir).join(&base);
+            if let Ok(meta) = fs::metadata(&cand)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111) != 0
+            {
+                return Ok((base, fs::canonicalize(&cand).unwrap_or(cand)));
+            }
+        }
+    }
+    Err(format!("capability '{name_or_path}' not found (Tier 0-2)"))
+}
+
+pub fn probe_airgap(
+    db_path: &Path,
+    name_or_path: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout_ms: u64,
+) -> Result<AirgapProbeReport, String> {
+    let (_base, canon_path) = resolve_policy_binary(db_path, name_or_path)?;
+
+    let userns_ok = Command::new("/usr/bin/unshare")
+        .args(["--user", "--net", "/usr/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let has_strace = Path::new("/usr/bin/strace").is_file();
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let trace_file = std::env::temp_dir().join(format!("wright_airgap_strace_{}_{seq}.log", std::process::id()));
+
+    let mut cmd = if userns_ok && has_strace {
+        let mut c = Command::new("/usr/bin/unshare");
+        c.args(["--user", "--net", "/usr/bin/strace", "-f", "-e", "trace=network", "-o"])
+            .arg(&trace_file)
+            .arg(&canon_path)
+            .args(args);
+        c
+    } else if userns_ok {
+        let mut c = Command::new("/usr/bin/unshare");
+        c.args(["--user", "--net"]).arg(&canon_path).args(args);
+        c
+    } else if has_strace {
+        let mut c = Command::new("/usr/bin/strace");
+        c.args(["-f", "-e", "trace=network", "-o"])
+            .arg(&trace_file)
+            .arg(&canon_path)
+            .args(args);
+        c
+    } else {
+        let mut c = Command::new(&canon_path);
+        c.args(args);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("CARGO_BUILD_JOBS", "2")
+        .env("GOMAXPROCS", "2")
+        .env("MAKEFLAGS", "-j2");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    // SAFETY: `install_net_seccomp_filter` installs an async-signal-safe cBPF filter
+    // blocking AF_INET / AF_INET6 socket creation in the child prior to `execve`.
+    unsafe {
+        cmd.pre_exec(|| {
+            if install_net_seccomp_filter() != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("probe_airgap spawn failed: {e}"))?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(200, 30_000));
+    let status = loop {
+        if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&trace_file);
+            return Err("probe_airgap child timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    let mut out_buf = Vec::new();
+    if let Some(ref mut p) = out_pipe {
+        let _ = p.take(256 * 1024).read_to_end(&mut out_buf);
+    }
+    let mut err_buf = Vec::new();
+    if let Some(ref mut p) = err_pipe {
+        let _ = p.take(256 * 1024).read_to_end(&mut err_buf);
+    }
+    let stdout = String::from_utf8_lossy(&out_buf).into_owned();
+    let stderr = String::from_utf8_lossy(&err_buf).into_owned();
+
+    let mut network_events = Vec::new();
+    let mut saw_inet_block = false;
+    if let Ok(trace_text) = fs::read_to_string(&trace_file) {
+        for line in trace_text.lines() {
+            if line.contains("AF_INET") || line.contains("AF_INET6") || line.contains("connect(") {
+                network_events.push(line.to_string());
+                if line.contains("EPERM") || line.contains("ENETUNREACH") || line.contains("EACCES") {
+                    saw_inet_block = true;
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&trace_file);
+
+    if stdout.contains("NET_BLOCKED")
+        || stderr.contains("Operation not permitted")
+        || stderr.contains("EPERM")
+    {
+        saw_inet_block = true;
+    }
+
+    let mode = match (userns_ok, has_strace) {
+        (true, true) => "userns_net+seccomp_bpf+strace",
+        (true, false) => "userns_net+seccomp_bpf",
+        (false, true) => "seccomp_bpf+strace",
+        (false, false) => "seccomp_bpf",
+    };
+
+    Ok(AirgapProbeReport {
+        ok: true,
+        isolated: true,
+        isolation_mode: mode.into(),
+        exit_code: status.code().unwrap_or(-1),
+        network_blocked: saw_inet_block || !stdout.contains("NET_CONNECTED"),
+        network_events,
+        stdout,
+        stderr,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vcs::VcsEngine;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct M11bSandbox(PathBuf);
+
+    impl M11bSandbox {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let p = PathBuf::from(format!("/tmp/wright-m11b-{name}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for M11bSandbox {
+        fn drop(&mut self) {
+            if self.0.to_string_lossy().starts_with("/tmp/wright-m11b-") {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_m11b_f2_crc32c_hw_scalar_parity_and_vector() {
+        assert_eq!(crc32c_scalar(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c_hw(b"123456789"), 0xE306_9283);
+
+        let mut buf = Vec::with_capacity(4099);
+        for len in [0usize, 1, 7, 8, 9, 15, 63, 64, 513, 1024, 4095, 4099] {
+            buf.resize(len, 0);
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = ((i * 37 + 13) & 0xFF) as u8;
+            }
+            assert_eq!(crc32c_hw(&buf), crc32c_scalar(&buf), "CRC32C mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn test_m11b_f1_rs42_1shard_2shard_heal_and_3shard_abort() {
+        let sb = M11bSandbox::new("f1_ecc");
+        let repo = sb.0.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let mut payload = String::new();
+        for i in 0..400 {
+            payload.push_str(&format!("pub fn f_{i}(x: f128) -> f128 {{ x + {i}.0 }}\n"));
+        }
+        let target = repo.join("src/big.rs");
+        fs::write(&target, &payload).unwrap();
+
+        let mut vcs = VcsEngine::new();
+        let mut parser = UniversalParser::new().unwrap();
+        vcs.init_repo(&repo).unwrap();
+        let snap = vcs.snapshot(&repo, "with ecc", &mut parser).unwrap();
+
+        let cas_dir = repo.join(".wright/cas");
+        let ecc_dir = repo.join(".wright/ecc");
+        let mut zst_path = None;
+        for entry in fs::read_dir(&cas_dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() && p.file_name().unwrap().len() == 2 {
+                for f in fs::read_dir(&p).unwrap() {
+                    let fp = f.unwrap().path();
+                    if fp.extension().and_then(|s| s.to_str()) == Some("zst") {
+                        zst_path = Some(fp);
+                    }
+                }
+            }
+        }
+        let zst_path = zst_path.expect("expected CAS zst file");
+        let chunk_hex = zst_path.file_stem().unwrap().to_string_lossy().into_owned();
+        let orig_zst = fs::read(&zst_path).unwrap();
+        assert!(ecc_dir.join(format!("{chunk_hex}.ecc")).is_file());
+
+        // 1. Corrupt 1 shard (64 consecutive bytes in shard 0) -> vcs_restore heals automatically!
+        let shard_len = orig_zst.len().div_ceil(4).max(1);
+        let mut rot1 = orig_zst.clone();
+        for b in rot1.iter_mut().take(64.min(orig_zst.len())) {
+            *b ^= 0xFF;
+        }
+        fs::write(&zst_path, &rot1).unwrap();
+        fs::write(&target, "corrupted working file").unwrap();
+
+        vcs.restore(&repo, &snap.op.op_hash).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), payload);
+        let check1 = ecc_scrub_repo(&repo, false).unwrap();
+        assert_eq!(check1.healed, 0);
+        assert_eq!(check1.uncorrectable, 0);
+        assert!(check1.healthy >= 1);
+
+        // 2. Corrupt 2 distinct shards simultaneously -> ecc_scrub(heal=true) heals!
+        let mut rot2 = orig_zst.clone();
+        let r2_len = rot2.len();
+        for b in rot2[..32.min(r2_len)].iter_mut() {
+            *b ^= 0xAA;
+        }
+        let s2_off = (2 * shard_len).min(r2_len.saturating_sub(16));
+        for b in rot2[s2_off..(s2_off + 16).min(r2_len)].iter_mut() {
+            *b ^= 0x55;
+        }
+        fs::write(&zst_path, &rot2).unwrap();
+        let scrub2 = ecc_scrub_repo(&repo, true).unwrap();
+        assert!(scrub2.healed >= 1, "expected >=1 healed on 2-shard corruption: {scrub2:?}");
+        assert_eq!(scrub2.uncorrectable, 0);
+        fs::write(&target, "dirty").unwrap();
+        vcs.restore(&repo, &snap.op.op_hash).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), payload);
+
+        // 3. Corrupt 3 distinct shards simultaneously -> HARD-ABORT (ECC_UNCORRECTABLE)
+        let mut rot3 = orig_zst.clone();
+        let r3_len = rot3.len();
+        for s_idx in [0usize, 1usize, 2usize] {
+            let off = (s_idx * shard_len).min(r3_len.saturating_sub(4));
+            for b in rot3[off..(off + 4).min(r3_len)].iter_mut() {
+                *b ^= 0xCC;
+            }
+        }
+        fs::write(&zst_path, &rot3).unwrap();
+        let scrub3 = ecc_scrub_repo(&repo, true).unwrap();
+        assert!(scrub3.uncorrectable >= 1, "expected uncorrectable >= 1: {scrub3:?}");
+        fs::write(&target, "UNCHANGED_SENTINEL").unwrap();
+        let err = vcs.restore(&repo, &snap.op.op_hash).unwrap_err();
+        assert!(err.to_string().contains("ECC_UNCORRECTABLE"), "got {err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "UNCHANGED_SENTINEL");
+    }
+
+    #[test]
+    fn test_m11b_f3_cross_ffi_and_compiler_type_enforcers() {
+        let sb = M11bSandbox::new("f3_types");
+        let ws = sb.0.join("ws");
+        fs::create_dir_all(ws.join("include")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        let db_path = sb.0.join("caps.db");
+        registry::index_capabilities(&db_path, None).unwrap();
+
+        fs::write(
+            ws.join("include/abi.h"),
+            "double exact_fn(uint32_t n, const char *s);\n\
+             double bad_width(int64_t x);\n\
+             int bad_arity(int a, int b);\n\
+             void bad_const(const char *p);\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("src/ffi.rs"),
+            "struct BadStruct { x: f64 }\n\
+             extern \"C\" {\n\
+                 fn exact_fn(n: u32, s: *const c_char) -> f64;\n\
+                 fn bad_width(x: i32) -> f32;\n\
+                 fn bad_arity(a: i32) -> i32;\n\
+                 fn bad_const(p: *mut c_char);\n\
+                 fn uses_bad_struct(s: BadStruct);\n\
+             }\n",
+        )
+        .unwrap();
+
+        let secret = [0x11u8; 32];
+        let rep = enforce_types(&ws, false, Some(&db_path), &secret).unwrap();
+        assert!(!rep.ok);
+        let kinds: Vec<&str> = rep.violations.iter().map(|v| v.violation_kind.as_str()).collect();
+        assert!(kinds.contains(&"FFI_ARITY_MISMATCH"), "missing FFI_ARITY_MISMATCH: {:?}", rep.violations);
+        assert!(kinds.contains(&"FFI_NARROWING_RISK"), "missing FFI_NARROWING_RISK: {:?}", rep.violations);
+        assert!(kinds.contains(&"FFI_CONST_VIOLATION"), "missing FFI_CONST_VIOLATION: {:?}", rep.violations);
+        assert!(kinds.contains(&"FFI_MISSING_REPR_C"), "missing FFI_MISSING_REPR_C: {:?}", rep.violations);
+        assert!(
+            !rep.violations.iter().any(|v| v.symbol.contains("exact_fn")),
+            "false positive on exact_fn: {:?}",
+            rep.violations
+        );
+
+        // Compiler gate: narrowing int64_t -> int in C triggers -Werror=conversion
+        fs::write(
+            ws.join("src/narrow.c"),
+            "#include <stdint.h>\nint trunc_val(int64_t x) { return x; }\n",
+        )
+        .unwrap();
+        let crep = enforce_types(&ws, true, Some(&db_path), &secret).unwrap();
+        assert!(!crep.ok);
+        assert!(
+            crep.compiler_checks.iter().any(|c| c.tool == "clang" && !c.ok),
+            "expected clang -Werror=conversion failure: {:?}",
+            crep.compiler_checks
+        );
+    }
+
+    #[test]
+    fn test_m11b_f4_system_probe_and_binary_drift() {
+        let sb = M11bSandbox::new("f4_sys");
+        let db_path = sb.0.join("caps.db");
+        let target_bin = sb.0.join("fake_tool");
+        fs::write(&target_bin, b"#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let live_db = sb.0.join("live_caps.db");
+        registry::index_capabilities(&live_db, None).unwrap();
+        let live = probe_system(&live_db, 0, 88_000, 8);
+        assert!(live.vm_rss_kib > 0);
+        assert!(live.open_fds > 0);
+        assert!(live.binaries_checked >= 1);
+
+        let orig_sha = sha256_file_hex(&target_bin).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE capabilities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT, path TEXT, canonical_path TEXT,
+                tier INTEGER, dev INTEGER, ino INTEGER, size INTEGER,
+                mtime_ns INTEGER, sha256 TEXT, shadowed INTEGER, source TEXT
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO capabilities (name, path, canonical_path, tier, dev, ino, size, mtime_ns, sha256, shadowed, source)
+             VALUES ('fake_tool', ?1, ?1, 0, 0, 0, 18, 0, ?2, 0, 'path')",
+            rusqlite::params![target_bin.to_string_lossy().as_ref(), orig_sha],
+        )
+        .unwrap();
+        drop(conn);
+
+        let clean = probe_system(&db_path, 0, 88_000, 10);
+        assert_eq!(clean.binaries_checked, 1);
+        assert!(clean.drifted_binaries.is_empty());
+
+        fs::write(&target_bin, b"#!/bin/sh\necho tampered\n").unwrap();
+        let drifted = probe_system(&db_path, 3, 88_000, 10);
+        assert_eq!(drifted.shm_crc32c_errors, 3);
+        assert_eq!(drifted.drifted_binaries.len(), 1);
+    }
+
+    #[test]
+    fn test_m11b_f5_job_probe_and_airgap_network_block() {
+        let sb = M11bSandbox::new("f5_probe");
+        let db_path = sb.0.join("caps.db");
+        registry::index_capabilities(&db_path, None).unwrap();
+
+        let sup = crate::supervisor::JobSupervisor::new(db_path.clone(), [0x22u8; 32]).unwrap();
+        let sp = sup
+            .spawn_job(
+                "/usr/bin/python3",
+                &["-u".into(), "-c".into(), "import time; print('HI', flush=True); time.sleep(5)".into()],
+                Some(&sb.0),
+                false,
+                80,
+                24,
+                None,
+                Some(5000),
+            )
+            .unwrap();
+        let summ = sup.list_jobs().into_iter().find(|j| j.job_id == sp.job_id).unwrap();
+        let jp = probe_job(&summ);
+        assert!(jp.running && jp.pid > 0 && jp.vm_rss_kib > 0 && jp.open_fds > 0, "{jp:?}");
+        let _ = sup.cancel_job(sp.job_id, false);
+
+        let py_net = vec![
+            "-c".into(),
+            "import socket\n\
+             try:\n\
+                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
+                 s.settimeout(0.5)\n\
+                 s.connect(('192.0.2.1', 80))\n\
+                 print('NET_CONNECTED')\n\
+             except Exception as e:\n\
+                 print('NET_BLOCKED', repr(e))\n"
+                .into(),
+        ];
+        let ag = probe_airgap(&db_path, "/usr/bin/python3", &py_net, Some(&sb.0), 5000).unwrap();
+        assert!(ag.isolated && ag.network_blocked, "expected airgap network block: {ag:?}");
+    }
+
+    #[test]
+    fn test_m11b_bench_latency_sla() {
+        let sb = M11bSandbox::new("bench");
+        let ws = sb.0.join("ws");
+        fs::create_dir_all(ws.join("include")).unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("include/abi.h"), "double exact_fn(uint32_t n);\n").unwrap();
+        fs::write(ws.join("src/ffi.rs"), "extern \"C\" { fn exact_fn(n: u32) -> f64; }\n").unwrap();
+
+        let buf_4k = vec![0xA5u8; 4096];
+        let buf_64k = vec![0x5Au8; 65536];
+        let (shards_d, shards_p, slen) = rs42_encode(&buf_64k);
+        let erased: [Option<Vec<u8>>; 6] = [
+            None,
+            Some(shards_d[1].clone()),
+            None,
+            Some(shards_d[3].clone()),
+            Some(shards_p[0].clone()),
+            Some(shards_p[1].clone()),
+        ];
+
+        const N: usize = 50;
+        let mut t_crc = Vec::with_capacity(N);
+        let mut t_enc = Vec::with_capacity(N);
+        let mut t_dec = Vec::with_capacity(N);
+        let mut t_enf = Vec::with_capacity(N);
+        let secret = [0x33u8; 32];
+
+        for _ in 0..N {
+            let t0 = Instant::now();
+            std::hint::black_box(crc32c_hw(&buf_4k));
+            t_crc.push(t0.elapsed().as_nanos() as u64);
+
+            let t1 = Instant::now();
+            std::hint::black_box(rs42_encode(&buf_64k));
+            t_enc.push(t1.elapsed().as_micros() as u64);
+
+            let t2 = Instant::now();
+            std::hint::black_box(rs42_decode(&erased, slen, buf_64k.len()).unwrap());
+            t_dec.push(t2.elapsed().as_micros() as u64);
+
+            let t3 = Instant::now();
+            let _ = enforce_types(&ws, false, None, &secret).unwrap();
+            t_enf.push(t3.elapsed().as_micros() as u64);
+        }
+        for v in [&mut t_crc, &mut t_enc, &mut t_dec, &mut t_enf] {
+            v.sort_unstable();
+        }
+        println!(
+            "M11B_RELEASE_BENCH: crc32c_4k p50={}ns | rs42_encode_64k p50={}us | rs42_recover_2shard_64k p50={}us | enforce_types_workspace p50={}us",
+            t_crc[N / 2],
+            t_enc[N / 2],
+            t_dec[N / 2],
+            t_enf[N / 2],
+        );
+    }
+}

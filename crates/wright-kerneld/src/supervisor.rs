@@ -1,0 +1,1659 @@
+use crate::CapabilityTier;
+use crate::registry::{classify_tier, compute_confirm_token, sha256_file_hex};
+use rusqlite::{Connection, OpenFlags, params};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ffi::{CString, c_char, c_int};
+use std::fs;
+use std::os::fd::RawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub const MAX_CONCURRENT_JOBS: usize = 8;
+pub const MAX_JOB_RING_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_COMPLETED_JOBS_RETAINED: usize = 64;
+
+unsafe extern "C" {
+    pub fn wright_spawn_job(
+        exec_path: *const c_char,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+        cwd: *const c_char,
+        use_pty: c_int,
+        cols: u16,
+        rows: u16,
+        out_pid: *mut c_int,
+        out_master_or_stdout_fd: *mut c_int,
+        out_stdin_fd: *mut c_int,
+    ) -> c_int;
+    pub fn wright_pty_resize(master_fd: c_int, pgid: c_int, cols: u16, rows: u16) -> c_int;
+    pub fn wright_kill_pgroup(pgid: c_int, sig: c_int) -> c_int;
+    pub fn wright_waitpid_nohang(
+        pid: c_int,
+        out_exited: *mut c_int,
+        out_exit_code: *mut c_int,
+        out_signal: *mut c_int,
+    ) -> c_int;
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum JobState {
+    Running,
+    Exited,
+    Cancelled,
+    TimedOut,
+}
+
+impl JobState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Diagnostic {
+    pub file: String,
+    pub line: u32,
+    pub col: u32,
+    pub severity: String,
+    pub code: String,
+    pub tool: String,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub enum SupervisorError {
+    JobLimitReached,
+    PolicyDenied(String),
+    NotFound(String),
+    InvalidArg(String),
+    Syscall(i32),
+}
+
+impl std::fmt::Display for SupervisorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::JobLimitReached => {
+                write!(f, "JOB_LIMIT_REACHED: max {MAX_CONCURRENT_JOBS} concurrent jobs")
+            }
+            Self::PolicyDenied(msg) => write!(f, "policy denied: {msg}"),
+            Self::NotFound(msg) => write!(f, "job or tool not found: {msg}"),
+            Self::InvalidArg(msg) => write!(f, "invalid argument: {msg}"),
+            Self::Syscall(rc) => write!(f, "OS syscall error code {rc}"),
+        }
+    }
+}
+
+impl std::error::Error for SupervisorError {}
+
+#[derive(Default)]
+struct OutputRing {
+    buf: VecDeque<u8>,
+    head_offset: u64,
+    total_bytes: u64,
+    dropped_bytes: u64,
+    pending_line: Vec<u8>,
+    diag_state: DiagStreamState,
+    diagnostics: Vec<Diagnostic>,
+    diag_seen: BTreeSet<(String, u32, u32, String, String, String)>,
+}
+
+impl OutputRing {
+    fn append(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= MAX_JOB_RING_BYTES {
+            let keep_from = chunk.len() - MAX_JOB_RING_BYTES;
+            let evicted = self.buf.len() as u64 + keep_from as u64;
+            self.buf.clear();
+            self.buf.extend(&chunk[keep_from..]);
+            self.dropped_bytes += evicted;
+            self.head_offset = self.dropped_bytes;
+        } else {
+            let new_len = self.buf.len() + chunk.len();
+            if new_len > MAX_JOB_RING_BYTES {
+                let excess = new_len - MAX_JOB_RING_BYTES;
+                self.buf.drain(..excess);
+                self.dropped_bytes += excess as u64;
+                self.head_offset = self.dropped_bytes;
+            }
+            self.buf.extend(chunk);
+        }
+        self.total_bytes += chunk.len() as u64;
+
+        // Incrementally feed complete lines into the diagnostic parser.
+        for &b in chunk {
+            if b == b'\n' {
+                let line = String::from_utf8_lossy(&self.pending_line).into_owned();
+                self.pending_line.clear();
+                self.feed_diag_line(&line);
+            } else if self.pending_line.len() < 16 * 1024 {
+                self.pending_line.push(b);
+            }
+        }
+    }
+
+    fn flush_pending_diag(&mut self) {
+        if !self.pending_line.is_empty() {
+            let line = String::from_utf8_lossy(&self.pending_line).into_owned();
+            self.pending_line.clear();
+            self.feed_diag_line(&line);
+        }
+    }
+
+    fn feed_diag_line(&mut self, raw_line: &str) {
+        let clean = strip_ansi_sequences(raw_line);
+        if let Some(d) = self.diag_state.process_line(&clean) {
+            let key = (
+                d.file.clone(),
+                d.line,
+                d.col,
+                d.severity.clone(),
+                d.code.clone(),
+                d.message.clone(),
+            );
+            if self.diag_seen.insert(key) && self.diagnostics.len() < 2048 {
+                self.diagnostics.push(d);
+            }
+        }
+    }
+
+    fn read_since(&mut self, since_offset: u64, max_bytes: usize) -> (Vec<u8>, u64) {
+        let effective = since_offset.max(self.head_offset).min(self.total_bytes);
+        let start_idx = (effective - self.head_offset) as usize;
+        let avail = self.buf.len().saturating_sub(start_idx);
+        let take = avail.min(max_bytes.max(1));
+        self.buf.make_contiguous();
+        let slice = self.buf.as_slices().0;
+        let data = slice[start_idx..start_idx + take].to_vec();
+        let next_offset = effective + take as u64;
+        (data, next_offset)
+    }
+}
+
+struct JobRecord {
+    job_id: u64,
+    pid: i32,
+    use_pty: bool,
+    master_or_stdout_fd: RawFd,
+    stdin_fd: RawFd,
+    tool: String,
+    args: Vec<String>,
+    tier: CapabilityTier,
+    sha256: String,
+    state: JobState,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    deadline: Option<Instant>,
+    cancel_requested: bool,
+    ring: OutputRing,
+}
+
+impl JobRecord {
+    fn close_fds(&mut self) {
+        if self.master_or_stdout_fd >= 0 {
+            // SAFETY: owned parent descriptor, closed once on EOF/reap.
+            unsafe { libc::close(self.master_or_stdout_fd) };
+            self.master_or_stdout_fd = -1;
+        }
+        if self.stdin_fd >= 0 {
+            // SAFETY: owned pipe write descriptor, closed once.
+            unsafe { libc::close(self.stdin_fd) };
+            self.stdin_fd = -1;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct JobSpawnInfo {
+    pub job_id: u64,
+    pub pid: i32,
+    pub tool: String,
+    pub tier: CapabilityTier,
+    pub sha256: String,
+    pub use_pty: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobReadInfo {
+    pub job_id: u64,
+    pub state: JobState,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub data: Vec<u8>,
+    pub next_offset: u64,
+    pub stream_offset: u64,
+    pub head_offset: u64,
+    pub dropped_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobSummary {
+    pub job_id: u64,
+    pub pid: i32,
+    pub tool: String,
+    pub args: Vec<String>,
+    pub tier: CapabilityTier,
+    pub sha256: String,
+    pub use_pty: bool,
+    pub state: JobState,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub stream_offset: u64,
+    pub dropped_bytes: u64,
+    pub diag_count: usize,
+}
+
+struct SupervisorInner {
+    db_path: PathBuf,
+    confirm_secret: [u8; 32],
+    jobs: Mutex<HashMap<u64, JobRecord>>,
+    completed_order: Mutex<VecDeque<u64>>,
+    notify_fd: RawFd,
+    shutdown: AtomicBool,
+    next_job_id: AtomicU64,
+}
+
+impl Drop for SupervisorInner {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.jobs.lock() {
+            for (_, j) in guard.iter_mut() {
+                j.close_fds();
+            }
+        }
+        if self.notify_fd >= 0 {
+            // SAFETY: `self.notify_fd` is owned exclusively by `SupervisorInner`.
+            unsafe { libc::close(self.notify_fd) };
+        }
+    }
+}
+
+/// Async multithreaded process & PTY supervisor with `eventfd`-idle polling and `2 MiB` bounded rings.
+pub struct JobSupervisor {
+    inner: Arc<SupervisorInner>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl JobSupervisor {
+    pub fn new(db_path: PathBuf, confirm_secret: [u8; 32]) -> Result<Self, SupervisorError> {
+        // SAFETY: Creates non-blocking close-on-exec eventfd for zero-CPU idle wakeup.
+        let notify_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if notify_fd < 0 {
+            return Err(SupervisorError::Syscall(-unsafe { *libc::__errno_location() }));
+        }
+        let inner = Arc::new(SupervisorInner {
+            db_path,
+            confirm_secret,
+            jobs: Mutex::new(HashMap::new()),
+            completed_order: Mutex::new(VecDeque::new()),
+            notify_fd,
+            shutdown: AtomicBool::new(false),
+            next_job_id: AtomicU64::new(1),
+        });
+        let bg = Arc::clone(&inner);
+        let worker = thread::spawn(move || supervisor_loop(bg));
+        Ok(Self {
+            inner,
+            worker: Some(worker),
+        })
+    }
+
+    fn wake(&self) {
+        let val: u64 = 1;
+        // SAFETY: `self.inner.notify_fd` is a valid eventfd.
+        unsafe {
+            libc::write(
+                self.inner.notify_fd,
+                (&val as *const u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_job(
+        &self,
+        name_or_path: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        use_pty: bool,
+        cols: u16,
+        rows: u16,
+        confirm_token: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<JobSpawnInfo, SupervisorError> {
+        {
+            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let active = guard.values().filter(|j| j.state == JobState::Running).count();
+            if active >= MAX_CONCURRENT_JOBS {
+                return Err(SupervisorError::JobLimitReached);
+            }
+        }
+
+        let (base_name, canon_path, tier) = resolve_capability_checked(
+            &self.inner.db_path,
+            name_or_path,
+            args,
+            confirm_token,
+            &self.inner.confirm_secret,
+        )?;
+        let sha256 = sha256_file_hex(&canon_path).map_err(|_| SupervisorError::NotFound(name_or_path.into()))?;
+
+        // Materialize all C strings cleanly BEFORE entering C fork()/execve().
+        let exec_c = CString::new(canon_path.to_string_lossy().as_bytes())
+            .map_err(|_| SupervisorError::InvalidArg("NUL byte in exec path".into()))?;
+        let mut argv_strs = Vec::with_capacity(args.len() + 1);
+        argv_strs.push(exec_c.clone());
+        for a in args {
+            argv_strs.push(
+                CString::new(a.as_bytes())
+                    .map_err(|_| SupervisorError::InvalidArg("NUL byte in arg".into()))?,
+            );
+        }
+        let mut argv_ptrs: Vec<*const c_char> = argv_strs.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let env_strs = build_safe_envp();
+        let mut env_ptrs: Vec<*const c_char> = env_strs.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
+
+        let cwd_c = match cwd {
+            Some(p) => {
+                if !p.is_dir() {
+                    return Err(SupervisorError::InvalidArg(format!(
+                        "cwd is not a directory: {}",
+                        p.display()
+                    )));
+                }
+                Some(
+                    CString::new(p.to_string_lossy().as_bytes())
+                        .map_err(|_| SupervisorError::InvalidArg("NUL byte in cwd".into()))?,
+                )
+            }
+            None => None,
+        };
+        let cwd_ptr = cwd_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+
+        let mut pid: c_int = -1;
+        let mut out_fd: c_int = -1;
+        let mut in_fd: c_int = -1;
+
+        // SAFETY: All strings, pointer arrays, and out pointers remain alive and NUL-terminated across call.
+        let rc = unsafe {
+            wright_spawn_job(
+                exec_c.as_ptr(),
+                argv_ptrs.as_ptr(),
+                env_ptrs.as_ptr(),
+                cwd_ptr,
+                i32::from(use_pty),
+                cols,
+                rows,
+                &mut pid,
+                &mut out_fd,
+                &mut in_fd,
+            )
+        };
+        if rc != 0 || pid <= 1 || out_fd < 0 {
+            return Err(SupervisorError::Syscall(rc));
+        }
+
+        let job_id = self.inner.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let deadline = timeout_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+
+        {
+            let mut guard = self.inner.jobs.lock().expect("jobs lock");
+            guard.insert(
+                job_id,
+                JobRecord {
+                    job_id,
+                    pid,
+                    use_pty,
+                    master_or_stdout_fd: out_fd,
+                    stdin_fd: in_fd,
+                    tool: base_name.clone(),
+                    args: args.to_vec(),
+                    tier,
+                    sha256: sha256.clone(),
+                    state: JobState::Running,
+                    exit_code: None,
+                    signal: None,
+                    deadline,
+                    cancel_requested: false,
+                    ring: OutputRing::default(),
+                },
+            );
+        }
+        self.wake();
+
+        Ok(JobSpawnInfo {
+            job_id,
+            pid,
+            tool: base_name,
+            tier,
+            sha256,
+            use_pty,
+        })
+    }
+
+    pub fn read_job(
+        &self,
+        job_id: u64,
+        since_offset: u64,
+        max_bytes: usize,
+    ) -> Result<JobReadInfo, SupervisorError> {
+        let mut guard = self.inner.jobs.lock().expect("jobs lock");
+        let job = guard
+            .get_mut(&job_id)
+            .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
+        let (data, next_offset) = job.ring.read_since(since_offset, max_bytes);
+        Ok(JobReadInfo {
+            job_id,
+            state: job.state,
+            exit_code: job.exit_code,
+            signal: job.signal,
+            data,
+            next_offset,
+            stream_offset: job.ring.total_bytes,
+            head_offset: job.ring.head_offset,
+            dropped_bytes: job.ring.dropped_bytes,
+        })
+    }
+
+    pub fn write_job(&self, job_id: u64, data: &[u8]) -> Result<usize, SupervisorError> {
+        let write_fd = {
+            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let job = guard
+                .get(&job_id)
+                .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
+            if job.state != JobState::Running {
+                return Err(SupervisorError::InvalidArg("job is not running".into()));
+            }
+            if job.use_pty {
+                job.master_or_stdout_fd
+            } else {
+                job.stdin_fd
+            }
+        };
+        if write_fd < 0 {
+            return Err(SupervisorError::InvalidArg("stdin unavailable".into()));
+        }
+        let mut written = 0usize;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while written < data.len() {
+            // SAFETY: `write_fd` is valid open non-blocking descriptor.
+            let n = unsafe {
+                libc::write(
+                    write_fd,
+                    data[written..].as_ptr().cast::<libc::c_void>(),
+                    data.len() - written,
+                )
+            };
+            if n > 0 {
+                written += n as usize;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+        Ok(written)
+    }
+
+    pub fn resize_pty(&self, job_id: u64, cols: u16, rows: u16) -> Result<(), SupervisorError> {
+        let (fd, pid) = {
+            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let job = guard
+                .get(&job_id)
+                .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
+            if !job.use_pty {
+                return Err(SupervisorError::InvalidArg("job was spawned without PTY".into()));
+            }
+            if job.master_or_stdout_fd < 0 {
+                return Err(SupervisorError::InvalidArg("PTY master already closed".into()));
+            }
+            (job.master_or_stdout_fd, job.pid)
+        };
+        // SAFETY: `fd` is a valid PTY master fd and `pid` is its pgid.
+        let rc = unsafe { wright_pty_resize(fd, pid, cols, rows) };
+        if rc != 0 {
+            return Err(SupervisorError::Syscall(rc));
+        }
+        Ok(())
+    }
+
+    pub fn cancel_job(&self, job_id: u64, force: bool) -> Result<(bool, Option<i32>), SupervisorError> {
+        let pid = {
+            let mut guard = self.inner.jobs.lock().expect("jobs lock");
+            let job = guard
+                .get_mut(&job_id)
+                .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
+            if job.state != JobState::Running {
+                return Ok((true, job.exit_code));
+            }
+            job.cancel_requested = true;
+            job.pid
+        };
+
+        let first_sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        // SAFETY: kills the entire process group `-(pgid)` safely (`pgid > 1` enforced in C).
+        unsafe { wright_kill_pgroup(pid, first_sig) };
+
+        let mut reaped_code: Option<i32> = None;
+        let mut reaped_sig: Option<i32> = None;
+        let mut exited = false;
+
+        if !force {
+            for _ in 0..20 {
+                let (done, code, sig) = poll_reap_pid(pid);
+                if done {
+                    exited = true;
+                    reaped_code = Some(code);
+                    reaped_sig = if sig > 0 { Some(sig) } else { None };
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        if !exited {
+            // Escalate SIGKILL across entire process group so stubborn shells/grandchildren die.
+            // SAFETY: kills process group `-(pid)`.
+            unsafe { wright_kill_pgroup(pid, libc::SIGKILL) };
+            for _ in 0..50 {
+                let (done, code, sig) = poll_reap_pid(pid);
+                if done {
+                    exited = true;
+                    reaped_code = Some(code);
+                    reaped_sig = if sig > 0 { Some(sig) } else { None };
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        {
+            let mut guard = self.inner.jobs.lock().expect("jobs lock");
+            if let Some(job) = guard.get_mut(&job_id) {
+                drain_fd_nonblocking(job);
+                job.close_fds();
+                job.ring.flush_pending_diag();
+                if job.state == JobState::Running {
+                    job.state = JobState::Cancelled;
+                    job.exit_code = reaped_code.or(Some(128 + libc::SIGKILL));
+                    job.signal = reaped_sig.or(Some(first_sig));
+                    record_completed(&self.inner.completed_order, &mut guard, job_id);
+                }
+            }
+        }
+        self.wake();
+        Ok((exited, reaped_code))
+    }
+
+    pub fn diagnostics(&self, job_id: u64) -> Result<Vec<Diagnostic>, SupervisorError> {
+        let mut guard = self.inner.jobs.lock().expect("jobs lock");
+        let job = guard
+            .get_mut(&job_id)
+            .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
+        if job.state != JobState::Running {
+            job.ring.flush_pending_diag();
+        }
+        Ok(job.ring.diagnostics.clone())
+    }
+
+    pub fn list_jobs(&self) -> Vec<JobSummary> {
+        let guard = self.inner.jobs.lock().expect("jobs lock");
+        let mut out: Vec<JobSummary> = guard
+            .values()
+            .map(|j| JobSummary {
+                job_id: j.job_id,
+                pid: j.pid,
+                tool: j.tool.clone(),
+                args: j.args.clone(),
+                tier: j.tier,
+                sha256: j.sha256.clone(),
+                use_pty: j.use_pty,
+                state: j.state,
+                exit_code: j.exit_code,
+                signal: j.signal,
+                stream_offset: j.ring.total_bytes,
+                dropped_bytes: j.ring.dropped_bytes,
+                diag_count: j.ring.diagnostics.len(),
+            })
+            .collect();
+        out.sort_by_key(|s| s.job_id);
+        out
+    }
+
+    pub fn shutdown_all(&self) {
+        let running_ids: Vec<u64> = {
+            let guard = self.inner.jobs.lock().expect("jobs lock");
+            guard
+                .values()
+                .filter(|j| j.state == JobState::Running)
+                .map(|j| j.job_id)
+                .collect()
+        };
+        for jid in running_ids {
+            let _ = self.cancel_job(jid, false);
+        }
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+}
+
+impl Drop for JobSupervisor {
+    fn drop(&mut self) {
+        self.shutdown_all();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn supervisor_loop(inner: Arc<SupervisorInner>) {
+    while !inner.shutdown.load(Ordering::Acquire) {
+        let mut pfds = Vec::with_capacity(1 + MAX_CONCURRENT_JOBS);
+        pfds.push(libc::pollfd {
+            fd: inner.notify_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+
+        let mut fd_to_job: Vec<(usize, u64)> = Vec::new();
+        let mut timeout_ms: i32 = -1;
+        let now = Instant::now();
+
+        {
+            let guard = inner.jobs.lock().expect("jobs lock");
+            for j in guard.values() {
+                if j.state != JobState::Running {
+                    continue;
+                }
+                if j.master_or_stdout_fd >= 0 {
+                    let slot = pfds.len();
+                    pfds.push(libc::pollfd {
+                        fd: j.master_or_stdout_fd,
+                        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                        revents: 0,
+                    });
+                    fd_to_job.push((slot, j.job_id));
+                }
+                if let Some(dl) = j.deadline {
+                    let rem = dl.saturating_duration_since(now).as_millis() as i32;
+                    let clamped = rem.clamp(1, 500);
+                    timeout_ms = if timeout_ms < 0 { clamped } else { timeout_ms.min(clamped) };
+                }
+            }
+        }
+
+        // SAFETY: `pfds` points to contiguous `pollfd` array; blocks with 0% CPU when `timeout_ms == -1`.
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            let mut val: u64 = 0;
+            // SAFETY: Drains eventfd counter cleanly.
+            unsafe {
+                libc::read(
+                    inner.notify_fd,
+                    (&mut val as *mut u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+
+        if inner.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Handle readable/closed job outputs and check exits/timeouts cleanly.
+        let mut timed_out_jobs: Vec<(u64, i32)> = Vec::new();
+        {
+            let mut guard = inner.jobs.lock().expect("jobs lock");
+            let now2 = Instant::now();
+            let active_ids: Vec<u64> = guard
+                .values()
+                .filter(|j| j.state == JobState::Running)
+                .map(|j| j.job_id)
+                .collect();
+
+            for jid in active_ids {
+                let mut mark_finished: Option<(JobState, i32, Option<i32>)> = None;
+                let mut hup_seen = false;
+                for &(slot, map_jid) in &fd_to_job {
+                    if map_jid == jid && (pfds[slot].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+                        hup_seen = true;
+                    }
+                }
+                if let Some(job) = guard.get_mut(&jid) {
+                    let eof = drain_fd_nonblocking(job);
+                    let (done, code, sig) = poll_reap_pid(job.pid);
+                    if done {
+                        let st = if job.cancel_requested {
+                            JobState::Cancelled
+                        } else {
+                            JobState::Exited
+                        };
+                        mark_finished = Some((st, code, if sig > 0 { Some(sig) } else { None }));
+                    } else if (eof || hup_seen) && job.master_or_stdout_fd >= 0 {
+                        // Drain once more and check waitpid cleanly
+                        let _ = drain_fd_nonblocking(job);
+                        let (done2, code2, sig2) = poll_reap_pid(job.pid);
+                        if done2 {
+                            let st = if job.cancel_requested {
+                                JobState::Cancelled
+                            } else {
+                                JobState::Exited
+                            };
+                            mark_finished =
+                                Some((st, code2, if sig2 > 0 { Some(sig2) } else { None }));
+                        }
+                    } else if let Some(dl) = job.deadline
+                        && now2 >= dl
+                    {
+                        timed_out_jobs.push((jid, job.pid));
+                    }
+                }
+                if let Some((st, code, sig_opt)) = mark_finished
+                    && let Some(job) = guard.get_mut(&jid)
+                {
+                    job.close_fds();
+                    job.ring.flush_pending_diag();
+                    job.state = st;
+                    job.exit_code = Some(code);
+                    job.signal = sig_opt;
+                    record_completed(&inner.completed_order, &mut guard, jid);
+                }
+            }
+        }
+
+        for (jid, pid) in timed_out_jobs {
+            // SAFETY: kills entire timed-out process group.
+            unsafe { wright_kill_pgroup(pid, libc::SIGKILL) };
+            let mut reaped_code = 128 + libc::SIGKILL;
+            let mut reaped_sig = Some(libc::SIGKILL);
+            for _ in 0..40 {
+                let (done, code, sig) = poll_reap_pid(pid);
+                if done {
+                    reaped_code = code;
+                    reaped_sig = if sig > 0 { Some(sig) } else { Some(libc::SIGKILL) };
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            let mut guard = inner.jobs.lock().expect("jobs lock");
+            if let Some(job) = guard.get_mut(&jid) {
+                drain_fd_nonblocking(job);
+                job.close_fds();
+                job.ring.flush_pending_diag();
+                job.state = JobState::TimedOut;
+                job.exit_code = Some(reaped_code);
+                job.signal = reaped_sig;
+                record_completed(&inner.completed_order, &mut guard, jid);
+            }
+        }
+    }
+}
+
+fn record_completed(
+    completed_order: &Mutex<VecDeque<u64>>,
+    jobs: &mut HashMap<u64, JobRecord>,
+    job_id: u64,
+) {
+    let mut order = completed_order.lock().expect("completed order lock");
+    if !order.contains(&job_id) {
+        order.push_back(job_id);
+    }
+    while order.len() > MAX_COMPLETED_JOBS_RETAINED {
+        if let Some(evict_id) = order.pop_front()
+            && let Some(old) = jobs.get(&evict_id)
+            && old.state != JobState::Running
+        {
+            jobs.remove(&evict_id);
+        }
+    }
+}
+
+fn drain_fd_nonblocking(job: &mut JobRecord) -> bool {
+    if job.master_or_stdout_fd < 0 {
+        return true;
+    }
+    let mut tmp = [0u8; 8192];
+    let mut saw_eof = false;
+    loop {
+        // SAFETY: `job.master_or_stdout_fd` is non-blocking and valid; `tmp` is writable.
+        let n = unsafe {
+            libc::read(
+                job.master_or_stdout_fd,
+                tmp.as_mut_ptr().cast::<libc::c_void>(),
+                tmp.len(),
+            )
+        };
+        if n > 0 {
+            job.ring.append(&tmp[..n as usize]);
+        } else if n == 0 {
+            saw_eof = true;
+            break;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                break;
+            }
+            // PTY slave close yields EIO on Linux once last writer closes.
+            saw_eof = true;
+            break;
+        }
+    }
+    saw_eof
+}
+
+fn poll_reap_pid(pid: i32) -> (bool, i32, i32) {
+    let mut exited: c_int = 0;
+    let mut code: c_int = 0;
+    let mut sig: c_int = 0;
+    // SAFETY: `exited`, `code`, and `sig` point to valid local `c_int` variables.
+    let rc = unsafe { wright_waitpid_nohang(pid, &mut exited, &mut code, &mut sig) };
+    if rc < 0 {
+        if rc == -libc::ECHILD {
+            return (true, 0, 0);
+        }
+        return (false, 0, 0);
+    }
+    (exited != 0, code, sig)
+}
+
+fn resolve_capability_checked(
+    db_path: &Path,
+    name_or_path: &str,
+    args: &[String],
+    confirm_token: Option<&str>,
+    confirm_secret: &[u8; 32],
+) -> Result<(String, PathBuf, CapabilityTier), SupervisorError> {
+    let pre_base = Path::new(name_or_path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name_or_path.to_string());
+
+    if args
+        .iter()
+        .any(|a| a == "-rf" || a == "-fr" || (a.starts_with('-') && a.contains('r') && a.contains('f')))
+        && (pre_base == "rm" || args.iter().any(|a| a == "rm"))
+    {
+        return Err(SupervisorError::PolicyDenied(
+            "rm -rf is strictly prohibited at the kernel boundary".into(),
+        ));
+    }
+    if pre_base == "sqlite3" {
+        let touches_db = args.iter().any(|a| a.contains(".db") || a.contains(".sqlite"));
+        let has_ro = args.iter().any(|a| a.contains("mode=ro") || a == "-readonly");
+        if touches_db && !has_ro {
+            return Err(SupervisorError::PolicyDenied(
+                "sqlite3 database access requires mode=ro or -readonly".into(),
+            ));
+        }
+    }
+
+    let check_tier = |base: &str, tier: CapabilityTier| -> Result<(), SupervisorError> {
+        if tier == CapabilityTier::Tier3Quarantine {
+            if matches!(base, "rm" | "sudo" | "su" | "doas") {
+                return Err(SupervisorError::PolicyDenied(format!(
+                    "Tier 3 quarantined binary '{base}' is hard-blocked"
+                )));
+            }
+            let expected = compute_confirm_token(confirm_secret, name_or_path, args);
+            let ok = confirm_token.is_some_and(|tok| tok == expected);
+            if !ok {
+                return Err(SupervisorError::PolicyDenied(format!(
+                    "Tier 3 quarantined binary '{base}' requires a valid interactive confirmation token"
+                )));
+            }
+        }
+        Ok(())
+    };
+
+    check_tier(&pre_base, classify_tier(&pre_base))?;
+
+    let resolved = if name_or_path.contains('/') {
+        let p = PathBuf::from(name_or_path);
+        if !p.exists() {
+            return Err(SupervisorError::NotFound(name_or_path.into()));
+        }
+        let canon = fs::canonicalize(&p).map_err(|_| SupervisorError::NotFound(name_or_path.into()))?;
+        (pre_base.clone(), canon, classify_tier(&pre_base))
+    } else {
+        let mut from_db = None;
+        if db_path.exists()
+            && let Ok(conn) = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            && let Ok((canon, t)) = conn.query_row(
+                "SELECT canonical_path, tier FROM capabilities WHERE name = ?1 AND source = 'path' ORDER BY id ASC LIMIT 1",
+                params![name_or_path],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+        {
+            let tier = match t {
+                0 => CapabilityTier::Tier0Read,
+                1 => CapabilityTier::Tier1Build,
+                2 => CapabilityTier::Tier2Debug,
+                _ => CapabilityTier::Tier3Quarantine,
+            };
+            from_db = Some((pre_base.clone(), PathBuf::from(canon), tier));
+        }
+        if let Some(res) = from_db {
+            res
+        } else if let Ok(path_env) = std::env::var("PATH") {
+            let mut found = None;
+            for dir in path_env.split(':').filter(|s| !s.is_empty()) {
+                let cand = Path::new(dir).join(name_or_path);
+                if let Ok(meta) = fs::metadata(&cand)
+                    && meta.is_file()
+                    && (meta.permissions().mode() & 0o111) != 0
+                {
+                    let canon = fs::canonicalize(&cand).unwrap_or(cand);
+                    found = Some((pre_base.clone(), canon, classify_tier(&pre_base)));
+                    break;
+                }
+            }
+            found.ok_or_else(|| SupervisorError::NotFound(name_or_path.into()))?
+        } else {
+            return Err(SupervisorError::NotFound(name_or_path.into()));
+        }
+    };
+
+    check_tier(&resolved.0, resolved.2)?;
+    Ok(resolved)
+}
+
+fn build_safe_envp() -> Vec<CString> {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for key in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"] {
+        if let Ok(val) = std::env::var(key) {
+            vars.push((key.to_string(), val));
+        }
+    }
+    if !vars.iter().any(|(k, _)| k == "PATH") {
+        vars.push(("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()));
+    }
+    vars.push(("TERM".into(), "xterm-256color".into()));
+    vars.push(("CARGO_BUILD_JOBS".into(), "2".into()));
+    vars.push(("GOMAXPROCS".into(), "2".into()));
+    vars.push(("MAKEFLAGS".into(), "-j2".into()));
+
+    vars.into_iter()
+        .filter_map(|(k, v)| CString::new(format!("{k}={v}").as_bytes()).ok())
+        .collect()
+}
+
+/// Deterministically strips ANSI CSI/OSC escape sequences and `\r` CR characters.
+pub fn strip_ansi_sequences(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                // CSI: ESC [ ... <0x40..=0x7E>
+                i += 2;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    i += 1;
+                    if (0x40..=0x7e).contains(&c) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                // OSC: ESC ] ... (BEL or ST `ESC \`)
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b != b'\r' {
+            out.push(b);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[derive(Default)]
+struct DiagStreamState {
+    rust_pending: Option<(String, String, String)>,
+    gfortran_pending: Option<(String, u32, u32)>,
+    py_pending: Option<(String, u32)>,
+}
+
+impl DiagStreamState {
+    fn process_line(&mut self, line: &str) -> Option<Diagnostic> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+
+        // 1. Rust span line following `error[E...]: msg`: `--> file:line:col`
+        if let Some(loc) = trimmed.strip_prefix("--> ") {
+            if let Some((sev, code, msg)) = self.rust_pending.take() {
+                if let Some((file, l, c)) = parse_file_line_col(loc) {
+                    return Some(Diagnostic {
+                        file,
+                        line: l,
+                        col: c,
+                        severity: sev,
+                        code,
+                        tool: "rustc".into(),
+                        message: msg,
+                    });
+                }
+            }
+        }
+
+        // 2. Python exception line following `File "<file>", line <N>, in <sym>`
+        if let Some((py_file, py_line)) = self.py_pending.take() {
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                if let Some((exc, msg)) = trimmed.split_once(':') {
+                    let exc_t = exc.trim();
+                    if is_python_exception_name(exc_t) {
+                        return Some(Diagnostic {
+                            file: py_file,
+                            line: py_line,
+                            col: 0,
+                            severity: "error".into(),
+                            code: exc_t.to_string(),
+                            tool: "python".into(),
+                            message: msg.trim().to_string(),
+                        });
+                    }
+                } else if is_python_exception_name(trimmed) {
+                    return Some(Diagnostic {
+                        file: py_file,
+                        line: py_line,
+                        col: 0,
+                        severity: "error".into(),
+                        code: trimmed.to_string(),
+                        tool: "python".into(),
+                        message: trimmed.to_string(),
+                    });
+                }
+                self.py_pending = Some((py_file, py_line));
+            } else {
+                self.py_pending = Some((py_file, py_line));
+            }
+        }
+
+        // 3. Python Traceback frame: `File "path.py", line 42, in func`
+        if let Some(rest) = trimmed.strip_prefix("File \"") {
+            if let Some((file_part, after_quote)) = rest.split_once("\", line ") {
+                let line_digits: String = after_quote
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(l) = line_digits.parse::<u32>() {
+                    self.py_pending = Some((file_part.to_string(), l));
+                    return None;
+                }
+            }
+        }
+
+        // 4. Rust header: `error[E0308]: mismatched types` or `warning: unused`
+        if let Some((sev, code, msg)) = parse_rust_header(trimmed) {
+            if !msg.starts_with("could not compile ") && !msg.starts_with("aborting due to ") {
+                self.rust_pending = Some((sev, code, msg));
+            }
+            return None;
+        }
+
+        // 5. Gfortran pending `Error:` / `Warning:` following `file.f90:line:col:`
+        if let Some((gf_file, gf_line, gf_col)) = self.gfortran_pending.take() {
+            if let Some(msg) = trimmed.strip_prefix("Error: ") {
+                return Some(Diagnostic {
+                    file: gf_file,
+                    line: gf_line,
+                    col: gf_col,
+                    severity: "error".into(),
+                    code: String::new(),
+                    tool: "gfortran".into(),
+                    message: msg.trim().to_string(),
+                });
+            }
+            if let Some(msg) = trimmed.strip_prefix("Warning: ") {
+                return Some(Diagnostic {
+                    file: gf_file,
+                    line: gf_line,
+                    col: gf_col,
+                    severity: "warning".into(),
+                    code: String::new(),
+                    tool: "gfortran".into(),
+                    message: msg.trim().to_string(),
+                });
+            }
+            self.gfortran_pending = Some((gf_file, gf_line, gf_col));
+        }
+
+        // 6. Standard colon formats: clang/gcc, gfortran header, go, pytest
+        if let Some(d) = parse_colon_diagnostic(trimmed) {
+            return Some(d);
+        }
+        if let Some(loc_raw) = trimmed.strip_suffix(':')
+            && let Some((f, l, c)) = parse_file_line_col(loc_raw)
+        {
+            self.gfortran_pending = Some((f, l, c));
+        }
+        None
+    }
+}
+
+/// Parses an entire raw (possibly ANSI-colored) compiler output string into canonical deduplicated diagnostics.
+pub fn parse_diagnostics(raw_output: &str) -> Vec<Diagnostic> {
+    let mut state = DiagStreamState::default();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for line in raw_output.lines() {
+        let clean = strip_ansi_sequences(line);
+        if let Some(d) = state.process_line(&clean) {
+            let key = (
+                d.file.clone(),
+                d.line,
+                d.col,
+                d.severity.clone(),
+                d.code.clone(),
+                d.message.clone(),
+            );
+            if seen.insert(key) {
+                out.push(d);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn is_python_exception_name(s: &str) -> bool {
+    !s.contains(' ')
+        && (s.ends_with("Error")
+            || s.ends_with("Exception")
+            || s.ends_with("Warning")
+            || s == "SystemExit")
+}
+
+fn parse_file_line_col(s: &str) -> Option<(String, u32, u32)> {
+    let parts: Vec<&str> = s.trim().rsplitn(3, ':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let col = parts[0].trim().parse::<u32>().ok()?;
+    let line = parts[1].trim().parse::<u32>().ok()?;
+    let file = parts[2].trim();
+    if file.is_empty() {
+        return None;
+    }
+    Some((file.to_string(), line, col))
+}
+
+fn parse_rust_header(trimmed: &str) -> Option<(String, String, String)> {
+    for sev in ["error", "warning"] {
+        if let Some(rest) = trimmed.strip_prefix(sev) {
+            if let Some(after) = rest.strip_prefix('[') {
+                if let Some((code, msg_part)) = after.split_once("]: ") {
+                    return Some((sev.to_string(), code.to_string(), msg_part.trim().to_string()));
+                }
+            } else if let Some(msg) = rest.strip_prefix(": ") {
+                return Some((sev.to_string(), String::new(), msg.trim().to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_colon_diagnostic(line: &str) -> Option<Diagnostic> {
+    // Expect `<file>:<line>[:<col>]: <rest>`
+    let (file_raw, after_file) = line.split_once(':')?;
+    if file_raw.is_empty() || file_raw.contains(' ') {
+        return None;
+    }
+    let (line_raw, after_line) = after_file.split_once(':')?;
+    let line_num = line_raw.trim().parse::<u32>().ok()?;
+
+    let after_trim = after_line.trim_start();
+    let (col_num, msg_body) = if let Some((col_raw, rest)) = after_trim.split_once(':') {
+        if let Ok(c) = col_raw.trim().parse::<u32>() {
+            (c, rest.trim())
+        } else {
+            (0, after_trim.trim())
+        }
+    } else {
+        (0, after_trim.trim())
+    };
+    if msg_body.is_empty() {
+        return None;
+    }
+
+    // Check explicit C/C++/Fortran severity prefix: `fatal error: `, `error: `, `warning: `, `note: `
+    for (prefix, sev) in [
+        ("fatal error: ", "error"),
+        ("error: ", "error"),
+        ("warning: ", "warning"),
+        ("note: ", "note"),
+    ] {
+        if let Some(rest) = msg_body.strip_prefix(prefix) {
+            let tool = if file_raw.ends_with(".f90")
+                || file_raw.ends_with(".f95")
+                || file_raw.ends_with(".f03")
+                || file_raw.ends_with(".f")
+            {
+                "gfortran"
+            } else {
+                "clang/gcc"
+            };
+            return Some(Diagnostic {
+                file: file_raw.to_string(),
+                line: line_num,
+                col: col_num,
+                severity: sev.into(),
+                code: String::new(),
+                tool: tool.into(),
+                message: rest.trim().to_string(),
+            });
+        }
+    }
+
+    // Pytest/ruff single-line `.py:line: ExceptionName: msg`
+    if file_raw.ends_with(".py") {
+        if let Some((code, msg)) = msg_body.split_once(':') {
+            let code_t = code.trim();
+            if is_python_exception_name(code_t) || code_t.starts_with('E') || code_t.starts_with('F') {
+                return Some(Diagnostic {
+                    file: file_raw.to_string(),
+                    line: line_num,
+                    col: col_num,
+                    severity: "error".into(),
+                    code: code_t.to_string(),
+                    tool: "pytest".into(),
+                    message: msg.trim().to_string(),
+                });
+            }
+        }
+    }
+
+    // Go compiler `file.go:line:col: msg`
+    if file_raw.ends_with(".go") {
+        return Some(Diagnostic {
+            file: file_raw.to_string(),
+            line: line_num,
+            col: col_num,
+            severity: "error".into(),
+            code: String::new(),
+            tool: "go".into(),
+            message: msg_body.to_string(),
+        });
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::index_capabilities;
+    use std::os::unix::net::UnixListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct M9Sandbox(PathBuf);
+
+    impl M9Sandbox {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let p = PathBuf::from(format!("/tmp/wright-m9-{name}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for M9Sandbox {
+        fn drop(&mut self) {
+            if self.0.to_string_lossy().starts_with("/tmp/wright-m9-") {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn setup_sup(sb: &M9Sandbox) -> JobSupervisor {
+        let db = sb.0.join("capabilities.db");
+        index_capabilities(&db, None).unwrap();
+        JobSupervisor::new(db, [0x77u8; 32]).unwrap()
+    }
+
+    fn wait_job_done(sup: &JobSupervisor, job_id: u64, timeout: Duration) -> JobReadInfo {
+        let deadline = Instant::now() + timeout;
+        let mut all = Vec::new();
+        let mut off = 0u64;
+        loop {
+            let mut r = sup.read_job(job_id, off, 65536).unwrap();
+            all.extend_from_slice(&r.data);
+            off = r.next_offset;
+            if r.state != JobState::Running {
+                // Drain remaining bytes
+                loop {
+                    let tail = sup.read_job(job_id, off, 65536).unwrap();
+                    if tail.data.is_empty() {
+                        break;
+                    }
+                    all.extend_from_slice(&tail.data);
+                    off = tail.next_offset;
+                }
+                r.data = all;
+                return r;
+            }
+            assert!(Instant::now() < deadline, "job {job_id} timed out waiting");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn test_m9_f1_zero_fd_leakage_audit() {
+        let sb = M9Sandbox::new("f1_fds");
+        // Hold extra open sockets/files in parent to prove child inherits ZERO fds >= 3.
+        let _leaked_sock = UnixListener::bind(sb.0.join("parent_guard.sock")).unwrap();
+        let _leaked_file = fs::File::create(sb.0.join("parent_guard.txt")).unwrap();
+        let sup = setup_sup(&sb);
+
+        let info = sup
+            .spawn_job(
+                "/usr/bin/sh",
+                &["-c".into(), "ls -1 /proc/$$/fd".into()],
+                Some(&sb.0),
+                false,
+                80,
+                24,
+                None,
+                Some(5000),
+            )
+            .unwrap();
+        let res = wait_job_done(&sup, info.job_id, Duration::from_secs(5));
+        assert_eq!(res.exit_code, Some(0));
+        let txt = String::from_utf8_lossy(&res.data);
+        let fds: Vec<u32> = txt
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .collect();
+        assert!(!fds.is_empty(), "expected fd list, got {txt:?}");
+        assert!(
+            fds.iter().all(|&fd| fd <= 3),
+            "FD LEAK DETECTED in child /proc/$$/fd: {fds:?}"
+        );
+    }
+
+    #[test]
+    fn test_m9_f2_grandchild_pgroup_kill_and_zero_zombies() {
+        let sb = M9Sandbox::new("f2_pgkill");
+        let sup = setup_sup(&sb);
+
+        // Safety checks on invalid pgids 0 and 1
+        assert_eq!(unsafe { wright_kill_pgroup(0, libc::SIGTERM) }, -libc::EINVAL);
+        assert_eq!(unsafe { wright_kill_pgroup(1, libc::SIGTERM) }, -libc::EINVAL);
+
+        let info = sup
+            .spawn_job(
+                "/usr/bin/sh",
+                &[
+                    "-c".into(),
+                    "sleep 30 & echo CHILD_PID=$!; wait".into(),
+                ],
+                Some(&sb.0),
+                true,
+                80,
+                24,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut acc = String::new();
+        let mut off = 0u64;
+        let mut child_pid: Option<i32> = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let r = sup.read_job(info.job_id, off, 4096).unwrap();
+            off = r.next_offset;
+            acc.push_str(&String::from_utf8_lossy(&r.data));
+            for line in acc.lines() {
+                if let Some(num) = line.trim().strip_prefix("CHILD_PID=")
+                    && let Ok(p) = num.trim().parse::<i32>()
+                {
+                    child_pid = Some(p);
+                }
+            }
+            if child_pid.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let gpid = child_pid.expect("expected CHILD_PID in job output");
+        assert!(gpid > 1);
+
+        let (reaped, _) = sup.cancel_job(info.job_id, false).unwrap();
+        assert!(reaped, "leader should have been reaped");
+
+        // Verify leader PID and grandchild PID are completely dead (`ESRCH`) & zero zombies!
+        for p in [info.pid, gpid] {
+            let krc = unsafe { libc::kill(p, 0) };
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            assert!(
+                krc == -1 && err == libc::ESRCH,
+                "process {p} still alive or zombie (kill rc={krc}, errno={err})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_m9_f3_pty_bidirectional_io_and_resize() {
+        let sb = M9Sandbox::new("f3_pty");
+        let sup = setup_sup(&sb);
+
+        let info = sup
+            .spawn_job("/usr/bin/sh", &[], Some(&sb.0), true, 80, 24, None, Some(5000))
+            .unwrap();
+        sup.resize_pty(info.job_id, 132, 43).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let cmd = b"stty size\necho WRIGHT_PTY_OK\nexit 0\n";
+        let wrote = sup.write_job(info.job_id, cmd).unwrap();
+        assert_eq!(wrote, cmd.len());
+
+        let res = wait_job_done(&sup, info.job_id, Duration::from_secs(5));
+        assert_eq!(res.exit_code, Some(0));
+        let out = strip_ansi_sequences(&String::from_utf8_lossy(&res.data));
+        assert!(out.contains("43 132"), "expected '43 132' from stty size, got:\n{out}");
+        assert!(out.contains("WRIGHT_PTY_OK"), "missing WRIGHT_PTY_OK in:\n{out}");
+    }
+
+    #[test]
+    fn test_m9_f4_bounded_2mib_ring_oom_protection() {
+        let sb = M9Sandbox::new("f4_ring");
+        let sup = setup_sup(&sb);
+
+        let info = sup
+            .spawn_job(
+                "/usr/bin/python3",
+                &[
+                    "-c".into(),
+                    "import sys; sys.stdout.write(('A'*1023 + '\\n')*4500)".into(),
+                ],
+                Some(&sb.0),
+                false,
+                80,
+                24,
+                None,
+                Some(10000),
+            )
+            .unwrap();
+        let res = wait_job_done(&sup, info.job_id, Duration::from_secs(10));
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.dropped_bytes > 0, "expected dropped_bytes > 0");
+        assert!(res.stream_offset >= 4500 * 1024);
+        assert!(res.stream_offset - res.head_offset <= MAX_JOB_RING_BYTES as u64);
+    }
+
+    #[test]
+    fn test_m9_f5_policy_thermal_env_and_concurrency_cap() {
+        let sb = M9Sandbox::new("f5_policy");
+        let sup = setup_sup(&sb);
+
+        assert!(matches!(
+            sup.spawn_job("sqlmap", &["--help".into()], None, false, 80, 24, None, None),
+            Err(SupervisorError::PolicyDenied(_))
+        ));
+        assert!(matches!(
+            sup.spawn_job("rm", &["-rf".into(), "/tmp/x".into()], None, false, 80, 24, None, None),
+            Err(SupervisorError::PolicyDenied(_))
+        ));
+
+        let env_job = sup
+            .spawn_job("/usr/bin/env", &[], Some(&sb.0), false, 80, 24, None, Some(5000))
+            .unwrap();
+        let env_res = wait_job_done(&sup, env_job.job_id, Duration::from_secs(5));
+        let env_txt = String::from_utf8_lossy(&env_res.data);
+        assert!(env_txt.contains("CARGO_BUILD_JOBS=2"), "missing CARGO_BUILD_JOBS=2");
+        assert!(env_txt.contains("GOMAXPROCS=2"), "missing GOMAXPROCS=2");
+        assert!(env_txt.contains("MAKEFLAGS=-j2"), "missing MAKEFLAGS=-j2");
+
+        // Spawn MAX_CONCURRENT_JOBS (8) sleepers and verify 9th is rejected with JOB_LIMIT_REACHED
+        let mut active_ids = Vec::new();
+        for _ in 0..MAX_CONCURRENT_JOBS {
+            let j = sup
+                .spawn_job("/usr/bin/sleep", &["10".into()], None, false, 80, 24, None, None)
+                .unwrap();
+            active_ids.push(j.job_id);
+        }
+        let ninth = sup.spawn_job("/usr/bin/true", &[], None, false, 80, 24, None, None);
+        assert!(
+            matches!(ninth, Err(SupervisorError::JobLimitReached)),
+            "expected JobLimitReached, got {ninth:?}"
+        );
+        for jid in active_ids {
+            let _ = sup.cancel_job(jid, true);
+        }
+    }
+
+    #[test]
+    fn test_m9_f6_multi_compiler_ansi_diagnostics_proof() {
+        let sample = concat!(
+            "\x1b[1m\x1b[31merror[E0308]\x1b[0m: mismatched types\n",
+            " \x1b[34m-->\x1b[0m src/lib.rs:14:9\n",
+            "\x1b[1msrc/ffi.c:22:5: \x1b[31merror:\x1b[0m use of undeclared identifier 'x'\n",
+            "src/solver.f90:9:4:\n",
+            "    Error: Symbol 'z' has no IMPLICIT type\n",
+            "pkg/calc.go:31:12: undefined: missingVar\n",
+            "  File \"tests/test_mod.py\", line 44, in test_run\n",
+            "AssertionError: expected 1 == 2\n",
+            "tests/test_inline.py:12: ValueError: negative domain\n",
+        );
+
+        let diags = parse_diagnostics(sample);
+        assert!(diags.iter().all(|d| !d.message.contains('\x1b') && !d.file.contains('\x1b')));
+        assert!(diags.iter().any(|d| d.tool == "rustc" && d.file == "src/lib.rs" && d.line == 14 && d.col == 9 && d.code == "E0308"));
+        assert!(diags.iter().any(|d| d.tool == "clang/gcc" && d.file == "src/ffi.c" && d.line == 22 && d.col == 5));
+        assert!(diags.iter().any(|d| d.tool == "gfortran" && d.file == "src/solver.f90" && d.line == 9 && d.col == 4));
+        assert!(diags.iter().any(|d| d.tool == "go" && d.file == "pkg/calc.go" && d.line == 31 && d.col == 12));
+        assert!(diags.iter().any(|d| d.tool == "python" && d.file == "tests/test_mod.py" && d.line == 44 && d.code == "AssertionError"));
+        assert!(diags.iter().any(|d| d.tool == "pytest" && d.file == "tests/test_inline.py" && d.line == 12 && d.code == "ValueError"));
+    }
+
+    #[test]
+    fn test_m9_bench_latency_sla() {
+        let mut sample_1k = String::with_capacity(64 * 1024);
+        for i in 0..200 {
+            sample_1k.push_str(&format!(
+                "\x1b[31merror[E0425]\x1b[0m: missing var v{i}\n --> src/m{i}.rs:{}:5\nsrc/c{i}.c:{}:3: warning: unused\npkg/g{i}.go:{}:2: bad\n  File \"t{i}.py\", line {}, in run\nRuntimeError: boom\n",
+                i + 1,
+                i + 2,
+                i + 3,
+                i + 4
+            ));
+        }
+
+        // Warmup parse
+        for _ in 0..5 {
+            let _ = parse_diagnostics(&sample_1k);
+        }
+        let mut t_diag = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            let ds = parse_diagnostics(&sample_1k);
+            t_diag.push(t0.elapsed().as_micros() as u64);
+            assert!(ds.len() >= 800);
+        }
+
+        let sb = M9Sandbox::new("bench_spawn");
+        let sup = setup_sup(&sb);
+        for _ in 0..5 {
+            let j = sup.spawn_job("/usr/bin/true", &[], None, false, 80, 24, None, Some(5000)).unwrap();
+            while sup.read_job(j.job_id, 0, 1).unwrap().state == JobState::Running {
+                thread::yield_now();
+            }
+        }
+        let mut t_spawn = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let j = sup.spawn_job("/usr/bin/true", &[], None, false, 80, 24, None, Some(5000)).unwrap();
+            while sup.read_job(j.job_id, 0, 1).unwrap().state == JobState::Running {
+                thread::yield_now();
+            }
+            t_spawn.push(t0.elapsed().as_micros() as u64);
+        }
+
+        let pct = |v: &mut Vec<u64>| -> (u64, u64) {
+            v.sort_unstable();
+            (v[v.len() / 2], v[(v.len() * 99) / 100])
+        };
+        let (dp50, dp99) = pct(&mut t_diag);
+        let (sp50, sp99) = pct(&mut t_spawn);
+        println!(
+            "M9_RELEASE_BENCH: parse_diag_1k p50={dp50}us p99={dp99}us | job_spawn_reap p50={sp50}us p99={sp99}us"
+        );
+    }
+}

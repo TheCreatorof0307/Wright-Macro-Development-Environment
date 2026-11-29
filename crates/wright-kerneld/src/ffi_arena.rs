@@ -1,0 +1,1000 @@
+use memmap2::Mmap;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+unsafe extern "C" {
+    fn wright_uring_read_fd(
+        fd: libc::c_int,
+        buf: *mut c_void,
+        nbytes: libc::c_uint,
+        offset: u64,
+        out_res: *mut i32,
+    ) -> libc::c_int;
+}
+
+#[repr(C)]
+pub struct TSParser {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct TSTree {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct TSLanguage {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TSPoint {
+    pub row: u32,
+    pub column: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct TSInputEdit {
+    pub start_byte: u32,
+    pub old_end_byte: u32,
+    pub new_end_byte: u32,
+    pub start_point: TSPoint,
+    pub old_end_point: TSPoint,
+    pub new_end_point: TSPoint,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct TSNode {
+    context: [u32; 4],
+    id: *const c_void,
+    tree: *const TSTree,
+}
+
+unsafe extern "C" {
+    fn ts_parser_new() -> *mut TSParser;
+    fn ts_parser_delete(parser: *mut TSParser);
+    fn ts_parser_set_language(parser: *mut TSParser, language: *const TSLanguage) -> bool;
+    fn ts_parser_parse_string(
+        parser: *mut TSParser,
+        old_tree: *const TSTree,
+        string: *const c_char,
+        length: u32,
+    ) -> *mut TSTree;
+    fn ts_tree_edit(tree: *mut TSTree, edit: *const TSInputEdit);
+    fn ts_tree_delete(tree: *mut TSTree);
+    fn ts_tree_root_node(tree: *const TSTree) -> TSNode;
+    fn ts_node_type(node: TSNode) -> *const c_char;
+    fn ts_node_start_byte(node: TSNode) -> u32;
+    fn ts_node_end_byte(node: TSNode) -> u32;
+    fn ts_node_named_child_count(node: TSNode) -> u32;
+    fn ts_node_named_child(node: TSNode, child_index: u32) -> TSNode;
+    fn ts_node_is_null(node: TSNode) -> bool;
+    fn ts_language_abi_version(lang: *const TSLanguage) -> u32;
+}
+
+type TsLangEntryFn = unsafe extern "C" fn() -> *const TSLanguage;
+
+#[derive(Debug)]
+pub enum ArenaError {
+    Io(std::io::Error),
+    Uring(i32),
+    TreeSitterInit,
+    ParseFailed,
+    OutOfBounds,
+}
+
+impl fmt::Display for ArenaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "I/O error: {e}"),
+            Self::Uring(rc) => write!(f, "io_uring error code: {rc}"),
+            Self::TreeSitterInit => write!(f, "failed to initialize tree-sitter parser"),
+            Self::ParseFailed => write!(f, "tree-sitter failed to parse source buffer"),
+            Self::OutOfBounds => write!(f, "byte range out of bounds"),
+        }
+    }
+}
+
+impl std::error::Error for ArenaError {}
+
+impl From<std::io::Error> for ArenaError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Reads up to `max_bytes` from `path` starting at `offset` via `liburing`.
+pub fn uring_read_file(path: &Path, offset: u64, max_bytes: usize) -> Result<Vec<u8>, ArenaError> {
+    let file = File::open(path)?;
+    let meta_len = file.metadata()?.len();
+    if offset >= meta_len || max_bytes == 0 {
+        return Ok(Vec::new());
+    }
+    let to_read = ((meta_len - offset) as usize).min(max_bytes);
+    let mut out = Vec::with_capacity(to_read);
+    let mut pos = offset;
+    let mut remaining = to_read;
+
+    while remaining > 0 {
+        let chunk_len = remaining.min(1024 * 1024) as libc::c_uint;
+        let start_idx = out.len();
+        out.resize(start_idx + chunk_len as usize, 0);
+        let mut res: i32 = 0;
+        // SAFETY: `out` slice is valid for `chunk_len` bytes and `fd` is open.
+        let rc = unsafe {
+            wright_uring_read_fd(
+                file.as_raw_fd(),
+                out[start_idx..].as_mut_ptr().cast::<c_void>(),
+                chunk_len,
+                pos,
+                &mut res,
+            )
+        };
+        if rc < 0 {
+            return Err(ArenaError::Uring(rc));
+        }
+        if res < 0 {
+            return Err(ArenaError::Uring(res));
+        }
+        let n = res as usize;
+        out.truncate(start_idx + n);
+        if n == 0 {
+            break;
+        }
+        pos += n as u64;
+        remaining -= n;
+    }
+    Ok(out)
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Reads `path` completely into an owned heap buffer via `io_uring`, immune to `SIGBUS` truncation.
+#[derive(Clone, Debug)]
+pub struct OwnedBuffer {
+    data: Arc<[u8]>,
+}
+
+impl OwnedBuffer {
+    pub fn open(path: &Path) -> Result<Self, ArenaError> {
+        let bytes = match uring_read_file(path, 0, usize::MAX) {
+            Ok(b) => b,
+            Err(ArenaError::Uring(_)) => fs::read(path)?,
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            data: Arc::from(bytes),
+        })
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            data: Arc::from(bytes),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    pub fn slice(&self, start: usize, end: usize) -> Result<&[u8], ArenaError> {
+        if start > end || end > self.data.len() {
+            return Err(ArenaError::OutOfBounds);
+        }
+        Ok(&self.data[start..end])
+    }
+
+    pub fn sha256(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(&self.data);
+        hasher.finalize().into()
+    }
+}
+
+/// Atomically writes `bytes` to `dest` via sibling temp file, `sync_all()`, mode preservation, and `rename()`.
+pub fn atomic_write_synced(dest: &Path, bytes: &[u8], explicit_mode: Option<u32>) -> Result<(), ArenaError> {
+    let parent = dest.parent().ok_or(ArenaError::OutOfBounds)?;
+    fs::create_dir_all(parent)?;
+
+    let perm_mode = if let Some(m) = explicit_mode {
+        m & 0o777
+    } else if let Ok(meta) = fs::metadata(dest) {
+        let existing = meta.permissions().mode() & 0o777;
+        if existing == 0 { 0o644 } else { existing }
+    } else {
+        0o644
+    };
+
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{fname}.wright-tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(perm_mode))?;
+        fs::rename(&tmp_path, dest)?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ArenaError::Io(e));
+    }
+    Ok(())
+}
+
+/// Read-only memory-mapped backing for explicitly immutable/sealed objects ONLY.
+#[allow(dead_code)]
+pub struct MmapFile {
+    mmap: Option<Mmap>,
+}
+
+#[allow(dead_code)]
+impl MmapFile {
+    pub fn open(path: &Path) -> Result<Self, ArenaError> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(Self { mmap: None });
+        }
+        // SAFETY: Mapping is strictly restricted to sealed/immutable read-only objects.
+        let mmap = unsafe { Mmap::map(&file)? };
+        Ok(Self { mmap: Some(mmap) })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.mmap.as_deref().unwrap_or(&[])
+    }
+
+    pub fn slice(&self, start: usize, end: usize) -> Result<&[u8], ArenaError> {
+        let bytes = self.as_bytes();
+        if start > end || end > bytes.len() {
+            return Err(ArenaError::OutOfBounds);
+        }
+        Ok(&bytes[start..end])
+    }
+
+    pub fn sha256(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.as_bytes());
+        hasher.finalize().into()
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PieceSource {
+    Original,
+    Add,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Piece {
+    source: PieceSource,
+    offset: usize,
+    len: usize,
+}
+
+/// `SIGBUS`-proof piece table layered over an immutable `io_uring`-read `OwnedBuffer` and an append buffer.
+pub struct PieceTable {
+    original: OwnedBuffer,
+    add_buf: Vec<u8>,
+    pieces: Vec<Piece>,
+    total_len: usize,
+}
+
+impl PieceTable {
+    pub fn from_owned(original: OwnedBuffer) -> Self {
+        let len = original.as_bytes().len();
+        let pieces = if len > 0 {
+            vec![Piece {
+                source: PieceSource::Original,
+                offset: 0,
+                len,
+            }]
+        } else {
+            Vec::new()
+        };
+        Self {
+            original,
+            add_buf: Vec::new(),
+            pieces,
+            total_len: len,
+        }
+    }
+
+    pub fn open(path: &Path) -> Result<Self, ArenaError> {
+        Ok(Self::from_owned(OwnedBuffer::open(path)?))
+    }
+
+    pub fn len(&self) -> usize {
+        self.total_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total_len == 0
+    }
+
+    pub fn insert(&mut self, byte_pos: usize, data: &[u8]) -> Result<(), ArenaError> {
+        if byte_pos > self.total_len {
+            return Err(ArenaError::OutOfBounds);
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let add_offset = self.add_buf.len();
+        self.add_buf.extend_from_slice(data);
+        let new_piece = Piece {
+            source: PieceSource::Add,
+            offset: add_offset,
+            len: data.len(),
+        };
+
+        let (idx, inner_off) = self.locate(byte_pos);
+        if idx == self.pieces.len() {
+            self.pieces.push(new_piece);
+        } else if inner_off == 0 {
+            self.pieces.insert(idx, new_piece);
+        } else {
+            let cur = self.pieces[idx];
+            let left = Piece {
+                source: cur.source,
+                offset: cur.offset,
+                len: inner_off,
+            };
+            let right = Piece {
+                source: cur.source,
+                offset: cur.offset + inner_off,
+                len: cur.len - inner_off,
+            };
+            self.pieces[idx] = left;
+            self.pieces.insert(idx + 1, new_piece);
+            self.pieces.insert(idx + 2, right);
+        }
+        self.total_len += data.len();
+        Ok(())
+    }
+
+    pub fn materialize_slice(&self, start: usize, end: usize) -> Result<Vec<u8>, ArenaError> {
+        if start > end || end > self.total_len {
+            return Err(ArenaError::OutOfBounds);
+        }
+        let mut out = Vec::with_capacity(end - start);
+        let mut cursor = 0usize;
+        for p in &self.pieces {
+            let p_end = cursor + p.len;
+            if p_end <= start {
+                cursor = p_end;
+                continue;
+            }
+            if cursor >= end {
+                break;
+            }
+            let local_start = start.saturating_sub(cursor);
+            let local_end = (end - cursor).min(p.len);
+            let src = match p.source {
+                PieceSource::Original => self.original.as_bytes(),
+                PieceSource::Add => &self.add_buf,
+            };
+            out.extend_from_slice(&src[p.offset + local_start..p.offset + local_end]);
+            cursor = p_end;
+        }
+        Ok(out)
+    }
+
+    fn locate(&self, byte_pos: usize) -> (usize, usize) {
+        let mut acc = 0usize;
+        for (i, p) in self.pieces.iter().enumerate() {
+            if byte_pos < acc + p.len {
+                return (i, byte_pos - acc);
+            }
+            acc += p.len;
+        }
+        (self.pieces.len(), 0)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HopKind {
+    LocalBody = 0,
+    ModuleSig = 1,
+    CrossFfi = 2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProximitySpan {
+    pub node_kind: String,
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub hop_kind: HopKind,
+    pub sha256: [u8; 32],
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum NodeFamily {
+    LocalBodyCandidate,
+    ModuleSig,
+    Container,
+    Skip,
+}
+
+fn classify_node_kind(kind: &str) -> NodeFamily {
+    match kind {
+        "function_definition"
+        | "function_item"
+        | "function_declaration"
+        | "method_definition"
+        | "method_declaration"
+        | "subroutine"
+        | "subroutine_statement"
+        | "function"
+        | "short_function_definition"
+        | "closure_expression"
+        | "lambda"
+        | "arrow_function"
+        | "func_literal"
+        | "constructor_declaration" => NodeFamily::LocalBodyCandidate,
+
+        "struct_item"
+        | "enum_item"
+        | "trait_item"
+        | "type_item"
+        | "foreign_mod_item"
+        | "use_declaration"
+        | "type_definition"
+        | "struct_specifier"
+        | "enum_specifier"
+        | "interface_declaration"
+        | "type_declaration"
+        | "derived_type_definition"
+        | "abstract_definition"
+        | "struct_definition"
+        | "preproc_include"
+        | "import_statement"
+        | "import_from_statement"
+        | "import_declaration"
+        | "export_statement"
+        | "package_clause"
+        | "module_statement"
+        | "create_table_statement"
+        | "select_statement" => NodeFamily::ModuleSig,
+
+        "impl_item"
+        | "mod_item"
+        | "class_definition"
+        | "class_declaration"
+        | "class_specifier"
+        | "namespace_definition"
+        | "module_definition"
+        | "module"
+        | "program"
+        | "decorated_definition"
+        | "template_declaration"
+        | "preproc_ifdef"
+        | "declaration_list"
+        | "field_declaration_list"
+        | "internal_procedures"
+        | "block"
+        | "translation_unit" => NodeFamily::Container,
+
+        _ => {
+            if kind.ends_with("function_definition") || kind.ends_with("method_definition") {
+                NodeFamily::LocalBodyCandidate
+            } else if kind.ends_with("_declaration") || kind.ends_with("_specifier") {
+                NodeFamily::ModuleSig
+            } else {
+                NodeFamily::Skip
+            }
+        }
+    }
+}
+
+struct LoadedGrammar {
+    _dl_handle: *mut c_void,
+    lang: *const TSLanguage,
+}
+
+/// Discovers and dynamically loads `tree_sitter_<lang>` shared libraries via `dlopen`.
+pub struct GrammarRegistry {
+    discovered: HashMap<String, PathBuf>,
+    loaded: HashMap<String, LoadedGrammar>,
+}
+
+impl GrammarRegistry {
+    pub fn discover() -> Self {
+        let mut discovered = HashMap::new();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+
+        dirs.push(PathBuf::from("/home/kira0/wright-sde/data/grammars"));
+
+        if let Ok(home) = std::env::var("HOME") {
+            let cache_root = PathBuf::from(&home).join(".cache/tree-sitter-language-pack");
+            if let Ok(rd) = fs::read_dir(&cache_root) {
+                for ver in rd.flatten() {
+                    let libs = ver.path().join("libs");
+                    if libs.is_dir() {
+                        dirs.push(libs);
+                    }
+                }
+            }
+            dirs.push(PathBuf::from(&home).join(".local/lib"));
+        }
+
+        dirs.push(PathBuf::from("/usr/lib/python3.14/site-packages"));
+        dirs.push(PathBuf::from("/usr/lib"));
+
+        for dir in dirs {
+            Self::scan_dir_into(&dir, &mut discovered);
+        }
+
+        Self {
+            discovered,
+            loaded: HashMap::new(),
+        }
+    }
+
+    fn scan_dir_into(dir: &Path, out: &mut HashMap<String, PathBuf>) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.contains(".so") {
+                continue;
+            }
+            if let Some(lang) = Self::extract_lang_name(fname) {
+                out.entry(lang).or_insert(path);
+            }
+        }
+    }
+
+    fn extract_lang_name(fname: &str) -> Option<String> {
+        let stem = if let Some(idx) = fname.find(".so") {
+            &fname[..idx]
+        } else {
+            return None;
+        };
+        let raw = stem
+            .strip_prefix("libtree-sitter-")
+            .or_else(|| stem.strip_prefix("libtree_sitter_"))?;
+        if raw.is_empty() || raw.contains("abi3") {
+            return None;
+        }
+        Some(raw.replace('-', "_"))
+    }
+
+    pub fn discovered_languages(&self) -> Vec<String> {
+        let mut langs: Vec<String> = self.discovered.keys().cloned().collect();
+        langs.sort();
+        langs
+    }
+
+    pub fn load_language(&mut self, lang_name: &str) -> Option<*const TSLanguage> {
+        if let Some(cached) = self.loaded.get(lang_name) {
+            return Some(cached.lang);
+        }
+        let path = self.discovered.get(lang_name)?.clone();
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+        let sym_name = format!("tree_sitter_{lang_name}");
+        let sym_c = CString::new(sym_name.as_bytes()).ok()?;
+
+        // SAFETY: `dlopen` loads a local shared library with `RTLD_LOCAL | RTLD_NOW`,
+        // and `dlsym` resolves the standard `TSLanguage* tree_sitter_<lang>(void)` entrypoint.
+        unsafe {
+            let handle = libc::dlopen(path_c.as_ptr(), libc::RTLD_LOCAL | libc::RTLD_NOW);
+            if handle.is_null() {
+                return None;
+            }
+            let sym = libc::dlsym(handle, sym_c.as_ptr());
+            if sym.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            let entry: TsLangEntryFn = std::mem::transmute(sym);
+            let lang = entry();
+            if lang.is_null() {
+                libc::dlclose(handle);
+                return None;
+            }
+            let abi = ts_language_abi_version(lang);
+            if !(13..=16).contains(&abi) {
+                libc::dlclose(handle);
+                return None;
+            }
+            self.loaded.insert(
+                lang_name.to_string(),
+                LoadedGrammar {
+                    _dl_handle: handle,
+                    lang,
+                },
+            );
+            Some(lang)
+        }
+    }
+}
+
+impl Drop for GrammarRegistry {
+    fn drop(&mut self) {
+        for (_, g) in self.loaded.drain() {
+            if !g._dl_handle.is_null() {
+                // SAFETY: `_dl_handle` was returned by `dlopen` and no trees/parsers remain alive.
+                unsafe {
+                    libc::dlclose(g._dl_handle);
+                }
+            }
+        }
+    }
+}
+
+/// Maps file extension and optional first-line shebang to a normalized language name.
+pub fn detect_language(path: &Path, source: &[u8]) -> String {
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        let mapped = match lower.as_str() {
+            "rs" => "rust",
+            "go" => "go",
+            "py" | "pyw" | "pyi" => "python",
+            "f90" | "f95" | "f03" | "f08" | "f" => "fortran",
+            "jl" => "julia",
+            "r" => "r",
+            "c" => "c",
+            "h" => {
+                if source.windows(9).any(|w| w == b"namespace")
+                    || source.windows(6).any(|w| w == b"class ")
+                    || source.windows(8).any(|w| w == b"template")
+                {
+                    "cpp"
+                } else {
+                    "c"
+                }
+            }
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+            "lua" => "lua",
+            "ts" | "tsx" => "typescript",
+            "sql" => "sql",
+            "sh" | "bash" | "zsh" => "bash",
+            "md" | "markdown" => "markdown",
+            "vim" => "vim",
+            "scm" => "query",
+            other => other,
+        };
+        if !mapped.is_empty() {
+            return mapped.to_string();
+        }
+    }
+
+    if source.starts_with(b"#!")
+        && let Some(nl) = source.iter().position(|&b| b == b'\n')
+    {
+        let line = String::from_utf8_lossy(&source[..nl]).to_ascii_lowercase();
+        if line.contains("python") {
+            return "python".to_string();
+        }
+        if line.contains("julia") {
+            return "julia".to_string();
+        }
+        if line.contains("bash") || line.ends_with("/sh") {
+            return "bash".to_string();
+        }
+        if line.contains("lua") {
+            return "lua".to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+pub struct SyntaxTreeHandle {
+    pub lang: String,
+    raw: *mut TSTree,
+}
+
+impl Drop for SyntaxTreeHandle {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` was allocated by `ts_parser_parse_string`.
+            unsafe { ts_tree_delete(self.raw) };
+        }
+    }
+}
+
+/// Language-agnostic `tree-sitter` parser backed by `dlopen` grammars + fallback scanner.
+/// Field ordering ensures `parser` drops before `registry` (`dlclose`).
+pub struct UniversalParser {
+    parser: *mut TSParser,
+    registry: GrammarRegistry,
+}
+
+impl UniversalParser {
+    pub fn new() -> Result<Self, ArenaError> {
+        // SAFETY: `ts_parser_new` returns a valid pointer or null.
+        let parser = unsafe { ts_parser_new() };
+        if parser.is_null() {
+            return Err(ArenaError::TreeSitterInit);
+        }
+        Ok(Self {
+            parser,
+            registry: GrammarRegistry::discover(),
+        })
+    }
+
+    pub fn discovered_languages(&self) -> Vec<String> {
+        self.registry.discovered_languages()
+    }
+
+    pub fn parse_tree(
+        &mut self,
+        lang: &str,
+        source: &[u8],
+        old_tree: Option<&SyntaxTreeHandle>,
+    ) -> Result<Option<SyntaxTreeHandle>, ArenaError> {
+        let Some(ts_lang) = self.registry.load_language(lang) else {
+            return Ok(None);
+        };
+        let len_u32 = u32::try_from(source.len()).map_err(|_| ArenaError::OutOfBounds)?;
+        // SAFETY: `self.parser` and `ts_lang` are valid and non-null.
+        unsafe {
+            if !ts_parser_set_language(self.parser, ts_lang) {
+                return Ok(None);
+            }
+            let old_ptr = old_tree.map_or(std::ptr::null(), |t| t.raw);
+            let tree = ts_parser_parse_string(
+                self.parser,
+                old_ptr,
+                source.as_ptr().cast::<c_char>(),
+                len_u32,
+            );
+            if tree.is_null() {
+                return Err(ArenaError::ParseFailed);
+            }
+            Ok(Some(SyntaxTreeHandle {
+                lang: lang.to_string(),
+                raw: tree,
+            }))
+        }
+    }
+
+    pub fn apply_edit(tree: &mut SyntaxTreeHandle, edit: &TSInputEdit) {
+        if !tree.raw.is_null() {
+            // SAFETY: `tree.raw` is a valid non-null `TSTree*`.
+            unsafe { ts_tree_edit(tree.raw, edit) };
+        }
+    }
+
+    pub fn extract_proximity_from_tree(
+        tree: &SyntaxTreeHandle,
+        source: &[u8],
+        cursor_byte: u32,
+    ) -> Vec<ProximitySpan> {
+        let mut spans = Vec::new();
+        if tree.raw.is_null() {
+            return spans;
+        }
+        // SAFETY: `tree.raw` is valid for the duration of this borrow.
+        unsafe {
+            let root = ts_tree_root_node(tree.raw);
+            Self::walk_node(root, source, cursor_byte, 0, &mut spans);
+        }
+        spans
+    }
+
+    pub fn extract_proximity(
+        &mut self,
+        path: &Path,
+        source: &[u8],
+        cursor_byte: u32,
+    ) -> Result<(String, Vec<ProximitySpan>), ArenaError> {
+        let lang = detect_language(path, source);
+        if let Some(tree) = self.parse_tree(&lang, source, None)? {
+            let spans = Self::extract_proximity_from_tree(&tree, source, cursor_byte);
+            if !spans.is_empty() {
+                return Ok((lang, spans));
+            }
+        }
+        Ok((lang, extract_fallback_proximity(source, cursor_byte)))
+    }
+
+    unsafe fn walk_node(
+        node: TSNode,
+        source: &[u8],
+        cursor_byte: u32,
+        depth: u32,
+        out: &mut Vec<ProximitySpan>,
+    ) {
+        // SAFETY: Caller guarantees `node` belongs to a live `TSTree` and `source` matches it.
+        unsafe {
+            if depth > 4 || ts_node_is_null(node) {
+                return;
+            }
+            let child_count = ts_node_named_child_count(node);
+            for i in 0..child_count {
+                let child = ts_node_named_child(node, i);
+                if ts_node_is_null(child) {
+                    continue;
+                }
+                let kind_ptr = ts_node_type(child);
+                let kind = if kind_ptr.is_null() {
+                    "unknown".to_string()
+                } else {
+                    CStr::from_ptr(kind_ptr).to_string_lossy().into_owned()
+                };
+                let start = ts_node_start_byte(child);
+                let end = ts_node_end_byte(child);
+                if end as usize > source.len() || start > end {
+                    continue;
+                }
+                let family = classify_node_kind(&kind);
+                match family {
+                    NodeFamily::LocalBodyCandidate => {
+                        let hop_kind = if cursor_byte >= start && cursor_byte <= end {
+                            HopKind::LocalBody
+                        } else {
+                            HopKind::ModuleSig
+                        };
+                        out.push(make_span(kind, start, end, hop_kind, source));
+                    }
+                    NodeFamily::ModuleSig => {
+                        out.push(make_span(kind, start, end, HopKind::ModuleSig, source));
+                    }
+                    NodeFamily::Container => {
+                        if depth < 4 {
+                            let before = out.len();
+                            Self::walk_node(child, source, cursor_byte, depth + 1, out);
+                            if out.len() == before {
+                                out.push(make_span(kind, start, end, HopKind::ModuleSig, source));
+                            }
+                        } else {
+                            out.push(make_span(kind, start, end, HopKind::ModuleSig, source));
+                        }
+                    }
+                    NodeFamily::Skip => {
+                        if depth < 2 && ts_node_named_child_count(child) > 0 {
+                            Self::walk_node(child, source, cursor_byte, depth + 1, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for UniversalParser {
+    fn drop(&mut self) {
+        if !self.parser.is_null() {
+            // SAFETY: `self.parser` was allocated by `ts_parser_new`.
+            unsafe { ts_parser_delete(self.parser) };
+        }
+    }
+}
+
+fn make_span(kind: String, start: u32, end: u32, hop_kind: HopKind, source: &[u8]) -> ProximitySpan {
+    let slice = &source[start as usize..end as usize];
+    let mut hasher = Sha256::new();
+    hasher.update(slice);
+    ProximitySpan {
+        node_kind: kind,
+        start_byte: start,
+        end_byte: end,
+        hop_kind,
+        sha256: hasher.finalize().into(),
+    }
+}
+
+/// Deterministic brace & indentation block fallback scanner for unknown/custom DSLs.
+pub fn extract_fallback_proximity(source: &[u8], cursor_byte: u32) -> Vec<ProximitySpan> {
+    let mut spans = Vec::new();
+    if source.is_empty() {
+        return spans;
+    }
+
+    let mut brace_depth = 0usize;
+    let mut block_start: Option<usize> = None;
+    let mut line_start = 0usize;
+
+    for (i, &b) in source.iter().enumerate() {
+        if b == b'{' {
+            if brace_depth == 0 {
+                block_start = Some(line_start);
+            }
+            brace_depth += 1;
+        } else if b == b'}' && brace_depth > 0 {
+            brace_depth -= 1;
+            if brace_depth == 0
+                && let Some(start) = block_start.take()
+            {
+                let end = i + 1;
+                let hop = if cursor_byte as usize >= start && (cursor_byte as usize) <= end {
+                    HopKind::LocalBody
+                } else {
+                    HopKind::ModuleSig
+                };
+                spans.push(make_span(
+                    "fallback_block".to_string(),
+                    start as u32,
+                    end as u32,
+                    hop,
+                    source,
+                ));
+            }
+        } else if b == b'\n' {
+            line_start = i + 1;
+        }
+    }
+
+    if !spans.is_empty() {
+        return spans;
+    }
+
+    // Indentation-block fallback for brace-free DSLs (e.g. Python-like or config DSLs).
+    let mut cur_start: Option<usize> = None;
+    let mut pos = 0usize;
+    for line in source.split_inclusive(|&b| b == b'\n') {
+        let trimmed_len = line.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        let is_blank = line.iter().all(|b| b.is_ascii_whitespace());
+        if !is_blank && trimmed_len == 0 {
+            if let Some(st) = cur_start.take()
+                && pos > st
+            {
+                let hop = if cursor_byte as usize >= st && (cursor_byte as usize) <= pos {
+                    HopKind::LocalBody
+                } else {
+                    HopKind::ModuleSig
+                };
+                spans.push(make_span(
+                    "fallback_indent_block".to_string(),
+                    st as u32,
+                    pos as u32,
+                    hop,
+                    source,
+                ));
+            }
+            cur_start = Some(pos);
+        }
+        pos += line.len();
+    }
+    if let Some(st) = cur_start
+        && source.len() > st
+    {
+        let hop = if cursor_byte as usize >= st && (cursor_byte as usize) <= source.len() {
+            HopKind::LocalBody
+        } else {
+            HopKind::ModuleSig
+        };
+        spans.push(make_span(
+            "fallback_indent_block".to_string(),
+            st as u32,
+            source.len() as u32,
+            hop,
+            source,
+        ));
+    }
+
+    if spans.is_empty() {
+        spans.push(make_span(
+            "fallback_document".to_string(),
+            0,
+            source.len() as u32,
+            HopKind::ModuleSig,
+            source,
+        ));
+    }
+    spans
+}
