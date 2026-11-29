@@ -1,9 +1,19 @@
 # Local IDE / build artifacts
 compile_commands.json
+target/
 /target/
+build/
 /build/
+cmake-build-*/
 /_archive/
 /.wright/
+.wright/
+*.swp
+*.swo
+*~
+.DS_Store
+.env
+.env.*
 
 # Runtime SQLite state & compiled grammar shared libraries
 data/capabilities.db

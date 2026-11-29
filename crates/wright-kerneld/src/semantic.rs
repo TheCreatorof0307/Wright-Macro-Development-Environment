@@ -372,6 +372,7 @@ pub struct GraphIndexStats {
     pub ffi_edges: usize,
     pub skipped_cycles: usize,
     pub skipped_binary: usize,
+    pub skipped_unreadable: usize,
     pub index_us: u64,
 }
 
@@ -426,6 +427,82 @@ pub struct SemanticGraph {
     pub ffi_edges: usize,
     pub skipped_cycles: usize,
     pub skipped_binary: usize,
+    pub skipped_unreadable: usize,
+}
+
+/// Returns `true` when `canon_root` points to `/` or `$HOME`, preventing unbounded root crawls.
+pub fn is_unbounded_workspace_root(canon_root: &Path) -> bool {
+    if canon_root == Path::new("/") {
+        return true;
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && let Ok(canon_home) = fs::canonicalize(home)
+    {
+        return canon_root == canon_home;
+    }
+    false
+}
+
+/// Classifies binary and media files so tree-sitter never emits `fallback_block` noise for them.
+pub fn is_binary_or_media(path: &Path, head_bytes: &[u8]) -> Option<&'static str> {
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" | "mp4"
+                | "mkv" | "webm" | "avi" | "mp3" | "wav" | "ogg" | "flac" | "pdf"
+        ) {
+            return Some("media");
+        }
+        if matches!(
+            lower.as_str(),
+            "so" | "o" | "a" | "rlib" | "rmeta" | "bin" | "elf" | "exe" | "dll" | "dylib"
+                | "zip" | "tar" | "gz" | "zst" | "xz" | "7z" | "bz2" | "db" | "db-shm"
+                | "db-wal" | "sqlite" | "sqlite3" | "wasm" | "pyc" | "pyo" | "class"
+                | "jar" | "woff" | "woff2" | "ttf" | "otf"
+        ) {
+            return Some("binary");
+        }
+    }
+    let probe = &head_bytes[..head_bytes.len().min(8192)];
+    if probe.is_empty() {
+        return None;
+    }
+    if probe.contains(&0) {
+        return Some("binary");
+    }
+    // Check UTF-8 validity; allow up to 3 truncated trailing continuation bytes at 8KiB slice cut.
+    match std::str::from_utf8(probe) {
+        Ok(_) => None,
+        Err(err) => {
+            if err.error_len().is_none() && err.valid_up_to() + 3 >= probe.len() {
+                None
+            } else {
+                let mut invalid_bytes = 0usize;
+                let mut idx = 0usize;
+                while idx < probe.len() {
+                    match std::str::from_utf8(&probe[idx..]) {
+                        Ok(_) => break,
+                        Err(e) => {
+                            let valid = e.valid_up_to();
+                            idx += valid;
+                            if let Some(elen) = e.error_len() {
+                                invalid_bytes += elen;
+                                idx += elen;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if invalid_bytes * 100 > probe.len() * 15 {
+                    Some("binary")
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 fn lang_family(lang: &str) -> &str {
@@ -518,12 +595,19 @@ impl SemanticGraph {
         if !canon.is_dir() {
             return Err(format!("{} is not a directory", canon.display()));
         }
+        if is_unbounded_workspace_root(&canon) {
+            return Err(format!(
+                "WorkspaceNotSelected: '{}' is too broad to crawl; open a project subdirectory",
+                canon.display()
+            ));
+        }
         let ignore_pats = load_ignore_patterns(&canon);
         let root_meta = fs::metadata(&canon).map_err(|e| e.to_string())?;
         let mut visited_dirs: BTreeSet<(u64, u64)> = BTreeSet::new();
         visited_dirs.insert((root_meta.dev(), root_meta.ino()));
         let mut skipped_cycles = 0usize;
         let mut skipped_binary = 0usize;
+        let mut skipped_unreadable = 0usize;
         let mut files = Vec::new();
         walk_semantic_files(
             &canon,
@@ -531,6 +615,7 @@ impl SemanticGraph {
             &ignore_pats,
             &mut visited_dirs,
             &mut skipped_cycles,
+            &mut skipped_unreadable,
             &mut files,
         )
         .map_err(|e| e.to_string())?;
@@ -544,7 +629,12 @@ impl SemanticGraph {
         let mut defs_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 
         for (rel_path, abs_path) in &files {
+            if is_binary_or_media(Path::new(rel_path), &[]).is_some() {
+                skipped_binary += 1;
+                continue;
+            }
             let Ok(buf) = OwnedBuffer::open(abs_path) else {
+                skipped_unreadable += 1;
                 continue;
             };
             let bytes = buf.as_bytes();
@@ -552,7 +642,7 @@ impl SemanticGraph {
                 continue;
             }
             let probe = &bytes[..bytes.len().min(8192)];
-            if probe.contains(&0) {
+            if is_binary_or_media(Path::new(rel_path), probe).is_some() {
                 skipped_binary += 1;
                 continue;
             }
@@ -673,6 +763,7 @@ impl SemanticGraph {
             ffi_edges,
             skipped_cycles,
             skipped_binary,
+            skipped_unreadable,
             index_us: t0.elapsed().as_micros() as u64,
         };
         Ok((
@@ -689,6 +780,7 @@ impl SemanticGraph {
                 ffi_edges: stats.ffi_edges,
                 skipped_cycles,
                 skipped_binary,
+                skipped_unreadable,
             },
             stats,
         ))
@@ -1571,6 +1663,7 @@ fn is_rel_ignored(rel: &Path, patterns: &[String]) -> bool {
             ".wright"
                 | ".git"
                 | "target"
+                | "build"
                 | "node_modules"
                 | ".cache"
                 | ".local"
@@ -1580,9 +1673,11 @@ fn is_rel_ignored(rel: &Path, patterns: &[String]) -> bool {
                 | ".cargo"
                 | ".rustup"
                 | ".gemini"
+                | ".agents"
                 | ".mozilla"
                 | "__pycache__"
                 | "_archive"
+                | "CMakeFiles"
         )
     }) {
         return true;
@@ -1620,6 +1715,7 @@ fn walk_semantic_files(
     ignore_pats: &[String],
     visited_dirs: &mut BTreeSet<(u64, u64)>,
     skipped_cycles: &mut usize,
+    skipped_unreadable: &mut usize,
     out: &mut Vec<(String, PathBuf)>,
 ) -> std::io::Result<()> {
     let rd = match fs::read_dir(dir) {
@@ -1630,9 +1726,13 @@ fn walk_semantic_files(
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
             ) =>
         {
+            *skipped_unreadable += 1;
             return Ok(());
         }
-        Err(e) => return Err(e),
+        Err(_) => {
+            *skipped_unreadable += 1;
+            return Ok(());
+        }
     };
     let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|d| d.path())).collect();
     paths.sort();
@@ -1640,7 +1740,10 @@ fn walk_semantic_files(
     for path in paths {
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(_) => {
+                *skipped_unreadable += 1;
+                continue;
+            }
         };
         let Ok(rel) = path.strip_prefix(canon_root) else {
             continue;
@@ -1664,6 +1767,7 @@ fn walk_semantic_files(
                         | ".gemini"
                         | ".agents"
                         | "node_modules"
+                        | "build"
                 ) {
                     continue;
                 }
@@ -1671,18 +1775,30 @@ fn walk_semantic_files(
         }
 
         if meta.file_type().is_symlink() {
-            if let Ok(target_meta) = fs::metadata(&path)
-                && target_meta.is_dir()
-            {
-                let dev_ino = (target_meta.dev(), target_meta.ino());
-                if !visited_dirs.insert(dev_ino) {
-                    *skipped_cycles += 1;
-                    continue;
+            match fs::metadata(&path) {
+                Ok(target_meta) if target_meta.is_dir() => {
+                    let dev_ino = (target_meta.dev(), target_meta.ino());
+                    if !visited_dirs.insert(dev_ino) {
+                        *skipped_cycles += 1;
+                        continue;
+                    }
+                    if let Ok(canon_sub) = fs::canonicalize(&path)
+                        && canon_sub.starts_with(canon_root)
+                    {
+                        walk_semantic_files(
+                            canon_root,
+                            &path,
+                            ignore_pats,
+                            visited_dirs,
+                            skipped_cycles,
+                            skipped_unreadable,
+                            out,
+                        )?;
+                    }
                 }
-                if let Ok(canon_sub) = fs::canonicalize(&path)
-                    && canon_sub.starts_with(canon_root)
-                {
-                    walk_semantic_files(canon_root, &path, ignore_pats, visited_dirs, skipped_cycles, out)?;
+                Ok(_) => {}
+                Err(_) => {
+                    *skipped_unreadable += 1;
                 }
             }
             continue;
@@ -1694,7 +1810,15 @@ fn walk_semantic_files(
                 *skipped_cycles += 1;
                 continue;
             }
-            walk_semantic_files(canon_root, &path, ignore_pats, visited_dirs, skipped_cycles, out)?;
+            walk_semantic_files(
+                canon_root,
+                &path,
+                ignore_pats,
+                visited_dirs,
+                skipped_cycles,
+                skipped_unreadable,
+                out,
+            )?;
         } else if meta.is_file() {
             out.push((rel.to_string_lossy().replace('\\', "/"), path));
         }
@@ -2191,5 +2315,92 @@ mod tests {
             "expected tightened genuine FFI count << 1002, got {}",
             stats.ffi_edges
         );
+    }
+
+    struct M15Sandbox {
+        root: PathBuf,
+        locked_dir: Option<PathBuf>,
+    }
+
+    impl M15Sandbox {
+        fn new(name: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let p = PathBuf::from(format!("/tmp/wright-m15-{name}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&p).unwrap();
+            Self {
+                root: p,
+                locked_dir: None,
+            }
+        }
+    }
+
+    impl Drop for M15Sandbox {
+        fn drop(&mut self) {
+            if let Some(ref d) = self.locked_dir {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+            }
+            if self.root.to_string_lossy().starts_with("/tmp/wright-m15-") {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    #[test]
+    fn test_m15_k1_permission_denied_immunity() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut sb = M15Sandbox::new("k1_perm");
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        let locked = sb.root.join("locked_subdir");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("secret.rs"), "pub fn hidden() {}\n").unwrap();
+        let lib_src = "pub fn safe_entry(x: i32) -> i32 { x + 7 }\n";
+        fs::write(sb.root.join("src/lib.rs"), lib_src).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        sb.locked_dir = Some(locked.clone());
+
+        let mut engine = AstQueryEngine::new().unwrap();
+        let (graph, stats) = SemanticGraph::index_workspace(&sb.root, &mut engine).unwrap();
+        assert_eq!(stats.files_indexed, 1);
+        assert!(
+            stats.skipped_unreadable >= 1,
+            "expected skipped_unreadable >= 1 for chmod 000 dir, got {stats:?}"
+        );
+        let off = lib_src.find("safe_entry").unwrap() as u32;
+        let nhop = graph
+            .query_nhop_proximity(Path::new("src/lib.rs"), off, 2)
+            .unwrap();
+        assert!(nhop.total_blast_radius >= 1);
+    }
+
+    #[test]
+    fn test_m15_k2_binary_media_and_root_guard() {
+        let sb = M15Sandbox::new("k2_bin");
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        fs::create_dir_all(sb.root.join("assets")).unwrap();
+        fs::write(sb.root.join("src/main.rs"), "pub fn entry() -> i32 { 1 }\n").unwrap();
+        fs::write(sb.root.join("assets/photo.jpg"), b"\xff\xd8\xff\xe0\x00\x10JFIF").unwrap();
+        fs::write(sb.root.join("assets/raw.bin"), b"\x7fELF\x00\x00\x01\x02").unwrap();
+
+        assert_eq!(is_binary_or_media(Path::new("photo.jpg"), b"hello"), Some("media"));
+        assert_eq!(is_binary_or_media(Path::new("data.txt"), b"abc\x00def"), Some("binary"));
+        assert_eq!(is_binary_or_media(Path::new("main.rs"), b"fn main() {}"), None);
+
+        let mut engine = AstQueryEngine::new().unwrap();
+        let (graph, stats) = SemanticGraph::index_workspace(&sb.root, &mut engine).unwrap();
+        assert_eq!(stats.files_indexed, 1);
+        assert!(stats.skipped_binary >= 2, "expected skipped_binary >= 2, got {stats:?}");
+        assert!(
+            !graph.defs.iter().any(|d| d.node_kind == "fallback_block"),
+            "binary/media file leaked into fallback_block AST symbols"
+        );
+
+        let root_err = SemanticGraph::index_workspace(Path::new("/"), &mut engine)
+            .err()
+            .unwrap_or_default();
+        assert!(root_err.contains("WorkspaceNotSelected"), "got: {root_err}");
     }
 }

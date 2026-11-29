@@ -26,7 +26,8 @@ use wright_kerneld::integrity::{
     crc32c_hw, ecc_scrub_repo, enforce_types, probe_airgap, probe_job, probe_system,
 };
 use wright_kerneld::semantic::{
-    AstQueryEngine, AttestOutcome, SemanticGraph, validate_premise_ast, verify_and_attest,
+    AstQueryEngine, AttestOutcome, SemanticGraph, is_binary_or_media, is_unbounded_workspace_root,
+    validate_premise_ast, verify_and_attest,
 };
 use wright_kerneld::shm_simd::{
     SHM_ARENA_BYTES, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP, ShmArena, SlotWait,
@@ -595,6 +596,12 @@ impl KernelWorkerState {
     fn get_or_index_graph(&mut self, root_str: &str) -> Result<&SemanticGraph, String> {
         self.sync_fs_generation();
         let canon = fs::canonicalize(Path::new(root_str)).map_err(|e| e.to_string())?;
+        if is_unbounded_workspace_root(&canon) {
+            return Err(format!(
+                "WorkspaceNotSelected: '{}' is too broad to crawl; open a project subdirectory",
+                canon.display()
+            ));
+        }
         let gen_now = self.seen_fs_gen;
         let stale = match self.semantic_graphs.get(&canon) {
             Some((g, _)) => *g != gen_now,
@@ -627,7 +634,18 @@ impl KernelWorkerState {
         };
         if needs_reload {
             let buf = OwnedBuffer::open(path).map_err(|e| e.to_string())?;
-            let lang = detect_language(path, buf.as_bytes());
+            let bytes = buf.as_bytes();
+            let probe = &bytes[..bytes.len().min(8192)];
+            let lang = if let Some(bin_kind) = is_binary_or_media(path, probe) {
+                bin_kind.to_string()
+            } else {
+                detect_language(path, bytes)
+            };
+            let empty_spans = if is_binary_or_media(path, probe).is_some() {
+                Some(Vec::new())
+            } else {
+                None
+            };
             if self.buffer_cache.len() >= 128 {
                 self.buffer_cache.clear();
             }
@@ -639,7 +657,7 @@ impl KernelWorkerState {
                     lang,
                     buf,
                     tree: None,
-                    ast_spans: None,
+                    ast_spans: empty_spans,
                 },
             );
         }
@@ -932,7 +950,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("1.1.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("1.2.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("fs_generation".into()),
@@ -978,6 +996,21 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'repo_root' or 'path'", ns), ns);
             };
+            if let Ok(canon) = fs::canonicalize(Path::new(root_str))
+                && is_unbounded_workspace_root(&canon)
+            {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response(
+                        format!(
+                            "WorkspaceNotSelected: '{}' is too broad to watch; open a project subdirectory",
+                            canon.display()
+                        ),
+                        ns,
+                    ),
+                    ns,
+                );
+            }
             let Some(ref w) = state.shared.watcher else {
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("inotify watcher unavailable", ns), ns);
@@ -1024,12 +1057,26 @@ fn dispatch_rpc(
             };
             let bytes = buf.as_bytes();
             let sha = hex_32(&buf.sha256());
-            let nl_offsets = avx2_line_offsets(bytes);
-            let line_count = nl_offsets.len() as u64 + u64::from(!bytes.is_empty());
+            let probe = &bytes[..bytes.len().min(8192)];
+            let bin_class = is_binary_or_media(path, probe);
+            let nl_offsets = if bin_class.is_some() {
+                Vec::new()
+            } else {
+                avx2_line_offsets(bytes)
+            };
+            let line_count = if bin_class.is_some() {
+                0
+            } else {
+                nl_offsets.len() as u64 + u64::from(!bytes.is_empty())
+            };
             let byte_len = bytes.len() as u64;
             let mut spans_val = Vec::new();
-            let mut detected_lang = detect_language(path, bytes);
-            if let Ok(parser) = state.ensure_parser()
+            let mut detected_lang = bin_class
+                .map(str::to_string)
+                .unwrap_or_else(|| detect_language(path, bytes));
+            let file_kind = bin_class.unwrap_or("text");
+            if bin_class.is_none()
+                && let Ok(parser) = state.ensure_parser()
                 && let Ok((lang, spans)) = parser.extract_proximity(path, bytes, 0)
             {
                 detected_lang = lang;
@@ -1070,6 +1117,7 @@ fn dispatch_rpc(
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("path".into()), MsgValue::Str(path_str.into())),
                 (MsgValue::Str("lang".into()), MsgValue::Str(detected_lang)),
+                (MsgValue::Str("file_kind".into()), MsgValue::Str(file_kind.into())),
                 (MsgValue::Str("byte_len".into()), MsgValue::Uint(byte_len)),
                 (MsgValue::Str("line_count".into()), MsgValue::Uint(line_count)),
                 (MsgValue::Str("sha256".into()), MsgValue::Str(sha)),
@@ -1146,6 +1194,16 @@ fn dispatch_rpc(
             let cursor_byte = as_u64(map_get(params, "cursor_byte")).unwrap_or(start_byte as u64) as u32;
 
             let path = Path::new(path_str);
+            if let Some(bin_kind) = is_binary_or_media(path, new_source.as_bytes()) {
+                return attach_kernel_timing(
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("lang".into()), MsgValue::Str(bin_kind.into())),
+                        (MsgValue::Str("span_count".into()), MsgValue::Uint(0)),
+                    ]),
+                    t0,
+                );
+            }
             let lang = state
                 .buffer_cache
                 .get(path_str)
@@ -1862,6 +1920,7 @@ fn dispatch_rpc(
                         (MsgValue::Str("ffi_edges".into()), MsgValue::Uint(stats.ffi_edges as u64)),
                         (MsgValue::Str("skipped_cycles".into()), MsgValue::Uint(stats.skipped_cycles as u64)),
                         (MsgValue::Str("skipped_binary".into()), MsgValue::Uint(stats.skipped_binary as u64)),
+                        (MsgValue::Str("skipped_unreadable".into()), MsgValue::Uint(stats.skipped_unreadable as u64)),
                         (MsgValue::Str("index_us".into()), MsgValue::Uint(stats.index_us)),
                     ])
                 }
@@ -2428,6 +2487,21 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'workspace_root'", ns), ns);
             };
+            if let Ok(canon) = fs::canonicalize(Path::new(ws_root))
+                && is_unbounded_workspace_root(&canon)
+            {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response(
+                        format!(
+                            "WorkspaceNotSelected: '{}' is too broad for FFI type checks; open a project subdirectory",
+                            canon.display()
+                        ),
+                        ns,
+                    ),
+                    ns,
+                );
+            }
             let run_compiler_gate =
                 matches!(map_get(params, "run_compiler_gate"), Some(MsgValue::Bool(true)));
             match enforce_types(
@@ -3155,7 +3229,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.1.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.2.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -3464,7 +3538,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("1.1.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("1.2.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -3514,7 +3588,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("1.1.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("1.2.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -3855,7 +3929,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("1.1.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("1.2.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 
