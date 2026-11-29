@@ -2,6 +2,7 @@
 
 #include "kernel_client.hpp"
 #include "wright_docking.hpp"
+#include "wright_surfaces.hpp"
 
 #include <QAction>
 #include <QCheckBox>
@@ -128,37 +129,6 @@ private:
     bool suppressDirty_{false};
 };
 
-class BinaryMediaInspector final : public QWidget {
-    Q_OBJECT
-
-public:
-    explicit BinaryMediaInspector(QWidget* parent = nullptr);
-
-    bool loadFile(
-        const QString& absPath,
-        const QString& sha256,
-        uint64_t byteLen,
-        const QString& classifiedKind);
-
-    [[nodiscard]] const QString& currentPath() const { return currentPath_; }
-    [[nodiscard]] bool isMedia() const { return isMedia_; }
-    [[nodiscard]] uint64_t byteLen() const { return byteLen_; }
-    [[nodiscard]] const QString& sha256() const { return sha256_; }
-    [[nodiscard]] QString metaText() const { return metaLabel_->text(); }
-
-private:
-    QString currentPath_;
-    bool isMedia_{false};
-    uint64_t byteLen_{0};
-    QString sha256_;
-
-    QLabel* titleLabel_{nullptr};
-    QLabel* metaLabel_{nullptr};
-    QStackedWidget* viewStack_{nullptr};
-    QLabel* imageLabel_{nullptr};
-    QPlainTextEdit* hexView_{nullptr};
-};
-
 class BreadcrumbBar final : public QFrame {
     Q_OBJECT
 
@@ -180,6 +150,10 @@ public:
     [[nodiscard]] QString breadcrumbText() const { return pathLabel_->text(); }
     [[nodiscard]] QString metaText() const { return metaLabel_->text(); }
     [[nodiscard]] QString premiseText() const { return premisePill_->text(); }
+    [[nodiscard]] bool isMetaVisible() const { return metaLabel_->isVisible(); }
+
+protected:
+    void resizeEvent(QResizeEvent* ev) override;
 
 private:
     QLabel* pathLabel_{nullptr};
@@ -194,17 +168,17 @@ public:
     explicit EditorTabPage(QWidget* parent = nullptr);
 
     void attachCodeView(MmapCodeView* cv);
-    void attachBinaryInspector(BinaryMediaInspector* insp);
+    void attachSurface(wright::surfaces::WrightSurface* surf);
 
     [[nodiscard]] MmapCodeView* codeView() const { return codeView_; }
-    [[nodiscard]] BinaryMediaInspector* binaryInspector() const { return binaryInspector_; }
+    [[nodiscard]] wright::surfaces::WrightSurface* surface() const { return surface_; }
     [[nodiscard]] BreadcrumbBar* breadcrumb() const { return breadcrumb_; }
     [[nodiscard]] QString currentPath() const;
 
 private:
     BreadcrumbBar* breadcrumb_{nullptr};
     MmapCodeView* codeView_{nullptr};
-    BinaryMediaInspector* binaryInspector_{nullptr};
+    wright::surfaces::WrightSurface* surface_{nullptr};
     QVBoxLayout* bodyLayout_{nullptr};
 };
 
@@ -836,7 +810,7 @@ public:
     [[nodiscard]] TerminalDiagnosticsController* ptyPanel() const { return ptyCtrl_; }
     [[nodiscard]] EditorTabPage* activeEditorPage() const;
     [[nodiscard]] MmapCodeView* codeView() const;
-    [[nodiscard]] BinaryMediaInspector* binaryInspector() const;
+    [[nodiscard]] wright::surfaces::WrightSurface* activeSurface() const;
     [[nodiscard]] BreadcrumbBar* breadcrumbBar() const;
     [[nodiscard]] const QString& socketPath() const { return socketPath_; }
     [[nodiscard]] const QString& workspaceRoot() const { return workspaceRoot_; }

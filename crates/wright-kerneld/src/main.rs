@@ -26,8 +26,8 @@ use wright_kerneld::integrity::{
     crc32c_hw, ecc_scrub_repo, enforce_types, probe_airgap, probe_job, probe_system_with_context,
 };
 use wright_kerneld::semantic::{
-    AstQueryEngine, AttestOutcome, SemanticGraph, is_binary_or_media, is_unbounded_workspace_root,
-    validate_premise_ast, verify_and_attest,
+    AstQueryEngine, AttestOutcome, SemanticGraph, classify_file_kind, is_binary_or_media,
+    is_unbounded_workspace_root, validate_premise_ast, verify_and_attest,
 };
 use wright_kerneld::shm_simd::{
     SHM_ARENA_BYTES, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP, ShmArena, SlotWait,
@@ -959,7 +959,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("1.3.1".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("1.4.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -1096,10 +1096,12 @@ fn dispatch_rpc(
             };
             let byte_len = bytes.len() as u64;
             let mut spans_val = Vec::new();
-            let mut detected_lang = bin_class
-                .map(str::to_string)
-                .unwrap_or_else(|| detect_language(path, bytes));
-            let file_kind = bin_class.unwrap_or("text");
+            let file_kind = classify_file_kind(path, probe);
+            let mut detected_lang = if bin_class.is_some() {
+                file_kind.to_string()
+            } else {
+                detect_language(path, bytes)
+            };
             if bin_class.is_none()
                 && let Ok(parser) = state.ensure_parser()
                 && let Ok((lang, spans)) = parser.extract_proximity(path, bytes, 0)
@@ -3323,7 +3325,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.3.1".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.4.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -3632,7 +3634,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("1.3.1"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("1.4.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -3682,7 +3684,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("1.3.1"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("1.4.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -4023,7 +4025,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("1.3.1"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("1.4.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 

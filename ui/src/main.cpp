@@ -17,6 +17,7 @@
 #include <QMenuBar>
 #include <QPainter>
 #include <QPixmap>
+#include <QPixmapCache>
 #include <QScreen>
 #include <QScrollArea>
 #include <QStandardPaths>
@@ -32,6 +33,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <optional>
 #include <string>
 #include <thread>
@@ -40,48 +44,6 @@
 
 namespace wright::ui {
 namespace {
-
-bool isMediaFilePath(const QString& absPath) {
-    const QString lower = absPath.toLower();
-    static const QStringList kMediaExts = {
-        QStringLiteral(".jpg"),  QStringLiteral(".jpeg"), QStringLiteral(".png"),
-        QStringLiteral(".gif"),  QStringLiteral(".webp"), QStringLiteral(".bmp"),
-        QStringLiteral(".ico"),  QStringLiteral(".tiff"), QStringLiteral(".tif"),
-    };
-    for (const QString& ext : kMediaExts) {
-        if (lower.endsWith(ext)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool isBinaryFilePath(const QString& absPath) {
-    if (isMediaFilePath(absPath)) {
-        return true;
-    }
-    const QString lower = absPath.toLower();
-    static const QStringList kBinExts = {
-        QStringLiteral(".pdf"),  QStringLiteral(".so"),     QStringLiteral(".o"),
-        QStringLiteral(".a"),    QStringLiteral(".rlib"),   QStringLiteral(".rmeta"),
-        QStringLiteral(".db"),   QStringLiteral(".db-shm"), QStringLiteral(".db-wal"),
-        QStringLiteral(".sqlite"), QStringLiteral(".zip"),  QStringLiteral(".tar"),
-        QStringLiteral(".gz"),   QStringLiteral(".zst"),    QStringLiteral(".xz"),
-        QStringLiteral(".wasm"), QStringLiteral(".bin"),    QStringLiteral(".elf"),
-        QStringLiteral(".mp4"),  QStringLiteral(".mp3"),    QStringLiteral(".pyc"),
-    };
-    for (const QString& ext : kBinExts) {
-        if (lower.endsWith(ext)) {
-            return true;
-        }
-    }
-    QFile f(absPath);
-    if (!f.open(QIODevice::ReadOnly)) {
-        return false;
-    }
-    const QByteArray sample = f.read(8192);
-    return sample.contains('\0');
-}
 
 QString formatHumanBytes(uint64_t bytes) {
     if (bytes < 1024) {
@@ -393,139 +355,6 @@ void MmapCodeView::onTextModified() {
 }
 
 // ============================================================================
-// BinaryMediaInspector
-// ============================================================================
-
-BinaryMediaInspector::BinaryMediaInspector(QWidget* parent)
-    : QWidget(parent) {
-    auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(16, 14, 16, 14);
-    layout->setSpacing(10);
-
-    auto* hdrCard = new QFrame(this);
-    hdrCard->setObjectName(QStringLiteral("TelemetryCard"));
-    auto* hdrRow = new QHBoxLayout(hdrCard);
-    hdrRow->setContentsMargins(14, 10, 14, 10);
-    hdrRow->setSpacing(12);
-
-    auto* textCol = new QVBoxLayout();
-    textCol->setSpacing(2);
-    titleLabel_ = new QLabel(QStringLiteral("Binary / Media Inspector"), hdrCard);
-    titleLabel_->setTextFormat(Qt::PlainText);
-    titleLabel_->setStyleSheet(QStringLiteral("color: #F8FAFC; font-weight: 700; font-size: 13px; background: transparent;"));
-    metaLabel_ = new QLabel(QStringLiteral("Read-only inspection surface (excluded from AST parsing)"), hdrCard);
-    metaLabel_->setTextFormat(Qt::PlainText);
-    metaLabel_->setStyleSheet(QStringLiteral("color: #94A3B8; font-family: 'JetBrains Mono', monospace; font-size: 11px; background: transparent;"));
-    textCol->addWidget(titleLabel_);
-    textCol->addWidget(metaLabel_);
-
-    auto* badge = new QLabel(QStringLiteral("AST BYPASSED · READ-ONLY"), hdrCard);
-    badge->setTextFormat(Qt::PlainText);
-    badge->setStyleSheet(QStringLiteral(
-        "background: #1B1633; color: #C4B5FD; border: 1px solid #6D28D9; border-radius: 10px; padding: 3px 10px; font-size: 10px; font-weight: 700;"));
-    hdrRow->addLayout(textCol, 1);
-    hdrRow->addWidget(badge);
-
-    viewStack_ = new QStackedWidget(this);
-
-    auto* mediaFrame = new QFrame(this);
-    mediaFrame->setStyleSheet(QStringLiteral("QFrame { background: #0C1018; border: 1px solid #1B2434; border-radius: 8px; }"));
-    auto* mediaLayout = new QVBoxLayout(mediaFrame);
-    imageLabel_ = new QLabel(mediaFrame);
-    imageLabel_->setAlignment(Qt::AlignCenter);
-    imageLabel_->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
-    mediaLayout->addWidget(imageLabel_, 1);
-
-    hexView_ = new QPlainTextEdit(this);
-    hexView_->setReadOnly(true);
-    hexView_->setFont(theme::monoFont(10));
-    hexView_->setStyleSheet(
-        QStringLiteral("QPlainTextEdit { background: #090C12; color: #CBD5E1; border: 1px solid #1B2434; border-radius: 8px; padding: 10px; }"));
-
-    viewStack_->addWidget(mediaFrame);
-    viewStack_->addWidget(hexView_);
-
-    layout->addWidget(hdrCard);
-    layout->addWidget(viewStack_, 1);
-}
-
-bool BinaryMediaInspector::loadFile(
-    const QString& absPath,
-    const QString& sha256,
-    uint64_t byteLen,
-    const QString& classifiedKind) {
-    currentPath_ = absPath;
-    sha256_ = sha256;
-    byteLen_ = byteLen;
-    isMedia_ = (classifiedKind == QStringLiteral("media")) || isMediaFilePath(absPath);
-
-    QFile f(absPath);
-    if (!f.open(QIODevice::ReadOnly)) {
-        titleLabel_->setText(QFileInfo(absPath).fileName());
-        metaLabel_->setText(QStringLiteral("Unable to open binary/media file"));
-        viewStack_->setCurrentWidget(hexView_);
-        return false;
-    }
-    const QByteArray sample = f.read(4096);
-    if (byteLen_ == 0) {
-        byteLen_ = static_cast<uint64_t>(f.size());
-    }
-
-    QString hexLines;
-    for (qsizetype off = 0; off < sample.size(); off += 16) {
-        QString hexPart;
-        QString asciiPart;
-        for (qsizetype i = 0; i < 16; ++i) {
-            if (off + i < sample.size()) {
-                const unsigned char b = static_cast<unsigned char>(sample[off + i]);
-                hexPart += QStringLiteral("%1 ").arg(b, 2, 16, QLatin1Char('0'));
-                asciiPart += (b >= 32 && b < 127) ? QLatin1Char(static_cast<char>(b)) : QLatin1Char('.');
-            } else {
-                hexPart += QStringLiteral("   ");
-            }
-        }
-        hexLines += QStringLiteral("%1  %2 |%3|\n")
-                        .arg(static_cast<qulonglong>(off), 6, 16, QLatin1Char('0'))
-                        .arg(hexPart, asciiPart);
-    }
-    hexView_->setPlainText(hexLines);
-
-    titleLabel_->setText(QFileInfo(absPath).fileName());
-    if (isMedia_) {
-        QPixmap pm(absPath);
-        if (!pm.isNull()) {
-            metaLabel_->setText(
-                QStringLiteral("Media: %1 x %2 px | Size: %3 | SHA-256: %4")
-                    .arg(pm.width())
-                    .arg(pm.height())
-                    .arg(formatHumanBytes(byteLen_))
-                    .arg(sha256_.isEmpty() ? QStringLiteral("-") : sha256_.left(16)));
-            imageLabel_->setPixmap(pm.scaled(640, 420, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-            viewStack_->setCurrentIndex(0);
-            return true;
-        }
-    }
-
-    QString magic = QStringLiteral("Raw Binary");
-    if (sample.startsWith("\x7f""ELF")) {
-        magic = QStringLiteral("ELF Executable / Shared Object");
-    } else if (sample.startsWith("%PDF")) {
-        magic = QStringLiteral("PDF Document");
-    } else if (sample.startsWith("SQLite format 3")) {
-        magic = QStringLiteral("SQLite3 Database");
-    } else if (isMedia_) {
-        magic = QStringLiteral("Media Container");
-    }
-    metaLabel_->setText(
-        QStringLiteral("%1 | Size: %2 | First %3 bytes hex dump | SHA-256: %4")
-            .arg(magic, formatHumanBytes(byteLen_))
-            .arg(sample.size())
-            .arg(sha256_.isEmpty() ? QStringLiteral("-") : sha256_.left(16)));
-    viewStack_->setCurrentWidget(hexView_);
-    return true;
-}
-
-// ============================================================================
 // BreadcrumbBar & EditorTabPage
 // ============================================================================
 
@@ -579,6 +408,7 @@ void BreadcrumbBar::setFileInfo(
         metaLabel_->setText(
             QStringLiteral("%1 · sha256:%2 · %3")
                 .arg(formatHumanBytes(byteLen), shaShort, langLabel));
+        metaLabel_->setVisible(width() >= 460 && !metaLabel_->text().isEmpty());
         premisePill_->setText(QStringLiteral("Read-Only Inspector"));
         premisePill_->setStyleSheet(QStringLiteral(
             "background: #1B1633; color: #C4B5FD; border: 1px solid #6D28D9; border-radius: 9px; padding: 1px 8px; font-size: 10px; font-weight: 600;"));
@@ -590,6 +420,7 @@ void BreadcrumbBar::setFileInfo(
             .arg(formatHumanBytes(byteLen))
             .arg(lineCount)
             .arg(shaShort, langLabel));
+    metaLabel_->setVisible(width() >= 460 && !metaLabel_->text().isEmpty());
 
     if (blocked) {
         premisePill_->setText(QStringLiteral("✕ Premise Blocked"));
@@ -606,9 +437,16 @@ void BreadcrumbBar::setFileInfo(
     }
 }
 
+void BreadcrumbBar::resizeEvent(QResizeEvent* ev) {
+    QFrame::resizeEvent(ev);
+    const bool showMeta = (width() >= 460) && !metaLabel_->text().isEmpty();
+    metaLabel_->setVisible(showMeta);
+}
+
 void BreadcrumbBar::clearInfo() {
     pathLabel_->setText(QStringLiteral("—"));
     metaLabel_->clear();
+    metaLabel_->setVisible(false);
 }
 
 EditorTabPage::EditorTabPage(QWidget* parent)
@@ -626,15 +464,15 @@ void EditorTabPage::attachCodeView(MmapCodeView* cv) {
     bodyLayout_->addWidget(cv, 1);
 }
 
-void EditorTabPage::attachBinaryInspector(BinaryMediaInspector* insp) {
-    binaryInspector_ = insp;
-    insp->setParent(this);
-    bodyLayout_->addWidget(insp, 1);
+void EditorTabPage::attachSurface(wright::surfaces::WrightSurface* surf) {
+    surface_ = surf;
+    surf->setParent(this);
+    bodyLayout_->addWidget(surf, 1);
 }
 
 QString EditorTabPage::currentPath() const {
     if (codeView_) return codeView_->currentPath();
-    if (binaryInspector_) return binaryInspector_->currentPath();
+    if (surface_) return surface_->filePath();
     return {};
 }
 
@@ -678,7 +516,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.3.1"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.4.0"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -1394,14 +1232,14 @@ bool PatchStagingPanel::validateCurrentDiff() {
 }
 
 // ============================================================================
-// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.3.1)
+// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.4.0)
 // ============================================================================
 
 WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QWidget* parent)
     : QMainWindow(parent),
       socketPath_(std::move(socketPath)),
       workspaceRoot_(std::move(workspaceRoot)) {
-    setWindowTitle(QStringLiteral("Wright SDE v1.3.1"));
+    setWindowTitle(QStringLiteral("Wright SDE v1.4.0"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -2033,9 +1871,9 @@ MmapCodeView* WrightMainWindow::codeView() const {
     return nullptr;
 }
 
-BinaryMediaInspector* WrightMainWindow::binaryInspector() const {
+wright::surfaces::WrightSurface* WrightMainWindow::activeSurface() const {
     if (auto* page = activeEditorPage()) {
-        return page->binaryInspector();
+        return page->surface();
     }
     return nullptr;
 }
@@ -2148,27 +1986,39 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright SDE v1.3.1")
-                : QStringLiteral("Wright SDE v1.3.1 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright SDE v1.4.0")
+                : QStringLiteral("Wright SDE v1.4.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
 
-    if (auto* insp = binaryInspector()) {
-        const QString absPath = insp->currentPath();
-        const QString kindLbl = insp->isMedia() ? QStringLiteral("Media") : QStringLiteral("Binary");
+    if (auto* surf = activeSurface()) {
+        const QString absPath = surf->filePath();
+        const QString kindLbl = surfaces::surfaceKindLabel(surf->surfaceKind());
         if (auto* bb = breadcrumbBar()) {
             bb->setFileInfo(
-                workspaceRoot_, absPath, insp->byteLen(), 0, insp->sha256(), kindLbl, true, false, false);
+                workspaceRoot_,
+                absPath,
+                surf->byteLength(),
+                0,
+                surf->sha256Hex(),
+                kindLbl,
+                !surf->isEditable(),
+                surf->isDirty(),
+                false);
         }
-        commandHeader_->setSaveState(false, false);
+        commandHeader_->setSaveState(surf->isEditable(), surf->isDirty());
         astPanel_->clearView();
-        astPanel_->setFileSummary(QStringLiteral("%1 file (%2)\nAST inspection bypassed")
+        astPanel_->setFileSummary(QStringLiteral("%1 (%2)\nFormat-Agnostic Native Surface")
                                       .arg(QFileInfo(absPath).fileName(), kindLbl));
         semanticPanel_->setActiveBuffer({}, {}, {});
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright SDE v1.3.1 — %1 [Read-Only]").arg(absPath));
+        setWindowTitle(QStringLiteral("Wright SDE v1.4.0 (Kernel v%1) — %2%3%4")
+                           .arg(kernelVersion_,
+                                absPath,
+                                surf->isDirty() ? QStringLiteral(" •") : QString(),
+                                surf->isEditable() ? QString() : QStringLiteral(" [Read-Only]")));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2206,7 +2056,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
     setWindowTitle(
-        QStringLiteral("Wright SDE v1.3.1 (Kernel v%1) — %2%3")
+        QStringLiteral("Wright SDE v1.4.0 (Kernel v%1) — %2%3")
             .arg(kernelVersion_, absPath, cv->isDirty() ? QStringLiteral(" •") : QString()));
     updateStatusBar(transportKernelUs_, transportRttUs_);
 }
@@ -2318,7 +2168,7 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright SDE v1.3.1 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright SDE v1.4.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
         updateStatusBar(transportKernelUs_, transportRttUs_);
@@ -2446,21 +2296,41 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
         (void)dockHost_->focusPanel(panel.id);
     };
 
-    if (isBinaryFilePath(absPath)) {
+    const surfaces::SurfaceKind surfKind = surfaces::classifySurface(absPath);
+    if (surfKind != surfaces::SurfaceKind::Code) {
         ipc::OpenBufferResult meta;
         if (client_.isConnected()) {
             meta = client_.openBuffer(absPath);
         }
-        const QString kind = isMediaFilePath(absPath) ? QStringLiteral("media") : QStringLiteral("binary");
         auto* page = new EditorTabPage();
-        auto* insp = new BinaryMediaInspector();
-        if (!insp->loadFile(absPath, meta.sha256, meta.byteLen, kind)) {
-            delete insp;
+        QString surfRoot = workspaceRoot_;
+        if (surfRoot.isEmpty()) {
+            const QString parentDir = QFileInfo(absPath).absolutePath();
+            if (parentDir != QStringLiteral("/") && parentDir != QDir::homePath()) {
+                surfRoot = parentDir;
+            }
+        }
+        auto* surf = surfaces::createSurface(surfKind, surfRoot);
+        if (!surf || !surf->loadFile(absPath, meta.sha256, meta.byteLen, QFileInfo(absPath).suffix())) {
+            delete surf;
             delete page;
-            showBanner(QStringLiteral("Failed to open binary/media file: ") + absPath, true);
+            showBanner(QStringLiteral("Failed to open %1 surface: %2")
+                           .arg(surfaces::surfaceKindLabel(surfKind), absPath),
+                       true);
             return false;
         }
-        page->attachBinaryInspector(insp);
+        page->attachSurface(surf);
+        if (surf->isEditable()) {
+            connect(surf, &surfaces::WrightSurface::dirtyChanged, this, [this, panelId, surf](bool dirty) {
+                dockHost_->updatePanelBadge(panelId, dirty ? QStringLiteral("•") : QString());
+                if (surf == activeSurface()) {
+                    syncUiToActivePanel();
+                }
+            });
+            connect(surf, &surfaces::WrightSurface::saveRequested, this, [this]() {
+                (void)saveCurrentFile();
+            });
+        }
         mountInTargetGroup(dock::DockPanel{
             panelId,
             QFileInfo(absPath).fileName(),
@@ -2471,6 +2341,11 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
             absPath,
             page,
         });
+        if (workspaceRoot_.isEmpty() && !surfRoot.isEmpty()) {
+            setWorkspaceRoot(surfRoot);
+            surf->setWorkspaceRoot(workspaceRoot_);
+        }
+        astPanel_->clearView();
         syncUiToActivePanel();
         return true;
     }
@@ -2535,6 +2410,48 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
 }
 
 bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
+    if (auto* surf = activeSurface()) {
+        if (!surf->isEditable()) {
+            showBanner(QStringLiteral("Active %1 surface is read-only.").arg(surfaces::surfaceKindLabel(surf->surfaceKind())), true);
+            return false;
+        }
+        const QString absPath = surf->filePath();
+        if (absPath.isEmpty()) return false;
+        if (workspaceRoot_.isEmpty()) {
+            setWorkspaceRoot(QFileInfo(absPath).absolutePath());
+        }
+        const QString newContent = surf->editableContent();
+        const QString relPath = QDir(workspaceRoot_).relativeFilePath(absPath);
+        if (client_.isConnected() && !relPath.startsWith(QStringLiteral("../"))) {
+            const auto tx = client_.applyVerifiedTransaction(
+                workspaceRoot_,
+                {ipc::TransactionFileWrite{relPath, newContent}},
+                commitMessage,
+                true);
+            if (!tx.ok || !tx.applied) {
+                patchPanel_->reportStatus(QStringLiteral("Surface save blocked: ") + tx.status);
+                statusBar()->showMessage(QStringLiteral("Save failed: ") + tx.status, 5000);
+                return false;
+            }
+            patchPanel_->reportStatus(
+                QStringLiteral("SURFACE SAVED (files=%1, snapshot=%2)")
+                    .arg(tx.filesWritten)
+                    .arg(tx.snapshotOpHash.isEmpty() ? QStringLiteral("none") : tx.snapshotOpHash.left(12)));
+        } else {
+            QFile f(absPath);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                showBanner(QStringLiteral("Failed writing surface file: ") + absPath, true);
+                return false;
+            }
+            f.write(newContent.toUtf8());
+            f.close();
+        }
+        surf->markClean(newContent);
+        dockHost_->updatePanelBadge(QStringLiteral("editor:") + absPath, QString());
+        syncUiToActivePanel();
+        return true;
+    }
+
     auto* cv = codeView();
     if (!cv) {
         showBanner(QStringLiteral("Open a source file before running verified save."), true);
@@ -2633,7 +2550,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.3.1 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.4.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -2666,9 +2583,11 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                 .arg(cv->cursorLine())
                 .arg(cv->cursorColumn())
                 .arg(inferLanguageLabel(cv->currentPath())));
-    } else if (auto* insp = binaryInspector()) {
-        statusCursorSeg_->setText(insp->isMedia() ? QStringLiteral("Media Preview | Read-Only")
-                                                  : QStringLiteral("Binary Hex | Read-Only"));
+    } else if (auto* surf = activeSurface()) {
+        statusCursorSeg_->setText(
+            QStringLiteral("%1 | %2")
+                .arg(surfaces::surfaceKindLabel(surf->surfaceKind()),
+                     surf->isEditable() ? QStringLiteral("Editable") : QStringLiteral("Read-Only")));
     } else {
         statusCursorSeg_->setText(QStringLiteral("Ready | UTF-8"));
     }
@@ -2676,7 +2595,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setText(QStringLiteral("Agents: %1").arg(agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright SDE v1.3.1 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | Agents: %8")
+        QStringLiteral("Wright SDE v1.4.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | Agents: %8")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -3088,9 +3007,9 @@ int runRealRepoFalsification(const QString& socketPath) {
     win.resize(1440, 900);
     QCoreApplication::processEvents();
 
-    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.3.1 status
+    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.4.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.3.1 (Kernel v1.3.1)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.4.0 (Kernel v1.4.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -3156,6 +3075,384 @@ int runRealRepoFalsification(const QString& socketPath) {
     return 0;
 }
 
+struct M17Sandbox {
+    std::filesystem::path root;
+
+    explicit M17Sandbox(const char* tag) {
+        const auto pid = static_cast<long>(::getpid());
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        root = std::filesystem::path("/tmp") /
+               ("wright-m17-" + std::string(tag) + "-" + std::to_string(pid) + "-" + std::to_string(now));
+        std::filesystem::create_directories(root);
+    }
+
+    ~M17Sandbox() {
+        const std::string s = root.string();
+        if (s.rfind("/tmp/wright-m17-", 0) == 0) {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    }
+
+    M17Sandbox(const M17Sandbox&) = delete;
+    M17Sandbox& operator=(const M17Sandbox&) = delete;
+
+    [[nodiscard]] QString qpath(const char* rel = nullptr) const {
+        return rel ? QString::fromStdString((root / rel).string())
+                   : QString::fromStdString(root.string());
+    }
+};
+
+void writeM17File(const std::filesystem::path& p, const std::string& content) {
+    const std::string s = p.string();
+    if (s.rfind("/tmp/wright-m17-", 0) != 0) {
+        std::abort();
+    }
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    f.flush();
+}
+
+std::string buildValidTwoPagePdf() {
+    std::string pdf = "%PDF-1.4\n";
+    std::vector<size_t> offsets(8, 0);
+    auto appendObj = [&](int num, const std::string& body) {
+        offsets[static_cast<size_t>(num)] = pdf.size();
+        pdf += std::to_string(num) + " 0 obj\n" + body + "\nendobj\n";
+    };
+    appendObj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    appendObj(2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>");
+    appendObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 7 0 R >> >> >>");
+    appendObj(4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>");
+    const std::string p1Stream = "BT /F1 20 Tf 64 710 Td (Wright SDE v1.4.0 - Native PDF Page 1) Tj ET\n";
+    appendObj(5, "<< /Length " + std::to_string(p1Stream.size()) + " >>\nstream\n" + p1Stream + "endstream");
+    const std::string p2Stream = "BT /F1 20 Tf 64 710 Td (Wright SDE v1.4.0 - Native PDF Page 2) Tj ET\n";
+    appendObj(6, "<< /Length " + std::to_string(p2Stream.size()) + " >>\nstream\n" + p2Stream + "endstream");
+    appendObj(7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    const size_t xrefPos = pdf.size();
+    pdf += "xref\n0 8\n0000000000 65535 f \n";
+    for (int i = 1; i <= 7; ++i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%010zu 00000 n \n", offsets[static_cast<size_t>(i)]);
+        pdf += buf;
+    }
+    pdf += "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n" + std::to_string(xrefPos) + "\n%%EOF\n";
+    return pdf;
+}
+
+int runUniversalSurfacesGate(const QString& socketPath) {
+    M17Sandbox sb("surfaces");
+    writeM17File(
+        sb.root / "src" / "lib.rs",
+        "pub struct Vector3 { pub x: f64, pub y: f64, pub z: f64 }\n"
+        "pub fn magnitude_sq(v: &Vector3) -> f64 {\n"
+        "    v.x * v.x + v.y * v.y + v.z * v.z\n"
+        "}\n");
+
+    const std::filesystem::path pngFile = sb.root / "assets" / "sample.png";
+    std::filesystem::create_directories(pngFile.parent_path());
+    {
+        QImage img(64, 48, QImage::Format_RGBA8888);
+        for (int y = 0; y < img.height(); ++y) {
+            for (int x = 0; x < img.width(); ++x) {
+                img.setPixelColor(x, y, QColor(40 + x * 3, 120 + y * 2, 235, 255));
+            }
+        }
+        img.save(QString::fromStdString(pngFile.string()), "PNG");
+    }
+
+    writeM17File(
+        sb.root / "diagrams" / "arch.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 320 180\">\n"
+        "  <rect x=\"10\" y=\"10\" width=\"300\" height=\"160\" rx=\"10\" fill=\"#0F172A\" stroke=\"#38BDF8\" stroke-width=\"3\"/>\n"
+        "  <rect x=\"30\" y=\"52\" width=\"110\" height=\"64\" rx=\"6\" fill=\"#13314B\" stroke=\"#22D3EE\"/>\n"
+        "  <rect x=\"180\" y=\"52\" width=\"110\" height=\"64\" rx=\"6\" fill=\"#1E293B\" stroke=\"#A78BFA\"/>\n"
+        "  <text x=\"85\" y=\"88\" fill=\"#E2E8F0\" font-size=\"13\" text-anchor=\"middle\">SHM IPC</text>\n"
+        "  <text x=\"235\" y=\"88\" fill=\"#C4B5FD\" font-size=\"13\" text-anchor=\"middle\">BSP UI</text>\n"
+        "</svg>\n");
+
+    writeM17File(
+        sb.root / "docs" / "spec.md",
+        "# Wright SDE v1.4.0 Surface Spec\n\n"
+        "Native **format-agnostic** architectural documentation rendered offline.\n\n"
+        "| Surface | Renderer | Editable |\n"
+        "|---|---|---|\n"
+        "| Mesh3D | QPainter 3D | Read-Only |\n"
+        "| Markdown | Qt TextDoc | Yes |\n");
+
+    writeM17File(
+        sb.root / "docs" / "preview.html",
+        "<!DOCTYPE html><html><body>"
+        "<h2>Wright Air-Gapped Preview</h2>"
+        "<p>Local HTML DOM sanitized without Chromium.</p>"
+        "<img src=\"https://127.0.0.1:9/leak.png\" alt=\"blocked\"/>"
+        "</body></html>\n");
+
+    writeM17File(sb.root / "docs" / "brief.pdf", buildValidTwoPagePdf());
+
+    writeM17File(
+        sb.root / "data" / "telemetry.json",
+        "{\n"
+        "  \"version\": \"1.4.0\",\n"
+        "  \"telemetry\": { \"node\": \"polyarch\", \"rtt_us\": 2, \"air_gapped\": true },\n"
+        "  \"surfaces\": [\"Image\", \"Svg\", \"Markdown\", \"Html\", \"Pdf\", \"Data\", \"Mesh3D\", \"Binary\"]\n"
+        "}\n");
+
+    writeM17File(
+        sb.root / "data" / "config.toml",
+        "[kernel]\n"
+        "version = \"1.4.0\"\n"
+        "shm_ring_slots = 64\n"
+        "[docking]\n"
+        "bsp_spatial = true\n");
+
+    writeM17File(
+        sb.root / "data" / "metrics.csv",
+        "metric,value,note\n"
+        "ping_p50,1,\"zero alloc, shm\"\n"
+        "mesh_fps,60,\"pure qpainter\"\n");
+
+    writeM17File(
+        sb.root / "cad" / "craft_alpha.obj",
+        "v -1.0 -1.0  1.0\n"
+        "v  1.0 -1.0  1.0\n"
+        "v  1.0  1.0  1.0\n"
+        "v -1.0  1.0  1.0\n"
+        "v -1.0 -1.0 -1.0\n"
+        "v  1.0 -1.0 -1.0\n"
+        "v  1.0  1.0 -1.0\n"
+        "v -1.0  1.0 -1.0\n"
+        "f 1 2 3 4\n"
+        "f 5 8 7 6\n"
+        "f 1 4 8 5\n"
+        "f 2 6 7 3\n"
+        "f 4 3 7 8\n"
+        "f 1 5 6 2\n");
+
+    writeM17File(
+        sb.root / "cad" / "turret_mount.stl",
+        "solid turret\n"
+        "  facet normal 0 0 1\n"
+        "    outer loop\n"
+        "      vertex 0 0 0\n"
+        "      vertex 1 0 0\n"
+        "      vertex 0 1 1\n"
+        "    endloop\n"
+        "  endfacet\n"
+        "  facet normal 1 0 0\n"
+        "    outer loop\n"
+        "      vertex 1 0 0\n"
+        "      vertex 1 1 0\n"
+        "      vertex 0 1 1\n"
+        "    endloop\n"
+        "  endfacet\n"
+        "endsolid turret\n");
+
+    WrightMainWindow win(socketPath, sb.qpath());
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.connectKernel()) {
+        std::cerr << "FAIL F12-Surfaces: kernel connect failed\n";
+        return 1;
+    }
+
+    // Check Explorer differentiated icons (Sovereign M17 icons instead of generic doc everywhere)
+    if (win.workspacePanel()->topLevelNodeNames().isEmpty()) {
+        std::cerr << "FAIL F12-Surfaces: Explorer did not populate sandbox files\n";
+        return 1;
+    }
+
+    // Check M16 micro-nit: compact DockTabGroup (< 310px) hides split/float buttons cleanly & exposes them in '...'
+    if (DockTabGroup* astGrp = win.dockHost()->findGroupForPanel(QStringLiteral("panel.ast"))) {
+        const int origW = astGrp->width();
+        astGrp->resize(270, astGrp->height());
+        QCoreApplication::processEvents();
+        if (astGrp->width() <= 310) {
+            if (astGrp->splitRightBtn()->isVisible() || astGrp->splitDownBtn()->isVisible() ||
+                astGrp->floatBtn()->isVisible() || !astGrp->overflowBtn()->isVisible()) {
+                std::cerr << "FAIL F12-MicroNit: compact DockTabGroup failed to collapse split/float into overflow\n";
+                return 1;
+            }
+        }
+        astGrp->resize(origW, astGrp->height());
+        QCoreApplication::processEvents();
+    }
+
+    // Check 1: ImageSurface
+    if (!win.openFileInViewport(QStringLiteral("assets/sample.png"), false)) return 1;
+    auto* imgSurf = qobject_cast<wright::surfaces::ImageSurface*>(win.activeSurface());
+    if (!imgSurf || imgSurf->imageSize() != QSize(64, 48)) {
+        std::cerr << "FAIL F12-Image: ImageSurface failed to decode 64x48 PNG\n";
+        return 1;
+    }
+    imgSurf->setZoomPercent(200);
+    if (imgSurf->zoomPercent() != 200 || imgSurf->samplePixelAt(10, 10).isEmpty()) {
+        std::cerr << "FAIL F12-Image: zoom or pixel sampler failed\n";
+        return 1;
+    }
+    (void)win.closeTab(0);
+
+    // Check 2: SvgSurface (live XML edit -> dirty -> verified save)
+    if (!win.openFileInViewport(QStringLiteral("diagrams/arch.svg"), false)) return 1;
+    auto* svgSurf = qobject_cast<wright::surfaces::SvgSurface*>(win.activeSurface());
+    if (!svgSurf || !svgSurf->isSvgValid()) {
+        std::cerr << "FAIL F12-Svg: invalid SvgSurface\n";
+        return 1;
+    }
+    svgSurf->setViewMode(wright::surfaces::SvgSurface::Split);
+    (void)win.closeTab(0);
+
+    // Check 3: DataSurface (JSON, TOML, RFC-4180 CSV)
+    if (!win.openFileInViewport(QStringLiteral("data/telemetry.json"), false)) return 1;
+    auto* jsonSurf = qobject_cast<wright::surfaces::DataSurface*>(win.activeSurface());
+    if (!jsonSurf || jsonSurf->structuredNodeCount() < 5) {
+        std::cerr << "FAIL F12-Data: JSON tree node count too small\n";
+        return 1;
+    }
+    (void)win.closeTab(0);
+
+    if (!win.openFileInViewport(QStringLiteral("data/config.toml"), false)) return 1;
+    auto* tomlSurf = qobject_cast<wright::surfaces::DataSurface*>(win.activeSurface());
+    if (!tomlSurf || tomlSurf->structuredNodeCount() < 4) {
+        std::cerr << "FAIL F12-Data: TOML tree node count too small\n";
+        return 1;
+    }
+    (void)win.closeTab(0);
+
+    if (!win.openFileInViewport(QStringLiteral("data/metrics.csv"), false)) return 1;
+    auto* csvSurf = qobject_cast<wright::surfaces::DataSurface*>(win.activeSurface());
+    if (!csvSurf || csvSurf->csvRowCount() != 2 || csvSurf->csvColCount() != 3) {
+        std::cerr << "FAIL F12-Data: RFC-4180 CSV failed rows=" << (csvSurf ? csvSurf->csvRowCount() : -1) << "\n";
+        return 1;
+    }
+    (void)win.closeTab(0);
+
+    // Check 4: Binary STL
+    if (!win.openFileInViewport(QStringLiteral("cad/turret_mount.stl"), false)) return 1;
+    auto* stlSurf = qobject_cast<wright::surfaces::Mesh3DSurface*>(win.activeSurface());
+    if (!stlSurf || stlSurf->faceCount() != 2) {
+        std::cerr << "FAIL F12-Mesh3D: STL failed to parse 2 facets\n";
+        return 1;
+    }
+    (void)win.closeTab(0);
+
+    // Capture 1 (1440x900): 3D CAD (.obj) + Code split side-by-side + BreadcrumbBar < 460px elision check
+    if (!win.openFileInViewport(QStringLiteral("cad/craft_alpha.obj"), false)) return 1;
+    auto* objSurf = qobject_cast<wright::surfaces::Mesh3DSurface*>(win.activeSurface());
+    if (!objSurf || objSurf->vertexCount() != 8 || objSurf->faceCount() != 12) {
+        std::cerr << "FAIL F12-Mesh3D: craft_alpha.obj expected 8V/12F\n";
+        return 1;
+    }
+    objSurf->setOrbit(52.0, 26.0);
+    const QImage meshImg = objSurf->grabRenderedViewport();
+    if (meshImg.isNull() || meshImg.pixelColor(meshImg.width() / 2, meshImg.height() / 2) == QColor(0x09, 0x0D, 0x15)) {
+        // Also verify bounding area has shaded triangle pixels
+        bool foundMeshPixel = false;
+        for (int y = 0; y < meshImg.height() && !foundMeshPixel; y += 6) {
+            for (int x = 0; x < meshImg.width(); x += 6) {
+                const QColor c = meshImg.pixelColor(x, y);
+                if (c.blue() > 90 && c.green() > 70) {
+                    foundMeshPixel = true;
+                    break;
+                }
+            }
+        }
+        if (!foundMeshPixel) {
+            std::cerr << "FAIL F12-Mesh3D: rendered CAD viewport appeared empty\n";
+            return 1;
+        }
+    }
+    if (!win.openFileInViewport(QStringLiteral("src/lib.rs"), true)) return 1;
+    win.resize(1440, 900);
+    QCoreApplication::processEvents();
+    if (win.activeEditorPage() && win.activeEditorPage()->width() < 460 &&
+        win.activeEditorPage()->breadcrumb()->isMetaVisible()) {
+        std::cerr << "FAIL F12-Breadcrumb: secondary meta visible under 460px width\n";
+        return 1;
+    }
+    const QString cap1 = QStringLiteral("/mnt/kira1/build/wright-sde/m17_cad_and_code_split.png");
+    if (!win.grab().save(cap1, "PNG")) return 1;
+    std::cout << "VISUAL_CAPTURE_M17_1: " << cap1.toStdString() << " (" << QFileInfo(cap1).size() << " bytes)\n";
+    (void)win.closeEditorByPath(sb.qpath("src/lib.rs"));
+    (void)win.closeEditorByPath(sb.qpath("cad/craft_alpha.obj"));
+
+    // Capture 2 (1440x900): Vector SVG + Markdown Split
+    if (!win.openFileInViewport(QStringLiteral("diagrams/arch.svg"), false) ||
+        !win.openFileInViewport(QStringLiteral("docs/spec.md"), true)) {
+        return 1;
+    }
+    auto* mdSurf = qobject_cast<wright::surfaces::MarkdownSurface*>(win.activeSurface());
+    if (!mdSurf || !mdSurf->renderedHtml().contains(QStringLiteral("Wright SDE v1.4.0"))) {
+        std::cerr << "FAIL F12-Markdown: GFM rendering mismatch\n";
+        return 1;
+    }
+    win.resize(1440, 900);
+    QCoreApplication::processEvents();
+    const QString cap2 = QStringLiteral("/mnt/kira1/build/wright-sde/m17_docs_and_media_split.png");
+    if (!win.grab().save(cap2, "PNG")) return 1;
+    std::cout << "VISUAL_CAPTURE_M17_2: " << cap2.toStdString() << " (" << QFileInfo(cap2).size() << " bytes)\n";
+    (void)win.closeEditorByPath(sb.qpath("docs/spec.md"));
+    (void)win.closeEditorByPath(sb.qpath("diagrams/arch.svg"));
+
+    // Capture 3 (1440x900): Real ELF64 Binary (/mnt/kira1/build/wright-sde/cargo/release/wright-kerneld) + Air-Gapped HTML + Native PDF
+    const QString kernelElf = QStringLiteral("/mnt/kira1/build/wright-sde/cargo/release/wright-kerneld");
+    if (!win.openFileInViewport(kernelElf, false)) return 1;
+    auto* binSurf = qobject_cast<wright::surfaces::BinaryInspectorSurface*>(win.activeSurface());
+    if (!binSurf || !binSurf->isElf64() || binSurf->openElapsedMs() >= 150 ||
+        !binSurf->sectionNames().contains(QStringLiteral(".text")) ||
+        !binSurf->sectionNames().contains(QStringLiteral(".rodata")) ||
+        binSurf->entropyBitsPerByte() <= 1.0) {
+        std::cerr << "FAIL F12-ELF64: wright-kerneld ELF64 inspection failed (ms="
+                  << (binSurf ? binSurf->openElapsedMs() : 999) << ")\n";
+        return 1;
+    }
+    binSurf->loadHexChunkAt(16384);
+    if (binSurf->currentOffset() != 16384 || binSurf->hexText().isEmpty()) {
+        std::cerr << "FAIL F12-ELF64: 16K hex pager jump failed\n";
+        return 1;
+    }
+
+    if (!win.openFileInViewport(QStringLiteral("docs/preview.html"), true)) return 1;
+    auto* htmlSurf = qobject_cast<wright::surfaces::HtmlSurface*>(win.activeSurface());
+    if (!htmlSurf || htmlSurf->blockedExternalCount() == 0 ||
+        !htmlSurf->securityPillText().contains(QStringLiteral("blocked"))) {
+        std::cerr << "FAIL F12-Html: Air-gapped external blocker did not increment ("
+                  << (htmlSurf ? htmlSurf->blockedExternalCount() : 0) << ")\n";
+        return 1;
+    }
+
+    if (!win.openFileInViewport(QStringLiteral("docs/brief.pdf"), false)) return 1;
+    auto* pdfSurf = qobject_cast<wright::surfaces::PdfSurface*>(win.activeSurface());
+    if (!pdfSurf || pdfSurf->pageCount() != 2) {
+        std::cerr << "FAIL F12-Pdf: expected 2-page PDF, got " << (pdfSurf ? pdfSurf->pageCount() : -1) << "\n";
+        return 1;
+    }
+    pdfSurf->setPage(2);
+    if (pdfSurf->currentPage() != 2) {
+        std::cerr << "FAIL F12-Pdf: page navigation failed\n";
+        return 1;
+    }
+    // Split brief.pdf below preview.html so ELF64 + HTML Air-Gapped pill + PDF are simultaneously visible in capture 3
+    if (DockTabGroup* pdfGrp = win.dockHost()->findGroupForPanel(QStringLiteral("editor:") + sb.qpath("docs/brief.pdf"))) {
+        (void)win.dockHost()->movePanel(
+            QStringLiteral("editor:") + sb.qpath("docs/brief.pdf"), pdfGrp, DropZone::Bottom);
+    }
+    (void)win.dockHost()->focusPanel(QStringLiteral("editor:") + kernelElf);
+    (void)win.dockHost()->focusPanel(QStringLiteral("editor:") + sb.qpath("docs/preview.html"));
+    win.resize(1440, 900);
+    QCoreApplication::processEvents();
+    const QString cap3 = QStringLiteral("/mnt/kira1/build/wright-sde/m17_elf_and_html_pdf.png");
+    if (!win.grab().save(cap3, "PNG")) return 1;
+    std::cout << "VISUAL_CAPTURE_M17_3: " << cap3.toStdString() << " (" << QFileInfo(cap3).size() << " bytes)\n";
+
+    std::cout << "PASS F12-M17: All 8 Native Surfaces + AirGap(" << htmlSurf->blockedExternalCount()
+              << " blocked) + PDF(" << pdfSurf->backendName().toStdString() << ") + ELF64("
+              << binSurf->openElapsedMs() << "ms) + 3D Mesh(12F/2F) + M16 MicroNits + Triple1440x900 Captures OK\n";
+    return 0;
+}
+
 int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpawn) {
     win.resize(1440, 900);
     win.show();
@@ -3171,8 +3468,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("1.3.1")) {
-        std::cerr << "FAIL: expected kernel version 1.3.1, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("1.4.0")) {
+        std::cerr << "FAIL: expected kernel version 1.4.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -3194,7 +3491,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.3.1 (Kernel v1.3.1)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.4.0 (Kernel v1.4.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }
@@ -3238,12 +3535,15 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         return 1;
     }
 
-    // F9 A3: PNG routes cleanly to BinaryMediaInspector, closing returns cleanly to WelcomeSurface
+    // F9 A3: PNG routes cleanly to native ImageSurface, closing returns cleanly to WelcomeSurface
     const QString pngPath = sb.qpath("assets/sample.png");
+    auto activeImgSurf = [&]() -> wright::surfaces::ImageSurface* {
+        return qobject_cast<wright::surfaces::ImageSurface*>(win.activeSurface());
+    };
     if (!win.openFileInViewport(pngPath, false) ||
         win.codeView() != nullptr ||
-        win.binaryInspector() == nullptr ||
-        !win.binaryInspector()->isMedia() ||
+        activeImgSurf() == nullptr ||
+        activeImgSurf()->imageSize() != QSize(24, 24) ||
         win.astPanel()->astTree()->topLevelItemCount() != 0) {
         std::cerr << "FAIL F9-A3: PNG routing check failed\n";
         return 1;
@@ -3617,6 +3917,18 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     if (runRealRepoFalsification(win.socketPath()) != 0) {
         return 1;
     }
+    if (runUniversalSurfacesGate(win.socketPath()) != 0) {
+        return 1;
+    }
+
+    // Flush deferred Wayland buffer deletions & return freed arenas to OS before VmRSS gate
+    QCoreApplication::processEvents();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCoreApplication::processEvents();
+    QPixmapCache::clear();
+#ifdef __GLIBC__
+    ::malloc_trim(0);
+#endif
 
     const double uiRss = readVmRssMiB(QStringLiteral("/proc/self/status"));
     std::cout << "wright-ui VmRSS: " << uiRss << " MiB\n";

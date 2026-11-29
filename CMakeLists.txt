@@ -11,6 +11,8 @@ option(WRIGHT_ENABLE_AGENTS "Enable optional synthesis plugin loader" OFF)
 add_link_options(-fuse-ld=lld)
 
 find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Widgets Network Sql)
+find_package(Qt6 6.12 QUIET COMPONENTS Svg)
+find_package(Qt6 6.12 QUIET COMPONENTS Pdf)
 set(CMAKE_AUTOMOC ON)
 
 add_library(wright_abi INTERFACE)
@@ -43,15 +45,33 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/sde_docks.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_docking.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_docking.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_surfaces.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_surfaces.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
     )
     target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror)
+    target_compile_definitions(wright-ui PRIVATE
+        WRIGHT_HAS_QT_SVG=$<BOOL:${Qt6Svg_FOUND}>
+        WRIGHT_HAS_QT_PDF=$<BOOL:${Qt6Pdf_FOUND}>
+    )
     target_link_libraries(wright-ui PRIVATE
         wright_ipc
         Qt6::Widgets
         Qt6::Gui
         Qt6::Sql
     )
+    if(Qt6Svg_FOUND)
+        target_link_libraries(wright-ui PRIVATE Qt6::Svg)
+        message(STATUS "Wright SDE: WRIGHT_HAS_QT_SVG=1 (Qt6::Svg enabled)")
+    else()
+        message(STATUS "Wright SDE: WRIGHT_HAS_QT_SVG=0 (fallback rasterizer)")
+    endif()
+    if(Qt6Pdf_FOUND)
+        target_link_libraries(wright-ui PRIVATE Qt6::Pdf)
+        message(STATUS "Wright SDE: WRIGHT_HAS_QT_PDF=1 (Qt6::Pdf enabled)")
+    else()
+        message(STATUS "Wright SDE: WRIGHT_HAS_QT_PDF=0 (pdftoppm/structural fallback)")
+    endif()
     if(WRIGHT_ENABLE_AGENTS)
         target_link_libraries(wright-ui PRIVATE ${CMAKE_DL_LIBS})
     endif()

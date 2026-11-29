@@ -11,6 +11,7 @@
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QStandardPaths>
 #include <QStyle>
@@ -353,6 +354,20 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
         }
     });
     connect(moreBtn_, &QPushButton::clicked, this, &DockTabGroup::showOverflowMenu);
+    updateHeaderActionButtons();
+}
+
+void DockTabGroup::resizeEvent(QResizeEvent* event) {
+    QFrame::resizeEvent(event);
+    updateHeaderActionButtons();
+}
+
+void DockTabGroup::updateHeaderActionButtons() {
+    const bool narrow = (width() > 0 && width() < 310);
+    if (splitRightBtn_) splitRightBtn_->setVisible(!narrow);
+    if (splitDownBtn_) splitDownBtn_->setVisible(!narrow);
+    if (floatBtn_) floatBtn_->setVisible(!narrow);
+    if (moreBtn_) moreBtn_->setVisible(true);
 }
 
 void DockTabGroup::showOverflowMenu() {
@@ -370,6 +385,20 @@ void DockTabGroup::showOverflowMenu() {
         connect(act, &QAction::triggered, this, [this, pid]() {
             (void)setActivePanel(pid);
             emit groupFocused(this);
+        });
+    }
+    if (cur) {
+        menu.addSeparator();
+        if (panels_.size() > 1) {
+            menu.addAction(QStringLiteral("Split Right"), this, [this, pid = cur->id]() {
+                emit splitRequested(this, pid, DropZone::Right);
+            });
+            menu.addAction(QStringLiteral("Split Down"), this, [this, pid = cur->id]() {
+                emit splitRequested(this, pid, DropZone::Bottom);
+            });
+        }
+        menu.addAction(QStringLiteral("Float Panel Window"), this, [this, pid = cur->id]() {
+            emit floatRequested(this, pid);
         });
     }
     menu.exec(moreBtn_->mapToGlobal(QPoint(0, moreBtn_->height())));
@@ -965,10 +994,22 @@ void DockWorkspaceHost::collapseGroupIfEmpty(DockTabGroup* grp) {
     if (!grp || grp->count() > 0) {
         return;
     }
-    // Keep at least one main workspace leaf (and keep root editor group alive unless splitting away)
+    // Keep at least one main workspace leaf, and never collapse the sole remaining Editor group
+    // (closing the last editor tab should return to Welcome inside the Editor area, not Terminal).
     const auto mainGroups = allGroups();
     if (mainGroups.size() <= 1) {
         return;
+    }
+    if (grp->defaultRole() == DockRole::Editor) {
+        int editorGroupCnt = 0;
+        for (DockTabGroup* g : mainGroups) {
+            if (g && g->defaultRole() == DockRole::Editor) {
+                ++editorGroupCnt;
+            }
+        }
+        if (editorGroupCnt <= 1) {
+            return;
+        }
     }
     auto* parentSplit = qobject_cast<QSplitter*>(grp->parentWidget());
     if (!parentSplit || parentSplit->count() != 2) {

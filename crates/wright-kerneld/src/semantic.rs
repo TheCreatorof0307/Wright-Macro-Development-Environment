@@ -443,40 +443,68 @@ pub fn is_unbounded_workspace_root(canon_root: &Path) -> bool {
     false
 }
 
-/// Classifies binary and media files so tree-sitter never emits `fallback_block` noise for them.
-pub fn is_binary_or_media(path: &Path, head_bytes: &[u8]) -> Option<&'static str> {
+/// Classifies any file by magic header (first 512 bytes) + normalized extension for Format-Agnostic Surfaces.
+pub fn classify_file_kind(path: &Path, head_bytes: &[u8]) -> &'static str {
+    let magic = &head_bytes[..head_bytes.len().min(512)];
+    if magic.starts_with(b"%PDF-") {
+        return "pdf";
+    }
+    if magic.starts_with(b"\x89PNG\r\n\x1a\n")
+        || magic.starts_with(b"\xFF\xD8\xFF")
+        || magic.starts_with(b"GIF87a")
+        || magic.starts_with(b"GIF89a")
+        || (magic.len() >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WEBP")
+        || (magic.starts_with(b"BM") && magic.len() >= 14)
+    {
+        return "image";
+    }
+    if magic.starts_with(b"\x7FELF") {
+        return "binary";
+    }
+    if let Ok(head_utf8) = std::str::from_utf8(magic) {
+        let lower_head = head_utf8.trim_start().to_ascii_lowercase();
+        if lower_head.starts_with("<svg")
+            || (lower_head.starts_with("<?xml") && lower_head.contains("<svg"))
+        {
+            return "svg";
+        }
+    }
+
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
         let lower = ext.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" | "mp4"
-                | "mkv" | "webm" | "avi" | "mp3" | "wav" | "ogg" | "flac" | "pdf"
-        ) {
-            return Some("media");
-        }
-        if matches!(
-            lower.as_str(),
+        match lower.as_str() {
+            "pdf" => return "pdf",
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" => {
+                return "image";
+            }
+            "svg" => return "svg",
+            "md" | "markdown" | "mdx" => return "markdown",
+            "html" | "htm" | "xhtml" => return "html",
+            "json" | "toml" | "csv" | "tsv" => return "data",
+            "obj" | "stl" => return "mesh3d",
+            "mp4" | "mkv" | "webm" | "avi" | "mp3" | "wav" | "ogg" | "flac" => {
+                return "media";
+            }
             "so" | "o" | "a" | "rlib" | "rmeta" | "bin" | "elf" | "exe" | "dll" | "dylib"
-                | "zip" | "tar" | "gz" | "zst" | "xz" | "7z" | "bz2" | "db" | "db-shm"
-                | "db-wal" | "sqlite" | "sqlite3" | "wasm" | "pyc" | "pyo" | "class"
-                | "jar" | "woff" | "woff2" | "ttf" | "otf"
-        ) {
-            return Some("binary");
+            | "zip" | "tar" | "gz" | "zst" | "xz" | "7z" | "bz2" | "db" | "db-shm"
+            | "db-wal" | "sqlite" | "sqlite3" | "wasm" | "pyc" | "pyo" | "class" | "jar"
+            | "woff" | "woff2" | "ttf" | "otf" => return "binary",
+            _ => {}
         }
     }
+
     let probe = &head_bytes[..head_bytes.len().min(8192)];
     if probe.is_empty() {
-        return None;
+        return "text";
     }
     if probe.contains(&0) {
-        return Some("binary");
+        return "binary";
     }
-    // Check UTF-8 validity; allow up to 3 truncated trailing continuation bytes at 8KiB slice cut.
     match std::str::from_utf8(probe) {
-        Ok(_) => None,
+        Ok(_) => "text",
         Err(err) => {
             if err.error_len().is_none() && err.valid_up_to() + 3 >= probe.len() {
-                None
+                "text"
             } else {
                 let mut invalid_bytes = 0usize;
                 let mut idx = 0usize;
@@ -484,8 +512,7 @@ pub fn is_binary_or_media(path: &Path, head_bytes: &[u8]) -> Option<&'static str
                     match std::str::from_utf8(&probe[idx..]) {
                         Ok(_) => break,
                         Err(e) => {
-                            let valid = e.valid_up_to();
-                            idx += valid;
+                            idx += e.valid_up_to();
                             if let Some(elen) = e.error_len() {
                                 invalid_bytes += elen;
                                 idx += elen;
@@ -496,12 +523,22 @@ pub fn is_binary_or_media(path: &Path, head_bytes: &[u8]) -> Option<&'static str
                     }
                 }
                 if invalid_bytes * 100 > probe.len() * 15 {
-                    Some("binary")
+                    "binary"
                 } else {
-                    None
+                    "text"
                 }
             }
         }
+    }
+}
+
+/// Classifies binary, media, PDF, and 3D CAD mesh files so tree-sitter never emits `fallback_block` noise.
+pub fn is_binary_or_media(path: &Path, head_bytes: &[u8]) -> Option<&'static str> {
+    match classify_file_kind(path, head_bytes) {
+        "image" | "pdf" | "media" => Some("media"),
+        "binary" => Some("binary"),
+        "mesh3d" => Some("mesh3d"),
+        _ => None,
     }
 }
 
@@ -2402,5 +2439,34 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(root_err.contains("WorkspaceNotSelected"), "got: {root_err}");
+    }
+
+    #[test]
+    fn test_m17_file_kind_classification() {
+        let sb = M15Sandbox::new("m17_kinds");
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        fs::write(sb.root.join("src/lib.rs"), "pub fn ok() -> i32 { 42 }\n").unwrap();
+        fs::write(sb.root.join("mesh.obj"), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        fs::write(sb.root.join("doc.pdf"), b"%PDF-1.4\n%test\n").unwrap();
+
+        assert_eq!(classify_file_kind(Path::new("photo.png"), b"\x89PNG\r\n\x1a\n"), "image");
+        assert_eq!(classify_file_kind(Path::new("unknown.dat"), b"\xFF\xD8\xFF\xE0"), "image");
+        assert_eq!(classify_file_kind(Path::new("icon.svg"), b"<svg xmlns=\"...\"></svg>"), "svg");
+        assert_eq!(classify_file_kind(Path::new("README.md"), b"# Title\n"), "markdown");
+        assert_eq!(classify_file_kind(Path::new("page.html"), b"<html></html>"), "html");
+        assert_eq!(classify_file_kind(Path::new("brief.pdf"), b"%PDF-1.4"), "pdf");
+        assert_eq!(classify_file_kind(Path::new("telemetry.json"), b"{\"a\":1}"), "data");
+        assert_eq!(classify_file_kind(Path::new("craft.obj"), b"v 0 0 0\n"), "mesh3d");
+        assert_eq!(classify_file_kind(Path::new("mount.stl"), b"solid cube\n"), "mesh3d");
+        assert_eq!(classify_file_kind(Path::new("mod.so"), b"\x7FELF\x02\x01"), "binary");
+        assert_eq!(classify_file_kind(Path::new("main.rs"), b"fn main() {}"), "text");
+
+        assert!(is_binary_or_media(Path::new("mesh.obj"), b"v 0 0 0\n").is_some());
+        assert!(is_binary_or_media(Path::new("doc.pdf"), b"%PDF-1.4").is_some());
+
+        let mut engine = AstQueryEngine::new().unwrap();
+        let (graph, stats) = SemanticGraph::index_workspace(&sb.root, &mut engine).unwrap();
+        assert_eq!(stats.files_indexed, 1, "mesh/pdf must not pollute code graph: {stats:?}");
+        assert!(!graph.defs.iter().any(|d| d.node_kind == "fallback_block"));
     }
 }

@@ -41,6 +41,12 @@ enum class IconId {
     FileCpp,
     FilePython,
     ImageMedia,
+    VectorSvg,
+    DocumentMd,
+    GlobeHtml,
+    DocumentPdf,
+    DataTable,
+    MeshCube3d,
     BinaryHex,
     SplitRight,
     SplitDown,
@@ -299,6 +305,71 @@ inline QPixmap renderVectorPixmap(
             p.drawPath(path);
             break;
 
+        case IconId::VectorSvg:
+            p.drawRect(QRectF(4.0, 4.5, 3.2, 3.2));
+            p.drawRect(QRectF(16.8, 4.5, 3.2, 3.2));
+            p.drawRect(QRectF(10.4, 16.3, 3.2, 3.2));
+            path.moveTo(5.6, 7.7);
+            path.cubicTo(5.6, 13.0, 18.4, 13.0, 18.4, 7.7);
+            path.moveTo(12.0, 11.7);
+            path.lineTo(12.0, 16.3);
+            p.drawPath(path);
+            break;
+
+        case IconId::DocumentMd:
+            p.drawRoundedRect(QRectF(3.2, 5.0, 17.6, 14.0), 2.0, 2.0);
+            path.moveTo(6.0, 15.2);
+            path.lineTo(6.0, 8.8);
+            path.lineTo(8.8, 12.2);
+            path.lineTo(11.6, 8.8);
+            path.lineTo(11.6, 15.2);
+            path.moveTo(16.2, 8.8);
+            path.lineTo(16.2, 15.2);
+            path.moveTo(14.0, 13.0);
+            path.lineTo(16.2, 15.2);
+            path.lineTo(18.4, 13.0);
+            p.drawPath(path);
+            break;
+
+        case IconId::GlobeHtml:
+            p.drawEllipse(QPointF(12, 12), 8.2, 8.2);
+            p.drawEllipse(QPointF(12, 12), 3.6, 8.2);
+            p.drawLine(QPointF(4.2, 12.0), QPointF(19.8, 12.0));
+            break;
+
+        case IconId::DocumentPdf:
+            path.moveTo(6.0, 3.5);
+            path.lineTo(14.5, 3.5);
+            path.lineTo(18.5, 7.5);
+            path.lineTo(18.5, 20.5);
+            path.lineTo(6.0, 20.5);
+            path.closeSubpath();
+            p.drawPath(path);
+            p.drawLine(QPointF(9.0, 12.2), QPointF(15.2, 12.2));
+            p.drawLine(QPointF(9.0, 15.8), QPointF(13.6, 15.8));
+            break;
+
+        case IconId::DataTable:
+            p.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.0, 2.0);
+            p.drawLine(QPointF(3.5, 9.5), QPointF(20.5, 9.5));
+            p.drawLine(QPointF(3.5, 14.5), QPointF(20.5, 14.5));
+            p.drawLine(QPointF(10.0, 4.5), QPointF(10.0, 19.5));
+            break;
+
+        case IconId::MeshCube3d:
+            path.moveTo(12.0, 3.6);
+            path.lineTo(19.5, 7.8);
+            path.lineTo(19.5, 16.2);
+            path.lineTo(12.0, 20.4);
+            path.lineTo(4.5, 16.2);
+            path.lineTo(4.5, 7.8);
+            path.closeSubpath();
+            p.drawPath(path);
+            p.drawLine(QPointF(4.5, 7.8), QPointF(12.0, 12.0));
+            p.drawLine(QPointF(19.5, 7.8), QPointF(12.0, 12.0));
+            p.drawLine(QPointF(12.0, 12.0), QPointF(12.0, 20.4));
+            break;
+
         case IconId::BinaryHex:
             p.drawRoundedRect(QRectF(4.2, 4.5, 6.2, 6.2), 1.4, 1.4);
             p.drawRoundedRect(QRectF(13.6, 13.3, 6.2, 6.2), 1.4, 1.4);
@@ -381,13 +452,38 @@ inline QIcon iconForFilePath(const QString& relOrAbs) {
     if (lower.endsWith(QStringLiteral(".py"))) {
         return makeIcon(IconId::FilePython, 14, QColor(0x22, 0xc5, 0x5e));
     }
+    if (lower.endsWith(QStringLiteral(".svg"))) {
+        return makeIcon(IconId::VectorSvg, 14, QColor(0x2d, 0xd4, 0xbf));
+    }
+    if (lower.endsWith(QStringLiteral(".md")) || lower.endsWith(QStringLiteral(".markdown")) ||
+        lower.endsWith(QStringLiteral(".mdx"))) {
+        return makeIcon(IconId::DocumentMd, 14, QColor(0x38, 0xbd, 0xf8));
+    }
+    if (lower.endsWith(QStringLiteral(".html")) || lower.endsWith(QStringLiteral(".htm")) ||
+        lower.endsWith(QStringLiteral(".xhtml"))) {
+        return makeIcon(IconId::GlobeHtml, 14, QColor(0xf5, 0x9e, 0x0b));
+    }
+    if (lower.endsWith(QStringLiteral(".pdf"))) {
+        return makeIcon(IconId::DocumentPdf, 14, QColor(0xef, 0x44, 0x44));
+    }
+    if (lower.endsWith(QStringLiteral(".json")) || lower.endsWith(QStringLiteral(".toml")) ||
+        lower.endsWith(QStringLiteral(".csv")) || lower.endsWith(QStringLiteral(".tsv"))) {
+        return makeIcon(IconId::DataTable, 14, QColor(0x4a, 0xde, 0x80));
+    }
+    if (lower.endsWith(QStringLiteral(".obj")) || lower.endsWith(QStringLiteral(".stl"))) {
+        return makeIcon(IconId::MeshCube3d, 14, QColor(0x38, 0xbd, 0xf8));
+    }
     if (lower.endsWith(QStringLiteral(".jpg")) || lower.endsWith(QStringLiteral(".jpeg")) ||
         lower.endsWith(QStringLiteral(".png")) || lower.endsWith(QStringLiteral(".gif")) ||
-        lower.endsWith(QStringLiteral(".webp")) || lower.endsWith(QStringLiteral(".bmp"))) {
+        lower.endsWith(QStringLiteral(".webp")) || lower.endsWith(QStringLiteral(".bmp")) ||
+        lower.endsWith(QStringLiteral(".ico"))) {
         return makeIcon(IconId::ImageMedia, 14, QColor(0xa7, 0x8b, 0xfa));
     }
     if (lower.endsWith(QStringLiteral(".bin")) || lower.endsWith(QStringLiteral(".elf")) ||
-        lower.endsWith(QStringLiteral(".wasm")) || lower.endsWith(QStringLiteral(".zst"))) {
+        lower.endsWith(QStringLiteral(".so")) || lower.endsWith(QStringLiteral(".o")) ||
+        lower.endsWith(QStringLiteral(".a")) || lower.endsWith(QStringLiteral(".wasm")) ||
+        lower.endsWith(QStringLiteral(".zst")) || lower.endsWith(QStringLiteral(".db")) ||
+        lower.endsWith(QStringLiteral(".sqlite"))) {
         return makeIcon(IconId::BinaryHex, 14, QColor(0x94, 0xa3, 0xb8));
     }
     return makeIcon(IconId::FileCode, 14, QColor(0x38, 0xbd, 0xf8));

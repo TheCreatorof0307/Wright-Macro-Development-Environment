@@ -134,6 +134,10 @@ public:
     [[nodiscard]] DockRole defaultRole() const { return defaultRole_; }
     [[nodiscard]] bool isFocusedGroup() const { return focused_; }
     [[nodiscard]] const std::vector<DockTabButton*>& tabButtons() const { return tabButtons_; }
+    [[nodiscard]] QPushButton* splitRightBtn() const { return splitRightBtn_; }
+    [[nodiscard]] QPushButton* splitDownBtn() const { return splitDownBtn_; }
+    [[nodiscard]] QPushButton* floatBtn() const { return floatBtn_; }
+    [[nodiscard]] QPushButton* overflowBtn() const { return moreBtn_; }
 
 signals:
     void currentPanelChanged(DockTabGroup* group, const QString& panelId);
@@ -144,11 +148,15 @@ signals:
     void tabDragMoved(DockTabGroup* sourceGroup, const QString& panelId, const QPoint& globalPos);
     void tabDragDropped(DockTabGroup* sourceGroup, const QString& panelId, const QPoint& globalPos);
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private slots:
     void showOverflowMenu();
 
 private:
     void refreshTabActiveStates();
+    void updateHeaderActionButtons();
 
     DockRole defaultRole_{DockRole::Tool};
     bool focused_{false};
