@@ -10,6 +10,7 @@
 #include <QDialog>
 #include <QFont>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -232,6 +233,8 @@ public:
     [[nodiscard]] std::vector<QLabel*> cardValueLabels() const {
         return {transportVal_, toolsVal_, semanticVal_, securityVal_};
     }
+    [[nodiscard]] std::vector<QFrame*> telemetryCards() const { return cards_; }
+    [[nodiscard]] std::vector<QPushButton*> actionButtons() const { return actionButtons_; }
 
 signals:
     void openFolderRequested();
@@ -239,12 +242,22 @@ signals:
     void commandPaletteRequested();
     void systemProbeRequested();
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private:
+    void reflowWelcomeGrids(int availWidth);
+
     QLabel* brandIconLabel_{nullptr};
     QLabel* transportVal_{nullptr};
     QLabel* toolsVal_{nullptr};
     QLabel* semanticVal_{nullptr};
     QLabel* securityVal_{nullptr};
+    QGridLayout* cardGrid_{nullptr};
+    QGridLayout* actGrid_{nullptr};
+    std::vector<QFrame*> cards_;
+    std::vector<QPushButton*> actionButtons_;
+    bool singleColMode_{false};
 };
 
 class ActivityRail final : public QFrame {
@@ -608,7 +621,11 @@ signals:
     void operationCompleted(const QString& opName, uint64_t durationUs);
     void statusNotification(const QString& msg, bool isError);
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private:
+    void reflowAdaptiveControls(int panelWidth);
     void upsertTelemetryRow(
         const QString& key,
         const QString& checkName,
@@ -621,6 +638,12 @@ private:
     QString workspaceRoot_;
     QString activeTargetPath_;
     uint64_t activeJobId_{0};
+
+    QGridLayout* astForm_{nullptr};
+    QGridLayout* probeGrid_{nullptr};
+    QLabel* symLbl_{nullptr};
+    QLabel* guardLbl_{nullptr};
+    bool compactMode_{false};
 
     QComboBox* transformCombo_{nullptr};
     QLineEdit* symbolEdit_{nullptr};

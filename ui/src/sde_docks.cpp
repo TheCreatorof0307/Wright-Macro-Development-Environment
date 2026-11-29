@@ -1212,113 +1212,131 @@ QString VcsPanel::selectedOpHash() const {
 SynthesisTelemetryPanel::SynthesisTelemetryPanel(ipc::WrightKernelClient& client, QWidget* parent)
     : QWidget(parent),
       client_(client) {
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(10, 10, 10, 10);
-    layout->setSpacing(10);
+    layout->setContentsMargins(8, 6, 8, 6);
+    layout->setSpacing(6);
 
-    // Section 1: Deterministic AST Transform (clean stacked form rows — zero crushing!)
+    // Section 1: Deterministic AST Transform (adaptive 4-col wide / stacked compact layout)
     auto* astSectionLbl = new QLabel(QStringLiteral("DETERMINISTIC AST SYNTHESIS"), this);
     astSectionLbl->setObjectName(QStringLiteral("PanelSectionTitle"));
     astSectionLbl->setTextFormat(Qt::PlainText);
 
-    auto* astForm = new QGridLayout();
-    astForm->setHorizontalSpacing(8);
-    astForm->setVerticalSpacing(6);
+    astForm_ = new QGridLayout();
+    astForm_->setHorizontalSpacing(6);
+    astForm_->setVerticalSpacing(4);
 
     auto* tLbl = new QLabel(QStringLiteral("Transform"), this);
     tLbl->setTextFormat(Qt::PlainText);
     tLbl->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
     transformCombo_ = new QComboBox(this);
+    transformCombo_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     transformCombo_->addItem(QStringLiteral("wrap_with_premise_guard"));
     transformCombo_->addItem(QStringLiteral("normalize_numeric_precision_comment"));
-    astForm->addWidget(tLbl, 0, 0);
-    astForm->addWidget(transformCombo_, 0, 1, 1, 3);
+    astForm_->addWidget(tLbl, 0, 0);
+    astForm_->addWidget(transformCombo_, 0, 1, 1, 3);
 
-    auto* symLbl = new QLabel(QStringLiteral("Target Symbol"), this);
-    symLbl->setTextFormat(Qt::PlainText);
-    symLbl->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
+    symLbl_ = new QLabel(QStringLiteral("Target Symbol"), this);
+    symLbl_->setTextFormat(Qt::PlainText);
+    symLbl_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
     symbolEdit_ = new QLineEdit(this);
+    symbolEdit_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    symbolEdit_->setMinimumWidth(64);
     symbolEdit_->setPlaceholderText(QStringLiteral("Optional symbol name"));
 
-    auto* guardLbl = new QLabel(QStringLiteral("Guard"), this);
-    guardLbl->setTextFormat(Qt::PlainText);
-    guardLbl->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
+    guardLbl_ = new QLabel(QStringLiteral("Guard"), this);
+    guardLbl_->setTextFormat(Qt::PlainText);
+    guardLbl_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
     guardEdit_ = new QLineEdit(this);
+    guardEdit_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    guardEdit_->setMinimumWidth(64);
     guardEdit_->setPlaceholderText(QStringLiteral("Boolean invariant"));
 
-    astForm->addWidget(symLbl, 1, 0);
-    astForm->addWidget(symbolEdit_, 1, 1);
-    astForm->addWidget(guardLbl, 1, 2);
-    astForm->addWidget(guardEdit_, 1, 3);
-    astForm->setColumnStretch(1, 1);
-    astForm->setColumnStretch(3, 1);
+    astForm_->addWidget(symLbl_, 1, 0);
+    astForm_->addWidget(symbolEdit_, 1, 1);
+    astForm_->addWidget(guardLbl_, 1, 2);
+    astForm_->addWidget(guardEdit_, 1, 3);
+    astForm_->setColumnStretch(1, 1);
+    astForm_->setColumnStretch(3, 1);
 
     synthAstBtn_ = new QPushButton(QStringLiteral("Synthesize Quarantined AST Patch"), this);
+    synthAstBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     synthAstBtn_->setIcon(icons::makeIcon(icons::IconId::SynthesisSpark, 14, QColor(0x38, 0xbd, 0xf8)));
 
     // Section 2: FFI Shim + SeccompBPF Plugin Gate
     auto* ffiRow = new QHBoxLayout();
     ffiRow->setSpacing(6);
     cDeclEdit_ = new QLineEdit(this);
+    cDeclEdit_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    cDeclEdit_->setMinimumWidth(80);
     cDeclEdit_->setPlaceholderText(QStringLiteral("C prototype (e.g. double compute(const uint32_t *p, size_t n);)"));
     synthFfiBtn_ = new QPushButton(QStringLiteral("Generate FFI Shim"), this);
+    synthFfiBtn_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     ffiRow->addWidget(cDeclEdit_, 1);
     ffiRow->addWidget(synthFfiBtn_);
 
     auto* pluginRow = new QHBoxLayout();
     pluginRow->setSpacing(6);
     pluginPathEdit_ = new QLineEdit(this);
+    pluginPathEdit_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    pluginPathEdit_->setMinimumWidth(80);
     pluginPathEdit_->setPlaceholderText(QStringLiteral("Optional sandboxed plugin (.so or worker)"));
     allowAgentsCheck_ = new QCheckBox(QStringLiteral("SeccompBPF"), this);
     allowAgentsCheck_->setChecked(false);
     runPluginBtn_ = new QPushButton(QStringLiteral("Run"), this);
+    runPluginBtn_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     pluginRow->addWidget(pluginPathEdit_, 1);
     pluginRow->addWidget(allowAgentsCheck_);
     pluginRow->addWidget(runPluginBtn_);
 
-    // Section 3: Uniform 2-row Integrity & System Probe Grid (never cramped into 1 narrow line)
+    // Section 3: Adaptive Integrity & System Probe Grid (reflows 3-col -> 2-col below 350px)
     auto* probeSectionLbl = new QLabel(QStringLiteral("INTEGRITY / KERNEL PROBES"), this);
     probeSectionLbl->setObjectName(QStringLiteral("PanelSectionTitle"));
     probeSectionLbl->setTextFormat(Qt::PlainText);
 
-    auto* probeGrid = new QGridLayout();
-    probeGrid->setHorizontalSpacing(6);
-    probeGrid->setVerticalSpacing(6);
+    probeGrid_ = new QGridLayout();
+    probeGrid_->setHorizontalSpacing(6);
+    probeGrid_->setVerticalSpacing(4);
     scrubBtn_ = new QPushButton(QStringLiteral("ECC Scrub"), this);
     enforceBtn_ = new QPushButton(QStringLiteral("Type Audit"), this);
     probeAirgapBtn_ = new QPushButton(QStringLiteral("Air-Gap"), this);
     probeSysBtn_ = new QPushButton(QStringLiteral("System Probe"), this);
     probeJobBtn_ = new QPushButton(QStringLiteral("Job Probe"), this);
+    for (QPushButton* b : {scrubBtn_, enforceBtn_, probeAirgapBtn_, probeSysBtn_, probeJobBtn_}) {
+        b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    }
 
-    probeGrid->addWidget(scrubBtn_, 0, 0);
-    probeGrid->addWidget(enforceBtn_, 0, 1);
-    probeGrid->addWidget(probeAirgapBtn_, 0, 2);
-    probeGrid->addWidget(probeSysBtn_, 1, 0);
-    probeGrid->addWidget(probeJobBtn_, 1, 1);
+    probeGrid_->addWidget(scrubBtn_, 0, 0);
+    probeGrid_->addWidget(enforceBtn_, 0, 1);
+    probeGrid_->addWidget(probeAirgapBtn_, 0, 2);
+    probeGrid_->addWidget(probeSysBtn_, 1, 0);
+    probeGrid_->addWidget(probeJobBtn_, 1, 1);
 
     summaryLabel_ = new QLabel(QStringLiteral("Synthesis & Probes: Idle (0.0% background polling)"), this);
     summaryLabel_->setTextFormat(Qt::PlainText);
     summaryLabel_->setWordWrap(true);
+    summaryLabel_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     summaryLabel_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
 
     telemetryTree_ = new QTreeWidget(this);
+    telemetryTree_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     telemetryTree_->setHeaderLabels({QStringLiteral("Metric"), QStringLiteral("Status"), QStringLiteral("Detail")});
     telemetryTree_->setRootIsDecorated(false);
     telemetryTree_->setIndentation(0);
+    telemetryTree_->setWordWrap(true);
     telemetryTree_->setTextElideMode(Qt::ElideNone);
-    telemetryTree_->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     telemetryTree_->header()->setStretchLastSection(true);
     telemetryTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     telemetryTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    telemetryTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    telemetryTree_->header()->setSectionResizeMode(2, QHeaderView::Stretch);
 
     layout->addWidget(astSectionLbl);
-    layout->addLayout(astForm);
+    layout->addLayout(astForm_);
     layout->addWidget(synthAstBtn_);
     layout->addLayout(ffiRow);
     layout->addLayout(pluginRow);
     layout->addWidget(probeSectionLbl);
-    layout->addLayout(probeGrid);
+    layout->addLayout(probeGrid_);
     layout->addWidget(summaryLabel_);
     layout->addWidget(telemetryTree_, 1);
 
@@ -1342,6 +1360,55 @@ SynthesisTelemetryPanel::SynthesisTelemetryPanel(ipc::WrightKernelClient& client
     connect(probeSysBtn_, &QPushButton::clicked, this, [this]() { (void)runSystemProbe(); });
     connect(probeJobBtn_, &QPushButton::clicked, this, [this]() { (void)runJobProbe(activeJobId_); });
     connect(probeAirgapBtn_, &QPushButton::clicked, this, [this]() { (void)runAirgapProbe(); });
+}
+
+void SynthesisTelemetryPanel::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    reflowAdaptiveControls(event->size().width());
+}
+
+void SynthesisTelemetryPanel::reflowAdaptiveControls(int panelWidth) {
+    if (!astForm_ || !probeGrid_ || panelWidth <= 0) return;
+    const bool wantCompact = (panelWidth < 350);
+    if (wantCompact == compactMode_) return;
+    compactMode_ = wantCompact;
+
+    astForm_->removeWidget(symLbl_);
+    astForm_->removeWidget(symbolEdit_);
+    astForm_->removeWidget(guardLbl_);
+    astForm_->removeWidget(guardEdit_);
+
+    for (QPushButton* b : {scrubBtn_, enforceBtn_, probeAirgapBtn_, probeSysBtn_, probeJobBtn_}) {
+        probeGrid_->removeWidget(b);
+    }
+
+    if (compactMode_) {
+        astForm_->addWidget(symLbl_, 1, 0);
+        astForm_->addWidget(symbolEdit_, 1, 1, 1, 3);
+        astForm_->addWidget(guardLbl_, 2, 0);
+        astForm_->addWidget(guardEdit_, 2, 1, 1, 3);
+        astForm_->setColumnStretch(1, 1);
+        astForm_->setColumnStretch(3, 0);
+
+        probeGrid_->addWidget(scrubBtn_, 0, 0);
+        probeGrid_->addWidget(enforceBtn_, 0, 1);
+        probeGrid_->addWidget(probeAirgapBtn_, 1, 0);
+        probeGrid_->addWidget(probeSysBtn_, 1, 1);
+        probeGrid_->addWidget(probeJobBtn_, 2, 0, 1, 2);
+    } else {
+        astForm_->addWidget(symLbl_, 1, 0);
+        astForm_->addWidget(symbolEdit_, 1, 1);
+        astForm_->addWidget(guardLbl_, 1, 2);
+        astForm_->addWidget(guardEdit_, 1, 3);
+        astForm_->setColumnStretch(1, 1);
+        astForm_->setColumnStretch(3, 1);
+
+        probeGrid_->addWidget(scrubBtn_, 0, 0);
+        probeGrid_->addWidget(enforceBtn_, 0, 1);
+        probeGrid_->addWidget(probeAirgapBtn_, 0, 2);
+        probeGrid_->addWidget(probeSysBtn_, 1, 0);
+        probeGrid_->addWidget(probeJobBtn_, 1, 1);
+    }
 }
 
 void SynthesisTelemetryPanel::upsertTelemetryRow(

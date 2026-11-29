@@ -660,29 +660,31 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     scrollArea->setWidget(page);
 
     auto* outer = new QVBoxLayout(page);
-    outer->setContentsMargins(20, 14, 20, 14);
+    outer->setContentsMargins(16, 10, 16, 10);
     outer->addStretch(1);
 
     auto* centerBox = new QWidget(page);
-    centerBox->setMaximumWidth(740);
+    centerBox->setMaximumWidth(720);
+    centerBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* v = new QVBoxLayout(centerBox);
     v->setContentsMargins(0, 0, 0, 0);
-    v->setSpacing(12);
+    v->setSpacing(10);
 
     auto* hdrRow = new QHBoxLayout();
-    hdrRow->setSpacing(14);
+    hdrRow->setSpacing(12);
     brandIconLabel_ = new QLabel(centerBox);
-    brandIconLabel_->setPixmap(icons::loadBrandPixmap(48));
-    brandIconLabel_->setFixedSize(48, 48);
+    brandIconLabel_->setPixmap(icons::loadBrandPixmap(42));
+    brandIconLabel_->setFixedSize(42, 42);
 
     auto* titleCol = new QVBoxLayout();
-    titleCol->setSpacing(3);
+    titleCol->setSpacing(2);
     auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.3.1"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
-    titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 21px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
+    titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
     subLbl->setTextFormat(Qt::PlainText);
-    subLbl->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 13px; background: transparent;"));
+    subLbl->setWordWrap(true);
+    subLbl->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 12px; background: transparent;"));
     titleCol->addWidget(titleLbl);
     titleCol->addWidget(subLbl);
 
@@ -690,23 +692,22 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     hdrRow->addLayout(titleCol, 1);
     v->addLayout(hdrRow);
 
-    auto* grid = new QGridLayout();
-    grid->setHorizontalSpacing(12);
-    grid->setVerticalSpacing(12);
+    cardGrid_ = new QGridLayout();
+    cardGrid_->setHorizontalSpacing(10);
+    cardGrid_->setVerticalSpacing(8);
 
     auto makeCard = [centerBox](const QString& title, const QString& initialVal, QLabel*& outVal, icons::IconId ico, const QColor& tint) {
         auto* card = new QFrame(centerBox);
         card->setObjectName(QStringLiteral("TelemetryCard"));
-        card->setMinimumHeight(86);
         card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
         auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(12, 10, 12, 10);
-        cl->setSpacing(5);
+        cl->setContentsMargins(12, 8, 12, 10);
+        cl->setSpacing(4);
 
         auto* top = new QHBoxLayout();
         top->setSpacing(6);
         auto* iconLbl = new QLabel(card);
-        iconLbl->setPixmap(icons::renderVectorPixmap(ico, 15, tint));
+        iconLbl->setPixmap(icons::renderVectorPixmap(ico, 14, tint));
         iconLbl->setStyleSheet(QStringLiteral("background: transparent;"));
         auto* tLbl = new QLabel(title, card);
         tLbl->setTextFormat(Qt::PlainText);
@@ -718,31 +719,39 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
         outVal = new QLabel(initialVal, card);
         outVal->setTextFormat(Qt::PlainText);
         outVal->setWordWrap(true);
-        outVal->setMinimumHeight(34);
-        outVal->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::MinimumExpanding);
+        outVal->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
         outVal->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-        outVal->setStyleSheet(QStringLiteral("color: #E2E8F0; font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; background: transparent;"));
+        outVal->setStyleSheet(QStringLiteral("color: #E2E8F0; font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; background: transparent; padding: 2px 0px;"));
 
         cl->addLayout(top);
         cl->addWidget(outVal);
         return card;
     };
 
-    grid->addWidget(makeCard(QStringLiteral("KERNEL TRANSPORT"), QStringLiteral("Connecting..."), transportVal_, icons::IconId::ReconnectBolt, QColor(0x22, 0xc5, 0x5e)), 0, 0);
-    grid->addWidget(makeCard(QStringLiteral("CAPABILITY INDEX"), QStringLiteral("Loading PATH tools..."), toolsVal_, icons::IconId::SearchMagnifier, QColor(0x38, 0xbd, 0xf8)), 0, 1);
-    grid->addWidget(makeCard(QStringLiteral("SEMANTIC ENGINE"), QStringLiteral("No Workspace Bound"), semanticVal_, icons::IconId::SemanticGraph, QColor(0xa7, 0x8b, 0xfa)), 1, 0);
-    grid->addWidget(makeCard(QStringLiteral("INTEGRITY / SECURITY"), QStringLiteral("Air-Gapped · Agents OFF · RS(4,2) Ready"), securityVal_, icons::IconId::ShieldStage, QColor(0x22, 0xc5, 0x5e)), 1, 1);
-    v->addLayout(grid);
+    cards_ = {
+        makeCard(QStringLiteral("KERNEL TRANSPORT"), QStringLiteral("Connecting..."), transportVal_, icons::IconId::ReconnectBolt, QColor(0x22, 0xc5, 0x5e)),
+        makeCard(QStringLiteral("CAPABILITY INDEX"), QStringLiteral("Loading PATH tools..."), toolsVal_, icons::IconId::SearchMagnifier, QColor(0x38, 0xbd, 0xf8)),
+        makeCard(QStringLiteral("SEMANTIC ENGINE"), QStringLiteral("No Workspace Bound"), semanticVal_, icons::IconId::SemanticGraph, QColor(0xa7, 0x8b, 0xfa)),
+        makeCard(QStringLiteral("INTEGRITY / SECURITY"), QStringLiteral("Air-Gapped · Agents OFF · RS(4,2) Ready"), securityVal_, icons::IconId::ShieldStage, QColor(0x22, 0xc5, 0x5e)),
+    };
+    cardGrid_->addWidget(cards_[0], 0, 0);
+    cardGrid_->addWidget(cards_[1], 0, 1);
+    cardGrid_->addWidget(cards_[2], 1, 0);
+    cardGrid_->addWidget(cards_[3], 1, 1);
+    cardGrid_->setColumnStretch(0, 1);
+    cardGrid_->setColumnStretch(1, 1);
+    v->addLayout(cardGrid_);
 
-    auto* actGrid = new QGridLayout();
-    actGrid->setHorizontalSpacing(10);
-    actGrid->setVerticalSpacing(10);
+    actGrid_ = new QGridLayout();
+    actGrid_->setHorizontalSpacing(8);
+    actGrid_->setVerticalSpacing(8);
 
     auto makeActionBtn = [centerBox](const QString& label, icons::IconId ico) {
         auto* btn = new QPushButton(label, centerBox);
         btn->setObjectName(QStringLiteral("WelcomeActionBtn"));
-        btn->setIcon(icons::makeIcon(ico, 16, QColor(0x38, 0xbd, 0xf8)));
-        btn->setMinimumHeight(40);
+        btn->setIcon(icons::makeIcon(ico, 15, QColor(0x38, 0xbd, 0xf8)));
+        btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        btn->setStyleSheet(QStringLiteral("padding: 8px 12px;"));
         return btn;
     };
 
@@ -752,11 +761,14 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     auto* paletteBtn = makeActionBtn(QStringLiteral("Command / Tool Palette    Ctrl+K"), icons::IconId::SearchMagnifier);
     auto* probeBtn = makeActionBtn(QStringLiteral("Run System Integrity Probe"), icons::IconId::ProbePulse);
 
-    actGrid->addWidget(openWsBtn, 0, 0);
-    actGrid->addWidget(openFileBtn, 0, 1);
-    actGrid->addWidget(paletteBtn, 1, 0);
-    actGrid->addWidget(probeBtn, 1, 1);
-    v->addLayout(actGrid);
+    actionButtons_ = {openWsBtn, openFileBtn, paletteBtn, probeBtn};
+    actGrid_->addWidget(openWsBtn, 0, 0);
+    actGrid_->addWidget(openFileBtn, 0, 1);
+    actGrid_->addWidget(paletteBtn, 1, 0);
+    actGrid_->addWidget(probeBtn, 1, 1);
+    actGrid_->setColumnStretch(0, 1);
+    actGrid_->setColumnStretch(1, 1);
+    v->addLayout(actGrid_);
 
     auto* foot = new QLabel(
         QStringLiteral("Ctrl+K Palette  ·  Ctrl+S Double-Lock Save  ·  Drag any tab onto the 5-zone compass to split or float windows"),
@@ -764,7 +776,8 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     foot->setTextFormat(Qt::PlainText);
     foot->setAlignment(Qt::AlignCenter);
     foot->setWordWrap(true);
-    foot->setStyleSheet(QStringLiteral("color: #64748B; font-size: 11px; padding-top: 4px; background: transparent;"));
+    foot->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    foot->setStyleSheet(QStringLiteral("color: #64748B; font-size: 11px; padding-top: 2px; background: transparent;"));
     v->addWidget(foot);
 
     auto* hCenter = new QHBoxLayout();
@@ -772,12 +785,43 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     hCenter->addWidget(centerBox, 1);
     hCenter->addStretch(1);
     outer->addLayout(hCenter);
-    outer->addStretch(2);
+    outer->addStretch(1);
 
     connect(openWsBtn, &QPushButton::clicked, this, &WelcomeSurface::openFolderRequested);
     connect(openFileBtn, &QPushButton::clicked, this, &WelcomeSurface::openFileRequested);
     connect(paletteBtn, &QPushButton::clicked, this, &WelcomeSurface::commandPaletteRequested);
     connect(probeBtn, &QPushButton::clicked, this, &WelcomeSurface::systemProbeRequested);
+}
+
+void WelcomeSurface::resizeEvent(QResizeEvent* event) {
+    QFrame::resizeEvent(event);
+    reflowWelcomeGrids(event->size().width());
+}
+
+void WelcomeSurface::reflowWelcomeGrids(int availWidth) {
+    if (!cardGrid_ || !actGrid_ || availWidth <= 0) return;
+    const bool wantSingle = (availWidth < 500);
+    if (wantSingle == singleColMode_) return;
+    singleColMode_ = wantSingle;
+
+    for (QFrame* c : cards_) cardGrid_->removeWidget(c);
+    for (QPushButton* b : actionButtons_) actGrid_->removeWidget(b);
+
+    if (singleColMode_) {
+        for (int i = 0; i < static_cast<int>(cards_.size()); ++i) {
+            cardGrid_->addWidget(cards_[static_cast<std::size_t>(i)], i, 0, 1, 2);
+        }
+        for (int i = 0; i < static_cast<int>(actionButtons_.size()); ++i) {
+            actGrid_->addWidget(actionButtons_[static_cast<std::size_t>(i)], i, 0, 1, 2);
+        }
+    } else {
+        for (int i = 0; i < static_cast<int>(cards_.size()); ++i) {
+            cardGrid_->addWidget(cards_[static_cast<std::size_t>(i)], i / 2, i % 2);
+        }
+        for (int i = 0; i < static_cast<int>(actionButtons_.size()); ++i) {
+            actGrid_->addWidget(actionButtons_[static_cast<std::size_t>(i)], i / 2, i % 2);
+        }
+    }
 }
 
 void WelcomeSurface::updateTelemetry(
@@ -833,6 +877,15 @@ void WelcomeSurface::updateTelemetry(
     securityVal_->setText(
         agentsEnabled ? QStringLiteral("SeccompBPF Active · RS(4,2) Ready")
                       : QStringLiteral("Air-Gapped · Agents OFF · RS(4,2) Ready"));
+
+    for (QLabel* lbl : {transportVal_, toolsVal_, semanticVal_, securityVal_}) {
+        lbl->updateGeometry();
+    }
+    for (QFrame* c : cards_) {
+        c->updateGeometry();
+    }
+    if (cardGrid_) cardGrid_->invalidate();
+    if (layout()) layout()->activate();
 }
 
 // ============================================================================
@@ -913,11 +966,11 @@ void ActivityRail::setBottomVisible(bool visible) {
 CommandHeader::CommandHeader(QWidget* parent)
     : QFrame(parent) {
     setObjectName(QStringLiteral("CommandHeader"));
-    setFixedHeight(42);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
     auto* row = new QHBoxLayout(this);
     row->setContentsMargins(10, 4, 10, 4);
-    row->setSpacing(8);
+    row->setSpacing(6);
 
     auto* brandMark = new QLabel(this);
     brandMark->setPixmap(icons::loadBrandPixmap(22));
@@ -938,7 +991,8 @@ CommandHeader::CommandHeader(QWidget* parent)
         this);
     paletteBtn_->setObjectName(QStringLiteral("CommandPaletteTrigger"));
     paletteBtn_->setIcon(icons::makeIcon(icons::IconId::SearchMagnifier, 14, QColor(0x64, 0x74, 0x8b)));
-    paletteBtn_->setMinimumWidth(260);
+    paletteBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    paletteBtn_->setMinimumWidth(140);
     paletteBtn_->setMaximumWidth(520);
 
     saveBtn_ = new QPushButton(QStringLiteral("Save Verified"), this);
@@ -1403,8 +1457,9 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
 
     buildDefaultBspLayout();
 
-    // Status Bar (28px+ Fixed Minimum Height — Decoupled SHM RTT vs Op Duration)
-    statusBar()->setMinimumHeight(28);
+    // Status Bar (Responsive height — Decoupled SHM RTT vs Op Duration)
+    statusBar()->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    statusBar()->setContentsMargins(4, 1, 4, 1);
     statusIdentitySeg_ = new QLabel(this);
     statusIdentitySeg_->setTextFormat(Qt::PlainText);
     statusIdentitySeg_->setObjectName(QStringLiteral("StatusSegment"));
@@ -2991,17 +3046,47 @@ int runRealRepoFalsification(const QString& socketPath) {
         return 1;
     }
 
-    // 3. Verify WelcomeSurface card labels never clip vertically AND zero mnemonic leaks
+    // 3. Verify WelcomeSurface card labels & action buttons never clip OR overlap across responsive widths
+    QCoreApplication::processEvents();
     for (QLabel* cardLbl : win.welcomeSurface()->cardValueLabels()) {
-        if (cardLbl->isVisible() && cardLbl->height() < cardLbl->sizeHint().height()) {
+        if (!cardLbl->isVisible()) continue;
+        const int needH = cardLbl->hasHeightForWidth()
+                              ? cardLbl->heightForWidth(std::max(80, cardLbl->width()))
+                              : cardLbl->sizeHint().height();
+        if (cardLbl->height() < needH) {
             std::cerr << "FAIL F11: WelcomeSurface card label clipped height=" << cardLbl->height()
-                      << " < sizeHint=" << cardLbl->sizeHint().height() << " text=" << cardLbl->text().toStdString() << "\n";
+                      << " < needHeight=" << needH << " text=" << cardLbl->text().toStdString() << "\n";
+            return 1;
+        }
+    }
+    for (QFrame* card : win.welcomeSurface()->telemetryCards()) {
+        for (QPushButton* btn : win.welcomeSurface()->actionButtons()) {
+            if (card->isVisible() && btn->isVisible() && card->geometry().intersects(btn->geometry())) {
+                std::cerr << "FAIL F12: WelcomeSurface card overlapped action button\n";
+                return 1;
+            }
+        }
+    }
+    for (QPushButton* btn : win.welcomeSurface()->actionButtons()) {
+        if (btn->isVisible() && btn->height() < btn->sizeHint().height()) {
+            std::cerr << "FAIL F12: WelcomeSurface button clipped height=" << btn->height()
+                      << " < sizeHint=" << btn->sizeHint().height() << "\n";
             return 1;
         }
     }
     if (!checkNoMnemonicLeaks(&win, "F11")) {
         return 1;
     }
+
+    // 4. Verify adaptive compact resize behavior without clipping before restoring 1440x900
+    win.resize(960, 640);
+    QCoreApplication::processEvents();
+    if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2) {
+        std::cerr << "FAIL F12: responsive StatusBar clipped at compact width\n";
+        return 1;
+    }
+    win.resize(1440, 900);
+    QCoreApplication::processEvents();
 
     // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.3.1 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
@@ -3108,7 +3193,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
             }
         }
     }
-    if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 8 ||
+    if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
         !win.statusBarText().contains(QStringLiteral("Wright SDE v1.3.1 (Kernel v1.3.1)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
