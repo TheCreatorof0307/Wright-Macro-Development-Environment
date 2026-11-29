@@ -25,6 +25,10 @@ use wright_kerneld::registry::{
 use wright_kerneld::integrity::{
     crc32c_hw, ecc_scrub_repo, enforce_types, probe_airgap, probe_job, probe_system_with_context,
 };
+use wright_kerneld::pipeline::{
+    AgentSession, PipelineEngine, PipelineError, PipelineRun, ProposalFileInput,
+    QuarantinedPatchBundle,
+};
 use wright_kerneld::semantic::{
     AstQueryEngine, AttestOutcome, SemanticGraph, classify_file_kind, is_binary_or_media,
     is_unbounded_workspace_root, validate_premise_ast, verify_and_attest,
@@ -406,6 +410,7 @@ struct SharedKernelContext {
     prev_pkg_throttle: AtomicU64,
     prev_core_throttle: AtomicU64,
     supervisor: JobSupervisor,
+    pipeline: Mutex<PipelineEngine>,
 }
 
 impl SharedKernelContext {
@@ -419,6 +424,7 @@ impl SharedKernelContext {
         let premise_sha256_hex = blake3_hex(&premise_bytes);
         let supervisor = JobSupervisor::new(db_path.clone(), confirm_secret)
             .expect("failed to start JobSupervisor");
+        let pipeline_engine = PipelineEngine::new(db_path.clone());
         Arc::new(Self {
             db_path,
             confirm_secret,
@@ -438,6 +444,7 @@ impl SharedKernelContext {
             prev_pkg_throttle: AtomicU64::new(u64::MAX),
             prev_core_throttle: AtomicU64::new(u64::MAX),
             supervisor,
+            pipeline: Mutex::new(pipeline_engine),
         })
     }
 
@@ -959,7 +966,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("1.4.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("1.5.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -2887,6 +2894,359 @@ fn dispatch_rpc(
                 }
             }
         }
+        "pipeline_start" => {
+            let Some(ws_root) = as_str(map_get(params, "workspace_root"))
+                .or_else(|| as_str(map_get(params, "repo_root")))
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let recipe_id = as_str(map_get(params, "recipe_id")).unwrap_or("premise_ffi_audit_synth");
+            let goal = as_str(map_get(params, "goal")).unwrap_or("");
+            let target_path = as_str(map_get(params, "target_path"));
+            let allow_agents = matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
+            let use_agent_plugin =
+                matches!(map_get(params, "use_agent_plugin"), Some(MsgValue::Bool(true)));
+            let run_all = !matches!(map_get(params, "run_all"), Some(MsgValue::Bool(false)));
+
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            match eng.start_pipeline(
+                Path::new(ws_root),
+                recipe_id,
+                goal,
+                target_path,
+                allow_agents,
+                use_agent_plugin,
+                run_all,
+                &state.shared.premise_rules,
+            ) {
+                Ok(run) => {
+                    let sess = eng.active_agent_session().cloned();
+                    pipeline_run_to_msg(run, sess)
+                }
+                Err(PipelineError::PolicyBlocked(msg)) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                            (MsgValue::Str("code".into()), MsgValue::Str("POLICY_BLOCKED".into())),
+                            (MsgValue::Str("error".into()), MsgValue::Str(msg)),
+                            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                        ]),
+                        ns,
+                    );
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "pipeline_step" => {
+            let Some(pid) = as_str(map_get(params, "pipeline_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'pipeline_id'", ns), ns);
+            };
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            match eng.step_pipeline(pid, &state.shared.premise_rules) {
+                Ok(run) => {
+                    let sess = eng.active_agent_session().cloned();
+                    pipeline_run_to_msg(run, sess)
+                }
+                Err(PipelineError::PolicyBlocked(msg)) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                            (MsgValue::Str("code".into()), MsgValue::Str("POLICY_BLOCKED".into())),
+                            (MsgValue::Str("error".into()), MsgValue::Str(msg)),
+                            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                        ]),
+                        ns,
+                    );
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "pipeline_pause" => {
+            let Some(pid) = as_str(map_get(params, "pipeline_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'pipeline_id'", ns), ns);
+            };
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            match eng.pause_pipeline(pid) {
+                Ok(run) => {
+                    let sess = eng.active_agent_session().cloned();
+                    pipeline_run_to_msg(run, sess)
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "pipeline_kill" => {
+            let Some(pid) = as_str(map_get(params, "pipeline_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'pipeline_id'", ns), ns);
+            };
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            match eng.kill_pipeline(pid) {
+                Ok(run) => {
+                    let sess = eng.active_agent_session().cloned();
+                    pipeline_run_to_msg(run, sess)
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "pipeline_status" => {
+            let pid_opt = as_str(map_get(params, "pipeline_id"));
+            let eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let sess = eng.active_agent_session().cloned();
+            if let Some(pid) = pid_opt {
+                match eng.get_run(pid).cloned() {
+                    Some(run) => pipeline_run_to_msg(run, sess),
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(format!("pipeline not found: {pid}"), ns), ns);
+                    }
+                }
+            } else {
+                agent_session_to_msg(sess.as_ref())
+            }
+        }
+        "pipeline_bundle" => {
+            let Some(bid) = as_str(map_get(params, "bundle_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'bundle_id'", ns), ns);
+            };
+            let eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            match eng.get_bundle(bid).cloned() {
+                Some(b) => bundle_to_msg(b),
+                None => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(format!("bundle not found: {bid}"), ns), ns);
+                }
+            }
+        }
+        "apply_pipeline_bundle" | "pipeline_apply_all" => {
+            let Some(ws_root) = as_str(map_get(params, "workspace_root"))
+                .or_else(|| as_str(map_get(params, "repo_root")))
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(bid) = as_str(map_get(params, "bundle_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'bundle_id'", ns), ns);
+            };
+            let pid_opt = as_str(map_get(params, "pipeline_id"));
+            let res = {
+                let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+                eng.apply_bundle(
+                    Path::new(ws_root),
+                    bid,
+                    pid_opt,
+                    &state.shared.premise_rules,
+                    &mut state.vcs,
+                    &mut state.parser,
+                )
+            };
+            match res {
+                Ok(out) => {
+                    if let Ok(canon_root) = fs::canonicalize(Path::new(ws_root)) {
+                        for rel in &out.applied_paths {
+                            let full = canon_root.join(rel);
+                            state
+                                .buffer_cache
+                                .remove(&full.to_string_lossy().into_owned());
+                        }
+                    }
+                    state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(out.ok)),
+                        (MsgValue::Str("applied".into()), MsgValue::Bool(out.applied)),
+                        (MsgValue::Str("status".into()), MsgValue::Str(out.status)),
+                        (MsgValue::Str("bundle_id".into()), MsgValue::Str(out.bundle_id)),
+                        (
+                            MsgValue::Str("files_written".into()),
+                            MsgValue::Uint(out.files_written as u64),
+                        ),
+                        (
+                            MsgValue::Str("snapshot_op_hash".into()),
+                            out.snapshot_op_hash
+                                .map(MsgValue::Str)
+                                .unwrap_or(MsgValue::Nil),
+                        ),
+                        (
+                            MsgValue::Str("applied_paths".into()),
+                            MsgValue::Array(out.applied_paths.into_iter().map(MsgValue::Str).collect()),
+                        ),
+                    ])
+                }
+                Err(PipelineError::PremiseRejected(detail)) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                            (MsgValue::Str("applied".into()), MsgValue::Bool(false)),
+                            (MsgValue::Str("status".into()), MsgValue::Str("PREMISE_REJECTED".into())),
+                            (MsgValue::Str("error".into()), MsgValue::Str(detail)),
+                            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                        ]),
+                        ns,
+                    );
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "pipeline_discard_bundle" => {
+            let Some(bid) = as_str(map_get(params, "bundle_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'bundle_id'", ns), ns);
+            };
+            let pid_opt = as_str(map_get(params, "pipeline_id"));
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let ok = eng.discard_bundle(bid, pid_opt);
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(ok)),
+                (MsgValue::Str("bundle_id".into()), MsgValue::Str(bid.into())),
+                (MsgValue::Str("status".into()), MsgValue::Str("DISCARDED".into())),
+            ])
+        }
+        "attach_agent" => {
+            let agent_name = as_str(map_get(params, "agent_name")).unwrap_or("Konektika-NMI");
+            let caps: Vec<String> = match map_get(params, "capabilities") {
+                Some(MsgValue::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| match v {
+                        MsgValue::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let allow_agents = matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            match eng.attach_agent(agent_name, caps, allow_agents) {
+                Ok(sess) => agent_session_to_msg(Some(&sess)),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "detach_agent" => {
+            let sid = as_str(map_get(params, "session_id"));
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let prev = eng.detach_agent(sid);
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("attached".into()), MsgValue::Bool(false)),
+                (
+                    MsgValue::Str("mode".into()),
+                    MsgValue::Str("LOCAL DETERMINISTIC MODE".into()),
+                ),
+                (
+                    MsgValue::Str("session_id".into()),
+                    prev.map(|s| MsgValue::Str(s.session_id))
+                        .unwrap_or(MsgValue::Nil),
+                ),
+                (MsgValue::Str("allow_agents".into()), MsgValue::Bool(false)),
+            ])
+        }
+        "submit_agent_proposal" => {
+            let Some(sid) = as_str(map_get(params, "session_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'session_id'", ns), ns);
+            };
+            let Some(ws_root) = as_str(map_get(params, "workspace_root"))
+                .or_else(|| as_str(map_get(params, "repo_root")))
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let goal = as_str(map_get(params, "goal")).unwrap_or("NMI co-processor proposal");
+            let allow_agents_opt = match map_get(params, "allow_agents") {
+                Some(MsgValue::Bool(b)) => Some(*b),
+                _ => None,
+            };
+            let Some(MsgValue::Array(raw_patches)) = map_get(params, "patches") else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'patches' array", ns), ns);
+            };
+            let mut parsed = Vec::with_capacity(raw_patches.len());
+            for item in raw_patches {
+                let MsgValue::Map(m) = item else {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("proposal patch entry must be a map", ns), ns);
+                };
+                let Some(p) = as_str(map_get(m, "path")) else {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("proposal patch missing 'path'", ns), ns);
+                };
+                let Some(c) = as_str(map_get(m, "new_content")) else {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("proposal patch missing 'new_content'", ns), ns);
+                };
+                let rat = as_str(map_get(m, "rationale")).unwrap_or("").to_string();
+                parsed.push(ProposalFileInput {
+                    path: p.to_string(),
+                    new_content: c.to_string(),
+                    rationale: rat,
+                });
+            }
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            match eng.submit_agent_proposal(
+                sid,
+                Path::new(ws_root),
+                goal,
+                &parsed,
+                allow_agents_opt,
+                &state.shared.premise_rules,
+            ) {
+                Ok(bundle) => {
+                    let sess = eng.active_agent_session().cloned();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("bundle".into()), bundle_to_msg(bundle)),
+                        (
+                            MsgValue::Str("agent_session".into()),
+                            agent_session_to_msg(sess.as_ref()),
+                        ),
+                    ])
+                }
+                Err(PipelineError::PolicyBlocked(msg)) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                            (MsgValue::Str("code".into()), MsgValue::Str("POLICY_BLOCKED".into())),
+                            (MsgValue::Str("error".into()), MsgValue::Str(msg)),
+                            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                        ]),
+                        ns,
+                    );
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "agent_status" => {
+            let eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            agent_session_to_msg(eng.active_agent_session())
+        }
         other => {
             let ns = t0.elapsed().as_nanos() as u64;
             return (err_response(format!("unknown method: {other}"), ns), ns);
@@ -2922,6 +3282,137 @@ fn quarantined_patch_to_msg(p: QuarantinedPatch) -> MsgValue {
             MsgValue::Bool(p.requires_operator_commit),
         ),
         (MsgValue::Str("synth_us".into()), MsgValue::Uint(p.synth_us)),
+    ])
+}
+
+fn bundle_to_msg(b: QuarantinedPatchBundle) -> MsgValue {
+    let items: Vec<MsgValue> = b
+        .items
+        .into_iter()
+        .map(|it| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("verification_status".into()), MsgValue::Str(it.verification_status)),
+                (MsgValue::Str("rationale".into()), MsgValue::Str(it.rationale)),
+                (MsgValue::Str("patch".into()), quarantined_patch_to_msg(it.patch)),
+            ])
+        })
+        .collect();
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(b.rejected_count == 0)),
+        (MsgValue::Str("bundle_id".into()), MsgValue::Str(b.bundle_id)),
+        (MsgValue::Str("status".into()), MsgValue::Str(b.status)),
+        (MsgValue::Str("goal".into()), MsgValue::Str(b.goal)),
+        (MsgValue::Str("source".into()), MsgValue::Str(b.source)),
+        (MsgValue::Str("bundle_sha256".into()), MsgValue::Str(b.bundle_sha256)),
+        (MsgValue::Str("verified_count".into()), MsgValue::Uint(b.verified_count as u64)),
+        (MsgValue::Str("rejected_count".into()), MsgValue::Uint(b.rejected_count as u64)),
+        (MsgValue::Str("items".into()), MsgValue::Array(items)),
+    ])
+}
+
+fn agent_session_to_msg(sess: Option<&AgentSession>) -> MsgValue {
+    match sess {
+        Some(s) if s.attached => MsgValue::Map(vec![
+            (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+            (MsgValue::Str("attached".into()), MsgValue::Bool(true)),
+            (MsgValue::Str("session_id".into()), MsgValue::Str(s.session_id.clone())),
+            (MsgValue::Str("agent_name".into()), MsgValue::Str(s.agent_name.clone())),
+            (
+                MsgValue::Str("capabilities".into()),
+                MsgValue::Array(s.capabilities.iter().cloned().map(MsgValue::Str).collect()),
+            ),
+            (MsgValue::Str("allow_agents".into()), MsgValue::Bool(s.allow_agents)),
+            (
+                MsgValue::Str("mode".into()),
+                MsgValue::Str(format!("ATTACHED: {}", s.agent_name)),
+            ),
+            (
+                MsgValue::Str("proposals_submitted".into()),
+                MsgValue::Uint(s.proposals_submitted),
+            ),
+            (
+                MsgValue::Str("last_bundle_id".into()),
+                s.last_bundle_id
+                    .as_ref()
+                    .map(|v| MsgValue::Str(v.clone()))
+                    .unwrap_or(MsgValue::Nil),
+            ),
+        ]),
+        _ => MsgValue::Map(vec![
+            (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+            (MsgValue::Str("attached".into()), MsgValue::Bool(false)),
+            (MsgValue::Str("session_id".into()), MsgValue::Nil),
+            (MsgValue::Str("agent_name".into()), MsgValue::Nil),
+            (MsgValue::Str("capabilities".into()), MsgValue::Array(vec![])),
+            (MsgValue::Str("allow_agents".into()), MsgValue::Bool(false)),
+            (
+                MsgValue::Str("mode".into()),
+                MsgValue::Str("LOCAL DETERMINISTIC MODE".into()),
+            ),
+            (MsgValue::Str("proposals_submitted".into()), MsgValue::Uint(0)),
+            (MsgValue::Str("last_bundle_id".into()), MsgValue::Nil),
+        ]),
+    }
+}
+
+fn pipeline_run_to_msg(run: PipelineRun, sess: Option<AgentSession>) -> MsgValue {
+    let steps: Vec<MsgValue> = run
+        .steps
+        .into_iter()
+        .map(|s| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("step_id".into()), MsgValue::Uint(s.step_id as u64)),
+                (MsgValue::Str("stage".into()), MsgValue::Str(s.stage.as_str().into())),
+                (MsgValue::Str("label".into()), MsgValue::Str(s.label)),
+                (MsgValue::Str("tool_name".into()), MsgValue::Str(s.tool_name)),
+                (
+                    MsgValue::Str("args".into()),
+                    MsgValue::Array(s.args.into_iter().map(MsgValue::Str).collect()),
+                ),
+                (MsgValue::Str("status".into()), MsgValue::Str(s.status.as_str().into())),
+                (MsgValue::Str("duration_ms".into()), MsgValue::Uint(s.duration_ms)),
+                (
+                    MsgValue::Str("exit_code".into()),
+                    s.exit_code.map(|c| MsgValue::Int(c as i64)).unwrap_or(MsgValue::Nil),
+                ),
+                (MsgValue::Str("summary".into()), MsgValue::Str(s.summary)),
+                (MsgValue::Str("stdout_tail".into()), MsgValue::Str(s.stdout_tail)),
+                (MsgValue::Str("stderr_tail".into()), MsgValue::Str(s.stderr_tail)),
+            ])
+        })
+        .collect();
+
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(run.error.is_none())),
+        (MsgValue::Str("pipeline_id".into()), MsgValue::Str(run.pipeline_id)),
+        (MsgValue::Str("recipe_id".into()), MsgValue::Str(run.recipe_id)),
+        (MsgValue::Str("goal".into()), MsgValue::Str(run.goal)),
+        (MsgValue::Str("state".into()), MsgValue::Str(run.state.as_str().into())),
+        (MsgValue::Str("code".into()), MsgValue::Str(run.state.as_str().into())),
+        (MsgValue::Str("thermal_temp_c".into()), MsgValue::Str(format!("{:.1}", run.thermal_temp_c))),
+        (MsgValue::Str("thermal_throttled".into()), MsgValue::Bool(run.thermal_throttled)),
+        (MsgValue::Str("concurrency_cap".into()), MsgValue::Uint(run.concurrency_cap as u64)),
+        (MsgValue::Str("current_step_idx".into()), MsgValue::Uint(run.current_step_idx as u64)),
+        (MsgValue::Str("observed_files".into()), MsgValue::Uint(run.observed_files as u64)),
+        (MsgValue::Str("observed_symbols".into()), MsgValue::Uint(run.observed_symbols as u64)),
+        (MsgValue::Str("observed_ffi_edges".into()), MsgValue::Uint(run.observed_ffi_edges as u64)),
+        (MsgValue::Str("diagnostic_errors".into()), MsgValue::Uint(run.diagnostic_errors as u64)),
+        (MsgValue::Str("diagnostic_warnings".into()), MsgValue::Uint(run.diagnostic_warnings as u64)),
+        (MsgValue::Str("files_written".into()), MsgValue::Uint(run.files_written as u64)),
+        (
+            MsgValue::Str("snapshot_op_hash".into()),
+            run.snapshot_op_hash.map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (
+            MsgValue::Str("error".into()),
+            run.error.map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (MsgValue::Str("steps".into()), MsgValue::Array(steps)),
+        (
+            MsgValue::Str("bundle".into()),
+            run.bundle.map(bundle_to_msg).unwrap_or(MsgValue::Nil),
+        ),
+        (MsgValue::Str("agent_session".into()), agent_session_to_msg(sess.as_ref())),
     ])
 }
 
@@ -3325,7 +3816,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.4.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.5.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -3634,7 +4125,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("1.4.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("1.5.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -3684,7 +4175,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("1.4.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("1.5.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -4025,7 +4516,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("1.4.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("1.5.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 

@@ -516,7 +516,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.4.0"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.5.0"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -1232,14 +1232,14 @@ bool PatchStagingPanel::validateCurrentDiff() {
 }
 
 // ============================================================================
-// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.4.0)
+// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.5.0)
 // ============================================================================
 
 WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QWidget* parent)
     : QMainWindow(parent),
       socketPath_(std::move(socketPath)),
       workspaceRoot_(std::move(workspaceRoot)) {
-    setWindowTitle(QStringLiteral("Wright SDE v1.4.0"));
+    setWindowTitle(QStringLiteral("Wright SDE v1.5.0"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -1290,6 +1290,7 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     semanticPanel_ = new SemanticGraphPanel(client_, this);
     vcsPanel_ = new VcsPanel(client_, this);
     synthesisPanel_ = new SynthesisTelemetryPanel(client_, this);
+    pipelinePanel_ = new PipelineStudioPanel(client_, this);
     patchPanel_ = new PatchStagingPanel(client_, this);
     ptyCtrl_ = new TerminalDiagnosticsController(client_, this);
 
@@ -1412,6 +1413,14 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     auto* focusRightAct = viewMenu->addAction(QStringLiteral("Focus Inspector Graph"));
     focusRightAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+B")));
     connect(focusRightAct, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("toggle_right")); });
+    auto* focusPipelineAct = viewMenu->addAction(QStringLiteral("Focus Pipeline Studio"));
+    connect(focusPipelineAct, &QAction::triggered, this, [this]() {
+        if (dock::DockTabGroup* grp = dockHost_->findGroupForPanel(QStringLiteral("panel.pipeline"))) {
+            grp->setVisible(true);
+            (void)dockHost_->focusPanel(QStringLiteral("panel.pipeline"));
+            activityRail_->setRightVisible(true);
+        }
+    });
     auto* focusTermAct = viewMenu->addAction(QStringLiteral("Focus Terminal"));
     focusTermAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+`")));
     connect(focusTermAct, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("toggle_bottom")); });
@@ -1487,6 +1496,57 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     connect(ptyCtrl_, &TerminalDiagnosticsController::statusNotification, this, wireBanner);
     connect(patchPanel_, &PatchStagingPanel::statusNotification, this, wireBanner);
     connect(synthesisPanel_, &SynthesisTelemetryPanel::statusNotification, this, wireBanner);
+    connect(pipelinePanel_, &PipelineStudioPanel::statusNotification, this, wireBanner);
+    connect(pipelinePanel_, &PipelineStudioPanel::operationCompleted, this,
+            [this](const QString& opName, uint64_t durationUs) {
+                recordOperationDuration(opName, durationUs);
+            });
+    connect(pipelinePanel_, &PipelineStudioPanel::bundleStaged, this,
+            [this](const ipc::QuarantinedPatchBundleResult& bundle) {
+                if (!bundle.items.empty()) {
+                    const auto& firstPatch = bundle.items[0].patch;
+                    if (!firstPatch.ok || !firstPatch.premiseOk || !firstPatch.typeCheckOk ||
+                        !firstPatch.violations.empty() || bundle.rejectedCount > 0) {
+                        QString msg = QStringLiteral("PIPELINE_BUNDLE_REJECTED (%1):").arg(bundle.bundleId);
+                        for (const auto& it : bundle.items) {
+                            for (const auto& v : it.patch.violations) {
+                                msg += QStringLiteral(" [%1] %2").arg(v.kind, v.detail);
+                            }
+                        }
+                        patchPanel_->lockApplyWithError(msg);
+                    } else {
+                        patchPanel_->stageQuarantinedPatch(firstPatch);
+                        hideBanner();
+                    }
+                    dockHost_->updatePanelBadge(
+                        QStringLiteral("panel.pipeline"),
+                        QString::number(bundle.items.size()));
+                }
+            });
+    connect(pipelinePanel_, &PipelineStudioPanel::bundleApplied, this,
+            [this](const QStringList& appliedPaths, const QString& snapHash) {
+                dockHost_->updatePanelBadge(QStringLiteral("panel.pipeline"), QString());
+                dockHost_->updatePanelBadge(QStringLiteral("panel.stage"), QString());
+                for (const QString& rel : appliedPaths) {
+                    const QString abs = resolveWorkspacePath(rel);
+                    if (auto* page = editorPageForPanel(QStringLiteral("editor:") + abs)) {
+                        if (auto* cv = page->codeView()) {
+                            ipc::OpenBufferResult tmp;
+                            (void)cv->loadBuffer(abs, client_, tmp);
+                        }
+                    }
+                }
+                if (QFileInfo::exists(workspaceRoot_ + QStringLiteral("/.wright/oplog.db"))) {
+                    (void)vcsPanel_->refreshLog();
+                }
+                (void)workspacePanel_->refreshWorkspace();
+                syncUiToActivePanel();
+                showBanner(
+                    QStringLiteral("Applied verified bundle (%1 file(s), snapshot=%2)")
+                        .arg(appliedPaths.size())
+                        .arg(snapHash.isEmpty() ? QStringLiteral("none") : snapHash.left(12)),
+                    false);
+            });
 
     connect(workspacePanel_, &WorkspacePanel::openFolderRequested, openWsAct, &QAction::trigger);
     connect(workspacePanel_, &WorkspacePanel::fileActivated, this, [this](const QString& absPath) {
@@ -1711,6 +1771,19 @@ void WrightMainWindow::buildDefaultBspLayout() {
             patchPanel_,
         },
         false);
+    dockHost_->addPanelToGroup(
+        rightGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.pipeline"),
+            QStringLiteral("Pipeline"),
+            icons::makeIcon(icons::IconId::SynthesisSpark, 13, QColor(0x38, 0xbd, 0xf8)),
+            {},
+            false,
+            dock::DockRole::Inspector,
+            QStringLiteral("Autonomous Synthesis DAG Pipeline & NMI Co-Processor Bridge"),
+            pipelinePanel_,
+        },
+        false);
 
     dock::DockTabGroup* bottomGrp =
         dockHost_->splitGroupWithNewGroup(editorGrp, dock::DropZone::Bottom, 0.72, dock::DockRole::Tool);
@@ -1758,7 +1831,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         bottomSp->setSizes({610, 220});
     }
     if (auto* rightSp = qobject_cast<QSplitter*>(rightGrp->parentWidget())) {
-        rightSp->setSizes({710, 485});
+        rightSp->setSizes({655, 540});
     }
     if (auto* leftSp = qobject_cast<QSplitter*>(leftGrp->parentWidget())) {
         leftSp->setSizes({245, 1195});
@@ -1986,8 +2059,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright SDE v1.4.0")
-                : QStringLiteral("Wright SDE v1.4.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright SDE v1.5.0")
+                : QStringLiteral("Wright SDE v1.5.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2014,7 +2087,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setActiveBuffer({}, {}, {});
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright SDE v1.4.0 (Kernel v%1) — %2%3%4")
+        pipelinePanel_->setActiveTarget({});
+        setWindowTitle(QStringLiteral("Wright SDE v1.5.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -2052,11 +2126,12 @@ void WrightMainWindow::syncUiToActivePanel() {
     semanticPanel_->setActiveBuffer(absPath, cv->baselineContent(), cv->toPlainText());
     semanticPanel_->setCurrentLocation(absPath, cv->cursorByteOffset());
     synthesisPanel_->setActiveTarget(absPath);
+    pipelinePanel_->setActiveTarget(absPath);
     if (!cv->isDirty() && client_.isConnected()) {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
     setWindowTitle(
-        QStringLiteral("Wright SDE v1.4.0 (Kernel v%1) — %2%3")
+        QStringLiteral("Wright SDE v1.5.0 (Kernel v%1) — %2%3")
             .arg(kernelVersion_, absPath, cv->isDirty() ? QStringLiteral(" •") : QString()));
     updateStatusBar(transportKernelUs_, transportRttUs_);
 }
@@ -2168,7 +2243,7 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright SDE v1.4.0 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright SDE v1.5.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
         updateStatusBar(transportKernelUs_, transportRttUs_);
@@ -2264,6 +2339,7 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     semanticPanel_->setWorkspaceRoot(workspaceRoot_);
     vcsPanel_->setWorkspaceRoot(workspaceRoot_);
     synthesisPanel_->setWorkspaceRoot(workspaceRoot_);
+    pipelinePanel_->setWorkspaceRoot(workspaceRoot_);
     ptyCtrl_->setWorkingDir(workspaceRoot_);
     refreshWelcomeDashboard();
 }
@@ -2550,7 +2626,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.4.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.5.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -2595,7 +2671,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setText(QStringLiteral("Agents: %1").arg(agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright SDE v1.4.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | Agents: %8")
+        QStringLiteral("Wright SDE v1.5.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | Agents: %8")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -3007,9 +3083,9 @@ int runRealRepoFalsification(const QString& socketPath) {
     win.resize(1440, 900);
     QCoreApplication::processEvents();
 
-    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.4.0 status
+    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.5.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.4.0 (Kernel v1.4.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.0 (Kernel v1.5.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -3453,6 +3529,237 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     return 0;
 }
 
+struct M18Sandbox {
+    std::filesystem::path root;
+
+    explicit M18Sandbox(const char* tag) {
+        const auto pid = static_cast<long>(::getpid());
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        root = std::filesystem::path("/tmp") /
+               ("wright-m18-" + std::string(tag) + "-" + std::to_string(pid) + "-" + std::to_string(now));
+        std::filesystem::create_directories(root);
+    }
+
+    ~M18Sandbox() {
+        const std::string s = root.string();
+        if (s.rfind("/tmp/wright-m18-", 0) == 0) {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    }
+
+    M18Sandbox(const M18Sandbox&) = delete;
+    M18Sandbox& operator=(const M18Sandbox&) = delete;
+
+    [[nodiscard]] QString qpath(const char* rel = nullptr) const {
+        return rel ? QString::fromStdString((root / rel).string())
+                   : QString::fromStdString(root.string());
+    }
+};
+
+void writeM18File(const std::filesystem::path& p, const std::string& content) {
+    const std::string s = p.string();
+    if (s.rfind("/tmp/wright-m18-", 0) != 0) {
+        std::abort();
+    }
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    f.flush();
+}
+
+std::string readM18File(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+int runPipelineStudioM18Gate(const QString& socketPath) {
+    using wright::ipc::PipelineRunResult;
+    using wright::ipc::ProposalFileWrite;
+    M18Sandbox sb("ui");
+    const std::filesystem::path enginePath = sb.root / "src" / "engine.rs";
+    const std::string initialEngine =
+        "pub fn compute_thrust(mass: f128, accel: f128) -> f128 {\n"
+        "    mass * accel\n"
+        "}\n";
+    writeM18File(enginePath, initialEngine);
+    writeM18File(
+        sb.root / "src" / "lib.rs",
+        "pub mod engine;\n"
+        "pub fn version_tag() -> &'static str { \"v1.5.0\" }\n");
+
+    WrightMainWindow win(socketPath, sb.qpath());
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.connectKernel()) {
+        std::cerr << "FAIL F13: connectKernel failed\n";
+        return 1;
+    }
+    if (!win.vcsPanel()->initRepo().ok || !win.vcsPanel()->takeSnapshot(QStringLiteral("m18-base")).ok) {
+        std::cerr << "FAIL F13: VCS init/snapshot failed\n";
+        return 1;
+    }
+
+    // Open src/engine.rs in center editor and focus PipelineStudioPanel
+    if (!win.openFileInViewport(QStringLiteral("src/engine.rs"), false)) {
+        std::cerr << "FAIL F13: failed opening src/engine.rs\n";
+        return 1;
+    }
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.pipeline"));
+    QCoreApplication::processEvents();
+
+    PipelineStudioPanel* pipe = win.pipelinePanel();
+    if (!pipe || pipe->allowAgentsChecked() ||
+        pipe->nmiStatusText() != QStringLiteral("LOCAL DETERMINISTIC MODE")) {
+        std::cerr << "FAIL F13: expected default DETACHED / allow_agents=false\n";
+        return 1;
+    }
+
+    // 1. Disallowed agent/plugin execution inside pipeline MUST fail explicitly with POLICY_BLOCKED & 0 bytes modified
+    const auto blockedRun = pipe->runPipeline(
+        QStringLiteral("premise_ffi_audit_synth"),
+        QStringLiteral("Disallowed agent execution test"),
+        QStringLiteral("src/engine.rs"),
+        true,
+        true);
+    if (blockedRun.ok ||
+        (blockedRun.code != QStringLiteral("POLICY_BLOCKED") &&
+         !blockedRun.error.contains(QStringLiteral("POLICY_BLOCKED")))) {
+        std::cerr << "FAIL F13: expected POLICY_BLOCKED on disallowed agent run, got '"
+                  << blockedRun.error.toStdString() << "'\n";
+        return 1;
+    }
+    if (readM18File(enginePath) != initialEngine) {
+        std::cerr << "FAIL F13: disk modified despite POLICY_BLOCKED\n";
+        return 1;
+    }
+
+    // 2. Stepped deterministic 7-stage DAG progression -> verify staging before disk write
+    const auto s0 = pipe->runPipeline(
+        QStringLiteral("premise_ffi_audit_synth"),
+        QStringLiteral("Synthesize AST guard & audit FFI precision"),
+        QStringLiteral("src/engine.rs"),
+        false,
+        false);
+    if (!s0.ok || s0.state != QStringLiteral("PAUSED") || pipe->dagStepCount() != 7 ||
+        s0.steps.empty() || s0.steps[0].status != QStringLiteral("PASSED")) {
+        std::cerr << "FAIL F13: stepped pipeline start failed state=" << s0.state.toStdString() << "\n";
+        return 1;
+    }
+    PipelineRunResult sCur = s0;
+    for (int i = 0; i < 5; ++i) {
+        sCur = pipe->stepPipeline();
+        if (!sCur.ok) {
+            std::cerr << "FAIL F13: step " << i << " failed: " << sCur.error.toStdString() << "\n";
+            return 1;
+        }
+    }
+    if (sCur.state != QStringLiteral("STAGED_AWAITING_APPROVAL") ||
+        !sCur.bundle.has_value() || sCur.bundle->verifiedCount != 1 ||
+        !pipe->approveButton()->isEnabled() ||
+        readM18File(enginePath) != initialEngine) {
+        std::cerr << "FAIL F13: pipeline did not hold verified bundle in quarantine\n";
+        return 1;
+    }
+
+    // 3. Approve & Apply All -> atomically commits & reloads open MmapCodeView tab
+    const auto app1 = pipe->approveAndApplyAll();
+    QCoreApplication::processEvents();
+    if (!app1.ok || !app1.applied || app1.filesWritten != 1 ||
+        readM18File(enginePath).find("[wright:premise_guard]") == std::string::npos ||
+        !win.codeView() ||
+        !win.codeView()->toPlainText().contains(QStringLiteral("[wright:premise_guard]"))) {
+        std::cerr << "FAIL F13: Approve & Apply All did not update disk & reload open tab\n";
+        return 1;
+    }
+
+    // 4. AgentBridge NMI lifecycle: attach -> disallowed proposal POLICY_BLOCKED -> Premise downgrade REJECTED -> clean staged + live Wayland capture -> Apply -> detach
+    pipe->setAllowAgentsChecked(false);
+    const auto sess = pipe->attachNmiAgent(
+        QStringLiteral("Konektika-NMI"),
+        {QStringLiteral("propose_patch"), QStringLiteral("quarantined_synth")});
+    if (!sess.ok || !sess.attached || pipe->nmiStatusText() != QStringLiteral("ATTACHED: Konektika-NMI")) {
+        std::cerr << "FAIL F13: NMI attach failed: " << sess.error.toStdString() << "\n";
+        return 1;
+    }
+
+    const auto nmiBlocked = pipe->submitNmiProposal(
+        QStringLiteral("Unapproved proposal test"),
+        {ProposalFileWrite{
+            QStringLiteral("src/engine.rs"),
+            win.codeView()->toPlainText(),
+            QStringLiteral("should fail when unchecked")}},
+        false);
+    if (nmiBlocked.ok ||
+        (nmiBlocked.code != QStringLiteral("POLICY_BLOCKED") &&
+         !nmiBlocked.error.contains(QStringLiteral("POLICY_BLOCKED")))) {
+        std::cerr << "FAIL F13: expected POLICY_BLOCKED on disallowed NMI proposal\n";
+        return 1;
+    }
+
+    pipe->setAllowAgentsChecked(true);
+    const auto nmiBad = pipe->submitNmiProposal(
+        QStringLiteral("Downgrade f128 to f64"),
+        {ProposalFileWrite{
+            QStringLiteral("src/engine.rs"),
+            QStringLiteral("pub fn compute_thrust(mass: f64, accel: f64) -> f64 { mass * accel }\n"),
+            QStringLiteral("unsafe downgrade")}},
+        true);
+    if (nmiBad.rejectedCount == 0 || nmiBad.status != QStringLiteral("REJECTED") ||
+        pipe->approveButton()->isEnabled()) {
+        std::cerr << "FAIL F13: NMI Premise-violating proposal was not quarantined as REJECTED\n";
+        return 1;
+    }
+
+    const QString nmiCleanText = QStringLiteral("// [Konektika-NMI verified proposal]\n") + win.codeView()->toPlainText();
+    const auto nmiGood = pipe->submitNmiProposal(
+        QStringLiteral("Attach clean NMI audit header"),
+        {ProposalFileWrite{
+            QStringLiteral("src/engine.rs"),
+            nmiCleanText,
+            QStringLiteral("Add clean NMI audit marker preserving f128 & guard")}},
+        true);
+    if (!nmiGood.ok || nmiGood.verifiedCount != 1 ||
+        nmiGood.status != QStringLiteral("STAGED_AWAITING_APPROVAL") ||
+        !pipe->approveButton()->isEnabled()) {
+        std::cerr << "FAIL F13: clean NMI proposal failed staging: " << nmiGood.error.toStdString() << "\n";
+        return 1;
+    }
+
+    // Re-focus Pipeline + run compile_diagnose_verify? Keep NMI staged bundle + 7-stage DAG visible at 1440x900 for visual capture!
+    win.resize(1440, 900);
+    QCoreApplication::processEvents();
+    const QString m18Cap = QStringLiteral("/mnt/kira1/build/wright-sde/m18_pipeline_studio.png");
+    const QPixmap capPix = win.grab();
+    if (!capPix.save(m18Cap, "PNG")) {
+        std::cerr << "FAIL F13: failed saving " << m18Cap.toStdString() << "\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M18: " << m18Cap.toStdString()
+              << " (" << capPix.width() << "x" << capPix.height()
+              << ", " << QFileInfo(m18Cap).size() << " bytes)\n";
+
+    const auto app2 = pipe->approveAndApplyAll();
+    QCoreApplication::processEvents();
+    if (!app2.ok || !app2.applied ||
+        readM18File(enginePath).find("[Konektika-NMI verified proposal]") == std::string::npos ||
+        !win.codeView()->toPlainText().contains(QStringLiteral("[Konektika-NMI verified proposal]"))) {
+        std::cerr << "FAIL F13: NMI Approve & Apply All failed\n";
+        return 1;
+    }
+
+    const auto det = pipe->detachNmiAgent();
+    if (det.attached || pipe->nmiStatusText() != QStringLiteral("LOCAL DETERMINISTIC MODE")) {
+        std::cerr << "FAIL F13: NMI detach failed\n";
+        return 1;
+    }
+
+    std::cout << "PASS F13: WrightPipeline 7-Stage DAG + Thermal(-j " << sCur.concurrencyCap
+              << ") + Quarantine + NMI(Konektika-NMI Attach/Block/Reject/Apply/Detach) + LiveReload OK\n";
+    return 0;
+}
+
 int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpawn) {
     win.resize(1440, 900);
     win.show();
@@ -3468,8 +3775,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("1.4.0")) {
-        std::cerr << "FAIL: expected kernel version 1.4.0, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("1.5.0")) {
+        std::cerr << "FAIL: expected kernel version 1.5.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -3491,7 +3798,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.4.0 (Kernel v1.4.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.0 (Kernel v1.5.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }
@@ -3918,6 +4225,9 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         return 1;
     }
     if (runUniversalSurfacesGate(win.socketPath()) != 0) {
+        return 1;
+    }
+    if (runPipelineStudioM18Gate(win.socketPath()) != 0) {
         return 1;
     }
 

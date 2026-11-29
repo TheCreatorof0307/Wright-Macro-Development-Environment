@@ -610,6 +610,96 @@ struct SynthesisPluginResult {
     QString error;
 };
 
+// M18 Autonomous Synthesis DAG Pipeline & Sovereign NMI Bridge
+struct PipelineStepRecord {
+    uint64_t stepId{0};
+    QString stage;
+    QString label;
+    QString toolName;
+    QStringList args;
+    QString status;
+    uint64_t durationMs{0};
+    std::optional<int64_t> exitCode;
+    QString summary;
+    QString stdoutTail;
+    QString stderrTail;
+};
+
+struct BundlePatchItemRecord {
+    QString verificationStatus;
+    QString rationale;
+    QuarantinedPatchResult patch;
+};
+
+struct QuarantinedPatchBundleResult {
+    bool ok{false};
+    QString bundleId;
+    QString status;
+    QString goal;
+    QString source;
+    QString bundleSha256;
+    uint64_t verifiedCount{0};
+    uint64_t rejectedCount{0};
+    std::vector<BundlePatchItemRecord> items;
+    QString code;
+    QString error;
+};
+
+struct AgentSessionState {
+    bool ok{false};
+    bool attached{false};
+    QString sessionId;
+    QString agentName;
+    QStringList capabilities;
+    bool allowAgents{false};
+    QString mode{QStringLiteral("LOCAL DETERMINISTIC MODE")};
+    uint64_t proposalsSubmitted{0};
+    QString lastBundleId;
+    QString code;
+    QString error;
+};
+
+struct ProposalFileWrite {
+    QString path;
+    QString newContent;
+    QString rationale;
+};
+
+struct PipelineRunResult {
+    bool ok{false};
+    QString pipelineId;
+    QString recipeId;
+    QString goal;
+    QString state;
+    QString code;
+    QString thermalTempC;
+    bool thermalThrottled{false};
+    uint64_t concurrencyCap{2};
+    uint64_t currentStepIdx{0};
+    uint64_t observedFiles{0};
+    uint64_t observedSymbols{0};
+    uint64_t observedFfiEdges{0};
+    uint64_t diagnosticErrors{0};
+    uint64_t diagnosticWarnings{0};
+    uint64_t filesWritten{0};
+    QString snapshotOpHash;
+    std::vector<PipelineStepRecord> steps;
+    std::optional<QuarantinedPatchBundleResult> bundle;
+    std::optional<AgentSessionState> agentSession;
+    QString error;
+};
+
+struct ApplyBundleResult {
+    bool ok{false};
+    bool applied{false};
+    QString status;
+    QString bundleId;
+    uint64_t filesWritten{0};
+    QString snapshotOpHash;
+    QStringList appliedPaths;
+    QString error;
+};
+
 class WrightKernelClient : public QObject {
     Q_OBJECT
 
@@ -804,6 +894,57 @@ public:
         bool allowAgents = false,
         uint64_t timeoutMsArg = 5000,
         int rpcTimeoutMs = 15000);
+
+    // M18 Autonomous Synthesis DAG Pipeline & Sovereign NMI Bridge (12 RPCs)
+    [[nodiscard]] PipelineRunResult pipelineStart(
+        const QString& workspaceRoot,
+        const QString& recipeId,
+        const QString& goal = {},
+        const QString& targetPath = {},
+        bool allowAgents = false,
+        bool useAgentPlugin = false,
+        bool runAll = true,
+        int timeoutMs = 30000);
+    [[nodiscard]] PipelineRunResult pipelineStep(
+        const QString& pipelineId,
+        int timeoutMs = 30000);
+    [[nodiscard]] PipelineRunResult pipelinePause(
+        const QString& pipelineId,
+        int timeoutMs = 10000);
+    [[nodiscard]] PipelineRunResult pipelineKill(
+        const QString& pipelineId,
+        int timeoutMs = 10000);
+    [[nodiscard]] PipelineRunResult pipelineStatus(
+        const QString& pipelineId = {},
+        int timeoutMs = 10000);
+    [[nodiscard]] QuarantinedPatchBundleResult pipelineBundle(
+        const QString& bundleId,
+        int timeoutMs = 10000);
+    [[nodiscard]] ApplyBundleResult applyPipelineBundle(
+        const QString& workspaceRoot,
+        const QString& bundleId,
+        const QString& pipelineId = {},
+        int timeoutMs = 30000);
+    [[nodiscard]] bool discardPipelineBundle(
+        const QString& bundleId,
+        const QString& pipelineId = {},
+        int timeoutMs = 10000);
+    [[nodiscard]] AgentSessionState attachAgent(
+        const QString& agentName = QStringLiteral("Konektika-NMI"),
+        const QStringList& capabilities = {},
+        bool allowAgents = false,
+        int timeoutMs = 10000);
+    [[nodiscard]] AgentSessionState detachAgent(
+        const QString& sessionId = {},
+        int timeoutMs = 10000);
+    [[nodiscard]] QuarantinedPatchBundleResult submitAgentProposal(
+        const QString& sessionId,
+        const QString& workspaceRoot,
+        const QString& goal,
+        const std::vector<ProposalFileWrite>& patches,
+        std::optional<bool> allowAgents = std::nullopt,
+        int timeoutMs = 20000);
+    [[nodiscard]] AgentSessionState agentStatus(int timeoutMs = 5000);
 
 private:
     std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);

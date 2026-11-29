@@ -1,5 +1,6 @@
 pub mod ffi_arena;
 pub mod integrity;
+pub mod pipeline;
 pub mod registry;
 pub mod semantic;
 pub mod shm_simd;

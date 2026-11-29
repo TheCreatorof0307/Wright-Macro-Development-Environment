@@ -2285,4 +2285,449 @@ void TerminalDiagnosticsController::populateDiagnostics(const std::vector<ipc::D
     }
 }
 
+// ============================================================================
+// PipelineStudioPanel (M18 Autonomous DAG Pipeline & NMI SHM Bridge)
+// ============================================================================
+
+PipelineStudioPanel::PipelineStudioPanel(ipc::WrightKernelClient& client, QWidget* parent)
+    : QWidget(parent),
+      client_(client) {
+    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(6, 6, 6, 6);
+    layout->setSpacing(4);
+
+    // 1. NMI Co-Processor Strip (Default DETACHED: LOCAL DETERMINISTIC MODE, allow_agents=false)
+    auto* nmiStrip = new QFrame(this);
+    nmiStrip->setObjectName(QStringLiteral("TelemetryCard"));
+    auto* nmiCol = new QVBoxLayout(nmiStrip);
+    nmiCol->setContentsMargins(6, 4, 6, 4);
+    nmiCol->setSpacing(4);
+
+    auto* nmiTop = new QHBoxLayout();
+    nmiTop->setSpacing(4);
+    nmiBadge_ = new QLabel(QStringLiteral("LOCAL DETERMINISTIC MODE"), nmiStrip);
+    nmiBadge_->setTextFormat(Qt::PlainText);
+    nmiBadge_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    nmiBadge_->setStyleSheet(QStringLiteral(
+        "background: #0A1B16; color: #4ADE80; border: 1px solid #166534; "
+        "border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 700;"));
+    attachNmiBtn_ = new QPushButton(QStringLiteral("Attach NMI"), nmiStrip);
+    attachNmiBtn_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    detachNmiBtn_ = new QPushButton(QStringLiteral("Detach"), nmiStrip);
+    detachNmiBtn_->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    detachNmiBtn_->setEnabled(false);
+    nmiTop->addWidget(nmiBadge_, 1);
+    nmiTop->addWidget(attachNmiBtn_);
+    nmiTop->addWidget(detachNmiBtn_);
+
+    allowAgentsCheck_ = new QCheckBox(QStringLiteral("Allow Agent/Plugin Execution (Opt-In)"), nmiStrip);
+    allowAgentsCheck_->setChecked(false);
+    allowAgentsCheck_->setStyleSheet(QStringLiteral("color: #CBD5E1; font-size: 10px;"));
+    nmiCol->addLayout(nmiTop);
+    nmiCol->addWidget(allowAgentsCheck_);
+    layout->addWidget(nmiStrip);
+
+    // 2. Recipe Selector + Goal + Adaptive Control Grid
+    recipeCombo_ = new QComboBox(this);
+    recipeCombo_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    recipeCombo_->addItem(QStringLiteral("premise_ffi_audit_synth"));
+    recipeCombo_->addItem(QStringLiteral("compile_diagnose_verify"));
+    recipeCombo_->addItem(QStringLiteral("integrity_thermal_sweep"));
+
+    goalEdit_ = new QLineEdit(this);
+    goalEdit_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    goalEdit_->setMinimumWidth(64);
+    goalEdit_->setPlaceholderText(QStringLiteral("Pipeline goal or synthesis target..."));
+
+    layout->addWidget(recipeCombo_);
+    layout->addWidget(goalEdit_);
+
+    ctlGrid_ = new QGridLayout();
+    ctlGrid_->setHorizontalSpacing(4);
+    ctlGrid_->setVerticalSpacing(4);
+    runBtn_ = new QPushButton(QStringLiteral("Run Pipeline"), this);
+    runBtn_->setObjectName(QStringLiteral("HeaderPrimaryBtn"));
+    runBtn_->setIcon(icons::makeIcon(icons::IconId::SynthesisSpark, 13, QColor(0x38, 0xbd, 0xf8)));
+    stepBtn_ = new QPushButton(QStringLiteral("Step"), this);
+    pauseBtn_ = new QPushButton(QStringLiteral("Pause"), this);
+    killBtn_ = new QPushButton(QStringLiteral("Kill"), this);
+    for (QPushButton* b : {runBtn_, stepBtn_, pauseBtn_, killBtn_}) {
+        b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+    ctlGrid_->addWidget(runBtn_, 0, 0);
+    ctlGrid_->addWidget(stepBtn_, 0, 1);
+    ctlGrid_->addWidget(pauseBtn_, 0, 2);
+    ctlGrid_->addWidget(killBtn_, 0, 3);
+    layout->addLayout(ctlGrid_);
+
+    statusLabel_ = new QLabel(QStringLiteral("DAG Idle · Thermal Cap -j 2 · 0.0% idle polling"), this);
+    statusLabel_->setTextFormat(Qt::PlainText);
+    statusLabel_->setWordWrap(true);
+    statusLabel_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    statusLabel_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 10px;"));
+    layout->addWidget(statusLabel_);
+
+    // 3. Step DAG Table + Bundle Table + Stdout/Diff Split
+    auto* splitter = new QSplitter(Qt::Vertical, this);
+    splitter->setHandleWidth(2);
+    splitter->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+
+    stepsTree_ = new QTreeWidget(splitter);
+    stepsTree_->setHeaderLabels(
+        {QStringLiteral("#"), QStringLiteral("Stage"), QStringLiteral("Status"), QStringLiteral("ms"), QStringLiteral("Detail")});
+    stepsTree_->setRootIsDecorated(false);
+    stepsTree_->setIndentation(0);
+    stepsTree_->setAlternatingRowColors(true);
+    stepsTree_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+    stepsTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    stepsTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    stepsTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    stepsTree_->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    stepsTree_->header()->setSectionResizeMode(4, QHeaderView::Stretch);
+
+    bundleTree_ = new QTreeWidget(splitter);
+    bundleTree_->setHeaderLabels({QStringLiteral("Staged File"), QStringLiteral("Status"), QStringLiteral("SHA-256")});
+    bundleTree_->setRootIsDecorated(false);
+    bundleTree_->setIndentation(0);
+    bundleTree_->setAlternatingRowColors(true);
+    bundleTree_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+    bundleTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    bundleTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    bundleTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+
+    outputDiffView_ = new QPlainTextEdit(splitter);
+    outputDiffView_->setReadOnly(true);
+    outputDiffView_->setFont(theme::monoFont(9));
+    outputDiffView_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
+    outputDiffView_->setPlaceholderText(QStringLiteral("Select a DAG step stdout or staged patch unified diff..."));
+
+    splitter->addWidget(stepsTree_);
+    splitter->addWidget(bundleTree_);
+    splitter->addWidget(outputDiffView_);
+    stepsTree_->setMinimumHeight(64);
+    bundleTree_->setMinimumHeight(48);
+    outputDiffView_->setMinimumHeight(56);
+    splitter->setSizes({140, 68, 95});
+    layout->addWidget(splitter, 1);
+
+    // 4. Quarantine Bundle Approval Strip
+    auto* applyRow = new QHBoxLayout();
+    applyRow->setSpacing(6);
+    approveBtn_ = new QPushButton(QStringLiteral("Approve && Apply All"), this);
+    approveBtn_->setObjectName(QStringLiteral("HeaderPrimaryBtn"));
+    approveBtn_->setEnabled(false);
+    discardBtn_ = new QPushButton(QStringLiteral("Discard Bundle"), this);
+    discardBtn_->setEnabled(false);
+    approveBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    discardBtn_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    applyRow->addWidget(approveBtn_, 1);
+    applyRow->addWidget(discardBtn_);
+    layout->addLayout(applyRow);
+
+    connect(runBtn_, &QPushButton::clicked, this, [this]() {
+        (void)runPipeline(recipeCombo_->currentText(), goalEdit_->text().trimmed(), activeTargetPath_, true, false);
+    });
+    connect(stepBtn_, &QPushButton::clicked, this, [this]() {
+        if (lastRun_.pipelineId.isEmpty() ||
+            lastRun_.state == QStringLiteral("APPLIED") ||
+            lastRun_.state == QStringLiteral("KILLED")) {
+            (void)runPipeline(recipeCombo_->currentText(), goalEdit_->text().trimmed(), activeTargetPath_, false, false);
+        } else {
+            (void)stepPipeline();
+        }
+    });
+    connect(pauseBtn_, &QPushButton::clicked, this, [this]() { (void)pausePipeline(); });
+    connect(killBtn_, &QPushButton::clicked, this, [this]() { (void)killPipeline(); });
+    connect(attachNmiBtn_, &QPushButton::clicked, this, [this]() { (void)attachNmiAgent(); });
+    connect(detachNmiBtn_, &QPushButton::clicked, this, [this]() { (void)detachNmiAgent(); });
+    connect(approveBtn_, &QPushButton::clicked, this, [this]() { (void)approveAndApplyAll(); });
+    connect(discardBtn_, &QPushButton::clicked, this, [this]() { (void)discardBundle(); });
+
+    connect(stepsTree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
+        if (!item) return;
+        const int idx = item->data(0, Qt::UserRole).toInt();
+        if (idx >= 0 && idx < static_cast<int>(lastRun_.steps.size())) {
+            const auto& st = lastRun_.steps[static_cast<std::size_t>(idx)];
+            QString txt = QStringLiteral("[%1] %2 — %3\n").arg(st.stage, st.status, st.summary);
+            if (!st.stdoutTail.isEmpty()) txt += QStringLiteral("--- stdout ---\n") + st.stdoutTail;
+            if (!st.stderrTail.isEmpty()) txt += QStringLiteral("\n--- stderr ---\n") + st.stderrTail;
+            outputDiffView_->setPlainText(txt);
+        }
+    });
+    connect(bundleTree_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item, int) {
+        if (!item) return;
+        const int idx = item->data(0, Qt::UserRole).toInt();
+        if (idx >= 0 && idx < static_cast<int>(activeBundle_.items.size())) {
+            outputDiffView_->setPlainText(activeBundle_.items[static_cast<std::size_t>(idx)].patch.unifiedDiff);
+        }
+    });
+}
+
+void PipelineStudioPanel::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    reflowControls(event->size().width());
+}
+
+void PipelineStudioPanel::reflowControls(int widthPx) {
+    if (!ctlGrid_ || widthPx <= 0) return;
+    const bool wantCompact = (widthPx < 360);
+    if (wantCompact == compactMode_) return;
+    compactMode_ = wantCompact;
+    for (QPushButton* b : {runBtn_, stepBtn_, pauseBtn_, killBtn_}) {
+        ctlGrid_->removeWidget(b);
+    }
+    if (compactMode_) {
+        ctlGrid_->addWidget(runBtn_, 0, 0);
+        ctlGrid_->addWidget(stepBtn_, 0, 1);
+        ctlGrid_->addWidget(pauseBtn_, 1, 0);
+        ctlGrid_->addWidget(killBtn_, 1, 1);
+    } else {
+        ctlGrid_->addWidget(runBtn_, 0, 0);
+        ctlGrid_->addWidget(stepBtn_, 0, 1);
+        ctlGrid_->addWidget(pauseBtn_, 0, 2);
+        ctlGrid_->addWidget(killBtn_, 0, 3);
+    }
+}
+
+void PipelineStudioPanel::applyRunToUi(const ipc::PipelineRunResult& run) {
+    lastRun_ = run;
+    stepsTree_->clear();
+    for (std::size_t i = 0; i < run.steps.size(); ++i) {
+        const auto& st = run.steps[i];
+        auto* row = new QTreeWidgetItem(stepsTree_);
+        row->setText(0, QString::number(st.stepId));
+        row->setText(1, st.stage);
+        row->setText(2, st.status);
+        row->setText(3, QString::number(st.durationMs));
+        row->setText(4, st.summary.isEmpty() ? st.label : st.summary);
+        row->setData(0, Qt::UserRole, static_cast<int>(i));
+        if (st.status == QStringLiteral("PASSED")) {
+            row->setForeground(2, QBrush(QColor(0x22, 0xc5, 0x5e)));
+        } else if (st.status == QStringLiteral("FAILED") || st.status == QStringLiteral("BLOCKED")) {
+            row->setForeground(2, QBrush(QColor(0xef, 0x44, 0x44)));
+        } else if (st.status == QStringLiteral("RUNNING")) {
+            row->setForeground(2, QBrush(QColor(0x38, 0xbd, 0xf8)));
+        }
+    }
+
+    if (run.ok) {
+        statusLabel_->setText(
+            QStringLiteral("Run %1 [%2] · %3 (-j %4 · %5 °C) · syms=%6 ffi=%7")
+                .arg(run.pipelineId, run.state, run.recipeId)
+                .arg(run.concurrencyCap)
+                .arg(run.thermalTempC)
+                .arg(run.observedSymbols)
+                .arg(run.observedFfiEdges));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #CBD5E1; font-size: 10px;"));
+    } else {
+        statusLabel_->setText(
+            QStringLiteral("Blocked/Failed [%1]: %2")
+                .arg(run.code.isEmpty() ? QStringLiteral("ERR") : run.code, run.error));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #EF4444; font-size: 10px; font-weight: 600;"));
+    }
+
+    if (run.agentSession.has_value()) {
+        applyAgentToUi(*run.agentSession);
+    }
+    if (run.bundle.has_value()) {
+        applyBundleToUi(*run.bundle);
+        emit bundleStaged(*run.bundle);
+    }
+}
+
+void PipelineStudioPanel::applyBundleToUi(const ipc::QuarantinedPatchBundleResult& bundle) {
+    activeBundle_ = bundle;
+    bundleTree_->clear();
+    QString firstDiff;
+    for (std::size_t i = 0; i < bundle.items.size(); ++i) {
+        const auto& it = bundle.items[i];
+        auto* row = new QTreeWidgetItem(bundleTree_);
+        row->setText(0, it.patch.targetPath);
+        row->setText(1, it.verificationStatus);
+        row->setText(2, it.patch.patchSha256.left(12));
+        row->setData(0, Qt::UserRole, static_cast<int>(i));
+        if (it.verificationStatus == QStringLiteral("VERIFIED") ||
+            it.verificationStatus == QStringLiteral("APPLIED")) {
+            row->setForeground(1, QBrush(QColor(0x22, 0xc5, 0x5e)));
+        } else {
+            row->setForeground(1, QBrush(QColor(0xef, 0x44, 0x44)));
+        }
+        if (firstDiff.isEmpty() && !it.patch.unifiedDiff.isEmpty()) {
+            firstDiff = it.patch.unifiedDiff;
+        }
+    }
+    if (!firstDiff.isEmpty()) {
+        outputDiffView_->setPlainText(firstDiff);
+    }
+    if (bundle.status == QStringLiteral("STAGED_AWAITING_APPROVAL") && bundle.rejectedCount == 0) {
+        statusLabel_->setText(
+            QStringLiteral("Staged bundle %1 (%2 verified · awaiting approval)")
+                .arg(bundle.bundleId)
+                .arg(bundle.verifiedCount));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #38BDF8; font-size: 10px; font-weight: 600;"));
+    } else if (bundle.rejectedCount > 0 || bundle.status == QStringLiteral("REJECTED")) {
+        statusLabel_->setText(
+            QStringLiteral("Bundle %1 REJECTED (%2 item(s) blocked by Premise/Type Gate)")
+                .arg(bundle.bundleId)
+                .arg(bundle.rejectedCount));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #EF4444; font-size: 10px; font-weight: 600;"));
+    }
+    const bool canApprove = (bundle.status == QStringLiteral("STAGED_AWAITING_APPROVAL")) &&
+                            (bundle.rejectedCount == 0);
+    approveBtn_->setEnabled(canApprove);
+    discardBtn_->setEnabled(!bundle.bundleId.isEmpty() &&
+                            bundle.status != QStringLiteral("APPLIED") &&
+                            bundle.status != QStringLiteral("DISCARDED"));
+}
+
+void PipelineStudioPanel::applyAgentToUi(const ipc::AgentSessionState& session) {
+    agentSession_ = session;
+    if (session.attached) {
+        nmiBadge_->setText(QStringLiteral("ATTACHED: %1").arg(session.agentName));
+        nmiBadge_->setStyleSheet(QStringLiteral(
+            "background: #13314B; color: #38BDF8; border: 1px solid #0284C7; "
+            "border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 700;"));
+        detachNmiBtn_->setEnabled(true);
+    } else {
+        nmiBadge_->setText(QStringLiteral("LOCAL DETERMINISTIC MODE"));
+        nmiBadge_->setStyleSheet(QStringLiteral(
+            "background: #0A1B16; color: #4ADE80; border: 1px solid #166534; "
+            "border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 700;"));
+        detachNmiBtn_->setEnabled(false);
+    }
+}
+
+ipc::PipelineRunResult PipelineStudioPanel::runPipeline(
+    const QString& recipeId,
+    const QString& goal,
+    const QString& targetPath,
+    bool runAll,
+    bool useAgentPlugin) {
+    if (workspaceRoot_.isEmpty()) {
+        ipc::PipelineRunResult err;
+        err.error = QStringLiteral("Open a project workspace before running a pipeline");
+        emit statusNotification(err.error, true);
+        return err;
+    }
+    const QString rec = recipeId.isEmpty() ? recipeCombo_->currentText() : recipeId;
+    const auto res = client_.pipelineStart(
+        workspaceRoot_,
+        rec,
+        goal,
+        targetPath.isEmpty() ? activeTargetPath_ : targetPath,
+        allowAgentsCheck_->isChecked(),
+        useAgentPlugin,
+        runAll);
+    emit operationCompleted(QStringLiteral("Pipeline"), static_cast<uint64_t>(client_.lastKernelNs() / 1000ULL));
+    applyRunToUi(res);
+    if (!res.ok) {
+        emit statusNotification(res.error, true);
+    }
+    return res;
+}
+
+ipc::PipelineRunResult PipelineStudioPanel::stepPipeline() {
+    if (lastRun_.pipelineId.isEmpty()) {
+        return runPipeline(recipeCombo_->currentText(), goalEdit_->text().trimmed(), activeTargetPath_, false, false);
+    }
+    const auto res = client_.pipelineStep(lastRun_.pipelineId);
+    emit operationCompleted(QStringLiteral("PipelineStep"), static_cast<uint64_t>(client_.lastKernelNs() / 1000ULL));
+    applyRunToUi(res);
+    if (!res.ok) emit statusNotification(res.error, true);
+    return res;
+}
+
+ipc::PipelineRunResult PipelineStudioPanel::pausePipeline() {
+    if (lastRun_.pipelineId.isEmpty()) return {};
+    const auto res = client_.pipelinePause(lastRun_.pipelineId);
+    applyRunToUi(res);
+    return res;
+}
+
+ipc::PipelineRunResult PipelineStudioPanel::killPipeline() {
+    if (lastRun_.pipelineId.isEmpty()) return {};
+    const auto res = client_.pipelineKill(lastRun_.pipelineId);
+    applyRunToUi(res);
+    return res;
+}
+
+ipc::AgentSessionState PipelineStudioPanel::attachNmiAgent(
+    const QString& agentName,
+    const QStringList& capabilities) {
+    const auto s = client_.attachAgent(agentName, capabilities, allowAgentsCheck_->isChecked());
+    applyAgentToUi(s);
+    emit statusNotification(
+        s.ok ? QStringLiteral("NMI Co-Processor attached: ") + s.agentName : s.error, !s.ok);
+    return s;
+}
+
+ipc::AgentSessionState PipelineStudioPanel::detachNmiAgent() {
+    const auto s = client_.detachAgent(agentSession_.sessionId);
+    applyAgentToUi(s);
+    emit statusNotification(QStringLiteral("NMI Co-Processor detached (LOCAL DETERMINISTIC MODE)"), false);
+    return s;
+}
+
+ipc::QuarantinedPatchBundleResult PipelineStudioPanel::submitNmiProposal(
+    const QString& goal,
+    const std::vector<ipc::ProposalFileWrite>& patches,
+    std::optional<bool> allowAgentsOverride) {
+    const std::optional<bool> effectiveOpt = allowAgentsOverride.has_value()
+                                                 ? allowAgentsOverride
+                                                 : std::optional<bool>(allowAgentsCheck_->isChecked());
+    const auto b = client_.submitAgentProposal(
+        agentSession_.sessionId, workspaceRoot_, goal, patches, effectiveOpt);
+    if (!b.ok) {
+        const QString msg = b.error.isEmpty()
+                                ? QStringLiteral("NMI proposal REJECTED by Premise/Type Gate (bundle %1)").arg(b.bundleId)
+                                : b.error;
+        if (!b.bundleId.isEmpty()) {
+            applyBundleToUi(b);
+        }
+        statusLabel_->setText(QStringLiteral("NMI Proposal Blocked: ") + msg);
+        statusLabel_->setStyleSheet(QStringLiteral("color: #EF4444; font-size: 10px; font-weight: 600;"));
+        emit statusNotification(msg, true);
+        return b;
+    }
+    applyBundleToUi(b);
+    emit bundleStaged(b);
+    return b;
+}
+
+ipc::ApplyBundleResult PipelineStudioPanel::approveAndApplyAll() {
+    if (activeBundle_.bundleId.isEmpty() || workspaceRoot_.isEmpty()) return {};
+    const auto out = client_.applyPipelineBundle(
+        workspaceRoot_, activeBundle_.bundleId, lastRun_.pipelineId);
+    emit operationCompleted(QStringLiteral("ApplyBundle"), static_cast<uint64_t>(client_.lastKernelNs() / 1000ULL));
+    if (out.ok && out.applied) {
+        activeBundle_.status = out.status;
+        for (auto& it : activeBundle_.items) it.verificationStatus = QStringLiteral("APPLIED");
+        applyBundleToUi(activeBundle_);
+        statusLabel_->setText(
+            QStringLiteral("APPLIED bundle %1 (%2 files, snapshot=%3)")
+                .arg(out.bundleId)
+                .arg(out.filesWritten)
+                .arg(out.snapshotOpHash.isEmpty() ? QStringLiteral("none") : out.snapshotOpHash.left(12)));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #22C55E; font-size: 10px; font-weight: 600;"));
+        emit bundleApplied(out.appliedPaths, out.snapshotOpHash);
+    } else {
+        statusLabel_->setText(QStringLiteral("APPLY REJECTED: ") + out.error);
+        statusLabel_->setStyleSheet(QStringLiteral("color: #EF4444; font-size: 10px; font-weight: 600;"));
+        emit statusNotification(out.error, true);
+    }
+    return out;
+}
+
+bool PipelineStudioPanel::discardBundle() {
+    if (activeBundle_.bundleId.isEmpty()) return false;
+    const bool ok = client_.discardPipelineBundle(activeBundle_.bundleId, lastRun_.pipelineId);
+    if (ok) {
+        activeBundle_.status = QStringLiteral("DISCARDED");
+        applyBundleToUi(activeBundle_);
+        statusLabel_->setText(QStringLiteral("Discarded bundle ") + activeBundle_.bundleId);
+    }
+    return ok;
+}
+
 }  // namespace wright::ui

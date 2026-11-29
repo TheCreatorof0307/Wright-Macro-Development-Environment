@@ -645,6 +645,95 @@ private:
     ipc::JobProbeResult lastJobProbe_;
 };
 
+class PipelineStudioPanel final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit PipelineStudioPanel(ipc::WrightKernelClient& client, QWidget* parent = nullptr);
+
+    void setWorkspaceRoot(const QString& root) { workspaceRoot_ = root; }
+    void setActiveTarget(const QString& path) { activeTargetPath_ = path; }
+
+    ipc::PipelineRunResult runPipeline(
+        const QString& recipeId = {},
+        const QString& goal = {},
+        const QString& targetPath = {},
+        bool runAll = true,
+        bool useAgentPlugin = false);
+    ipc::PipelineRunResult stepPipeline();
+    ipc::PipelineRunResult pausePipeline();
+    ipc::PipelineRunResult killPipeline();
+    ipc::AgentSessionState attachNmiAgent(
+        const QString& agentName = QStringLiteral("Konektika-NMI"),
+        const QStringList& capabilities = {});
+    ipc::AgentSessionState detachNmiAgent();
+    ipc::QuarantinedPatchBundleResult submitNmiProposal(
+        const QString& goal,
+        const std::vector<ipc::ProposalFileWrite>& patches,
+        std::optional<bool> allowAgentsOverride = std::nullopt);
+    ipc::ApplyBundleResult approveAndApplyAll();
+    bool discardBundle();
+
+    [[nodiscard]] const ipc::PipelineRunResult& lastRun() const { return lastRun_; }
+    [[nodiscard]] const ipc::QuarantinedPatchBundleResult& activeBundle() const { return activeBundle_; }
+    [[nodiscard]] const ipc::AgentSessionState& agentSession() const { return agentSession_; }
+    [[nodiscard]] bool allowAgentsChecked() const { return allowAgentsCheck_->isChecked(); }
+    void setAllowAgentsChecked(bool enabled) { allowAgentsCheck_->setChecked(enabled); }
+    [[nodiscard]] int dagStepCount() const { return stepsTree_->topLevelItemCount(); }
+    [[nodiscard]] int bundleItemCount() const { return bundleTree_->topLevelItemCount(); }
+    [[nodiscard]] QString nmiStatusText() const { return nmiBadge_->text(); }
+    [[nodiscard]] QString pipelineSummaryText() const { return statusLabel_->text(); }
+    [[nodiscard]] QPushButton* runButton() const { return runBtn_; }
+    [[nodiscard]] QPushButton* stepButton() const { return stepBtn_; }
+    [[nodiscard]] QPushButton* approveButton() const { return approveBtn_; }
+    [[nodiscard]] QTreeWidget* stepsTree() const { return stepsTree_; }
+    [[nodiscard]] QTreeWidget* bundleTree() const { return bundleTree_; }
+
+signals:
+    void bundleStaged(const ipc::QuarantinedPatchBundleResult& bundle);
+    void bundleApplied(const QStringList& appliedPaths, const QString& snapshotOpHash);
+    void operationCompleted(const QString& opName, uint64_t durationUs);
+    void statusNotification(const QString& msg, bool isError);
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
+private:
+    void applyRunToUi(const ipc::PipelineRunResult& run);
+    void applyBundleToUi(const ipc::QuarantinedPatchBundleResult& bundle);
+    void applyAgentToUi(const ipc::AgentSessionState& session);
+    void reflowControls(int widthPx);
+
+    ipc::WrightKernelClient& client_;
+    QString workspaceRoot_;
+    QString activeTargetPath_;
+    bool compactMode_{false};
+
+    QComboBox* recipeCombo_{nullptr};
+    QLineEdit* goalEdit_{nullptr};
+    QGridLayout* ctlGrid_{nullptr};
+    QPushButton* runBtn_{nullptr};
+    QPushButton* stepBtn_{nullptr};
+    QPushButton* pauseBtn_{nullptr};
+    QPushButton* killBtn_{nullptr};
+
+    QLabel* nmiBadge_{nullptr};
+    QCheckBox* allowAgentsCheck_{nullptr};
+    QPushButton* attachNmiBtn_{nullptr};
+    QPushButton* detachNmiBtn_{nullptr};
+
+    QLabel* statusLabel_{nullptr};
+    QTreeWidget* stepsTree_{nullptr};
+    QTreeWidget* bundleTree_{nullptr};
+    QPlainTextEdit* outputDiffView_{nullptr};
+    QPushButton* approveBtn_{nullptr};
+    QPushButton* discardBtn_{nullptr};
+
+    ipc::PipelineRunResult lastRun_;
+    ipc::QuarantinedPatchBundleResult activeBundle_;
+    ipc::AgentSessionState agentSession_;
+};
+
 class TerminalDiagnosticsController final : public QObject {
     Q_OBJECT
 
@@ -807,6 +896,7 @@ public:
     [[nodiscard]] VcsPanel* vcsPanel() const { return vcsPanel_; }
     [[nodiscard]] PatchStagingPanel* patchPanel() const { return patchPanel_; }
     [[nodiscard]] SynthesisTelemetryPanel* synthesisPanel() const { return synthesisPanel_; }
+    [[nodiscard]] PipelineStudioPanel* pipelinePanel() const { return pipelinePanel_; }
     [[nodiscard]] TerminalDiagnosticsController* ptyPanel() const { return ptyCtrl_; }
     [[nodiscard]] EditorTabPage* activeEditorPage() const;
     [[nodiscard]] MmapCodeView* codeView() const;
@@ -875,6 +965,7 @@ private:
     VcsPanel* vcsPanel_{nullptr};
     PatchStagingPanel* patchPanel_{nullptr};
     SynthesisTelemetryPanel* synthesisPanel_{nullptr};
+    PipelineStudioPanel* pipelinePanel_{nullptr};
     TerminalDiagnosticsController* ptyCtrl_{nullptr};
 
     QLabel* statusIdentitySeg_{nullptr};

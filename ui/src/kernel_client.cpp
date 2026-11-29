@@ -2128,6 +2128,352 @@ SynthesisPluginResult WrightKernelClient::runSynthesisPlugin(
         });
 }
 
+// --- M18 Autonomous Synthesis DAG Pipeline & Sovereign NMI Bridge ---
+
+namespace {
+
+void fillBundleResult(const MsgMap& m, QuarantinedPatchBundleResult& b) {
+    b.ok = asBool(mapFind(m, QStringLiteral("ok")));
+    b.bundleId = asQString(mapFind(m, QStringLiteral("bundle_id")));
+    b.status = asQString(mapFind(m, QStringLiteral("status")));
+    b.goal = asQString(mapFind(m, QStringLiteral("goal")));
+    b.source = asQString(mapFind(m, QStringLiteral("source")));
+    b.bundleSha256 = asQString(mapFind(m, QStringLiteral("bundle_sha256")));
+    b.verifiedCount = asUint(mapFind(m, QStringLiteral("verified_count")));
+    b.rejectedCount = asUint(mapFind(m, QStringLiteral("rejected_count")));
+    b.code = asQString(mapFind(m, QStringLiteral("code")));
+    if (const auto* iv = mapFind(m, QStringLiteral("items"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&iv->data)) {
+            for (const auto& entry : *arr) {
+                const auto* em = std::get_if<MsgMap>(&entry.data);
+                if (!em) continue;
+                BundlePatchItemRecord item;
+                item.verificationStatus = asQString(mapFind(*em, QStringLiteral("verification_status")));
+                item.rationale = asQString(mapFind(*em, QStringLiteral("rationale")));
+                if (const auto* pv = mapFind(*em, QStringLiteral("patch"))) {
+                    if (const auto* pm = std::get_if<MsgMap>(&pv->data)) {
+                        item.patch.ok = asBool(mapFind(*pm, QStringLiteral("ok")));
+                        fillQuarantinedPatch(*pm, item.patch);
+                    }
+                }
+                b.items.push_back(std::move(item));
+            }
+        }
+    }
+}
+
+void fillAgentSession(const MsgMap& m, AgentSessionState& s) {
+    s.ok = asBool(mapFind(m, QStringLiteral("ok")));
+    s.attached = asBool(mapFind(m, QStringLiteral("attached")));
+    s.sessionId = asQString(mapFind(m, QStringLiteral("session_id")));
+    s.agentName = asQString(mapFind(m, QStringLiteral("agent_name")));
+    s.allowAgents = asBool(mapFind(m, QStringLiteral("allow_agents")));
+    s.mode = asQString(mapFind(m, QStringLiteral("mode")));
+    if (s.mode.isEmpty()) {
+        s.mode = s.attached ? (QStringLiteral("ATTACHED: ") + s.agentName)
+                            : QStringLiteral("LOCAL DETERMINISTIC MODE");
+    }
+    s.proposalsSubmitted = asUint(mapFind(m, QStringLiteral("proposals_submitted")));
+    s.lastBundleId = asQString(mapFind(m, QStringLiteral("last_bundle_id")));
+    s.code = asQString(mapFind(m, QStringLiteral("code")));
+    if (const auto* cv = mapFind(m, QStringLiteral("capabilities"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&cv->data)) {
+            for (const auto& c : *arr) {
+                s.capabilities.push_back(asQString(&c));
+            }
+        }
+    }
+}
+
+void fillPipelineRun(const MsgMap& m, PipelineRunResult& res) {
+    res.pipelineId = asQString(mapFind(m, QStringLiteral("pipeline_id")));
+    res.recipeId = asQString(mapFind(m, QStringLiteral("recipe_id")));
+    res.goal = asQString(mapFind(m, QStringLiteral("goal")));
+    res.state = asQString(mapFind(m, QStringLiteral("state")));
+    res.code = asQString(mapFind(m, QStringLiteral("code")));
+    res.thermalTempC = asQString(mapFind(m, QStringLiteral("thermal_temp_c")));
+    res.thermalThrottled = asBool(mapFind(m, QStringLiteral("thermal_throttled")));
+    res.concurrencyCap = asUint(mapFind(m, QStringLiteral("concurrency_cap")), 2);
+    res.currentStepIdx = asUint(mapFind(m, QStringLiteral("current_step_idx")));
+    res.observedFiles = asUint(mapFind(m, QStringLiteral("observed_files")));
+    res.observedSymbols = asUint(mapFind(m, QStringLiteral("observed_symbols")));
+    res.observedFfiEdges = asUint(mapFind(m, QStringLiteral("observed_ffi_edges")));
+    res.diagnosticErrors = asUint(mapFind(m, QStringLiteral("diagnostic_errors")));
+    res.diagnosticWarnings = asUint(mapFind(m, QStringLiteral("diagnostic_warnings")));
+    res.filesWritten = asUint(mapFind(m, QStringLiteral("files_written")));
+    res.snapshotOpHash = asQString(mapFind(m, QStringLiteral("snapshot_op_hash")));
+
+    if (const auto* sv = mapFind(m, QStringLiteral("steps"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&sv->data)) {
+            for (const auto& item : *arr) {
+                const auto* sm = std::get_if<MsgMap>(&item.data);
+                if (!sm) continue;
+                PipelineStepRecord st;
+                st.stepId = asUint(mapFind(*sm, QStringLiteral("step_id")));
+                st.stage = asQString(mapFind(*sm, QStringLiteral("stage")));
+                st.label = asQString(mapFind(*sm, QStringLiteral("label")));
+                st.toolName = asQString(mapFind(*sm, QStringLiteral("tool_name")));
+                st.status = asQString(mapFind(*sm, QStringLiteral("status")));
+                st.durationMs = asUint(mapFind(*sm, QStringLiteral("duration_ms")));
+                if (const auto* ev = mapFind(*sm, QStringLiteral("exit_code"))) {
+                    if (!std::holds_alternative<std::nullptr_t>(ev->data)) {
+                        st.exitCode = asInt(ev, -1);
+                    }
+                }
+                st.summary = asQString(mapFind(*sm, QStringLiteral("summary")));
+                st.stdoutTail = asQString(mapFind(*sm, QStringLiteral("stdout_tail")));
+                st.stderrTail = asQString(mapFind(*sm, QStringLiteral("stderr_tail")));
+                if (const auto* av = mapFind(*sm, QStringLiteral("args"))) {
+                    if (const auto* aarr = std::get_if<MsgArray>(&av->data)) {
+                        for (const auto& arg : *aarr) st.args.push_back(asQString(&arg));
+                    }
+                }
+                res.steps.push_back(std::move(st));
+            }
+        }
+    }
+    if (const auto* bv = mapFind(m, QStringLiteral("bundle"))) {
+        if (const auto* bm = std::get_if<MsgMap>(&bv->data)) {
+            QuarantinedPatchBundleResult br;
+            fillBundleResult(*bm, br);
+            res.bundle = std::move(br);
+        }
+    }
+    if (const auto* av = mapFind(m, QStringLiteral("agent_session"))) {
+        if (const auto* am = std::get_if<MsgMap>(&av->data)) {
+            AgentSessionState ag;
+            fillAgentSession(*am, ag);
+            res.agentSession = std::move(ag);
+        }
+    }
+}
+
+}  // namespace
+
+PipelineRunResult WrightKernelClient::pipelineStart(
+    const QString& workspaceRoot,
+    const QString& recipeId,
+    const QString& goal,
+    const QString& targetPath,
+    bool allowAgents,
+    bool useAgentPlugin,
+    bool runAll,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pipeline_start")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("recipe_id"), MsgValue(recipeId)},
+        {MsgValue::fromStr("allow_agents"), MsgValue(allowAgents)},
+        {MsgValue::fromStr("use_agent_plugin"), MsgValue(useAgentPlugin)},
+        {MsgValue::fromStr("run_all"), MsgValue(runAll)},
+    };
+    if (!goal.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("goal"), MsgValue(goal));
+    if (!targetPath.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("target_path"), MsgValue(targetPath));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<PipelineRunResult>(
+        resp, err, "pipeline_start", [](const MsgMap& m, PipelineRunResult& res) {
+            fillPipelineRun(m, res);
+        });
+}
+
+PipelineRunResult WrightKernelClient::pipelineStep(const QString& pipelineId, int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pipeline_step")},
+        {MsgValue::fromStr("pipeline_id"), MsgValue(pipelineId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<PipelineRunResult>(
+        resp, err, "pipeline_step", [](const MsgMap& m, PipelineRunResult& res) {
+            fillPipelineRun(m, res);
+        });
+}
+
+PipelineRunResult WrightKernelClient::pipelinePause(const QString& pipelineId, int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pipeline_pause")},
+        {MsgValue::fromStr("pipeline_id"), MsgValue(pipelineId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<PipelineRunResult>(
+        resp, err, "pipeline_pause", [](const MsgMap& m, PipelineRunResult& res) {
+            fillPipelineRun(m, res);
+        });
+}
+
+PipelineRunResult WrightKernelClient::pipelineKill(const QString& pipelineId, int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pipeline_kill")},
+        {MsgValue::fromStr("pipeline_id"), MsgValue(pipelineId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<PipelineRunResult>(
+        resp, err, "pipeline_kill", [](const MsgMap& m, PipelineRunResult& res) {
+            fillPipelineRun(m, res);
+        });
+}
+
+PipelineRunResult WrightKernelClient::pipelineStatus(const QString& pipelineId, int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pipeline_status")},
+    };
+    if (!pipelineId.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("pipeline_id"), MsgValue(pipelineId));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<PipelineRunResult>(
+        resp, err, "pipeline_status", [](const MsgMap& m, PipelineRunResult& res) {
+            fillPipelineRun(m, res);
+        });
+}
+
+QuarantinedPatchBundleResult WrightKernelClient::pipelineBundle(const QString& bundleId, int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pipeline_bundle")},
+        {MsgValue::fromStr("bundle_id"), MsgValue(bundleId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<QuarantinedPatchBundleResult>(
+        resp, err, "pipeline_bundle", [](const MsgMap& m, QuarantinedPatchBundleResult& res) {
+            fillBundleResult(m, res);
+        });
+}
+
+ApplyBundleResult WrightKernelClient::applyPipelineBundle(
+    const QString& workspaceRoot,
+    const QString& bundleId,
+    const QString& pipelineId,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("apply_pipeline_bundle")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("bundle_id"), MsgValue(bundleId)},
+    };
+    if (!pipelineId.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("pipeline_id"), MsgValue(pipelineId));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<ApplyBundleResult>(
+        resp, err, "apply_pipeline_bundle", [](const MsgMap& m, ApplyBundleResult& res) {
+            res.applied = asBool(mapFind(m, QStringLiteral("applied")));
+            res.status = asQString(mapFind(m, QStringLiteral("status")));
+            res.bundleId = asQString(mapFind(m, QStringLiteral("bundle_id")));
+            res.filesWritten = asUint(mapFind(m, QStringLiteral("files_written")));
+            res.snapshotOpHash = asQString(mapFind(m, QStringLiteral("snapshot_op_hash")));
+            if (const auto* pv = mapFind(m, QStringLiteral("applied_paths"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&pv->data)) {
+                    for (const auto& item : *arr) res.appliedPaths.push_back(asQString(&item));
+                }
+            }
+        });
+}
+
+bool WrightKernelClient::discardPipelineBundle(
+    const QString& bundleId,
+    const QString& pipelineId,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pipeline_discard_bundle")},
+        {MsgValue::fromStr("bundle_id"), MsgValue(bundleId)},
+    };
+    if (!pipelineId.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("pipeline_id"), MsgValue(pipelineId));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    if (!resp.has_value()) return false;
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    return m && asBool(mapFind(*m, QStringLiteral("ok")));
+}
+
+AgentSessionState WrightKernelClient::attachAgent(
+    const QString& agentName,
+    const QStringList& capabilities,
+    bool allowAgents,
+    int timeoutMs) {
+    QString err;
+    MsgArray capsArr;
+    for (const QString& c : capabilities) capsArr.emplace_back(c);
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("attach_agent")},
+        {MsgValue::fromStr("agent_name"), MsgValue(agentName)},
+        {MsgValue::fromStr("capabilities"), MsgValue(std::move(capsArr))},
+        {MsgValue::fromStr("allow_agents"), MsgValue(allowAgents)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<AgentSessionState>(
+        resp, err, "attach_agent", [](const MsgMap& m, AgentSessionState& res) {
+            fillAgentSession(m, res);
+        });
+}
+
+AgentSessionState WrightKernelClient::detachAgent(const QString& sessionId, int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("detach_agent")},
+    };
+    if (!sessionId.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("session_id"), MsgValue(sessionId));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<AgentSessionState>(
+        resp, err, "detach_agent", [](const MsgMap& m, AgentSessionState& res) {
+            fillAgentSession(m, res);
+        });
+}
+
+QuarantinedPatchBundleResult WrightKernelClient::submitAgentProposal(
+    const QString& sessionId,
+    const QString& workspaceRoot,
+    const QString& goal,
+    const std::vector<ProposalFileWrite>& patches,
+    std::optional<bool> allowAgents,
+    int timeoutMs) {
+    QString err;
+    MsgArray pArr;
+    pArr.reserve(patches.size());
+    for (const auto& pw : patches) {
+        MsgMap entry{
+            {MsgValue::fromStr("path"), MsgValue(pw.path)},
+            {MsgValue::fromStr("new_content"), MsgValue(pw.newContent)},
+        };
+        if (!pw.rationale.isEmpty()) {
+            entry.emplace_back(MsgValue::fromStr("rationale"), MsgValue(pw.rationale));
+        }
+        pArr.emplace_back(std::move(entry));
+    }
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("submit_agent_proposal")},
+        {MsgValue::fromStr("session_id"), MsgValue(sessionId)},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("goal"), MsgValue(goal)},
+        {MsgValue::fromStr("patches"), MsgValue(std::move(pArr))},
+    };
+    if (allowAgents.has_value()) {
+        reqMap.emplace_back(MsgValue::fromStr("allow_agents"), MsgValue(*allowAgents));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<QuarantinedPatchBundleResult>(
+        resp, err, "submit_agent_proposal", [](const MsgMap& m, QuarantinedPatchBundleResult& res) {
+            res.code = asQString(mapFind(m, QStringLiteral("code")));
+            if (const auto* bv = mapFind(m, QStringLiteral("bundle"))) {
+                if (const auto* bm = std::get_if<MsgMap>(&bv->data)) {
+                    fillBundleResult(*bm, res);
+                }
+            }
+        });
+}
+
+AgentSessionState WrightKernelClient::agentStatus(int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("agent_status")},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<AgentSessionState>(
+        resp, err, "agent_status", [](const MsgMap& m, AgentSessionState& res) {
+            fillAgentSession(m, res);
+        });
+}
+
 }  // namespace wright::ipc
 
 #ifdef WRIGHT_IPC_TEST_MAIN
