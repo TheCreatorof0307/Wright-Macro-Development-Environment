@@ -2474,6 +2474,242 @@ AgentSessionState WrightKernelClient::agentStatus(int timeoutMs) {
         });
 }
 
+// --- M19 Language-Agnostic Code Intelligence & Air-Gapped LSP Mux ---
+
+CompletionResult WrightKernelClient::intelComplete(
+    const QString& workspaceRoot,
+    const QString& filePath,
+    const QString& content,
+    uint32_t line,
+    uint32_t col,
+    const QString& prefix,
+    bool useLsp,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("intel_complete")},
+        {MsgValue::fromStr("file_path"), MsgValue(filePath)},
+        {MsgValue::fromStr("content"), MsgValue(content)},
+        {MsgValue::fromStr("line"), MsgValue(static_cast<uint64_t>(line))},
+        {MsgValue::fromStr("col"), MsgValue(static_cast<uint64_t>(col))},
+        {MsgValue::fromStr("use_lsp"), MsgValue(useLsp)},
+    };
+    if (!workspaceRoot.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
+    if (!prefix.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("prefix"), MsgValue(prefix));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<CompletionResult>(
+        resp, err, "intel_complete", [](const MsgMap& m, CompletionResult& res) {
+            if (const auto* iv = mapFind(m, QStringLiteral("items"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&iv->data)) {
+                    for (const auto& entry : *arr) {
+                        const auto* cm = std::get_if<MsgMap>(&entry.data);
+                        if (!cm) continue;
+                        CompletionItem it;
+                        it.label = asQString(mapFind(*cm, QStringLiteral("label")));
+                        it.kind = asQString(mapFind(*cm, QStringLiteral("kind")));
+                        it.detail = asQString(mapFind(*cm, QStringLiteral("detail")));
+                        it.insertText = asQString(mapFind(*cm, QStringLiteral("insert_text")));
+                        it.source = asQString(mapFind(*cm, QStringLiteral("source")));
+                        it.score = asInt(mapFind(*cm, QStringLiteral("score")), 0);
+                        res.items.push_back(std::move(it));
+                    }
+                }
+            }
+        });
+}
+
+HoverInfo WrightKernelClient::intelHover(
+    const QString& workspaceRoot,
+    const QString& filePath,
+    const QString& content,
+    uint32_t line,
+    uint32_t col,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("intel_hover")},
+        {MsgValue::fromStr("file_path"), MsgValue(filePath)},
+        {MsgValue::fromStr("content"), MsgValue(content)},
+        {MsgValue::fromStr("line"), MsgValue(static_cast<uint64_t>(line))},
+        {MsgValue::fromStr("col"), MsgValue(static_cast<uint64_t>(col))},
+    };
+    if (!workspaceRoot.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<HoverInfo>(
+        resp, err, "intel_hover", [](const MsgMap& m, HoverInfo& res) {
+            res.found = asBool(mapFind(m, QStringLiteral("found")));
+            res.symbol = asQString(mapFind(m, QStringLiteral("symbol")));
+            res.kind = asQString(mapFind(m, QStringLiteral("kind")));
+            res.signature = asQString(mapFind(m, QStringLiteral("signature")));
+            res.filePath = asQString(mapFind(m, QStringLiteral("file_path")));
+            res.line = static_cast<uint32_t>(asUint(mapFind(m, QStringLiteral("line")), 1));
+            res.language = asQString(mapFind(m, QStringLiteral("language")));
+            res.ffiNote = asQString(mapFind(m, QStringLiteral("ffi_note")));
+            res.premiseNote = asQString(mapFind(m, QStringLiteral("premise_note")));
+            res.source = asQString(mapFind(m, QStringLiteral("source")));
+        });
+}
+
+DefinitionResult WrightKernelClient::intelDefinition(
+    const QString& workspaceRoot,
+    const QString& filePath,
+    const QString& content,
+    uint32_t line,
+    uint32_t col,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("intel_definition")},
+        {MsgValue::fromStr("file_path"), MsgValue(filePath)},
+        {MsgValue::fromStr("content"), MsgValue(content)},
+        {MsgValue::fromStr("line"), MsgValue(static_cast<uint64_t>(line))},
+        {MsgValue::fromStr("col"), MsgValue(static_cast<uint64_t>(col))},
+    };
+    if (!workspaceRoot.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<DefinitionResult>(
+        resp, err, "intel_definition", [](const MsgMap& m, DefinitionResult& res) {
+            if (const auto* lv = mapFind(m, QStringLiteral("locations"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&lv->data)) {
+                    for (const auto& entry : *arr) {
+                        const auto* lm = std::get_if<MsgMap>(&entry.data);
+                        if (!lm) continue;
+                        DefinitionLocation loc;
+                        loc.filePath = asQString(mapFind(*lm, QStringLiteral("file_path")));
+                        loc.line = static_cast<uint32_t>(asUint(mapFind(*lm, QStringLiteral("line")), 1));
+                        loc.col = static_cast<uint32_t>(asUint(mapFind(*lm, QStringLiteral("col")), 1));
+                        loc.symbol = asQString(mapFind(*lm, QStringLiteral("symbol")));
+                        loc.language = asQString(mapFind(*lm, QStringLiteral("language")));
+                        loc.nodeKind = asQString(mapFind(*lm, QStringLiteral("node_kind")));
+                        loc.isFfiCross = asBool(mapFind(*lm, QStringLiteral("is_ffi_cross")));
+                        if (const auto* pv = mapFind(*lm, QStringLiteral("preview_lines"))) {
+                            if (const auto* parr = std::get_if<MsgArray>(&pv->data)) {
+                                for (const auto& pl : *parr) loc.previewLines.push_back(asQString(&pl));
+                            }
+                        }
+                        res.locations.push_back(std::move(loc));
+                    }
+                }
+            }
+        });
+}
+
+InlineDiagnosticsResult WrightKernelClient::intelDiagnostics(
+    const QString& filePath,
+    const QString& content,
+    const QString& baselineContent,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("intel_diagnostics")},
+        {MsgValue::fromStr("file_path"), MsgValue(filePath)},
+        {MsgValue::fromStr("content"), MsgValue(content)},
+    };
+    if (!baselineContent.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("baseline_content"), MsgValue(baselineContent));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<InlineDiagnosticsResult>(
+        resp, err, "intel_diagnostics", [](const MsgMap& m, InlineDiagnosticsResult& res) {
+            if (const auto* dv = mapFind(m, QStringLiteral("diagnostics"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&dv->data)) {
+                    for (const auto& entry : *arr) {
+                        const auto* dm = std::get_if<MsgMap>(&entry.data);
+                        if (!dm) continue;
+                        InlineDiagnostic d;
+                        d.line = static_cast<uint32_t>(asUint(mapFind(*dm, QStringLiteral("line")), 1));
+                        d.colStart = static_cast<uint32_t>(asUint(mapFind(*dm, QStringLiteral("col_start")), 1));
+                        d.colEnd = static_cast<uint32_t>(asUint(mapFind(*dm, QStringLiteral("col_end")), 2));
+                        d.severity = asQString(mapFind(*dm, QStringLiteral("severity")));
+                        d.code = asQString(mapFind(*dm, QStringLiteral("code")));
+                        d.message = asQString(mapFind(*dm, QStringLiteral("message")));
+                        d.source = asQString(mapFind(*dm, QStringLiteral("source")));
+                        res.diagnostics.push_back(std::move(d));
+                    }
+                }
+            }
+        });
+}
+
+QuickFixesResult WrightKernelClient::intelQuickFixes(
+    const QString& workspaceRoot,
+    const QString& filePath,
+    const QString& content,
+    const QString& baselineContent,
+    uint32_t line,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("intel_quick_fixes")},
+        {MsgValue::fromStr("file_path"), MsgValue(filePath)},
+        {MsgValue::fromStr("content"), MsgValue(content)},
+        {MsgValue::fromStr("line"), MsgValue(static_cast<uint64_t>(line))},
+    };
+    if (!workspaceRoot.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
+    if (!baselineContent.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("baseline_content"), MsgValue(baselineContent));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<QuickFixesResult>(
+        resp, err, "intel_quick_fixes", [](const MsgMap& m, QuickFixesResult& res) {
+            if (const auto* fv = mapFind(m, QStringLiteral("fixes"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&fv->data)) {
+                    for (const auto& entry : *arr) {
+                        const auto* fm = std::get_if<MsgMap>(&entry.data);
+                        if (!fm) continue;
+                        QuickFixAction qf;
+                        qf.id = asQString(mapFind(*fm, QStringLiteral("id")));
+                        qf.title = asQString(mapFind(*fm, QStringLiteral("title")));
+                        qf.transform = asQString(mapFind(*fm, QStringLiteral("transform")));
+                        qf.targetSymbol = asQString(mapFind(*fm, QStringLiteral("target_symbol")));
+                        qf.description = asQString(mapFind(*fm, QStringLiteral("description")));
+                        if (const auto* pv = mapFind(*fm, QStringLiteral("patch"))) {
+                            if (const auto* pm = std::get_if<MsgMap>(&pv->data)) {
+                                QuarantinedPatchResult qp;
+                                qp.ok = asBool(mapFind(*pm, QStringLiteral("ok")));
+                                fillQuarantinedPatch(*pm, qp);
+                                qf.patch = std::move(qp);
+                            }
+                        }
+                        res.fixes.push_back(std::move(qf));
+                    }
+                }
+            }
+        });
+}
+
+LspStatusResult WrightKernelClient::lspStatus(int timeoutMs) {
+    QString err;
+    MsgMap reqMap{{MsgValue::fromStr("method"), MsgValue::fromStr("lsp_status")}};
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<LspStatusResult>(
+        resp, err, "lsp_status", [](const MsgMap& m, LspStatusResult& res) {
+            res.mode = asQString(mapFind(m, QStringLiteral("mode")));
+            res.tierAQueries = asUint(mapFind(m, QStringLiteral("tier_a_queries")));
+            res.tierBQueries = asUint(mapFind(m, QStringLiteral("tier_b_queries")));
+            res.tierBFallbacks = asUint(mapFind(m, QStringLiteral("tier_b_fallbacks")));
+            if (const auto* sv = mapFind(m, QStringLiteral("servers"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&sv->data)) {
+                    for (const auto& entry : *arr) {
+                        const auto* sm = std::get_if<MsgMap>(&entry.data);
+                        if (!sm) continue;
+                        LspServerInfo info;
+                        info.language = asQString(mapFind(*sm, QStringLiteral("language")));
+                        info.binaryName = asQString(mapFind(*sm, QStringLiteral("binary_name")));
+                        info.binaryPath = asQString(mapFind(*sm, QStringLiteral("binary_path")));
+                        info.installed = asBool(mapFind(*sm, QStringLiteral("installed")));
+                        info.activePid = static_cast<uint32_t>(asUint(mapFind(*sm, QStringLiteral("active_pid"))));
+                        info.running = asBool(mapFind(*sm, QStringLiteral("running")));
+                        info.timedOutCount = asUint(mapFind(*sm, QStringLiteral("timed_out_count")));
+                        info.requestsServed = asUint(mapFind(*sm, QStringLiteral("requests_served")));
+                        info.lastError = asQString(mapFind(*sm, QStringLiteral("last_error")));
+                        res.servers.push_back(std::move(info));
+                    }
+                }
+            }
+        });
+}
+
 }  // namespace wright::ipc
 
 #ifdef WRIGHT_IPC_TEST_MAIN

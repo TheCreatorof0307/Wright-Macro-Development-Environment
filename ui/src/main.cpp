@@ -147,12 +147,22 @@ void LineNumberArea::paintEvent(QPaintEvent* event) {
 MmapCodeView::MmapCodeView(QWidget* parent)
     : QPlainTextEdit(parent),
       lineNumberArea_(new LineNumberArea(this)),
-      highlighter_(new WrightSyntaxHighlighter(document())) {
+      highlighter_(new WrightSyntaxHighlighter(document())),
+      diagDebounceTimer_(new QTimer(this)) {
     setFont(theme::monoFont(fontPt_));
     setTabStopDistance(fontMetrics().horizontalAdvance(QLatin1Char(' ')) * 4);
     setFrameShape(QFrame::NoFrame);
     setStyleSheet(QStringLiteral(
         "QPlainTextEdit { background: #0A0E14; color: #E2E8F0; border: none; selection-background-color: #1D4ED8; }"));
+
+    // Strictly single-shot keystroke debounce: zero timers active at rest (0.0% idle CPU).
+    diagDebounceTimer_->setSingleShot(true);
+    diagDebounceTimer_->setInterval(180);
+    connect(diagDebounceTimer_, &QTimer::timeout, this, [this]() {
+        if (!currentPath_.isEmpty()) {
+            emit diagnosticsDebounced(currentPath_, toPlainText(), baselineContent_);
+        }
+    });
 
     connect(this, &QPlainTextEdit::blockCountChanged, this, &MmapCodeView::updateLineNumberAreaWidth);
     connect(this, &QPlainTextEdit::updateRequest, this, &MmapCodeView::updateLineNumberArea);
@@ -160,7 +170,7 @@ MmapCodeView::MmapCodeView(QWidget* parent)
     connect(this, &QPlainTextEdit::textChanged, this, &MmapCodeView::onTextModified);
 
     updateLineNumberAreaWidth(0);
-    applyProximityHighlights({}, {});
+    rebuildExtraSelections();
 }
 
 int MmapCodeView::lineNumberAreaWidth() const {
@@ -170,7 +180,7 @@ int MmapCodeView::lineNumberAreaWidth() const {
         maxLines /= 10;
         ++digits;
     }
-    return 16 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * std::max(3, digits);
+    return 20 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * std::max(3, digits);
 }
 
 void MmapCodeView::lineNumberAreaPaintEvent(QPaintEvent* event) {
@@ -190,8 +200,33 @@ void MmapCodeView::lineNumberAreaPaintEvent(QPaintEvent* event) {
         if (block.isVisible() && bottom >= event->rect().top()) {
             const QString number = QString::number(blockNumber + 1);
             painter.setPen(blockNumber == curBlock ? QColor(0x38, 0xbd, 0xf8) : QColor(0x47, 0x55, 0x69));
-            painter.drawText(0, top, lineNumberArea_->width() - 8, fontMetrics().height(),
+            painter.drawText(0, top, lineNumberArea_->width() - 10, fontMetrics().height(),
                              Qt::AlignRight, number);
+
+            // Gutter marker for Premise/FFI/LSP inline diagnostics on this 1-based line.
+            const uint32_t lineNum = static_cast<uint32_t>(blockNumber + 1);
+            int sevRank = 0;
+            for (const auto& d : inlineDiagnostics_) {
+                if (d.line == lineNum) {
+                    if (d.severity == QStringLiteral("ERROR")) {
+                        sevRank = 3;
+                        break;
+                    }
+                    if (d.severity == QStringLiteral("WARN")) {
+                        sevRank = std::max(sevRank, 2);
+                    } else {
+                        sevRank = std::max(sevRank, 1);
+                    }
+                }
+            }
+            if (sevRank > 0) {
+                const QColor markerColor = (sevRank == 3)
+                                               ? QColor(0xEF, 0x44, 0x44)
+                                               : (sevRank == 2 ? QColor(0xF5, 0x9E, 0x0B)
+                                                               : QColor(0x38, 0xBD, 0xF8));
+                painter.fillRect(lineNumberArea_->width() - 6, top + 2, 3,
+                                 std::max(4, fontMetrics().height() - 4), markerColor);
+            }
         }
         block = block.next();
         top = bottom;
@@ -211,6 +246,8 @@ bool MmapCodeView::loadBuffer(const QString& path, ipc::WrightKernelClient& clie
     }
     const QByteArray bytes = f.read(4 * 1024 * 1024);
     suppressDirty_ = true;
+    diagDebounceTimer_->stop();
+    inlineDiagnostics_.clear();
     currentPath_ = path;
     baselineContent_ = QString::fromUtf8(bytes);
     lastByteLen_ = outBuf.byteLen;
@@ -226,6 +263,7 @@ bool MmapCodeView::loadBuffer(const QString& path, ipc::WrightKernelClient& clie
 }
 
 void MmapCodeView::markClean(const QString& newBaseline) {
+    diagDebounceTimer_->stop();
     baselineContent_ = newBaseline;
     dirty_ = false;
     emit dirtyChanged(false);
@@ -263,6 +301,18 @@ void MmapCodeView::resetZoom() {
 void MmapCodeView::applyProximityHighlights(
     const std::vector<ipc::ProximitySpan>& localBody,
     const std::vector<ipc::ProximitySpan>& moduleSig) {
+    lastLocalBody_ = localBody;
+    lastModuleSig_ = moduleSig;
+    rebuildExtraSelections();
+}
+
+void MmapCodeView::setInlineDiagnostics(const std::vector<ipc::InlineDiagnostic>& diags) {
+    inlineDiagnostics_ = diags;
+    rebuildExtraSelections();
+    lineNumberArea_->update();
+}
+
+void MmapCodeView::rebuildExtraSelections() {
     QList<QTextEdit::ExtraSelection> extra;
 
     if (!dirty_) {
@@ -272,7 +322,7 @@ void MmapCodeView::applyProximityHighlights(
             return QString::fromUtf8(utf8.left(clamped)).size();
         };
 
-        for (const auto& sp : moduleSig) {
+        for (const auto& sp : lastModuleSig_) {
             QTextEdit::ExtraSelection sel;
             sel.format.setBackground(QColor(0x16, 0x22, 0x35, 85));
             QTextCursor c = textCursor();
@@ -281,7 +331,7 @@ void MmapCodeView::applyProximityHighlights(
             sel.cursor = c;
             extra.append(sel);
         }
-        for (const auto& sp : localBody) {
+        for (const auto& sp : lastLocalBody_) {
             QTextEdit::ExtraSelection sel;
             sel.format.setBackground(QColor(0x38, 0xbd, 0xf8, 28));
             QTextCursor c = textCursor();
@@ -292,6 +342,38 @@ void MmapCodeView::applyProximityHighlights(
         }
     }
 
+    // Live wavy inline diagnostic squiggles (Premise / FFI / LSP)
+    for (const auto& d : inlineDiagnostics_) {
+        const int blockIdx = static_cast<int>(d.line > 0 ? d.line - 1 : 0);
+        const QTextBlock block = document()->findBlockByNumber(blockIdx);
+        if (!block.isValid()) {
+            continue;
+        }
+        const int blockLen = std::max(0, block.length() - 1);
+        const int cStart = std::clamp(static_cast<int>(d.colStart > 0 ? d.colStart - 1 : 0), 0, blockLen);
+        int cEnd = std::clamp(static_cast<int>(d.colEnd > 0 ? d.colEnd - 1 : cStart + 1), cStart, blockLen);
+        if (cEnd <= cStart && blockLen > cStart) {
+            cEnd = std::min(blockLen, cStart + 4);
+        }
+        QTextCursor diagCur(block);
+        diagCur.setPosition(block.position() + cStart);
+        if (cEnd > cStart) {
+            diagCur.setPosition(block.position() + cEnd, QTextCursor::KeepAnchor);
+        } else if (blockLen > 0) {
+            diagCur.setPosition(block.position(), QTextCursor::MoveAnchor);
+            diagCur.setPosition(block.position() + blockLen, QTextCursor::KeepAnchor);
+        }
+        QTextEdit::ExtraSelection sel;
+        sel.cursor = diagCur;
+        sel.format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+        const QColor sqColor = (d.severity == QStringLiteral("ERROR"))
+                                   ? QColor(0xEF, 0x44, 0x44)
+                                   : (d.severity == QStringLiteral("WARN") ? QColor(0xF5, 0x9E, 0x0B)
+                                                                           : QColor(0x38, 0xBD, 0xF8));
+        sel.format.setUnderlineColor(sqColor);
+        extra.append(sel);
+    }
+
     QTextEdit::ExtraSelection curLine;
     curLine.format.setBackground(QColor(0x11, 0x17, 0x22));
     curLine.format.setProperty(QTextFormat::FullWidthSelection, true);
@@ -300,6 +382,146 @@ void MmapCodeView::applyProximityHighlights(
     extra.append(curLine);
 
     setExtraSelections(extra);
+}
+
+QPoint MmapCodeView::cursorPopupGlobalPos() const {
+    const QRect cr = cursorRect();
+    return viewport()->mapToGlobal(QPoint(cr.left(), cr.bottom() + 4));
+}
+
+QString MmapCodeView::currentWordPrefix() const {
+    const QTextCursor cur = textCursor();
+    const QString lineText = cur.block().text();
+    int col = std::min<int>(cur.positionInBlock(), lineText.size());
+    int start = col;
+    while (start > 0) {
+        const QChar ch = lineText.at(start - 1);
+        if (ch.isLetterOrNumber() || ch == QLatin1Char('_')) {
+            --start;
+        } else {
+            break;
+        }
+    }
+    return lineText.mid(start, col - start);
+}
+
+void MmapCodeView::insertCompletion(const QString& label) {
+    if (label.isEmpty()) {
+        return;
+    }
+    QTextCursor cur = textCursor();
+    const QString lineText = cur.block().text();
+    const int col = std::min<int>(cur.positionInBlock(), lineText.size());
+    int start = col;
+    while (start > 0) {
+        const QChar ch = lineText.at(start - 1);
+        if (ch.isLetterOrNumber() || ch == QLatin1Char('_')) {
+            --start;
+        } else {
+            break;
+        }
+    }
+    cur.beginEditBlock();
+    cur.movePosition(QTextCursor::Left, QTextCursor::KeepAnchor, col - start);
+    cur.insertText(label);
+    cur.endEditBlock();
+    setTextCursor(cur);
+}
+
+void MmapCodeView::keyPressEvent(QKeyEvent* event) {
+    if (completionPopup_ && completionPopup_->isVisible()) {
+        switch (event->key()) {
+        case Qt::Key_Up:
+            completionPopup_->moveSelection(-1);
+            event->accept();
+            return;
+        case Qt::Key_Down:
+            completionPopup_->moveSelection(1);
+            event->accept();
+            return;
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+        case Qt::Key_Tab:
+            if (completionPopup_->acceptCurrent()) {
+                event->accept();
+                return;
+            }
+            break;
+        case Qt::Key_Escape:
+            completionPopup_->hide();
+            event->accept();
+            return;
+        default:
+            break;
+        }
+    }
+
+    if (quickFixPopup_ && quickFixPopup_->isVisible()) {
+        switch (event->key()) {
+        case Qt::Key_Up:
+            quickFixPopup_->moveSelection(-1);
+            event->accept();
+            return;
+        case Qt::Key_Down:
+            quickFixPopup_->moveSelection(1);
+            event->accept();
+            return;
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+            if (quickFixPopup_->applySelected()) {
+                event->accept();
+                return;
+            }
+            break;
+        case Qt::Key_Escape:
+            quickFixPopup_->hide();
+            event->accept();
+            return;
+        default:
+            break;
+        }
+    }
+
+    const Qt::KeyboardModifiers mods = event->modifiers() & ~Qt::KeypadModifier;
+    if (mods == Qt::ControlModifier && event->key() == Qt::Key_Space) {
+        emit completionRequested(QString(), true);
+        event->accept();
+        return;
+    }
+    if (mods == Qt::NoModifier && event->key() == Qt::Key_F12) {
+        emit definitionRequested();
+        event->accept();
+        return;
+    }
+    if (mods == Qt::AltModifier && event->key() == Qt::Key_F12) {
+        emit peekDefinitionRequested();
+        event->accept();
+        return;
+    }
+    if (mods == Qt::ControlModifier && event->key() == Qt::Key_Period) {
+        emit quickFixRequested();
+        event->accept();
+        return;
+    }
+
+    const QString typed = event->text();
+    QPlainTextEdit::keyPressEvent(event);
+
+    if (typed == QStringLiteral(".")) {
+        emit completionRequested(QStringLiteral("."), false);
+    } else if (typed == QStringLiteral(":")) {
+        const QString ln = textCursor().block().text();
+        const int pos = textCursor().positionInBlock();
+        if (pos >= 2 && ln.mid(pos - 2, 2) == QStringLiteral("::")) {
+            emit completionRequested(QStringLiteral("::"), false);
+        }
+    } else if (typed == QStringLiteral(">")) {
+        const QString ln = textCursor().block().text();
+        const int pos = textCursor().positionInBlock();
+        if (pos >= 2 && ln.mid(pos - 2, 2) == QStringLiteral("->")) {
+            emit completionRequested(QStringLiteral("->"), false);
+        }
+    }
 }
 
 uint32_t MmapCodeView::cursorByteOffset() const {
@@ -352,6 +574,7 @@ void MmapCodeView::onTextModified() {
         dirty_ = nowDirty;
         emit dirtyChanged(dirty_);
     }
+    diagDebounceTimer_->start();
 }
 
 // ============================================================================
@@ -516,7 +739,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.5.0"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.6.0"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -1232,14 +1455,14 @@ bool PatchStagingPanel::validateCurrentDiff() {
 }
 
 // ============================================================================
-// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.5.0)
+// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.6.0)
 // ============================================================================
 
 WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QWidget* parent)
     : QMainWindow(parent),
       socketPath_(std::move(socketPath)),
       workspaceRoot_(std::move(workspaceRoot)) {
-    setWindowTitle(QStringLiteral("Wright SDE v1.5.0"));
+    setWindowTitle(QStringLiteral("Wright SDE v1.6.0"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -1308,15 +1531,20 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     statusOpSeg_ = new QLabel(this);
     statusOpSeg_->setTextFormat(Qt::PlainText);
     statusOpSeg_->setObjectName(QStringLiteral("StatusSegment"));
+    statusOpSeg_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    statusOpSeg_->setMinimumWidth(0);
     statusGraphSeg_ = new QLabel(this);
     statusGraphSeg_->setTextFormat(Qt::PlainText);
     statusGraphSeg_->setObjectName(QStringLiteral("StatusSegment"));
+    statusGraphSeg_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    statusGraphSeg_->setMinimumWidth(0);
     statusCursorSeg_ = new QLabel(this);
     statusCursorSeg_->setTextFormat(Qt::PlainText);
     statusCursorSeg_->setObjectName(QStringLiteral("StatusSegment"));
     statusSecuritySeg_ = new QLabel(this);
     statusSecuritySeg_->setTextFormat(Qt::PlainText);
     statusSecuritySeg_->setObjectName(QStringLiteral("StatusSegment"));
+    statusBar()->setMinimumWidth(0);
 
     statusBar()->addWidget(statusIdentitySeg_);
     statusBar()->addWidget(statusTransportSeg_);
@@ -1376,6 +1604,27 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     });
 
     auto* editMenu = menuBar()->addMenu(QStringLiteral("Edit"));
+    completeAct_ = editMenu->addAction(QStringLiteral("Autocomplete"));
+    completeAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Space")));
+    connect(completeAct_, &QAction::triggered, this, [this]() { triggerCompletion(true); });
+
+    hoverAct_ = editMenu->addAction(QStringLiteral("Hover Signature Card"));
+    hoverAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+I")));
+    connect(hoverAct_, &QAction::triggered, this, [this]() { triggerHoverInfo(); });
+
+    gotoDefAct_ = editMenu->addAction(QStringLiteral("Go to Definition"));
+    gotoDefAct_->setShortcut(QKeySequence(QStringLiteral("F12")));
+    connect(gotoDefAct_, &QAction::triggered, this, [this]() { triggerGoToDefinition(); });
+
+    peekDefAct_ = editMenu->addAction(QStringLiteral("Peek Definition"));
+    peekDefAct_->setShortcut(QKeySequence(QStringLiteral("Alt+F12")));
+    connect(peekDefAct_, &QAction::triggered, this, [this]() { triggerPeekDefinition(); });
+
+    quickFixAct_ = editMenu->addAction(QStringLiteral("Quick Fix (Quarantine)"));
+    quickFixAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+.")));
+    connect(quickFixAct_, &QAction::triggered, this, [this]() { triggerQuickFix(); });
+
+    editMenu->addSeparator();
     auto* zoomInAct = editMenu->addAction(QStringLiteral("Zoom In"));
     zoomInAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+=")));
     connect(zoomInAct, &QAction::triggered, this, [this]() {
@@ -1657,6 +1906,45 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
                     (void)openFileInViewport(absTarget, false);
                     (void)workspacePanel_->refreshWorkspace();
                     showBanner(QStringLiteral("Applied verified synthesized file: ") + relPath, false);
+                }
+            });
+
+    // M19 Clamped Child-Frame Code Intelligence Overlays (Wayland grab-safe, zero focus steal)
+    completionPopup_ = new wright::intel::CompletionPopup(this);
+    hoverCard_ = new wright::intel::HoverCard(this);
+    peekOverlay_ = new wright::intel::PeekDefinitionOverlay(this);
+    quickFixPopup_ = new wright::intel::QuickFixPopup(this);
+
+    connect(completionPopup_, &wright::intel::CompletionPopup::itemAccepted, this,
+            [this](const ipc::CompletionItem& item) {
+                if (auto* cv = codeView()) {
+                    cv->insertCompletion(item.label);
+                    cv->setFocus();
+                }
+            });
+    connect(peekOverlay_, &wright::intel::PeekDefinitionOverlay::openTargetRequested, this,
+            [this](const QString& filePath, uint32_t line, uint32_t col, bool splitRight) {
+                peekOverlay_->hide();
+                const QString absTarget = resolveWorkspacePath(filePath);
+                if (splitRight) {
+                    (void)openFileInViewport(absTarget, true);
+                    if (auto* cv = codeView()) {
+                        cv->jumpToLine(line, col);
+                    }
+                } else {
+                    (void)navigateToLocation(absTarget, line, col);
+                }
+            });
+    connect(quickFixPopup_, &wright::intel::QuickFixPopup::fixSelected, this,
+            [this](const ipc::QuickFixAction& action) {
+                if (action.patch.has_value()) {
+                    patchPanel_->stageQuarantinedPatch(*action.patch);
+                    (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
+                    showBanner(
+                        QStringLiteral("Quick-Fix staged in quarantine (0 disk bytes mutated): ") + action.title,
+                        false);
+                } else {
+                    showBanner(QStringLiteral("Quick-Fix unavailable for quarantine staging: ") + action.title, true);
                 }
             });
 
@@ -2059,8 +2347,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright SDE v1.5.0")
-                : QStringLiteral("Wright SDE v1.5.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright SDE v1.6.0")
+                : QStringLiteral("Wright SDE v1.6.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2088,7 +2376,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
         pipelinePanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright SDE v1.5.0 (Kernel v%1) — %2%3%4")
+        setWindowTitle(QStringLiteral("Wright SDE v1.6.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -2131,7 +2419,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
     setWindowTitle(
-        QStringLiteral("Wright SDE v1.5.0 (Kernel v%1) — %2%3")
+        QStringLiteral("Wright SDE v1.6.0 (Kernel v%1) — %2%3")
             .arg(kernelVersion_, absPath, cv->isDirty() ? QStringLiteral(" •") : QString()));
     updateStatusBar(transportKernelUs_, transportRttUs_);
 }
@@ -2243,9 +2531,10 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright SDE v1.5.0 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright SDE v1.6.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
+        refreshLspStatus();
         updateStatusBar(transportKernelUs_, transportRttUs_);
         ptyCtrl_->appendKernelEvent(
             QStringLiteral("Connected to wright-kerneld v%1 (%2, %3 unique tools / %4 dup PATH dirs skipped, p50 RTT=%5 µs)")
@@ -2437,6 +2726,8 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
         return false;
     }
     page->attachCodeView(cv);
+    cv->setCompletionPopup(completionPopup_);
+    cv->setQuickFixPopup(quickFixPopup_);
 
     connect(cv, &MmapCodeView::proximityRequested, this, [this, cv](const QString& fpath, uint32_t offset) {
         if (cv == codeView()) {
@@ -2462,6 +2753,39 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
         }
     });
     connect(cv, &MmapCodeView::saveRequested, this, [this]() { (void)saveCurrentFile(); });
+    connect(cv, &MmapCodeView::completionRequested, this, [this, cv](const QString& trig, bool explicitInvoke) {
+        if (cv == codeView()) {
+            triggerCompletion(explicitInvoke, trig);
+        }
+    });
+    connect(cv, &MmapCodeView::definitionRequested, this, [this, cv]() {
+        if (cv == codeView()) {
+            triggerGoToDefinition();
+        }
+    });
+    connect(cv, &MmapCodeView::peekDefinitionRequested, this, [this, cv]() {
+        if (cv == codeView()) {
+            triggerPeekDefinition();
+        }
+    });
+    connect(cv, &MmapCodeView::quickFixRequested, this, [this, cv]() {
+        if (cv == codeView()) {
+            triggerQuickFix();
+        }
+    });
+    connect(cv, &MmapCodeView::hoverRequested, this, [this, cv]() {
+        if (cv == codeView()) {
+            triggerHoverInfo();
+        }
+    });
+    connect(cv, &MmapCodeView::diagnosticsDebounced, this, [this, cv](const QString& fpath, const QString& content, const QString& baseline) {
+        if (cv == codeView() && client_.isConnected()) {
+            const auto diags = client_.intelDiagnostics(fpath, content, baseline);
+            if (diags.ok) {
+                cv->setInlineDiagnostics(diags.diagnostics);
+            }
+        }
+    });
 
     mountInTargetGroup(dock::DockPanel{
         panelId,
@@ -2481,6 +2805,7 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
         }
     }
     astPanel_->populateSpans({}, buf.spans);
+    refreshActiveDiagnostics();
     syncUiToActivePanel();
     return true;
 }
@@ -2575,6 +2900,7 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
     cv->markClean(currentText);
     dockHost_->updatePanelBadge(QStringLiteral("editor:") + absPath, QString());
     semanticPanel_->setActiveBuffer(absPath, currentText, currentText);
+    refreshActiveDiagnostics();
     (void)refreshProximity(absPath, cv->cursorByteOffset());
     if (QFileInfo::exists(workspaceRoot_ + QStringLiteral("/.wright/oplog.db"))) {
         (void)vcsPanel_->refreshLog();
@@ -2599,6 +2925,149 @@ bool WrightMainWindow::navigateToLocation(const QString& path, uint32_t line, ui
     if (!cv) return false;
     cv->jumpToLine(line, col);
     return true;
+}
+
+void WrightMainWindow::triggerCompletion(bool explicitInvoke, const QString&) {
+    auto* cv = codeView();
+    if (!cv || cv->currentPath().isEmpty() || !client_.isConnected()) {
+        return;
+    }
+    if (hoverCard_) hoverCard_->hide();
+    if (quickFixPopup_) quickFixPopup_->hide();
+    if (peekOverlay_) peekOverlay_->hide();
+
+    const QString prefix = cv->currentWordPrefix();
+    const auto res = client_.intelComplete(
+        workspaceRoot_,
+        cv->currentPath(),
+        cv->toPlainText(),
+        static_cast<uint32_t>(cv->cursorLine()),
+        static_cast<uint32_t>(cv->cursorColumn()),
+        prefix,
+        explicitInvoke);
+    if (!res.ok || res.items.empty()) {
+        if (completionPopup_) completionPopup_->hide();
+        return;
+    }
+    completionPopup_->showItems(cv->cursorPopupGlobalPos(), res.items);
+}
+
+void WrightMainWindow::triggerHoverInfo() {
+    auto* cv = codeView();
+    if (!cv || cv->currentPath().isEmpty() || !client_.isConnected()) {
+        return;
+    }
+    if (completionPopup_) completionPopup_->hide();
+    const auto res = client_.intelHover(
+        workspaceRoot_,
+        cv->currentPath(),
+        cv->toPlainText(),
+        static_cast<uint32_t>(cv->cursorLine()),
+        static_cast<uint32_t>(cv->cursorColumn()));
+    if (!res.ok || !res.found) {
+        if (hoverCard_) hoverCard_->hide();
+        return;
+    }
+    hoverCard_->showHover(cv->cursorPopupGlobalPos(), res);
+}
+
+void WrightMainWindow::triggerGoToDefinition() {
+    auto* cv = codeView();
+    if (!cv || cv->currentPath().isEmpty() || !client_.isConnected()) {
+        return;
+    }
+    if (completionPopup_) completionPopup_->hide();
+    if (peekOverlay_) peekOverlay_->hide();
+    const auto res = client_.intelDefinition(
+        workspaceRoot_,
+        cv->currentPath(),
+        cv->toPlainText(),
+        static_cast<uint32_t>(cv->cursorLine()),
+        static_cast<uint32_t>(cv->cursorColumn()));
+    if (!res.ok || res.locations.empty()) {
+        showBanner(QStringLiteral("No symbol definition found at cursor."), false);
+        return;
+    }
+    const auto& loc = res.locations.front();
+    (void)navigateToLocation(resolveWorkspacePath(loc.filePath), loc.line, loc.col);
+    if (loc.isFfiCross) {
+        showBanner(
+            QStringLiteral("Cross-FFI Definition -> %1:%2 (%3)")
+                .arg(QFileInfo(loc.filePath).fileName())
+                .arg(loc.line)
+                .arg(loc.symbol),
+            false);
+    }
+}
+
+void WrightMainWindow::triggerPeekDefinition() {
+    auto* cv = codeView();
+    if (!cv || cv->currentPath().isEmpty() || !client_.isConnected()) {
+        return;
+    }
+    if (completionPopup_) completionPopup_->hide();
+    const auto res = client_.intelDefinition(
+        workspaceRoot_,
+        cv->currentPath(),
+        cv->toPlainText(),
+        static_cast<uint32_t>(cv->cursorLine()),
+        static_cast<uint32_t>(cv->cursorColumn()));
+    if (!res.ok || res.locations.empty()) {
+        if (peekOverlay_) peekOverlay_->hide();
+        return;
+    }
+    peekOverlay_->showDefinitions(cv->cursorPopupGlobalPos(), res.locations);
+}
+
+void WrightMainWindow::triggerQuickFix() {
+    auto* cv = codeView();
+    if (!cv || cv->currentPath().isEmpty() || !client_.isConnected()) {
+        return;
+    }
+    if (completionPopup_) completionPopup_->hide();
+    const auto res = client_.intelQuickFixes(
+        workspaceRoot_,
+        cv->currentPath(),
+        cv->toPlainText(),
+        cv->baselineContent(),
+        static_cast<uint32_t>(cv->cursorLine()));
+    if (!res.ok || res.fixes.empty()) {
+        if (quickFixPopup_) quickFixPopup_->hide();
+        return;
+    }
+    quickFixPopup_->showFixes(cv->cursorPopupGlobalPos(), static_cast<uint32_t>(cv->cursorLine()), res.fixes);
+}
+
+void WrightMainWindow::refreshActiveDiagnostics() {
+    auto* cv = codeView();
+    if (!cv || cv->currentPath().isEmpty() || !client_.isConnected()) {
+        return;
+    }
+    const auto res = client_.intelDiagnostics(cv->currentPath(), cv->toPlainText(), cv->baselineContent());
+    if (res.ok) {
+        cv->setInlineDiagnostics(res.diagnostics);
+    }
+}
+
+void WrightMainWindow::refreshLspStatus() {
+    if (!client_.isConnected()) {
+        lspStatusSummary_ = QStringLiteral("Offline");
+        return;
+    }
+    const auto st = client_.lspStatus();
+    if (!st.ok) {
+        lspStatusSummary_ = QStringLiteral("Tier A Native");
+        return;
+    }
+    QStringList installedNames;
+    for (const auto& s : st.servers) {
+        if (s.installed) {
+            installedNames.append(s.binaryName);
+        }
+    }
+    lspStatusSummary_ = installedNames.isEmpty()
+                            ? QStringLiteral("Tier A Native")
+                            : QStringLiteral("Tier A + %1").arg(installedNames.join(QLatin1Char(',')));
 }
 
 ipc::ProximityResult WrightMainWindow::refreshProximity(const QString& path, uint32_t byteOffset) {
@@ -2626,7 +3095,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.5.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.6.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -2668,17 +3137,21 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
         statusCursorSeg_->setText(QStringLiteral("Ready | UTF-8"));
     }
 
-    statusSecuritySeg_->setText(QStringLiteral("Agents: %1").arg(agentState));
+    const QString compactAgent = WRIGHT_ENABLE_AGENTS
+                                     ? QStringLiteral("SeccompBPF")
+                                     : QStringLiteral("Air-Gapped");
+    statusSecuritySeg_->setText(QStringLiteral("LSP: %1 | Agents: %2").arg(lspStatusSummary_, compactAgent));
+    statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright SDE v1.5.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | Agents: %8")
+        QStringLiteral("Wright SDE v1.6.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
             .arg(graphFiles_)
             .arg(graphSymbols_)
             .arg(indexedTools_)
-            .arg(agentState);
+            .arg(lspStatusSummary_, agentState);
     commandHeader_->setConnectionState(
         connected,
         transport,
@@ -3083,9 +3556,9 @@ int runRealRepoFalsification(const QString& socketPath) {
     win.resize(1440, 900);
     QCoreApplication::processEvents();
 
-    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.5.0 status
+    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.6.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.0 (Kernel v1.5.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.6.0 (Kernel v1.6.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -3760,6 +4233,261 @@ int runPipelineStudioM18Gate(const QString& socketPath) {
     return 0;
 }
 
+int runCodeIntelligenceM19Gate(const QString& socketPath) {
+    struct M19Sandbox {
+        std::filesystem::path root;
+        explicit M19Sandbox(const char* tag) {
+            const auto pid = static_cast<long>(::getpid());
+            const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+            root = std::filesystem::path("/tmp") /
+                   ("wright-m19-" + std::string(tag) + "-" + std::to_string(pid) + "-" + std::to_string(now));
+            std::filesystem::create_directories(root);
+        }
+        ~M19Sandbox() {
+            const std::string s = root.string();
+            if (s.rfind("/tmp/wright-m19-", 0) == 0) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+        M19Sandbox(const M19Sandbox&) = delete;
+        M19Sandbox& operator=(const M19Sandbox&) = delete;
+        [[nodiscard]] QString qpath(const char* rel = nullptr) const {
+            return rel ? QString::fromStdString((root / rel).string())
+                       : QString::fromStdString(root.string());
+        }
+    };
+
+    auto writeM19File = [](const std::filesystem::path& p, const std::string& content) {
+        if (p.string().rfind("/tmp/wright-m19-", 0) != 0) {
+            std::abort();
+        }
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+    auto readM19File = [](const std::filesystem::path& p) -> std::string {
+        std::ifstream f(p, std::ios::binary);
+        return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+    };
+
+    M19Sandbox sb("gate");
+    const std::filesystem::path ffiHeader = sb.root / "include" / "math_ffi.h";
+    const std::filesystem::path helpersRs = sb.root / "src" / "helpers.rs";
+    const std::filesystem::path libRs = sb.root / "src" / "lib.rs";
+
+    writeM19File(
+        ffiHeader,
+        "#ifndef MATH_FFI_H\n"
+        "#define MATH_FFI_H\n"
+        "int compute_kernel(int n);\n"
+        "#endif\n");
+    writeM19File(
+        helpersRs,
+        "pub fn scale_factor(val: f64) -> f64 {\n"
+        "    val * 2.0\n"
+        "}\n");
+    const std::string initialLibRs =
+        "extern \"C\" {\n"
+        "    fn compute_kernel(n: i32) -> i32;\n"
+        "}\n"
+        "\n"
+        "pub fn quad_step(x: f128) -> f128 {\n"
+        "    let k = unsafe { compute_kernel(7) };\n"
+        "    let _ = k;\n"
+        "    x\n"
+        "}\n";
+    writeM19File(libRs, initialLibRs);
+
+    WrightMainWindow win(socketPath, sb.qpath());
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.connectKernel()) {
+        std::cerr << "FAIL F14: connectKernel failed\n";
+        return 1;
+    }
+
+    // 1. Verify air-gapped Tier B local LSP host probe found installed servers (clangd + rust-analyzer)
+    const auto lspSt = win.kernelClient().lspStatus();
+    if (!lspSt.ok || !lspSt.mode.startsWith(QStringLiteral("TIER_A"))) {
+        std::cerr << "FAIL F14: lspStatus failed or invalid mode: "
+                  << lspSt.mode.toStdString() << " err=" << lspSt.error.toStdString() << "\n";
+        return 1;
+    }
+    int installedCount = 0;
+    for (const auto& s : lspSt.servers) {
+        if (s.installed) {
+            ++installedCount;
+        }
+    }
+    if (installedCount < 2) {
+        std::cerr << "FAIL F14: expected clangd + rust-analyzer installed, got installedCount=" << installedCount << "\n";
+        return 1;
+    }
+
+    auto hasDiagSeverity = [](const std::vector<wright::ipc::InlineDiagnostic>& ds, const QString& sev) {
+        for (const auto& d : ds) {
+            if (d.severity == sev) return true;
+        }
+        return false;
+    };
+
+    // 2. Open src/lib.rs and verify clean diagnostic posture (0 ERROR diagnostics initially)
+    if (!win.openFileInViewport(QStringLiteral("src/lib.rs"), false) || !win.codeView()) {
+        std::cerr << "FAIL F14: failed opening src/lib.rs\n";
+        return 1;
+    }
+    MmapCodeView* cv = win.codeView();
+    cv->setFocus();
+    QCoreApplication::processEvents();
+    if (hasDiagSeverity(cv->inlineDiagnostics(), QStringLiteral("ERROR"))) {
+        std::cerr << "FAIL F14: expected 0 initial ERROR inline diagnostics on valid src/lib.rs\n";
+        return 1;
+    }
+
+    // 3. Test Autocomplete (Ctrl+Space): type partial prefix `comp`, trigger completion, accept `compute_kernel`
+    cv->jumpToLine(7, 15);
+    cv->textCursor().insertText(QStringLiteral("\n    let q = comp"));
+    win.triggerCompletion(true);
+    QCoreApplication::processEvents();
+    if (!win.completionPopup() || !win.completionPopup()->isVisible() ||
+        win.completionPopup()->itemCount() == 0) {
+        std::cerr << "FAIL F14: CompletionPopup not shown for 'comp'\n";
+        return 1;
+    }
+    if (!win.geometry().contains(win.completionPopup()->geometry())) {
+        std::cerr << "FAIL F14: CompletionPopup clipped outside 1440x900 window\n";
+        return 1;
+    }
+    bool hasComputeKernel = false;
+    for (const auto& item : win.completionPopup()->currentItems()) {
+        if (item.label == QStringLiteral("compute_kernel")) {
+            hasComputeKernel = true;
+            break;
+        }
+    }
+    if (!hasComputeKernel || !win.completionPopup()->acceptCurrent()) {
+        std::cerr << "FAIL F14: missing compute_kernel completion or acceptCurrent failed\n";
+        return 1;
+    }
+    QCoreApplication::processEvents();
+    if (!cv->toPlainText().contains(QStringLiteral("compute_kernel"))) {
+        std::cerr << "FAIL F14: inserted completion missing compute_kernel\n";
+        return 1;
+    }
+
+    // Reset clean buffer before Hover / Peek / Cross-FFI Go-to-Definition tests
+    cv->setPlainText(QString::fromStdString(initialLibRs));
+    cv->jumpToLine(6, 24);  // On compute_kernel call site
+    QCoreApplication::processEvents();
+
+    // 4. Hover Signature Card & Peek Definition Overlay (Alt+F12)
+    win.triggerHoverInfo();
+    QCoreApplication::processEvents();
+    if (!win.hoverCard() || !win.hoverCard()->isVisible() ||
+        !win.hoverCard()->summaryText().contains(QStringLiteral("compute_kernel"))) {
+        std::cerr << "FAIL F14: HoverCard missing compute_kernel signature\n";
+        return 1;
+    }
+    win.triggerPeekDefinition();
+    QCoreApplication::processEvents();
+    if (!win.peekOverlay() || !win.peekOverlay()->isVisible() ||
+        win.peekOverlay()->locationCount() == 0 ||
+        !win.peekOverlay()->previewText().contains(QStringLiteral("compute_kernel"))) {
+        std::cerr << "FAIL F14: PeekDefinitionOverlay missing target preview\n";
+        return 1;
+    }
+    if (!win.geometry().contains(win.peekOverlay()->geometry())) {
+        std::cerr << "FAIL F14: PeekDefinitionOverlay escaped 1440x900 bounds\n";
+        return 1;
+    }
+
+    // 5. Cross-FFI Go-to-Definition (F12): jump from Rust call site directly to include/math_ffi.h:3
+    win.triggerGoToDefinition();
+    QCoreApplication::processEvents();
+    if (!win.codeView() ||
+        win.codeView()->currentPath() != sb.qpath("include/math_ffi.h") ||
+        win.codeView()->cursorLine() != 3) {
+        std::cerr << "FAIL F14: Cross-FFI F12 did not land on include/math_ffi.h:3 (got "
+                  << (win.codeView() ? win.codeView()->currentPath().toStdString() : "null")
+                  << ":" << (win.codeView() ? win.codeView()->cursorLine() : 0) << ")\n";
+        return 1;
+    }
+
+    // 6. Live Inline Premise Squiggle (f128 -> f64 precision downgrade) + Ctrl+. QuickFix -> Quarantine Staging
+    if (!win.openFileInViewport(QStringLiteral("src/lib.rs"), false) || !win.codeView()) {
+        std::cerr << "FAIL F14: failed returning to src/lib.rs\n";
+        return 1;
+    }
+    cv = win.codeView();
+    const QString brokenRs = QString::fromStdString(initialLibRs).replace(
+        QStringLiteral("pub fn quad_step(x: f128) -> f128"),
+        QStringLiteral("pub fn quad_step(x: f64) -> f128"));
+    cv->setPlainText(brokenRs);
+    cv->jumpToLine(5, 21);
+    win.refreshActiveDiagnostics();
+    QCoreApplication::processEvents();
+
+    if (!hasDiagSeverity(cv->inlineDiagnostics(), QStringLiteral("ERROR"))) {
+        std::cerr << "FAIL F14: expected live inline ERROR WaveUnderline diagnostic for f128 -> f64 downgrade\n";
+        return 1;
+    }
+    win.hoverCard()->hide();
+    win.peekOverlay()->hide();
+    win.resize(1440, 900);
+    QCoreApplication::processEvents();
+    win.triggerQuickFix();
+    QCoreApplication::processEvents();
+    if (!win.quickFixPopup() || !win.quickFixPopup()->isVisible() ||
+        win.quickFixPopup()->fixCount() == 0) {
+        std::cerr << "FAIL F14: QuickFixPopup did not surface Premise restore action\n";
+        return 1;
+    }
+    if (!win.geometry().contains(win.quickFixPopup()->geometry())) {
+        std::cerr << "FAIL F14: QuickFixPopup escaped 1440x900 bounds\n";
+        return 1;
+    }
+
+    // 7. Capture 1440x900 visual showcase frame with live Premise squiggle + QuickFixPopup visible
+    const QString m19Cap = QStringLiteral("/mnt/kira1/build/wright-sde/m19_code_intelligence.png");
+    const QPixmap capPix = win.grab();
+    if (capPix.width() != 1440 || capPix.height() != 900 || !capPix.save(m19Cap)) {
+        std::cerr << "FAIL F14: failed saving " << m19Cap.toStdString()
+                  << " (" << capPix.width() << "x" << capPix.height() << ")\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M19: " << m19Cap.toStdString()
+              << " (" << capPix.width() << "x" << capPix.height()
+              << ", " << QFileInfo(m19Cap).size() << " bytes)\n";
+
+    // 8. Select Quick-Fix -> stages cleanly in PatchStagingPanel with 0 disk mutation until Approve & Apply
+    if (!win.quickFixPopup()->applySelected()) {
+        std::cerr << "FAIL F14: QuickFixPopup applySelected failed\n";
+        return 1;
+    }
+    QCoreApplication::processEvents();
+    if (!win.patchPanel()->isApplyUnlocked()) {
+        std::cerr << "FAIL F14: Quick-Fix staged patch failed quarantine unlock: "
+                  << win.patchPanel()->lastVerdict().toStdString() << "\n";
+        return 1;
+    }
+    if (readM19File(libRs) != initialLibRs) {
+        std::cerr << "FAIL F14: disk mutated unexpectedly before verified quarantine apply\n";
+        return 1;
+    }
+    win.patchPanel()->applyButton()->click();
+    QCoreApplication::processEvents();
+    if (cv->isDirty() || hasDiagSeverity(cv->inlineDiagnostics(), QStringLiteral("ERROR")) ||
+        readM19File(libRs) != initialLibRs) {
+        std::cerr << "FAIL F14: Approve & Apply did not restore verified Premise f128 cleanly\n";
+        return 1;
+    }
+
+    std::cout << "PASS F14: M19 Code Intelligence (Tier A AST/Cross-FFI + Autocomplete + Hover + Peek + F12 + WaveUnderline + Ctrl+. Quarantine QuickFix + Tier B LSP Mux) OK\n";
+    return 0;
+}
+
 int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpawn) {
     win.resize(1440, 900);
     win.show();
@@ -3775,8 +4503,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("1.5.0")) {
-        std::cerr << "FAIL: expected kernel version 1.5.0, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("1.6.0")) {
+        std::cerr << "FAIL: expected kernel version 1.6.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -3798,7 +4526,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.0 (Kernel v1.5.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.6.0 (Kernel v1.6.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }
@@ -4228,6 +4956,9 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         return 1;
     }
     if (runPipelineStudioM18Gate(win.socketPath()) != 0) {
+        return 1;
+    }
+    if (runCodeIntelligenceM19Gate(win.socketPath()) != 0) {
         return 1;
     }
 

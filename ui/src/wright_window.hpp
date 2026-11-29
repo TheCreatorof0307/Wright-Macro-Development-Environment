@@ -2,6 +2,7 @@
 
 #include "kernel_client.hpp"
 #include "wright_docking.hpp"
+#include "wright_intel.hpp"
 #include "wright_surfaces.hpp"
 
 #include <QAction>
@@ -90,6 +91,15 @@ public:
     void applyProximityHighlights(
         const std::vector<ipc::ProximitySpan>& localBody,
         const std::vector<ipc::ProximitySpan>& moduleSig);
+    void setInlineDiagnostics(const std::vector<ipc::InlineDiagnostic>& diags);
+    [[nodiscard]] const std::vector<ipc::InlineDiagnostic>& inlineDiagnostics() const {
+        return inlineDiagnostics_;
+    }
+    void insertCompletion(const QString& label);
+    [[nodiscard]] QPoint cursorPopupGlobalPos() const;
+    [[nodiscard]] QString currentWordPrefix() const;
+    void setCompletionPopup(wright::intel::CompletionPopup* popup) { completionPopup_ = popup; }
+    void setQuickFixPopup(wright::intel::QuickFixPopup* popup) { quickFixPopup_ = popup; }
 
     [[nodiscard]] const QString& currentPath() const { return currentPath_; }
     [[nodiscard]] const QString& baselineContent() const { return baselineContent_; }
@@ -106,9 +116,16 @@ signals:
     void cursorLocationChanged(int line, int col);
     void dirtyChanged(bool dirty);
     void saveRequested();
+    void completionRequested(const QString& triggerChar, bool explicitInvoke);
+    void definitionRequested();
+    void peekDefinitionRequested();
+    void quickFixRequested();
+    void hoverRequested();
+    void diagnosticsDebounced(const QString& path, const QString& content, const QString& baseline);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
 
 private slots:
     void updateLineNumberAreaWidth(int);
@@ -117,6 +134,8 @@ private slots:
     void onTextModified();
 
 private:
+    void rebuildExtraSelections();
+
     LineNumberArea* lineNumberArea_{nullptr};
     WrightSyntaxHighlighter* highlighter_{nullptr};
     QString currentPath_;
@@ -127,6 +146,12 @@ private:
     int fontPt_{10};
     bool dirty_{false};
     bool suppressDirty_{false};
+    std::vector<ipc::ProximitySpan> lastLocalBody_;
+    std::vector<ipc::ProximitySpan> lastModuleSig_;
+    std::vector<ipc::InlineDiagnostic> inlineDiagnostics_;
+    QTimer* diagDebounceTimer_{nullptr};
+    QPointer<wright::intel::CompletionPopup> completionPopup_;
+    QPointer<wright::intel::QuickFixPopup> quickFixPopup_;
 };
 
 class BreadcrumbBar final : public QFrame {
@@ -917,6 +942,19 @@ public:
     [[nodiscard]] QAction* reconnectAction() const { return reconnectAct_; }
     [[nodiscard]] QAction* paletteAction() const { return paletteAct_; }
     [[nodiscard]] CommandPaletteDialog* createCommandPaletteForTest();
+    [[nodiscard]] wright::intel::CompletionPopup* completionPopup() const { return completionPopup_; }
+    [[nodiscard]] wright::intel::HoverCard* hoverCard() const { return hoverCard_; }
+    [[nodiscard]] wright::intel::PeekDefinitionOverlay* peekOverlay() const { return peekOverlay_; }
+    [[nodiscard]] wright::intel::QuickFixPopup* quickFixPopup() const { return quickFixPopup_; }
+    [[nodiscard]] const QString& lspStatusSummary() const { return lspStatusSummary_; }
+
+    void triggerCompletion(bool explicitInvoke = true, const QString& triggerChar = QString());
+    void triggerHoverInfo();
+    void triggerGoToDefinition();
+    void triggerPeekDefinition();
+    void triggerQuickFix();
+    void refreshActiveDiagnostics();
+    void refreshLspStatus();
 
 public slots:
     void showCommandPalette();
@@ -980,6 +1018,17 @@ private:
     QAction* nextTabAct_{nullptr};
     QAction* reconnectAct_{nullptr};
     QAction* paletteAct_{nullptr};
+    QAction* completeAct_{nullptr};
+    QAction* hoverAct_{nullptr};
+    QAction* gotoDefAct_{nullptr};
+    QAction* peekDefAct_{nullptr};
+    QAction* quickFixAct_{nullptr};
+
+    wright::intel::CompletionPopup* completionPopup_{nullptr};
+    wright::intel::HoverCard* hoverCard_{nullptr};
+    wright::intel::PeekDefinitionOverlay* peekOverlay_{nullptr};
+    wright::intel::QuickFixPopup* quickFixPopup_{nullptr};
+    QString lspStatusSummary_{QStringLiteral("Tier A Native")};
 };
 
 }  // namespace wright::ui

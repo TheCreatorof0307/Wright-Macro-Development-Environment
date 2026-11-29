@@ -45,6 +45,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/sde_docks.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_docking.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_docking.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_intel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_intel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_surfaces.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_surfaces.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"

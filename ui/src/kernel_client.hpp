@@ -700,6 +700,107 @@ struct ApplyBundleResult {
     QString error;
 };
 
+// M19 Language-Agnostic Code Intelligence & Air-Gapped LSP Multiplexer
+struct CompletionItem {
+    QString label;
+    QString kind;
+    QString detail;
+    QString insertText;
+    QString source;
+    int64_t score{0};
+};
+
+struct CompletionResult {
+    bool ok{false};
+    std::vector<CompletionItem> items;
+    QString error;
+};
+
+struct HoverInfo {
+    bool ok{false};
+    bool found{false};
+    QString symbol;
+    QString kind;
+    QString signature;
+    QString filePath;
+    uint32_t line{1};
+    QString language;
+    QString ffiNote;
+    QString premiseNote;
+    QString source;
+    QString error;
+};
+
+struct DefinitionLocation {
+    QString filePath;
+    uint32_t line{1};
+    uint32_t col{1};
+    QString symbol;
+    QString language;
+    QString nodeKind;
+    bool isFfiCross{false};
+    QStringList previewLines;
+};
+
+struct DefinitionResult {
+    bool ok{false};
+    std::vector<DefinitionLocation> locations;
+    QString error;
+};
+
+struct InlineDiagnostic {
+    uint32_t line{1};
+    uint32_t colStart{1};
+    uint32_t colEnd{2};
+    QString severity;  // ERROR | WARN | INFO
+    QString code;
+    QString message;
+    QString source;    // Premise | FFI | LSP
+};
+
+struct InlineDiagnosticsResult {
+    bool ok{false};
+    std::vector<InlineDiagnostic> diagnostics;
+    QString error;
+};
+
+struct QuickFixAction {
+    QString id;
+    QString title;
+    QString transform;
+    QString targetSymbol;
+    QString description;
+    std::optional<QuarantinedPatchResult> patch;
+};
+
+struct QuickFixesResult {
+    bool ok{false};
+    std::vector<QuickFixAction> fixes;
+    QString error;
+};
+
+struct LspServerInfo {
+    QString language;
+    QString binaryName;
+    QString binaryPath;
+    bool installed{false};
+    uint32_t activePid{0};
+    bool running{false};
+    uint64_t timedOutCount{0};
+    uint64_t requestsServed{0};
+    QString lastError;
+};
+
+struct LspStatusResult {
+    bool ok{false};
+    QString mode;
+    std::vector<LspServerInfo> servers;
+    uint64_t tierAQueries{0};
+    uint64_t tierBQueries{0};
+    uint64_t tierBFallbacks{0};
+    QString error;
+};
+
 class WrightKernelClient : public QObject {
     Q_OBJECT
 
@@ -945,6 +1046,44 @@ public:
         std::optional<bool> allowAgents = std::nullopt,
         int timeoutMs = 20000);
     [[nodiscard]] AgentSessionState agentStatus(int timeoutMs = 5000);
+
+    // M19 Language-Agnostic Code Intelligence & Air-Gapped LSP Mux (6 RPCs)
+    [[nodiscard]] CompletionResult intelComplete(
+        const QString& workspaceRoot,
+        const QString& filePath,
+        const QString& content,
+        uint32_t line,
+        uint32_t col,
+        const QString& prefix = {},
+        bool useLsp = false,
+        int timeoutMs = 5000);
+    [[nodiscard]] HoverInfo intelHover(
+        const QString& workspaceRoot,
+        const QString& filePath,
+        const QString& content,
+        uint32_t line,
+        uint32_t col,
+        int timeoutMs = 5000);
+    [[nodiscard]] DefinitionResult intelDefinition(
+        const QString& workspaceRoot,
+        const QString& filePath,
+        const QString& content,
+        uint32_t line,
+        uint32_t col,
+        int timeoutMs = 5000);
+    [[nodiscard]] InlineDiagnosticsResult intelDiagnostics(
+        const QString& filePath,
+        const QString& content,
+        const QString& baselineContent = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] QuickFixesResult intelQuickFixes(
+        const QString& workspaceRoot,
+        const QString& filePath,
+        const QString& content,
+        const QString& baselineContent,
+        uint32_t line,
+        int timeoutMs = 5000);
+    [[nodiscard]] LspStatusResult lspStatus(int timeoutMs = 3000);
 
 private:
     std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);

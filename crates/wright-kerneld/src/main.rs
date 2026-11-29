@@ -25,6 +25,10 @@ use wright_kerneld::registry::{
 use wright_kerneld::integrity::{
     crc32c_hw, ecc_scrub_repo, enforce_types, probe_airgap, probe_job, probe_system_with_context,
 };
+use wright_kerneld::lsp_mux::{
+    LspMultiplexer, intel_complete, intel_definition, intel_diagnostics, intel_hover,
+    intel_quick_fixes,
+};
 use wright_kerneld::pipeline::{
     AgentSession, PipelineEngine, PipelineError, PipelineRun, ProposalFileInput,
     QuarantinedPatchBundle,
@@ -411,6 +415,7 @@ struct SharedKernelContext {
     prev_core_throttle: AtomicU64,
     supervisor: JobSupervisor,
     pipeline: Mutex<PipelineEngine>,
+    lsp_mux: Mutex<LspMultiplexer>,
 }
 
 impl SharedKernelContext {
@@ -445,6 +450,7 @@ impl SharedKernelContext {
             prev_core_throttle: AtomicU64::new(u64::MAX),
             supervisor,
             pipeline: Mutex::new(pipeline_engine),
+            lsp_mux: Mutex::new(LspMultiplexer::new()),
         })
     }
 
@@ -966,7 +972,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("1.5.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("1.6.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -3247,6 +3253,269 @@ fn dispatch_rpc(
             let eng = state.shared.pipeline.lock().expect("pipeline engine lock");
             agent_session_to_msg(eng.active_agent_session())
         }
+        "intel_complete" => {
+            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
+            let content = as_str(map_get(params, "content"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+            let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
+            let col = as_u64(map_get(params, "col")).unwrap_or(1) as u32;
+            let prefix_opt = as_str(map_get(params, "prefix"));
+            let use_lsp = matches!(map_get(params, "use_lsp"), Some(MsgValue::Bool(true)));
+
+            if let Some(ref ws) = ws_opt {
+                let _ = state.get_or_index_graph(&ws.to_string_lossy());
+            }
+            let canon_ws = ws_opt.as_ref().and_then(|w| fs::canonicalize(w).ok());
+            let graph_opt = canon_ws
+                .as_ref()
+                .and_then(|c| state.semantic_graphs.get(c).map(|(_, g)| g));
+
+            let mut items = intel_complete(
+                graph_opt,
+                Path::new(file_path),
+                &content,
+                line,
+                col,
+                prefix_opt,
+            );
+            {
+                let mut mux = state.shared.lsp_mux.lock().expect("lsp_mux lock");
+                mux.record_tier_a();
+                if use_lsp {
+                    let lang = detect_language(Path::new(file_path), content.as_bytes());
+                    let lsp_items = mux.query_tier_b_completions(
+                        &lang,
+                        canon_ws.as_deref(),
+                        Path::new(file_path),
+                        &content,
+                        line,
+                        col,
+                        180,
+                    );
+                    for li in lsp_items {
+                        if !items.iter().any(|x| x.label == li.label) {
+                            items.push(li);
+                        }
+                    }
+                }
+            }
+            let arr: Vec<MsgValue> = items
+                .into_iter()
+                .map(|it| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("label".into()), MsgValue::Str(it.label)),
+                        (MsgValue::Str("kind".into()), MsgValue::Str(it.kind)),
+                        (MsgValue::Str("detail".into()), MsgValue::Str(it.detail)),
+                        (MsgValue::Str("insert_text".into()), MsgValue::Str(it.insert_text)),
+                        (MsgValue::Str("source".into()), MsgValue::Str(it.source)),
+                        (MsgValue::Str("score".into()), MsgValue::Int(it.score as i64)),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("items".into()), MsgValue::Array(arr)),
+            ])
+        }
+        "intel_hover" => {
+            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
+            let content = as_str(map_get(params, "content"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+            let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
+            let col = as_u64(map_get(params, "col")).unwrap_or(1) as u32;
+
+            if let Some(ref ws) = ws_opt {
+                let _ = state.get_or_index_graph(&ws.to_string_lossy());
+            }
+            let canon_ws = ws_opt.as_ref().and_then(|w| fs::canonicalize(w).ok());
+            let graph_opt = canon_ws
+                .as_ref()
+                .and_then(|c| state.semantic_graphs.get(c).map(|(_, g)| g));
+
+            state.shared.lsp_mux.lock().expect("lsp_mux lock").record_tier_a();
+            let h = intel_hover(
+                graph_opt,
+                canon_ws.as_deref(),
+                Path::new(file_path),
+                &content,
+                line,
+                col,
+            );
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("found".into()), MsgValue::Bool(h.found)),
+                (MsgValue::Str("symbol".into()), MsgValue::Str(h.symbol)),
+                (MsgValue::Str("kind".into()), MsgValue::Str(h.kind)),
+                (MsgValue::Str("signature".into()), MsgValue::Str(h.signature)),
+                (MsgValue::Str("file_path".into()), MsgValue::Str(h.file_path)),
+                (MsgValue::Str("line".into()), MsgValue::Uint(h.line as u64)),
+                (MsgValue::Str("language".into()), MsgValue::Str(h.language)),
+                (MsgValue::Str("ffi_note".into()), MsgValue::Str(h.ffi_note)),
+                (MsgValue::Str("premise_note".into()), MsgValue::Str(h.premise_note)),
+                (MsgValue::Str("source".into()), MsgValue::Str(h.source)),
+            ])
+        }
+        "intel_definition" => {
+            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
+            let content = as_str(map_get(params, "content"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+            let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
+            let col = as_u64(map_get(params, "col")).unwrap_or(1) as u32;
+
+            if let Some(ref ws) = ws_opt {
+                let _ = state.get_or_index_graph(&ws.to_string_lossy());
+            }
+            let canon_ws = ws_opt.as_ref().and_then(|w| fs::canonicalize(w).ok());
+            let graph_opt = canon_ws
+                .as_ref()
+                .and_then(|c| state.semantic_graphs.get(c).map(|(_, g)| g));
+
+            state.shared.lsp_mux.lock().expect("lsp_mux lock").record_tier_a();
+            let locs = intel_definition(
+                graph_opt,
+                canon_ws.as_deref(),
+                Path::new(file_path),
+                &content,
+                line,
+                col,
+            );
+            let arr: Vec<MsgValue> = locs
+                .into_iter()
+                .map(|l| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("file_path".into()), MsgValue::Str(l.file_path)),
+                        (MsgValue::Str("line".into()), MsgValue::Uint(l.line as u64)),
+                        (MsgValue::Str("col".into()), MsgValue::Uint(l.col as u64)),
+                        (MsgValue::Str("symbol".into()), MsgValue::Str(l.symbol)),
+                        (MsgValue::Str("language".into()), MsgValue::Str(l.language)),
+                        (MsgValue::Str("node_kind".into()), MsgValue::Str(l.node_kind)),
+                        (MsgValue::Str("is_ffi_cross".into()), MsgValue::Bool(l.is_ffi_cross)),
+                        (
+                            MsgValue::Str("preview_lines".into()),
+                            MsgValue::Array(l.preview_lines.into_iter().map(MsgValue::Str).collect()),
+                        ),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("locations".into()), MsgValue::Array(arr)),
+            ])
+        }
+        "intel_diagnostics" => {
+            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let content = as_str(map_get(params, "content"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+            let baseline = as_str(map_get(params, "baseline_content"));
+            state.shared.lsp_mux.lock().expect("lsp_mux lock").record_tier_a();
+            let diags = intel_diagnostics(
+                Path::new(file_path),
+                &content,
+                baseline,
+                &state.shared.premise_rules,
+            );
+            let arr: Vec<MsgValue> = diags
+                .into_iter()
+                .map(|d| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("line".into()), MsgValue::Uint(d.line as u64)),
+                        (MsgValue::Str("col_start".into()), MsgValue::Uint(d.col_start as u64)),
+                        (MsgValue::Str("col_end".into()), MsgValue::Uint(d.col_end as u64)),
+                        (MsgValue::Str("severity".into()), MsgValue::Str(d.severity)),
+                        (MsgValue::Str("code".into()), MsgValue::Str(d.code)),
+                        (MsgValue::Str("message".into()), MsgValue::Str(d.message)),
+                        (MsgValue::Str("source".into()), MsgValue::Str(d.source)),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("diagnostics".into()), MsgValue::Array(arr)),
+            ])
+        }
+        "intel_quick_fixes" => {
+            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let ws_opt = as_str(map_get(params, "workspace_root")).and_then(|w| fs::canonicalize(w).ok());
+            let content = as_str(map_get(params, "content"))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+            let baseline = as_str(map_get(params, "baseline_content"));
+            let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
+
+            state.shared.lsp_mux.lock().expect("lsp_mux lock").record_tier_a();
+            let fixes = intel_quick_fixes(
+                ws_opt.as_deref(),
+                Path::new(file_path),
+                &content,
+                baseline,
+                line,
+                &state.shared.premise_rules,
+            );
+            let arr: Vec<MsgValue> = fixes
+                .into_iter()
+                .map(|f| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("id".into()), MsgValue::Str(f.id)),
+                        (MsgValue::Str("title".into()), MsgValue::Str(f.title)),
+                        (MsgValue::Str("transform".into()), MsgValue::Str(f.transform)),
+                        (MsgValue::Str("target_symbol".into()), MsgValue::Str(f.target_symbol)),
+                        (MsgValue::Str("description".into()), MsgValue::Str(f.description)),
+                        (
+                            MsgValue::Str("patch".into()),
+                            f.candidate_patch.map(quarantined_patch_to_msg).unwrap_or(MsgValue::Nil),
+                        ),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("fixes".into()), MsgValue::Array(arr)),
+            ])
+        }
+        "lsp_status" => {
+            let rep = state.shared.lsp_mux.lock().expect("lsp_mux lock").status_report();
+            let srv_arr: Vec<MsgValue> = rep
+                .servers
+                .into_iter()
+                .map(|s| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("language".into()), MsgValue::Str(s.language)),
+                        (MsgValue::Str("binary_name".into()), MsgValue::Str(s.binary_name)),
+                        (
+                            MsgValue::Str("binary_path".into()),
+                            s.binary_path.map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+                        ),
+                        (MsgValue::Str("installed".into()), MsgValue::Bool(s.installed)),
+                        (
+                            MsgValue::Str("active_pid".into()),
+                            s.active_pid.map(|p| MsgValue::Uint(p as u64)).unwrap_or(MsgValue::Nil),
+                        ),
+                        (MsgValue::Str("running".into()), MsgValue::Bool(s.running)),
+                        (MsgValue::Str("timed_out_count".into()), MsgValue::Uint(s.timed_out_count)),
+                        (MsgValue::Str("requests_served".into()), MsgValue::Uint(s.requests_served)),
+                        (
+                            MsgValue::Str("last_error".into()),
+                            s.last_error.map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+                        ),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("mode".into()), MsgValue::Str(rep.mode)),
+                (MsgValue::Str("servers".into()), MsgValue::Array(srv_arr)),
+                (MsgValue::Str("tier_a_queries".into()), MsgValue::Uint(rep.tier_a_queries)),
+                (MsgValue::Str("tier_b_queries".into()), MsgValue::Uint(rep.tier_b_queries)),
+                (MsgValue::Str("tier_b_fallbacks".into()), MsgValue::Uint(rep.tier_b_fallbacks)),
+            ])
+        }
         other => {
             let ns = t0.elapsed().as_nanos() as u64;
             return (err_response(format!("unknown method: {other}"), ns), ns);
@@ -3638,9 +3907,10 @@ fn serve_uds_with_stop(
     if let Some(ref arena) = shared.shm {
         arena.signal_shutdown();
     }
-    if let Some(h) = shm_handle {
+        if let Some(h) = shm_handle {
         let _ = h.join();
     }
+    shared.lsp_mux.lock().expect("lsp_mux lock").shutdown_all();
     let _ = fs::remove_file(sock_path);
     Ok(())
 }
@@ -3816,7 +4086,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.5.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.6.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -4125,7 +4395,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("1.5.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("1.6.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -4175,7 +4445,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("1.5.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("1.6.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -4516,7 +4786,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("1.5.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("1.6.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 
