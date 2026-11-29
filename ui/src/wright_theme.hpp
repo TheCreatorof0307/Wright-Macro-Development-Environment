@@ -2,7 +2,6 @@
 
 #include <QColor>
 #include <QFont>
-#include <QFontDatabase>
 #include <QPalette>
 #include <QString>
 
@@ -106,8 +105,8 @@ QWidget {
 }
 QSplitter::handle {
     background: #1B2434;
-    width: 1px;
-    height: 1px;
+    width: 2px;
+    height: 2px;
 }
 QSplitter::handle:hover {
     background: #38BDF8;
@@ -249,10 +248,59 @@ QPushButton#RailBtn:checked {
     border-left: 2px solid #38BDF8;
 }
 
-/* Panels & Segmented Switchers */
-QFrame#SidebarHost, QFrame#RightHost, QFrame#BottomHost {
+/* BSP DockTabGroup & DockTabButton Chrome */
+QFrame#DockTabGroup {
     background: #0F141E;
+    border: 1px solid #1B2434;
 }
+QFrame#DockTabGroup[focused="true"] {
+    border-top: 2px solid #38BDF8;
+}
+QFrame#DockHeaderBar {
+    background: #0B1018;
+    border-bottom: 1px solid #1B2434;
+}
+QFrame#DockTabButton {
+    background: transparent;
+    border: none;
+    border-right: 1px solid #1B2434;
+    border-bottom: 2px solid transparent;
+}
+QFrame#DockTabButton:hover {
+    background: #161E2C;
+}
+QFrame#DockTabButton[active="true"] {
+    background: #111722;
+    border-bottom: 2px solid #38BDF8;
+}
+QLabel#DockTabBadge {
+    background: #1E293B;
+    color: #38BDF8;
+    border: 1px solid #283548;
+    border-radius: 7px;
+    padding: 0px 5px;
+    font-size: 10px;
+    font-weight: 700;
+}
+QPushButton#DockHeaderIconBtn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 0px;
+    min-width: 22px;
+    max-width: 22px;
+    min-height: 22px;
+    max-height: 22px;
+}
+QPushButton#DockHeaderIconBtn:hover {
+    background: #1E293B;
+    border-color: #283548;
+}
+QFrame#FloatingDockWindow {
+    background: #0F141E;
+    border: 1px solid #283548;
+}
+
 QFrame#PanelHeaderBar {
     background: #0F141E;
     border-bottom: 1px solid #1B2434;
@@ -263,25 +311,6 @@ QLabel#PanelSectionTitle {
     font-weight: 700;
     letter-spacing: 0.9px;
     background: transparent;
-}
-QPushButton#SegmentBtn {
-    background: transparent;
-    color: #94A3B8;
-    border: none;
-    border-bottom: 2px solid transparent;
-    border-radius: 0px;
-    padding: 5px 10px;
-    font-weight: 600;
-    font-size: 11px;
-}
-QPushButton#SegmentBtn:hover {
-    color: #E2E8F0;
-    background: #161E2C;
-}
-QPushButton#SegmentBtn:checked {
-    color: #38BDF8;
-    background: #111722;
-    border-bottom: 2px solid #38BDF8;
 }
 QPushButton#IconFlatBtn {
     background: transparent;
@@ -303,7 +332,7 @@ QPushButton#IconFlatBtn:disabled {
 }
 
 /* Inputs, Buttons, Trees, Code */
-QLineEdit, QComboBox, QPlainTextEdit, QTreeWidget {
+QLineEdit, QComboBox, QPlainTextEdit, QTreeWidget, QTreeView {
     background: #0A0E14;
     color: #E2E8F0;
     border: 1px solid #1B2434;
@@ -313,17 +342,17 @@ QLineEdit, QComboBox, QPlainTextEdit, QTreeWidget {
 QLineEdit, QComboBox {
     padding: 4px 8px;
 }
-QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTreeWidget:focus {
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTreeWidget:focus, QTreeView:focus {
     border-color: #38BDF8;
 }
-QTreeWidget::item {
+QTreeWidget::item, QTreeView::item {
     padding: 3px 4px;
     border: none;
 }
-QTreeWidget::item:hover {
+QTreeWidget::item:hover, QTreeView::item:hover {
     background: #161E2C;
 }
-QTreeWidget::item:selected {
+QTreeWidget::item:selected, QTreeView::item:selected {
     background: #1E293B;
     color: #F8FAFC;
 }
@@ -361,35 +390,6 @@ QCheckBox {
     color: #94A3B8;
 }
 
-/* Editor Tabs & Breadcrumbs */
-QTabWidget#EditorTabs::pane {
-    border: none;
-    background: #0A0E14;
-}
-QTabWidget#EditorTabs QTabBar {
-    background: #080B10;
-    border-bottom: 1px solid #1B2434;
-}
-QTabWidget#EditorTabs QTabBar::tab {
-    background: #0D1119;
-    color: #94A3B8;
-    min-height: 34px;
-    max-height: 34px;
-    padding: 0px 10px 0px 12px;
-    border: none;
-    border-right: 1px solid #1B2434;
-    border-top: 2px solid transparent;
-    font-size: 12px;
-}
-QTabWidget#EditorTabs QTabBar::tab:hover {
-    background: #111722;
-    color: #E2E8F0;
-}
-QTabWidget#EditorTabs QTabBar::tab:selected {
-    background: #0A0E14;
-    color: #F8FAFC;
-    border-top: 2px solid #38BDF8;
-}
 QPushButton#TabCloseBtn {
     background: transparent;
     border: none;

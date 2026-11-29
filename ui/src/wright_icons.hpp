@@ -35,9 +35,18 @@ enum class IconId {
     ToggleBottom,
     ProbePulse,
     Folder,
+    FolderOpen,
     FileCode,
+    FileRust,
+    FileCpp,
+    FilePython,
     ImageMedia,
     BinaryHex,
+    SplitRight,
+    SplitDown,
+    FloatWindow,
+    MoreMenu,
+    LayoutPreset,
     MallardBadge,
 };
 
@@ -69,6 +78,22 @@ inline QPixmap renderVectorPixmap(
             path.lineTo(20.5, 8.8);
             path.lineTo(20.5, 18.5);
             path.lineTo(3, 18.5);
+            path.closeSubpath();
+            p.drawPath(path);
+            break;
+
+        case IconId::FolderOpen:
+            path.moveTo(3, 6.5);
+            path.lineTo(9.0, 6.5);
+            path.lineTo(11.0, 8.8);
+            path.lineTo(19.5, 8.8);
+            path.lineTo(19.5, 11.2);
+            p.drawPath(path);
+            path = QPainterPath();
+            path.moveTo(3, 18.5);
+            path.lineTo(5.6, 11.2);
+            path.lineTo(21.2, 11.2);
+            path.lineTo(18.8, 18.5);
             path.closeSubpath();
             p.drawPath(path);
             break;
@@ -238,6 +263,31 @@ inline QPixmap renderVectorPixmap(
             p.drawLine(QPointF(14.5, 7.5), QPointF(18.5, 7.5));
             break;
 
+        case IconId::FileRust:
+            p.drawEllipse(QPointF(12, 12), 6.2, 6.2);
+            p.drawEllipse(QPointF(12, 12), 2.3, 2.3);
+            for (int deg = 0; deg < 360; deg += 45) {
+                const qreal rad = static_cast<qreal>(deg) * 3.14159265 / 180.0;
+                p.drawLine(QPointF(12 + 6.2 * std::cos(rad), 12 + 6.2 * std::sin(rad)),
+                           QPointF(12 + 8.6 * std::cos(rad), 12 + 8.6 * std::sin(rad)));
+            }
+            break;
+
+        case IconId::FileCpp:
+            path.moveTo(9.5, 8.2);
+            path.cubicTo(4.8, 8.2, 4.8, 15.8, 9.5, 15.8);
+            p.drawPath(path);
+            p.drawLine(QPointF(12.2, 12.0), QPointF(16.2, 12.0));
+            p.drawLine(QPointF(14.2, 10.0), QPointF(14.2, 14.0));
+            p.drawLine(QPointF(17.5, 12.0), QPointF(21.0, 12.0));
+            p.drawLine(QPointF(19.2, 10.0), QPointF(19.2, 14.0));
+            break;
+
+        case IconId::FilePython:
+            p.drawRoundedRect(QRectF(5, 5, 8, 8), 2.2, 2.2);
+            p.drawRoundedRect(QRectF(11, 11, 8, 8), 2.2, 2.2);
+            break;
+
         case IconId::ImageMedia:
             p.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.0, 2.0);
             p.drawEllipse(QPointF(8.5, 9.2), 1.6, 1.6);
@@ -254,6 +304,42 @@ inline QPixmap renderVectorPixmap(
             p.drawRoundedRect(QRectF(13.6, 13.3, 6.2, 6.2), 1.4, 1.4);
             p.drawLine(QPointF(16.7, 4.5), QPointF(16.7, 10.7));
             p.drawLine(QPointF(7.3, 13.3), QPointF(7.3, 19.5));
+            break;
+
+        case IconId::SplitRight:
+            p.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.0, 2.0);
+            p.drawLine(QPointF(12.0, 4.5), QPointF(12.0, 19.5));
+            p.drawLine(QPointF(14.5, 12.0), QPointF(18.0, 12.0));
+            p.drawLine(QPointF(16.4, 10.2), QPointF(18.2, 12.0));
+            p.drawLine(QPointF(16.4, 13.8), QPointF(18.2, 12.0));
+            break;
+
+        case IconId::SplitDown:
+            p.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.0, 2.0);
+            p.drawLine(QPointF(3.5, 12.0), QPointF(20.5, 12.0));
+            p.drawLine(QPointF(12.0, 14.0), QPointF(12.0, 17.8));
+            p.drawLine(QPointF(10.2, 16.0), QPointF(12.0, 17.8));
+            p.drawLine(QPointF(13.8, 16.0), QPointF(12.0, 17.8));
+            break;
+
+        case IconId::FloatWindow:
+            p.drawRoundedRect(QRectF(4.0, 8.0, 11.5, 11.5), 1.8, 1.8);
+            p.drawLine(QPointF(10.5, 5.0), QPointF(19.0, 5.0));
+            p.drawLine(QPointF(19.0, 5.0), QPointF(19.0, 13.5));
+            p.drawLine(QPointF(12.5, 11.5), QPointF(19.0, 5.0));
+            break;
+
+        case IconId::MoreMenu:
+            p.setBrush(strokeColor);
+            p.drawEllipse(QPointF(6.5, 12.0), 1.3, 1.3);
+            p.drawEllipse(QPointF(12.0, 12.0), 1.3, 1.3);
+            p.drawEllipse(QPointF(17.5, 12.0), 1.3, 1.3);
+            break;
+
+        case IconId::LayoutPreset:
+            p.drawRoundedRect(QRectF(3.5, 4.5, 17, 15), 2.0, 2.0);
+            p.drawLine(QPointF(9.5, 4.5), QPointF(9.5, 19.5));
+            p.drawLine(QPointF(9.5, 13.5), QPointF(20.5, 13.5));
             break;
 
         case IconId::MallardBadge: {
@@ -280,6 +366,31 @@ inline QIcon makeIcon(
     const QColor& strokeColor = QColor(0xE2, 0xE8, 0xF0),
     qreal dpr = 2.0) {
     return QIcon(renderVectorPixmap(id, logicalPx, strokeColor, dpr));
+}
+
+inline QIcon iconForFilePath(const QString& relOrAbs) {
+    const QString lower = relOrAbs.toLower();
+    if (lower.endsWith(QStringLiteral(".rs"))) {
+        return makeIcon(IconId::FileRust, 14, QColor(0xf5, 0x9e, 0x0b));
+    }
+    if (lower.endsWith(QStringLiteral(".cpp")) || lower.endsWith(QStringLiteral(".cc")) ||
+        lower.endsWith(QStringLiteral(".hpp")) || lower.endsWith(QStringLiteral(".h")) ||
+        lower.endsWith(QStringLiteral(".c"))) {
+        return makeIcon(IconId::FileCpp, 14, QColor(0x38, 0xbd, 0xf8));
+    }
+    if (lower.endsWith(QStringLiteral(".py"))) {
+        return makeIcon(IconId::FilePython, 14, QColor(0x22, 0xc5, 0x5e));
+    }
+    if (lower.endsWith(QStringLiteral(".jpg")) || lower.endsWith(QStringLiteral(".jpeg")) ||
+        lower.endsWith(QStringLiteral(".png")) || lower.endsWith(QStringLiteral(".gif")) ||
+        lower.endsWith(QStringLiteral(".webp")) || lower.endsWith(QStringLiteral(".bmp"))) {
+        return makeIcon(IconId::ImageMedia, 14, QColor(0xa7, 0x8b, 0xfa));
+    }
+    if (lower.endsWith(QStringLiteral(".bin")) || lower.endsWith(QStringLiteral(".elf")) ||
+        lower.endsWith(QStringLiteral(".wasm")) || lower.endsWith(QStringLiteral(".zst"))) {
+        return makeIcon(IconId::BinaryHex, 14, QColor(0x94, 0xa3, 0xb8));
+    }
+    return makeIcon(IconId::FileCode, 14, QColor(0x38, 0xbd, 0xf8));
 }
 
 inline QPixmap loadBrandPixmap(int logicalPx = 28, qreal dpr = 2.0) {

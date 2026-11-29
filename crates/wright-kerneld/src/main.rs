@@ -950,7 +950,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("1.2.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("1.3.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("fs_generation".into()),
@@ -3229,7 +3229,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.2.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.3.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -3538,7 +3538,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("1.2.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("1.3.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -3588,7 +3588,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("1.2.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("1.3.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -3929,7 +3929,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("1.2.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("1.3.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 

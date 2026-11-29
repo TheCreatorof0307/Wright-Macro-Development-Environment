@@ -1,0 +1,253 @@
+#pragma once
+
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QPoint>
+#include <QPushButton>
+#include <QRect>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QString>
+#include <QWidget>
+
+#include <functional>
+#include <optional>
+#include <unordered_map>
+#include <vector>
+
+namespace wright::dock {
+
+enum class DockRole {
+    Editor,
+    Explorer,
+    Inspector,
+    Tool,
+};
+
+enum class DropZone {
+    None,
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+};
+
+struct DockPanel {
+    QString id;
+    QString title;
+    QIcon icon;
+    QString badgeText;
+    bool closable{false};
+    DockRole role{DockRole::Tool};
+    QString tooltip;
+    QWidget* widget{nullptr};
+};
+
+class DockTabGroup;
+class DockWorkspaceHost;
+
+class DockTabButton final : public QFrame {
+    Q_OBJECT
+
+public:
+    explicit DockTabButton(const DockPanel& panel, QWidget* parent = nullptr);
+
+    void setPanelMeta(const QString& title, const QIcon& icon, const QString& badge, const QString& tooltip);
+    void setActive(bool active);
+
+    [[nodiscard]] const QString& panelId() const { return panelId_; }
+    [[nodiscard]] QString title() const { return titleLabel_->text(); }
+    [[nodiscard]] QString fullDisplayText() const;
+    [[nodiscard]] bool isActive() const { return active_; }
+
+signals:
+    void clicked(const QString& panelId);
+    void closeRequested(const QString& panelId);
+    void dragStarted(const QString& panelId, const QPoint& globalPos);
+    void dragMoved(const QPoint& globalPos);
+    void dragFinished(const QPoint& globalPos);
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+
+private:
+    QString panelId_;
+    bool closable_{false};
+    bool active_{false};
+    bool dragging_{false};
+    QPoint pressGlobal_;
+    QPoint pressLocal_;
+
+    QLabel* iconLabel_{nullptr};
+    QLabel* titleLabel_{nullptr};
+    QLabel* badgeLabel_{nullptr};
+    QPushButton* closeBtn_{nullptr};
+};
+
+class DockCompassOverlay final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit DockCompassOverlay(QWidget* parent = nullptr);
+
+    void setTargetRectAndHover(const QPoint& localPos);
+    [[nodiscard]] DropZone hoveredZone() const { return hovered_; }
+    [[nodiscard]] DropZone hitTest(const QPoint& localPos) const;
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+
+private:
+    [[nodiscard]] QRect zoneButtonRect(DropZone zone) const;
+    [[nodiscard]] QRect previewRectForZone(DropZone zone) const;
+
+    DropZone hovered_{DropZone::None};
+};
+
+class DockTabGroup final : public QFrame {
+    Q_OBJECT
+
+public:
+    explicit DockTabGroup(DockRole defaultRole = DockRole::Tool, QWidget* parent = nullptr);
+
+    int addPanel(const DockPanel& panel, bool activate = true);
+    std::optional<DockPanel> takePanel(const QString& panelId);
+    bool removePanel(const QString& panelId, bool deleteWidget = false);
+    bool setActivePanel(const QString& panelId);
+    bool setActiveIndex(int index);
+    void setPanelTitle(const QString& panelId, const QString& title, const QString& tooltip = {});
+    void setPanelBadge(const QString& panelId, const QString& badge);
+    void setFocusedGroup(bool focused);
+
+    [[nodiscard]] int count() const { return static_cast<int>(panels_.size()); }
+    [[nodiscard]] int currentIndex() const { return stack_->currentIndex(); }
+    [[nodiscard]] const std::vector<DockPanel>& panels() const { return panels_; }
+    [[nodiscard]] const DockPanel* activePanel() const;
+    [[nodiscard]] QWidget* activeWidget() const { return stack_->currentWidget(); }
+    [[nodiscard]] DockPanel* findPanel(const QString& panelId);
+    [[nodiscard]] DockRole defaultRole() const { return defaultRole_; }
+    [[nodiscard]] bool isFocusedGroup() const { return focused_; }
+    [[nodiscard]] const std::vector<DockTabButton*>& tabButtons() const { return tabButtons_; }
+
+signals:
+    void currentPanelChanged(DockTabGroup* group, const QString& panelId);
+    void panelCloseRequested(DockTabGroup* group, const QString& panelId);
+    void groupFocused(DockTabGroup* group);
+    void splitRequested(DockTabGroup* group, const QString& panelId, DropZone zone);
+    void floatRequested(DockTabGroup* group, const QString& panelId);
+    void tabDragMoved(DockTabGroup* sourceGroup, const QString& panelId, const QPoint& globalPos);
+    void tabDragDropped(DockTabGroup* sourceGroup, const QString& panelId, const QPoint& globalPos);
+
+private slots:
+    void showOverflowMenu();
+
+private:
+    void refreshTabActiveStates();
+
+    DockRole defaultRole_{DockRole::Tool};
+    bool focused_{false};
+    QHBoxLayout* tabStripLayout_{nullptr};
+    QStackedWidget* stack_{nullptr};
+    QPushButton* splitRightBtn_{nullptr};
+    QPushButton* splitDownBtn_{nullptr};
+    QPushButton* floatBtn_{nullptr};
+    QPushButton* moreBtn_{nullptr};
+
+    std::vector<DockPanel> panels_;
+    std::vector<DockTabButton*> tabButtons_;
+};
+
+class FloatingDockWindow final : public QFrame {
+    Q_OBJECT
+
+public:
+    explicit FloatingDockWindow(DockTabGroup* group, QWidget* parent = nullptr);
+
+    [[nodiscard]] DockTabGroup* group() const { return group_; }
+
+signals:
+    void windowClosing(FloatingDockWindow* win);
+
+protected:
+    void closeEvent(QCloseEvent* event) override;
+
+private:
+    DockTabGroup* group_{nullptr};
+};
+
+class DockWorkspaceHost final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit DockWorkspaceHost(QWidget* parent = nullptr);
+    ~DockWorkspaceHost() override;
+
+    DockTabGroup* rootGroup() const { return rootGroup_; }
+    DockTabGroup* activeGroup() const { return activeGroup_; }
+    DockTabGroup* activeEditorGroup() const;
+
+    void registerEmptyEditorFallback(QWidget* fallbackWidget);
+    void syncEditorFallbackVisibility();
+
+    DockTabGroup* addPanelToGroup(DockTabGroup* target, const DockPanel& panel, bool activate = true);
+    DockTabGroup* splitGroupWithNewGroup(
+        DockTabGroup* target,
+        DropZone zone,
+        double firstRatio = 0.5,
+        DockRole newRole = DockRole::Tool);
+    bool movePanel(const QString& panelId, DockTabGroup* target, DropZone zone);
+    FloatingDockWindow* floatPanel(const QString& panelId, const QPoint& globalPos = {});
+    bool redockPanel(const QString& panelId, DockTabGroup* target, DropZone zone);
+    bool removePanelById(const QString& panelId, bool deleteWidget = false);
+    bool focusPanel(const QString& panelId);
+    void updatePanelTitle(const QString& panelId, const QString& title, const QString& tooltip = {});
+    void updatePanelBadge(const QString& panelId, const QString& badge);
+
+    [[nodiscard]] DockTabGroup* findGroupForPanel(const QString& panelId) const;
+    [[nodiscard]] DockPanel* findPanel(const QString& panelId) const;
+    [[nodiscard]] std::vector<DockTabGroup*> allGroups() const;
+    [[nodiscard]] const std::vector<FloatingDockWindow*>& floatingWindows() const { return floatingWindows_; }
+    [[nodiscard]] int countSplitters() const;
+
+    // JSON layout serialization & restoration (strictly non-destructive to open panels)
+    [[nodiscard]] QByteArray saveLayoutJson() const;
+    bool restoreLayoutJson(const QByteArray& jsonData);
+    void resetToEmptyRoot(DockRole rootRole = DockRole::Editor);
+
+    [[nodiscard]] static QString presetConfigDir();
+    bool saveNamedLayout(const QString& name) const;
+    bool loadNamedLayout(const QString& name);
+
+signals:
+    void activePanelChanged(DockTabGroup* group, const QString& panelId);
+    void panelClosed(const QString& panelId);
+    void layoutChanged();
+
+private:
+    void connectGroup(DockTabGroup* grp);
+    void setFocusedGroupInternal(DockTabGroup* grp);
+    void collapseGroupIfEmpty(DockTabGroup* grp);
+    void cleanupFloatingWindow(FloatingDockWindow* fw);
+    void replaceWidgetInTree(QWidget* oldWidget, QWidget* newWidget);
+    [[nodiscard]] DockTabGroup* groupAtGlobalPos(const QPoint& globalPos) const;
+    void hideAllOverlays();
+
+    QWidget* rootNode_{nullptr};
+    DockTabGroup* rootGroup_{nullptr};
+    DockTabGroup* activeGroup_{nullptr};
+    DockTabGroup* lastEditorGroup_{nullptr};
+    QWidget* editorFallbackWidget_{nullptr};
+
+    std::vector<FloatingDockWindow*> floatingWindows_;
+    std::unordered_map<DockTabGroup*, DockCompassOverlay*> overlays_;
+    DockCompassOverlay* activeOverlay_{nullptr};
+    QString currentDragPanelId_;
+};
+
+}  // namespace wright::dock

@@ -41,6 +41,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
     add_executable(wright-ui
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/sde_docks.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_docking.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_docking.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
     )
     target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror)

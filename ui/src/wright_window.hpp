@@ -1,9 +1,9 @@
 #pragma once
 
 #include "kernel_client.hpp"
+#include "wright_docking.hpp"
 
 #include <QAction>
-#include <QButtonGroup>
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
@@ -16,16 +16,18 @@
 #include <QMainWindow>
 #include <QPaintEvent>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
-#include <QSplitter>
+#include <QSortFilterProxyModel>
 #include <QStackedWidget>
+#include <QStandardItemModel>
 #include <QSyntaxHighlighter>
-#include <QTabWidget>
 #include <QTextCharFormat>
 #include <QTimer>
+#include <QTreeView>
 #include <QTreeWidget>
 #include <QWidget>
 
@@ -78,7 +80,6 @@ public:
 
     bool loadBuffer(const QString& path, ipc::WrightKernelClient& client, ipc::OpenBufferResult& outBuf);
     void markClean(const QString& newBaseline);
-    void resetToUntitled();
     void jumpToLine(uint32_t line, uint32_t col = 1);
     void adjustZoom(int deltaPt);
     void resetZoom();
@@ -141,7 +142,6 @@ public:
     [[nodiscard]] uint64_t byteLen() const { return byteLen_; }
     [[nodiscard]] const QString& sha256() const { return sha256_; }
     [[nodiscard]] QString metaText() const { return metaLabel_->text(); }
-    [[nodiscard]] QString hexText() const { return hexView_->toPlainText(); }
 
 private:
     QString currentPath_;
@@ -154,44 +154,6 @@ private:
     QStackedWidget* viewStack_{nullptr};
     QLabel* imageLabel_{nullptr};
     QPlainTextEdit* hexView_{nullptr};
-};
-
-class WelcomeSurface final : public QFrame {
-    Q_OBJECT
-
-public:
-    explicit WelcomeSurface(QWidget* parent = nullptr);
-
-    void updateTelemetry(
-        bool connected,
-        const QString& transport,
-        const QString& kernelVersion,
-        int64_t pid,
-        uint64_t latencyUs,
-        uint64_t toolsCount,
-        const QString& workspaceRoot,
-        uint64_t indexedFiles,
-        uint64_t indexedSymbols,
-        uint64_t ffiEdges,
-        bool agentsEnabled);
-
-    [[nodiscard]] QString transportValue() const { return transportVal_->text(); }
-    [[nodiscard]] QString toolsValue() const { return toolsVal_->text(); }
-    [[nodiscard]] QString semanticValue() const { return semanticVal_->text(); }
-    [[nodiscard]] QString securityValue() const { return securityVal_->text(); }
-
-signals:
-    void openFolderRequested();
-    void openFileRequested();
-    void commandPaletteRequested();
-    void systemProbeRequested();
-
-private:
-    QLabel* brandIconLabel_{nullptr};
-    QLabel* transportVal_{nullptr};
-    QLabel* toolsVal_{nullptr};
-    QLabel* semanticVal_{nullptr};
-    QLabel* securityVal_{nullptr};
 };
 
 class BreadcrumbBar final : public QFrame {
@@ -220,6 +182,64 @@ private:
     QLabel* pathLabel_{nullptr};
     QLabel* metaLabel_{nullptr};
     QLabel* premisePill_{nullptr};
+};
+
+class EditorTabPage final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit EditorTabPage(QWidget* parent = nullptr);
+
+    void attachCodeView(MmapCodeView* cv);
+    void attachBinaryInspector(BinaryMediaInspector* insp);
+
+    [[nodiscard]] MmapCodeView* codeView() const { return codeView_; }
+    [[nodiscard]] BinaryMediaInspector* binaryInspector() const { return binaryInspector_; }
+    [[nodiscard]] BreadcrumbBar* breadcrumb() const { return breadcrumb_; }
+    [[nodiscard]] QString currentPath() const;
+
+private:
+    BreadcrumbBar* breadcrumb_{nullptr};
+    MmapCodeView* codeView_{nullptr};
+    BinaryMediaInspector* binaryInspector_{nullptr};
+    QVBoxLayout* bodyLayout_{nullptr};
+};
+
+class WelcomeSurface final : public QFrame {
+    Q_OBJECT
+
+public:
+    explicit WelcomeSurface(QWidget* parent = nullptr);
+
+    void updateTelemetry(
+        bool connected,
+        const QString& transport,
+        const QString& kernelVersion,
+        int64_t pid,
+        uint64_t transportRttUs,
+        uint64_t toolsCount,
+        const QString& workspaceRoot,
+        uint64_t indexedFiles,
+        uint64_t indexedSymbols,
+        uint64_t ffiEdges,
+        bool agentsEnabled);
+
+    [[nodiscard]] std::vector<QLabel*> cardValueLabels() const {
+        return {transportVal_, toolsVal_, semanticVal_, securityVal_};
+    }
+
+signals:
+    void openFolderRequested();
+    void openFileRequested();
+    void commandPaletteRequested();
+    void systemProbeRequested();
+
+private:
+    QLabel* brandIconLabel_{nullptr};
+    QLabel* transportVal_{nullptr};
+    QLabel* toolsVal_{nullptr};
+    QLabel* semanticVal_{nullptr};
+    QLabel* securityVal_{nullptr};
 };
 
 class ActivityRail final : public QFrame {
@@ -260,12 +280,19 @@ public:
 
     void setWorkspaceRoot(const QString& root);
     void setSaveState(bool hasFile, bool dirty);
-    void setConnectionState(bool connected, const QString& transport, const QString& version, uint64_t rttUs);
+    void setConnectionState(
+        bool connected,
+        const QString& transport,
+        const QString& version,
+        uint64_t transportRttUs,
+        const QString& lastOpName,
+        uint64_t lastOpDurationUs);
 
     [[nodiscard]] QPushButton* workspacePill() const { return workspaceBtn_; }
     [[nodiscard]] QPushButton* paletteTrigger() const { return paletteBtn_; }
     [[nodiscard]] QPushButton* saveButton() const { return saveBtn_; }
     [[nodiscard]] QPushButton* indexButton() const { return indexBtn_; }
+    [[nodiscard]] QPushButton* layoutBtn() const { return layoutBtn_; }
     [[nodiscard]] QPushButton* reconnectButton() const { return reconnectBtn_; }
     [[nodiscard]] QPushButton* transportPill() const { return transportPill_; }
 
@@ -274,6 +301,7 @@ signals:
     void commandPaletteRequested();
     void saveRequested();
     void indexWorkspaceRequested();
+    void layoutPresetRequested(const QString& presetId);
     void reconnectRequested();
 
 private:
@@ -281,64 +309,61 @@ private:
     QPushButton* paletteBtn_{nullptr};
     QPushButton* saveBtn_{nullptr};
     QPushButton* indexBtn_{nullptr};
+    QPushButton* layoutBtn_{nullptr};
     QPushButton* reconnectBtn_{nullptr};
     QPushButton* transportPill_{nullptr};
 };
 
-class SegmentedPanelHost final : public QFrame {
+class ExplorerFilterProxyModel final : public QSortFilterProxyModel {
     Q_OBJECT
 
 public:
-    explicit SegmentedPanelHost(QWidget* parent = nullptr);
+    explicit ExplorerFilterProxyModel(QObject* parent = nullptr);
 
-    int addPanel(const QString& label, QWidget* widget, const QString& tooltip = {});
-    void setCurrentIndex(int index);
-    void setTabLabel(int index, const QString& label);
-    void setTrailingWidget(QWidget* w);
-
-    [[nodiscard]] int currentIndex() const { return stack_->currentIndex(); }
-    [[nodiscard]] int count() const { return stack_->count(); }
-    [[nodiscard]] const std::vector<QPushButton*>& segmentButtons() const { return buttons_; }
-
-signals:
-    void currentChanged(int index);
-
-private:
-    QHBoxLayout* tabRow_{nullptr};
-    QButtonGroup* group_{nullptr};
-    QStackedWidget* stack_{nullptr};
-    std::vector<QPushButton*> buttons_;
+protected:
+    [[nodiscard]] bool lessThan(const QModelIndex& sourceLeft, const QModelIndex& sourceRight) const override;
 };
 
 class WorkspacePanel final : public QWidget {
     Q_OBJECT
 
 public:
+    static constexpr int kRoleAbsPath = Qt::UserRole;
+    static constexpr int kRoleRelPath = Qt::UserRole + 1;
+    static constexpr int kRoleIsDir   = Qt::UserRole + 2;
+
     explicit WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent = nullptr);
 
     void setWorkspaceRoot(const QString& root);
     [[nodiscard]] const QString& workspaceRoot() const { return workspaceRoot_; }
     ipc::IndexWorkspaceGraphResult refreshWorkspace();
     void applyFilter(const QString& filterText);
+    bool expandRelativeDirectory(const QString& relDir);
 
     [[nodiscard]] uint64_t indexedFiles() const { return lastGraph_.filesIndexed; }
     [[nodiscard]] uint64_t indexedSymbols() const { return lastGraph_.symbols; }
     [[nodiscard]] uint64_t indexedRefEdges() const { return lastGraph_.refEdges; }
     [[nodiscard]] uint64_t indexedFfiEdges() const { return lastGraph_.ffiEdges; }
-    [[nodiscard]] int fileItemCount() const { return tree_->topLevelItemCount(); }
+    [[nodiscard]] int topLevelNodeCount() const { return treeModel_->rowCount(); }
+    [[nodiscard]] int fileItemCount() const { return static_cast<int>(allFiles_.size()); }
+    [[nodiscard]] QStringList topLevelNodeNames() const;
     [[nodiscard]] const std::vector<std::pair<QString, QString>>& allFiles() const { return allFiles_; }
-    [[nodiscard]] QTreeWidget* fileTree() const { return tree_; }
+    [[nodiscard]] QTreeView* treeView() const { return treeView_; }
+    [[nodiscard]] QStandardItemModel* treeModel() const { return treeModel_; }
     [[nodiscard]] QPushButton* refreshButton() const { return refreshBtn_; }
     [[nodiscard]] QLineEdit* filterEdit() const { return filterEdit_; }
 
 signals:
     void fileActivated(const QString& absPath);
+    void fileSplitRightRequested(const QString& absPath);
     void graphIndexed(const ipc::IndexWorkspaceGraphResult& stats);
     void openFolderRequested();
     void statusNotification(const QString& msg, bool isError);
 
 private:
     void populateDirectoryTree();
+    void showContextMenu(const QPoint& pos);
+    void promptNewFile(const QString& parentDirAbs);
 
     ipc::WrightKernelClient& client_;
     QString workspaceRoot_;
@@ -347,7 +372,9 @@ private:
     QLineEdit* filterEdit_{nullptr};
     QPushButton* openBtn_{nullptr};
     QPushButton* refreshBtn_{nullptr};
-    QTreeWidget* tree_{nullptr};
+    QTreeView* treeView_{nullptr};
+    QStandardItemModel* treeModel_{nullptr};
+    ExplorerFilterProxyModel* proxyModel_{nullptr};
     std::vector<std::pair<QString, QString>> allFiles_;
     ipc::IndexWorkspaceGraphResult lastGraph_;
 };
@@ -558,6 +585,8 @@ public:
     [[nodiscard]] const ipc::SystemProbeResult& lastSysProbe() const { return lastSysProbe_; }
     [[nodiscard]] const ipc::JobProbeResult& lastJobProbe() const { return lastJobProbe_; }
     [[nodiscard]] QString summaryText() const { return summaryLabel_->text(); }
+    [[nodiscard]] int telemetryRowCount() const { return telemetryTree_->topLevelItemCount(); }
+    [[nodiscard]] QTreeWidget* telemetryTree() const { return telemetryTree_; }
     [[nodiscard]] QPushButton* synthAstButton() const { return synthAstBtn_; }
     [[nodiscard]] QPushButton* scrubButton() const { return scrubBtn_; }
     [[nodiscard]] QPushButton* enforceButton() const { return enforceBtn_; }
@@ -567,9 +596,17 @@ public:
 
 signals:
     void patchQuarantined(const ipc::QuarantinedPatchResult& patch);
+    void operationCompleted(const QString& opName, uint64_t durationUs);
     void statusNotification(const QString& msg, bool isError);
 
 private:
+    void upsertTelemetryRow(
+        const QString& key,
+        const QString& checkName,
+        const QString& status,
+        const QString& detail,
+        const QColor& statusColor);
+
     ipc::WrightKernelClient& client_;
     QString workspaceRoot_;
     QString activeTargetPath_;
@@ -592,7 +629,6 @@ private:
     QPushButton* probeAirgapBtn_{nullptr};
 
     QLabel* summaryLabel_{nullptr};
-    QPlainTextEdit* previewDiffEdit_{nullptr};
     QTreeWidget* telemetryTree_{nullptr};
 
     ipc::QuarantinedPatchResult lastPatch_;
@@ -602,12 +638,12 @@ private:
     ipc::JobProbeResult lastJobProbe_;
 };
 
-class TerminalDiagnosticsPanel final : public QFrame {
+class TerminalDiagnosticsController final : public QObject {
     Q_OBJECT
 
 public:
-    explicit TerminalDiagnosticsPanel(ipc::WrightKernelClient& client, QWidget* parent = nullptr);
-    ~TerminalDiagnosticsPanel() override;
+    explicit TerminalDiagnosticsController(ipc::WrightKernelClient& client, QObject* parent = nullptr);
+    ~TerminalDiagnosticsController() override;
 
     void setWorkingDir(const QString& cwd) { defaultCwd_ = cwd; }
     void appendKernelEvent(const QString& msg, bool isError = false);
@@ -622,29 +658,33 @@ public:
     bool submitPromptInput();
     ipc::JobCancelResult cancelActiveJob(bool force = false);
     void activateDiagnosticRow(int row);
-    void setActiveTab(int index);
+
+    [[nodiscard]] QWidget* terminalWidget() const { return terminalWidget_; }
+    [[nodiscard]] QWidget* diagnosticsWidget() const { return diagTree_; }
+    [[nodiscard]] QWidget* kernelLogWidget() const { return kernelLogEdit_; }
 
     [[nodiscard]] bool isPolling() const { return pollTimer_ && pollTimer_->isActive(); }
     [[nodiscard]] bool isJobRunning() const { return jobRunning_; }
     [[nodiscard]] uint64_t activeJobId() const { return activeJobId_; }
-    [[nodiscard]] QString consoleText() const { return consoleEdit_->toPlainText(); }
-    [[nodiscard]] int diagnosticCount() const { return diagTree_->topLevelItemCount(); }
+    [[nodiscard]] QString consoleText() const { return consoleEdit_ ? consoleEdit_->toPlainText() : QString(); }
+    [[nodiscard]] int diagnosticCount() const { return diagTree_ ? diagTree_->topLevelItemCount() : 0; }
     [[nodiscard]] const std::vector<ipc::DiagnosticItem>& diagnostics() const { return lastDiagnostics_; }
     [[nodiscard]] QLineEdit* promptEdit() const { return promptEdit_; }
     [[nodiscard]] QPushButton* submitButton() const { return submitBtn_; }
     [[nodiscard]] QPushButton* cancelButton() const { return cancelBtn_; }
+    [[nodiscard]] QString statusText() const { return jobStatusLabel_ ? jobStatusLabel_->text() : QString(); }
     [[nodiscard]] std::pair<uint16_t, uint16_t> computeViewportGrid() const;
-    [[nodiscard]] const std::vector<QPushButton*>& segmentButtons() const { return headerSegs_; }
-    [[nodiscard]] QString kernelLogText() const { return kernelLogEdit_->toPlainText(); }
+    [[nodiscard]] QString kernelLogText() const { return kernelLogEdit_ ? kernelLogEdit_->toPlainText() : QString(); }
 
 signals:
     void navigateRequested(const QString& file, uint32_t line, uint32_t col);
     void jobStarted(uint64_t jobId);
     void jobFinished(uint64_t jobId, std::optional<int64_t> exitCode);
+    void diagnosticCountChanged(int count);
+    void focusTerminalRequested();
     void statusNotification(const QString& msg, bool isError);
 
 protected:
-    void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* obj, QEvent* event) override;
 
 private slots:
@@ -663,18 +703,15 @@ private:
     bool jobRunning_{false};
     QTimer* pollTimer_{nullptr};
 
-    QButtonGroup* segGroup_{nullptr};
-    std::vector<QPushButton*> headerSegs_;
-    QStackedWidget* stack_{nullptr};
+    QPointer<QWidget> terminalWidget_;
     QLabel* jobStatusLabel_{nullptr};
     QPushButton* cancelBtn_{nullptr};
     QPushButton* clearBtn_{nullptr};
-
     QPlainTextEdit* consoleEdit_{nullptr};
     QLineEdit* promptEdit_{nullptr};
     QPushButton* submitBtn_{nullptr};
-    QTreeWidget* diagTree_{nullptr};
-    QPlainTextEdit* kernelLogEdit_{nullptr};
+    QPointer<QTreeWidget> diagTree_;
+    QPointer<QPlainTextEdit> kernelLogEdit_;
 
     QStringList cmdHistory_;
     int historyCursor_{-1};
@@ -733,40 +770,46 @@ public:
     bool ensureKernelConnected(bool allowAutoSpawn = true);
     void stopOwnedDaemon();
     void setWorkspaceRoot(const QString& root);
-    bool openFileInViewport(const QString& path);
+    bool openFileInViewport(const QString& path, bool splitRight = false);
     bool saveCurrentFile(const QString& commitMessage = QStringLiteral("Wright SDE verified save"));
     bool navigateToLocation(const QString& path, uint32_t line, uint32_t col);
     ipc::ProximityResult refreshProximity(const QString& path, uint32_t byteOffset);
-    void updateStatusBar(uint64_t kernelUs, uint64_t rttUs);
+    void updateStatusBar(uint64_t transportKernelUs, uint64_t transportRttUs);
+    void recordOperationDuration(const QString& opName, uint64_t durationUs);
     void showBanner(const QString& text, bool isError = false);
     void hideBanner();
+    void applyLayoutPreset(const QString& presetId);
     void resetLayout();
 
     [[nodiscard]] int tabCount() const;
     [[nodiscard]] int currentTabIndex() const;
     bool activateTab(int index);
     bool closeTab(int index);
+    bool closeEditorByPath(const QString& absPath);
+    [[nodiscard]] QString activeEditorPanelId() const;
+    [[nodiscard]] int editorGroupCount() const;
 
     [[nodiscard]] ipc::WrightKernelClient& kernelClient() { return client_; }
-    [[nodiscard]] QTabWidget* editorTabs() const { return editorTabs_; }
+    [[nodiscard]] dock::DockWorkspaceHost* dockHost() const { return dockHost_; }
     [[nodiscard]] WelcomeSurface* welcomeSurface() const { return welcomeSurface_; }
-    [[nodiscard]] BreadcrumbBar* breadcrumbBar() const { return breadcrumbBar_; }
     [[nodiscard]] ActivityRail* activityRail() const { return activityRail_; }
     [[nodiscard]] CommandHeader* commandHeader() const { return commandHeader_; }
-    [[nodiscard]] SegmentedPanelHost* rightHost() const { return rightHost_; }
-    [[nodiscard]] QFrame* leftHost() const { return leftHost_; }
     [[nodiscard]] WorkspacePanel* workspacePanel() const { return workspacePanel_; }
     [[nodiscard]] AstProximityPanel* astPanel() const { return astPanel_; }
     [[nodiscard]] SemanticGraphPanel* semanticPanel() const { return semanticPanel_; }
     [[nodiscard]] VcsPanel* vcsPanel() const { return vcsPanel_; }
     [[nodiscard]] PatchStagingPanel* patchPanel() const { return patchPanel_; }
     [[nodiscard]] SynthesisTelemetryPanel* synthesisPanel() const { return synthesisPanel_; }
-    [[nodiscard]] TerminalDiagnosticsPanel* ptyPanel() const { return ptyPanel_; }
+    [[nodiscard]] TerminalDiagnosticsController* ptyPanel() const { return ptyCtrl_; }
+    [[nodiscard]] EditorTabPage* activeEditorPage() const;
     [[nodiscard]] MmapCodeView* codeView() const;
     [[nodiscard]] BinaryMediaInspector* binaryInspector() const;
+    [[nodiscard]] BreadcrumbBar* breadcrumbBar() const;
     [[nodiscard]] const QString& socketPath() const { return socketPath_; }
     [[nodiscard]] const QString& workspaceRoot() const { return workspaceRoot_; }
     [[nodiscard]] const QString& kernelVersion() const { return kernelVersion_; }
+    [[nodiscard]] uint64_t transportRttUs() const { return transportRttUs_; }
+    [[nodiscard]] uint64_t lastOpDurationUs() const { return lastOpDurationUs_; }
     [[nodiscard]] QString statusBarText() const { return statusSummaryText_; }
     [[nodiscard]] QString bannerText() const { return bannerLabel_ ? bannerLabel_->text() : QString(); }
     [[nodiscard]] bool isBannerVisible() const { return bannerFrame_ && bannerFrame_->isVisible(); }
@@ -782,14 +825,15 @@ public slots:
     void showCommandPalette();
 
 private:
-    static QString findKernelBinaryPath();
-    MmapCodeView* createEditorTab(const QString& title, const QString& absPath);
-    BinaryMediaInspector* createBinaryTab(const QString& title, const QString& absPath);
-    void wireTabCloseButton(int index);
-    void syncUiToActiveTab();
+    void buildDefaultBspLayout();
+    [[nodiscard]] std::vector<QString> openEditorPanelIds() const;
+    [[nodiscard]] EditorTabPage* editorPageForPanel(const QString& panelId) const;
+    void ensureWelcomePanelSync();
+    void syncUiToActivePanel();
     void refreshWelcomeDashboard();
     void dispatchPaletteAction(const QString& actionId);
     [[nodiscard]] QString resolveWorkspacePath(const QString& path) const;
+    [[nodiscard]] static QString findKernelBinaryPath();
 
     QString socketPath_;
     QString workspaceRoot_;
@@ -801,37 +845,32 @@ private:
     uint64_t graphFiles_{0};
     uint64_t graphSymbols_{0};
     uint64_t graphFfi_{0};
-    uint64_t lastKernelUs_{0};
-    uint64_t lastRttUs_{0};
+    uint64_t transportKernelUs_{0};
+    uint64_t transportRttUs_{0};
+    QString lastOpName_;
+    uint64_t lastOpDurationUs_{0};
     QString statusSummaryText_;
+    QByteArray defaultLayoutJson_;
 
     CommandHeader* commandHeader_{nullptr};
     ActivityRail* activityRail_{nullptr};
-    QSplitter* mainSplitter_{nullptr};
-    QFrame* leftHost_{nullptr};
-    QLabel* leftTitleLabel_{nullptr};
-    QStackedWidget* leftStack_{nullptr};
-    QSplitter* centerSplitter_{nullptr};
+    dock::DockWorkspaceHost* dockHost_{nullptr};
     QFrame* bannerFrame_{nullptr};
     QLabel* bannerLabel_{nullptr};
     QPushButton* bannerCloseBtn_{nullptr};
-    QStackedWidget* centerEditorStack_{nullptr};
-    WelcomeSurface* welcomeSurface_{nullptr};
-    QWidget* editorContainer_{nullptr};
-    QTabWidget* editorTabs_{nullptr};
-    BreadcrumbBar* breadcrumbBar_{nullptr};
-    SegmentedPanelHost* rightHost_{nullptr};
 
+    WelcomeSurface* welcomeSurface_{nullptr};
     WorkspacePanel* workspacePanel_{nullptr};
     AstProximityPanel* astPanel_{nullptr};
     SemanticGraphPanel* semanticPanel_{nullptr};
     VcsPanel* vcsPanel_{nullptr};
     PatchStagingPanel* patchPanel_{nullptr};
     SynthesisTelemetryPanel* synthesisPanel_{nullptr};
-    TerminalDiagnosticsPanel* ptyPanel_{nullptr};
+    TerminalDiagnosticsController* ptyCtrl_{nullptr};
 
     QLabel* statusIdentitySeg_{nullptr};
     QLabel* statusTransportSeg_{nullptr};
+    QLabel* statusOpSeg_{nullptr};
     QLabel* statusGraphSeg_{nullptr};
     QLabel* statusCursorSeg_{nullptr};
     QLabel* statusSecuritySeg_{nullptr};
