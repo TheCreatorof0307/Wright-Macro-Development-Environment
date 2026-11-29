@@ -1073,15 +1073,31 @@ fn walk_dir(
     dir: &Path,
     out: &mut Vec<(String, PathBuf, u32)>,
 ) -> Result<(), VcsError> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    for entry in rd {
+        let Ok(entry) = entry else {
+            continue;
+        };
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == ".wright" || name_str == ".git" {
             continue;
         }
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
             continue;
         }

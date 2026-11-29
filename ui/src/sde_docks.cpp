@@ -19,22 +19,48 @@ bool isIgnoredDirName(const QString& name) {
         QStringLiteral(".wright"),
         QStringLiteral(".git"),
         QStringLiteral(".cargo"),
+        QStringLiteral(".rustup"),
+        QStringLiteral(".cache"),
+        QStringLiteral(".local"),
+        QStringLiteral(".config"),
+        QStringLiteral(".ssh"),
+        QStringLiteral(".gnupg"),
+        QStringLiteral(".mozilla"),
+        QStringLiteral(".gemini"),
+        QStringLiteral(".agents"),
         QStringLiteral("target"),
+        QStringLiteral("build"),
+        QStringLiteral("_archive"),
         QStringLiteral("node_modules"),
         QStringLiteral("CMakeFiles"),
         QStringLiteral("__pycache__"),
-        QStringLiteral(".cache"),
     };
     return kIgnoredDirs.contains(name);
 }
 
 bool isIgnoredFileName(const QString& name) {
-    return name.endsWith(QStringLiteral(".o")) ||
-           name.endsWith(QStringLiteral(".a")) ||
-           name.endsWith(QStringLiteral(".so")) ||
-           name.endsWith(QStringLiteral(".rlib")) ||
-           name.endsWith(QStringLiteral(".rmeta")) ||
-           name.endsWith(QStringLiteral(".d"));
+    const QString lower = name.toLower();
+    return lower.endsWith(QStringLiteral(".o")) ||
+           lower.endsWith(QStringLiteral(".a")) ||
+           lower.endsWith(QStringLiteral(".so")) ||
+           lower.endsWith(QStringLiteral(".rlib")) ||
+           lower.endsWith(QStringLiteral(".rmeta")) ||
+           lower.endsWith(QStringLiteral(".d")) ||
+           lower.endsWith(QStringLiteral(".jpg")) ||
+           lower.endsWith(QStringLiteral(".jpeg")) ||
+           lower.endsWith(QStringLiteral(".png")) ||
+           lower.endsWith(QStringLiteral(".gif")) ||
+           lower.endsWith(QStringLiteral(".webp")) ||
+           lower.endsWith(QStringLiteral(".pdf")) ||
+           lower.endsWith(QStringLiteral(".db")) ||
+           lower.endsWith(QStringLiteral(".db-shm")) ||
+           lower.endsWith(QStringLiteral(".db-wal")) ||
+           lower.endsWith(QStringLiteral(".zip")) ||
+           lower.endsWith(QStringLiteral(".tar")) ||
+           lower.endsWith(QStringLiteral(".gz")) ||
+           lower.endsWith(QStringLiteral(".zst")) ||
+           lower.endsWith(QStringLiteral(".wasm")) ||
+           lower.endsWith(QStringLiteral(".bin"));
 }
 
 QColor diffStatusColor(const QString& status) {
@@ -114,7 +140,7 @@ QString stripAnsiEscapes(const QString& raw) {
 // ============================================================================
 
 WorkspaceDock::WorkspaceDock(ipc::WrightKernelClient& client, QWidget* parent)
-    : QDockWidget(QStringLiteral("Workspace Explorer & Graph"), parent),
+    : QDockWidget(QStringLiteral("Workspace"), parent),
       client_(client) {
     auto* host = new QWidget(this);
     auto* layout = new QVBoxLayout(host);
@@ -262,7 +288,7 @@ void WorkspaceDock::populateDirectoryTree() {
 // ============================================================================
 
 SemanticDock::SemanticDock(ipc::WrightKernelClient& client, QWidget* parent)
-    : QDockWidget(QStringLiteral("Semantic Graph (N-Hop FFI & Refs)"), parent),
+    : QDockWidget(QStringLiteral("Semantic Graph"), parent),
       client_(client) {
     auto* host = new QWidget(this);
     auto* layout = new QVBoxLayout(host);
@@ -478,7 +504,7 @@ ipc::PremiseAstResult SemanticDock::auditCurrentBuffer() {
 // ============================================================================
 
 VcsDock::VcsDock(ipc::WrightKernelClient& client, QWidget* parent)
-    : QDockWidget(QStringLiteral("WrightVCS (Merkle-AST + Attestation)"), parent),
+    : QDockWidget(QStringLiteral("WrightVCS"), parent),
       client_(client) {
     auto* host = new QWidget(this);
     auto* layout = new QVBoxLayout(host);
@@ -772,7 +798,7 @@ QString VcsDock::selectedOpHash() const {
 // ============================================================================
 
 PtyDiagnosticsDock::PtyDiagnosticsDock(ipc::WrightKernelClient& client, QWidget* parent)
-    : QDockWidget(QStringLiteral("Interactive PTY Terminal & Clickable Diagnostics"), parent),
+    : QDockWidget(QStringLiteral("PTY Terminal + Diagnostics"), parent),
       client_(client),
       pollTimer_(new QTimer(this)) {
     // Invariant I3: timer runs strictly at 50ms ONLY while an active supervised job is running.
@@ -1058,7 +1084,7 @@ void PtyDiagnosticsDock::populateDiagnostics(const std::vector<ipc::DiagnosticIt
 // ============================================================================
 
 SynthesisTelemetryDock::SynthesisTelemetryDock(ipc::WrightKernelClient& client, QWidget* parent)
-    : QDockWidget(QStringLiteral("Synthesis & Integrity Telemetry (Quarantine + Probes)"), parent),
+    : QDockWidget(QStringLiteral("Synthesis + Probes"), parent),
       client_(client) {
     auto* host = new QWidget(this);
     auto* layout = new QVBoxLayout(host);
@@ -1291,11 +1317,16 @@ ipc::EccScrubResult SynthesisTelemetryDock::runEccScrub(bool heal) {
     auto* item = new QTreeWidgetItem(telemetryTree_);
     item->setText(0, QStringLiteral("ECC RS(4,2)"));
     if (!lastScrub_.ok) {
+        const QString friendlyErr =
+            lastScrub_.error.contains(QStringLiteral(".wright"), Qt::CaseInsensitive) ||
+            lastScrub_.error.contains(QStringLiteral("No such file"), Qt::CaseInsensitive)
+                ? QStringLiteral("No .wright repo in workspace — open WrightVCS tab and click Init .wright first")
+                : lastScrub_.error;
         item->setText(1, QStringLiteral("ERROR"));
-        item->setText(2, lastScrub_.error);
-        summaryLabel_->setText(QStringLiteral("ECC Scrub Error: ") + lastScrub_.error);
+        item->setText(2, friendlyErr);
+        summaryLabel_->setText(QStringLiteral("ECC Scrub: ") + friendlyErr);
         summaryLabel_->setStyleSheet(QStringLiteral("color: #f87171;"));
-        emit statusNotification(QStringLiteral("ECC scrub failed: ") + lastScrub_.error, true);
+        emit statusNotification(QStringLiteral("ECC scrub: ") + friendlyErr, true);
         return lastScrub_;
     }
     item->setText(1, lastScrub_.uncorrectable == 0 ? QStringLiteral("HEALTHY") : QStringLiteral("CORRUPT"));

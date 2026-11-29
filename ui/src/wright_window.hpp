@@ -75,6 +75,7 @@ public:
 
     bool loadBuffer(const QString& path, ipc::WrightKernelClient& client, ipc::OpenBufferResult& outBuf);
     void markClean(const QString& newBaseline);
+    void resetToUntitled();
     void jumpToLine(uint32_t line, uint32_t col = 1);
     void applyProximityHighlights(
         const std::vector<ipc::ProximitySpan>& localBody,

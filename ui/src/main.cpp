@@ -10,6 +10,7 @@
 #include <QHBoxLayout>
 #include <QMenuBar>
 #include <QPainter>
+#include <QScreen>
 #include <QShortcut>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -38,6 +39,32 @@ QFont makeCodeFont(int pt) {
     QFont mono(QStringLiteral("JetBrains Mono"), pt);
     mono.setStyleHint(QFont::Monospace);
     return mono;
+}
+
+bool isBinaryFile(const QString& absPath) {
+    const QString lower = absPath.toLower();
+    static const QStringList kBinExts = {
+        QStringLiteral(".jpg"),   QStringLiteral(".jpeg"),  QStringLiteral(".png"),
+        QStringLiteral(".gif"),   QStringLiteral(".webp"),  QStringLiteral(".bmp"),
+        QStringLiteral(".ico"),   QStringLiteral(".pdf"),   QStringLiteral(".so"),
+        QStringLiteral(".o"),     QStringLiteral(".a"),     QStringLiteral(".rlib"),
+        QStringLiteral(".rmeta"), QStringLiteral(".db"),    QStringLiteral(".db-shm"),
+        QStringLiteral(".db-wal"),QStringLiteral(".sqlite"),QStringLiteral(".zip"),
+        QStringLiteral(".tar"),   QStringLiteral(".gz"),    QStringLiteral(".zst"),
+        QStringLiteral(".xz"),    QStringLiteral(".wasm"),  QStringLiteral(".bin"),
+        QStringLiteral(".elf"),   QStringLiteral(".mp4"),   QStringLiteral(".mp3"),
+    };
+    for (const QString& ext : kBinExts) {
+        if (lower.endsWith(ext)) {
+            return true;
+        }
+    }
+    QFile f(absPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray sample = f.read(8192);
+    return sample.contains('\0');
 }
 
 }  // namespace
@@ -180,6 +207,20 @@ bool MmapCodeView::loadBuffer(const QString& path, ipc::WrightKernelClient& clie
 void MmapCodeView::markClean(const QString& newBaseline) {
     baselineContent_ = newBaseline;
     dirty_ = false;
+    emit dirtyChanged(false);
+}
+
+void MmapCodeView::resetToUntitled() {
+    suppressDirty_ = true;
+    currentPath_.clear();
+    baselineContent_.clear();
+    lastByteLen_ = 0;
+    lastLineCount_ = 0;
+    lastSha256_.clear();
+    dirty_ = false;
+    setPlainText(QString());
+    setExtraSelections({});
+    suppressDirty_ = false;
     emit dirtyChanged(false);
 }
 
@@ -378,7 +419,7 @@ void CapabilityPalette::runSelectedInPty() {
 // ============================================================================
 
 PatchStagingDock::PatchStagingDock(ipc::WrightKernelClient& client, QWidget* parent)
-    : QDockWidget(QStringLiteral("Quarantined Patch Staging (Premise + ast-grep Gate)"), parent),
+    : QDockWidget(QStringLiteral("Patch Staging"), parent),
       client_(client) {
     auto* host = new QWidget(this);
     auto* layout = new QVBoxLayout(host);
@@ -514,7 +555,13 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
       socketPath_(std::move(socketPath)),
       workspaceRoot_(std::move(workspaceRoot)) {
     setWindowTitle(QStringLiteral("Wright SDE v1.1.0 — Kernel-Verified Multi-Tab Wayland IDE"));
-    resize(1480, 920);
+    if (const QScreen* screen = QGuiApplication::primaryScreen()) {
+        const QRect avail = screen->availableGeometry();
+        resize(std::min(1440, std::max(960, avail.width() - 24)),
+               std::min(880, std::max(640, avail.height() - 48)));
+    } else {
+        resize(1280, 760);
+    }
     setDockNestingEnabled(true);
 
     setStyleSheet(QStringLiteral(
@@ -586,7 +633,7 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     workspaceDock_ = new WorkspaceDock(client_, this);
     addDockWidget(Qt::LeftDockWidgetArea, workspaceDock_);
 
-    astDock_ = new QDockWidget(QStringLiteral("AST Proximity & Symbols (0-hop / 1-hop)"), this);
+    astDock_ = new QDockWidget(QStringLiteral("AST Symbols"), this);
     auto* astHost = new QWidget(astDock_);
     auto* astLayout = new QVBoxLayout(astHost);
     bufferMetaLabel_ = new QLabel(QStringLiteral("No file loaded"), astHost);
@@ -869,8 +916,7 @@ bool WrightMainWindow::closeTab(int index) {
     if (editorTabs_->count() == 1) {
         auto* cv = qobject_cast<MmapCodeView*>(editorTabs_->widget(0));
         if (cv) {
-            cv->setPlainText(QString());
-            cv->markClean(QString());
+            cv->resetToUntitled();
         }
         editorTabs_->setTabText(0, QStringLiteral("untitled"));
         syncUiToActiveTab();
@@ -919,8 +965,11 @@ void WrightMainWindow::syncUiToActiveTab() {
     auto* cv = codeView();
     if (!cv || cv->currentPath().isEmpty()) {
         bufferMetaLabel_->setText(QStringLiteral("No file loaded"));
+        semanticDock_->setActiveBuffer({}, {}, {});
+        semanticDock_->setCurrentLocation({}, 0);
         synthesisDock_->setActiveTarget({});
         astTree_->clear();
+        setWindowTitle(QStringLiteral("Wright SDE v1.1.0 (Kernel v%1)").arg(kernelVersion_));
         return;
     }
     const QString absPath = cv->currentPath();
@@ -1028,6 +1077,13 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
 
 bool WrightMainWindow::openFileInViewport(const QString& path) {
     const QString absPath = resolveWorkspacePath(path);
+    if (isBinaryFile(absPath)) {
+        showBanner(
+            QStringLiteral("Skipped binary file '%1' (Wright SDE opens UTF-8 text/source files only).")
+                .arg(QFileInfo(absPath).fileName()),
+            false);
+        return false;
+    }
     for (int i = 0; i < editorTabs_->count(); ++i) {
         auto* existing = qobject_cast<MmapCodeView*>(editorTabs_->widget(i));
         if (existing && existing->currentPath() == absPath) {
@@ -1079,6 +1135,7 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
     }
     const QString absPath = cv->currentPath();
     if (absPath.isEmpty()) {
+        showBanner(QStringLiteral("Cannot save untitled buffer: open a workspace file first."), true);
         return false;
     }
     if (workspaceRoot_.isEmpty()) {
@@ -1802,7 +1859,15 @@ int main(int argc, char** argv) {
     if (workspaceRoot.isEmpty() && !openPath.isEmpty()) {
         workspaceRoot = QFileInfo(openPath).absolutePath();
     } else if (workspaceRoot.isEmpty() && !smokeTest && !interactiveTest) {
-        workspaceRoot = QDir::currentPath();
+        const QString cwd = QDir::currentPath();
+        if (cwd == QDir::homePath()) {
+            const QString defaultRepo = QDir::homePath() + QStringLiteral("/wright-sde");
+            if (QDir(defaultRepo).exists()) {
+                workspaceRoot = defaultRepo;
+            }
+        } else {
+            workspaceRoot = cwd;
+        }
     }
 
     wright::ui::WrightMainWindow win(socketPath, workspaceRoot);

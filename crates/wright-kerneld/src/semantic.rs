@@ -1566,7 +1566,24 @@ fn load_ignore_patterns(root: &Path) -> Vec<String> {
 fn is_rel_ignored(rel: &Path, patterns: &[String]) -> bool {
     if rel.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
-        matches!(s.as_ref(), ".wright" | ".git" | "target" | "node_modules")
+        matches!(
+            s.as_ref(),
+            ".wright"
+                | ".git"
+                | "target"
+                | "node_modules"
+                | ".cache"
+                | ".local"
+                | ".config"
+                | ".ssh"
+                | ".gnupg"
+                | ".cargo"
+                | ".rustup"
+                | ".gemini"
+                | ".mozilla"
+                | "__pycache__"
+                | "_archive"
+        )
     }) {
         return true;
     }
@@ -1605,18 +1622,52 @@ fn walk_semantic_files(
     skipped_cycles: &mut usize,
     out: &mut Vec<(String, PathBuf)>,
 ) -> std::io::Result<()> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|d| d.path()))
-        .collect();
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|d| d.path())).collect();
     paths.sort();
 
     for path in paths {
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
         let Ok(rel) = path.strip_prefix(canon_root) else {
             continue;
         };
         if is_rel_ignored(rel, ignore_pats) {
             continue;
+        }
+        if meta.is_dir() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if matches!(
+                    name,
+                    ".cache"
+                        | ".local"
+                        | ".config"
+                        | ".ssh"
+                        | ".gnupg"
+                        | ".mozilla"
+                        | ".npm"
+                        | ".rustup"
+                        | ".cargo"
+                        | ".gemini"
+                        | ".agents"
+                        | "node_modules"
+                ) {
+                    continue;
+                }
+            }
         }
 
         if meta.file_type().is_symlink() {
