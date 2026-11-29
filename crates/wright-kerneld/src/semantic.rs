@@ -488,47 +488,206 @@ pub fn classify_file_kind(path: &Path, head_bytes: &[u8]) -> &'static str {
             "so" | "o" | "a" | "rlib" | "rmeta" | "bin" | "elf" | "exe" | "dll" | "dylib"
             | "zip" | "tar" | "gz" | "zst" | "xz" | "7z" | "bz2" | "db" | "db-shm"
             | "db-wal" | "sqlite" | "sqlite3" | "wasm" | "pyc" | "pyo" | "class" | "jar"
-            | "woff" | "woff2" | "ttf" | "otf" => return "binary",
+            | "woff" | "woff2" | "ttf" | "otf" | "sdex_enc" | "enc" | "onnx" | "gguf"
+            | "pt" | "pth" | "safetensors" => return "binary",
             _ => {}
         }
     }
 
-    let probe = &head_bytes[..head_bytes.len().min(8192)];
+    let probe = &head_bytes[..head_bytes.len().min(4096)];
     if probe.is_empty() {
         return "text";
     }
     if probe.contains(&0) {
         return "binary";
     }
-    match std::str::from_utf8(probe) {
-        Ok(_) => "text",
-        Err(err) => {
-            if err.error_len().is_none() && err.valid_up_to() + 3 >= probe.len() {
-                "text"
-            } else {
-                let mut invalid_bytes = 0usize;
-                let mut idx = 0usize;
-                while idx < probe.len() {
-                    match std::str::from_utf8(&probe[idx..]) {
-                        Ok(_) => break,
-                        Err(e) => {
-                            idx += e.valid_up_to();
-                            if let Some(elen) = e.error_len() {
-                                invalid_bytes += elen;
-                                idx += elen;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if invalid_bytes * 100 > probe.len() * 15 {
-                    "binary"
-                } else {
-                    "text"
+    let valid_utf8 = match std::str::from_utf8(probe) {
+        Ok(_) => true,
+        Err(err) => err.error_len().is_none() && err.valid_up_to() + 3 >= probe.len(),
+    };
+    if !valid_utf8 {
+        return "binary";
+    }
+    let non_printable = probe
+        .iter()
+        .filter(|&&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C | 0x1B)) || b == 0x7F)
+        .count();
+    if non_printable * 100 > probe.len() * 8 {
+        return "binary";
+    }
+    "text"
+}
+
+/// Extracts a concise human-readable identifier label for an AST span rather than
+/// exposing raw tree-sitter grammar node kinds such as `preproc_def` or `preproc_include`.
+pub fn extract_span_label(source: &[u8], node_kind: &str, start_byte: u32, end_byte: u32) -> String {
+    let start = (start_byte as usize).min(source.len());
+    let end = (end_byte as usize).min(source.len()).max(start);
+    let snippet = std::str::from_utf8(&source[start..end]).unwrap_or("");
+    let first_line = snippet.lines().next().unwrap_or("").trim();
+
+    let kind_badge = match node_kind {
+        "function_item" | "function_definition" | "function_declaration" | "method_definition" => "fn",
+        "struct_item" | "struct_specifier" => "struct",
+        "enum_item" | "enum_specifier" => "enum",
+        "class_definition" | "class_specifier" | "class_declaration" => "class",
+        "impl_item" => "impl",
+        "trait_item" => "trait",
+        "mod_item" => "mod",
+        "const_item" | "static_item" => "const",
+        "type_item" | "type_definition" => "type",
+        "macro_definition" | "preproc_def" => "macro",
+        "preproc_include" | "use_declaration" | "import_statement" | "import_from_statement" => "import",
+        "preproc_ifdef" | "preproc_ifndef" | "preproc_if" => "ifdef",
+        "block" | "compound_statement" => "block",
+        other => other,
+    };
+
+    let clean_ident = |raw: &str| -> String {
+        raw.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':' || *c == '.' || *c == '/' || *c == '<' || *c == '>' || *c == '"')
+            .collect()
+    };
+
+    let extracted = if let Some(rest) = first_line.strip_prefix("#include") {
+        clean_ident(rest.trim())
+    } else if let Some(rest) = first_line.strip_prefix("#define") {
+        clean_ident(rest.trim())
+    } else if let Some(rest) = first_line.strip_prefix("#ifdef").or_else(|| first_line.strip_prefix("#ifndef")) {
+        clean_ident(rest.trim())
+    } else if matches!(node_kind, "use_declaration" | "import_statement" | "import_from_statement") {
+        first_line
+            .trim_start_matches("pub ")
+            .trim_start_matches("use ")
+            .trim_start_matches("from ")
+            .trim_start_matches("import ")
+            .trim_end_matches(';')
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    } else {
+        // Scan for keyword followed by identifier (fn/struct/enum/class/def/type/const/impl/trait/mod/func)
+        let mut tokens = first_line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|s| !s.is_empty());
+        let mut chosen = String::new();
+        while let Some(tok) = tokens.next() {
+            if matches!(
+                tok,
+                "fn" | "def" | "struct" | "enum" | "class" | "impl" | "trait" | "mod" | "type"
+                    | "const" | "static" | "func" | "interface" | "namespace" | "macro_rules"
+            ) {
+                if let Some(next_tok) = tokens.next() {
+                    chosen = next_tok.to_string();
+                    break;
                 }
             }
         }
+        if chosen.is_empty() {
+            // Fallback for C/C++ declarations like `int compute_kernel(int n)` -> token before `(`
+            if let Some(before_paren) = first_line.split('(').next() {
+                if let Some(last_id) = before_paren
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .rfind(|s| !s.is_empty())
+                {
+                    chosen = last_id.to_string();
+                }
+            }
+        }
+        chosen
+    };
+
+    if extracted.is_empty() {
+        kind_badge.to_string()
+    } else {
+        format!("{extracted} ({kind_badge})")
+    }
+}
+
+/// Supplements C/C++ tree-sitter proximity spans with top-level `#define` macros and
+/// single-line function prototypes (`declaration` nodes filtered out by `ffi_arena`).
+pub fn supplement_c_header_spans(
+    lang: &str,
+    source: &[u8],
+    spans: &mut Vec<crate::ffi_arena::ProximitySpan>,
+) {
+    if !matches!(lang, "c" | "cpp") || source.is_empty() {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(source) else {
+        return;
+    };
+    let mut additions = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut offset = 0usize;
+    for raw_line in text.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let trimmed = raw_line.trim();
+        let trim_lead = raw_line.len() - raw_line.trim_start().len();
+        let start_byte = (offset + trim_lead) as u32;
+        let end_byte = (offset + trim_lead + trimmed.len()) as u32;
+
+        if brace_depth == 0 && !trimmed.is_empty() && start_byte < end_byte {
+            let already = spans
+                .iter()
+                .any(|sp| sp.start_byte == start_byte && sp.end_byte == end_byte);
+            if !already {
+                let kind = if trimmed.starts_with("#define ") {
+                    Some("preproc_def")
+                } else if !trimmed.starts_with('#')
+                    && !trimmed.starts_with("//")
+                    && !trimmed.starts_with("/*")
+                    && !trimmed.starts_with("typedef ")
+                    && !trimmed.starts_with("using ")
+                    && !trimmed.starts_with("return ")
+                    && trimmed.ends_with(");")
+                    && trimmed.contains('(')
+                {
+                    let before_paren = trimmed.split('(').next().unwrap_or("");
+                    let last_tok = before_paren
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .rfind(|s| !s.is_empty())
+                        .unwrap_or("");
+                    if !last_tok.is_empty()
+                        && !matches!(last_tok, "if" | "for" | "while" | "switch" | "sizeof")
+                    {
+                        Some("function_declaration")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(node_kind) = kind {
+                    use sha2::Digest;
+                    let sha256: [u8; 32] =
+                        sha2::Sha256::digest(&source[start_byte as usize..end_byte as usize]).into();
+                    additions.push(crate::ffi_arena::ProximitySpan {
+                        node_kind: node_kind.to_string(),
+                        start_byte,
+                        end_byte,
+                        hop_kind: crate::ffi_arena::HopKind::ModuleSig,
+                        sha256,
+                    });
+                }
+            }
+        }
+
+        for b in raw_line.bytes() {
+            match b {
+                b'{' => brace_depth = brace_depth.saturating_add(1),
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        offset += line_len;
+    }
+
+    if !additions.is_empty() {
+        spans.extend(additions);
+        spans.sort_by_key(|sp| sp.start_byte);
     }
 }
 
@@ -1792,7 +1951,8 @@ fn walk_semantic_files(
             if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
                 if matches!(
                     name,
-                    ".cache"
+                    ".git"
+                        | ".cache"
                         | ".local"
                         | ".config"
                         | ".ssh"
@@ -1804,11 +1964,21 @@ fn walk_semantic_files(
                         | ".gemini"
                         | ".agents"
                         | "node_modules"
+                        | "target"
                         | "build"
+                        | "__pycache__"
+                        | ".venv"
+                        | "venv"
+                        | "dist"
+                        | "backups"
                 ) {
                     continue;
                 }
             }
+        } else if let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && (name.ends_with(".onnx") || name.ends_with(".gguf"))
+        {
+            continue;
         }
 
         if meta.file_type().is_symlink() {
@@ -2468,5 +2638,57 @@ mod tests {
         let (graph, stats) = SemanticGraph::index_workspace(&sb.root, &mut engine).unwrap();
         assert_eq!(stats.files_indexed, 1, "mesh/pdf must not pollute code graph: {stats:?}");
         assert!(!graph.defs.iter().any(|d| d.node_kind == "fallback_block"));
+    }
+
+    #[test]
+    fn test_m185_high_entropy_binary_without_nul_classified_binary() {
+        struct M185BinSandbox {
+            root: PathBuf,
+        }
+        impl M185BinSandbox {
+            fn new() -> Self {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let root = PathBuf::from(format!("/tmp/wright-m185-bin-{nanos}"));
+                fs::create_dir_all(&root).expect("mkdir m185 bin");
+                Self { root }
+            }
+        }
+        impl Drop for M185BinSandbox {
+            fn drop(&mut self) {
+                if self.root.to_string_lossy().starts_with("/tmp/wright-m185-") {
+                    let _ = fs::remove_dir_all(&self.root);
+                }
+            }
+        }
+
+        let sb = M185BinSandbox::new();
+        // Construct 4 KiB high-entropy encrypted bytes containing ZERO 0x00 NUL bytes
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut cipher = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let b = ((state >> 24) as u8).max(1); // guarantees ZERO 0x00 NUL bytes
+            cipher.push(b);
+        }
+        assert!(!cipher.contains(&0));
+
+        assert_eq!(classify_file_kind(Path::new("vault.sdex_enc"), b"plainascii"), "binary");
+        assert_eq!(classify_file_kind(Path::new("payload.dat"), &cipher), "binary");
+        assert_eq!(classify_file_kind(Path::new("backup.bak"), &cipher), "binary");
+        assert_eq!(classify_file_kind(Path::new("backup.bak"), b"readable backup text\n"), "text");
+
+        let enc_path = sb.root.join("vault.dat");
+        fs::write(&enc_path, &cipher).unwrap();
+        assert_eq!(is_binary_or_media(&enc_path, &cipher), Some("binary"));
+
+        // Readable AST span labels must never expose raw `preproc_def` / `preproc_include`
+        let c_hdr = b"#ifndef WRIGHT_SYNTHESIS_ABI_H\n#define WRIGHT_SYNTHESIS_ABI_H\n#include <stdint.h>\nint compute_kernel(int n);\n#endif\n";
+        let def_lbl = extract_span_label(c_hdr, "preproc_def", 31, 61);
+        let inc_lbl = extract_span_label(c_hdr, "preproc_include", 62, 82);
+        assert!(def_lbl.contains("WRIGHT_SYNTHESIS_ABI_H"), "got {def_lbl}");
+        assert!(inc_lbl.contains("<stdint.h>"), "got {inc_lbl}");
     }
 }

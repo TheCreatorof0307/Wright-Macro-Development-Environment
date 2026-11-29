@@ -34,8 +34,9 @@ use wright_kerneld::pipeline::{
     QuarantinedPatchBundle,
 };
 use wright_kerneld::semantic::{
-    AstQueryEngine, AttestOutcome, SemanticGraph, classify_file_kind, is_binary_or_media,
-    is_unbounded_workspace_root, validate_premise_ast, verify_and_attest,
+    AstQueryEngine, AttestOutcome, SemanticGraph, classify_file_kind, extract_span_label,
+    supplement_c_header_spans,
+    is_binary_or_media, is_unbounded_workspace_root, validate_premise_ast, verify_and_attest,
 };
 use wright_kerneld::shm_simd::{
     SHM_ARENA_BYTES, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP, ShmArena, SlotWait,
@@ -98,6 +99,7 @@ struct CachedCap {
 
 struct CachedAstSpan {
     node_kind: String,
+    display_label: String,
     start_byte: u32,
     end_byte: u32,
     sha256_hex: String,
@@ -691,27 +693,41 @@ impl KernelWorkerState {
                 .parse_tree(&entry.lang, entry.buf.as_bytes(), None)
                 .map_err(|e| e.to_string())?;
             let spans = if let Some(ref t) = tree {
-                let ts_spans = UniversalParser::extract_proximity_from_tree(t, entry.buf.as_bytes(), 0);
+                let mut ts_spans =
+                    UniversalParser::extract_proximity_from_tree(t, entry.buf.as_bytes(), 0);
+                supplement_c_header_spans(&entry.lang, entry.buf.as_bytes(), &mut ts_spans);
                 if ts_spans.is_empty() {
                     extract_fallback_proximity(entry.buf.as_bytes(), 0)
                 } else {
                     ts_spans
                 }
             } else {
-                extract_fallback_proximity(entry.buf.as_bytes(), 0)
+                let mut fb = extract_fallback_proximity(entry.buf.as_bytes(), 0);
+                supplement_c_header_spans(&entry.lang, entry.buf.as_bytes(), &mut fb);
+                fb
             };
-            entry.tree = tree;
+            let raw_bytes = entry.buf.as_bytes();
             entry.ast_spans = Some(
                 spans
                     .into_iter()
-                    .map(|sp| CachedAstSpan {
-                        node_kind: sp.node_kind,
-                        start_byte: sp.start_byte,
-                        end_byte: sp.end_byte,
-                        sha256_hex: hex_32(&sp.sha256),
+                    .map(|sp| {
+                        let label = extract_span_label(
+                            raw_bytes,
+                            &sp.node_kind,
+                            sp.start_byte,
+                            sp.end_byte,
+                        );
+                        CachedAstSpan {
+                            node_kind: sp.node_kind,
+                            display_label: label,
+                            start_byte: sp.start_byte,
+                            end_byte: sp.end_byte,
+                            sha256_hex: hex_32(&sp.sha256),
+                        }
                     })
                     .collect(),
             );
+            entry.tree = tree;
         }
         let entry = self.buffer_cache.get(path_str).expect("inserted");
         Ok((
@@ -972,7 +988,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("1.6.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("1.5.1".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -1117,16 +1133,27 @@ fn dispatch_rpc(
             };
             if bin_class.is_none()
                 && let Ok(parser) = state.ensure_parser()
-                && let Ok((lang, spans)) = parser.extract_proximity(path, bytes, 0)
+                && let Ok((lang, mut spans)) = parser.extract_proximity(path, bytes, 0)
             {
+                supplement_c_header_spans(&lang, bytes, &mut spans);
                 detected_lang = lang;
+                let mut cached_spans = Vec::with_capacity(spans.len());
                 for sp in &spans {
+                    let display_label =
+                        extract_span_label(bytes, &sp.node_kind, sp.start_byte, sp.end_byte);
                     spans_val.push(MsgValue::Map(vec![
-                        (MsgValue::Str("kind".into()), MsgValue::Str(sp.node_kind.clone())),
+                        (MsgValue::Str("kind".into()), MsgValue::Str(display_label.clone())),
                         (MsgValue::Str("start_byte".into()), MsgValue::Uint(sp.start_byte as u64)),
                         (MsgValue::Str("end_byte".into()), MsgValue::Uint(sp.end_byte as u64)),
                         (MsgValue::Str("hop".into()), MsgValue::Uint(sp.hop_kind as u64)),
                     ]));
+                    cached_spans.push(CachedAstSpan {
+                        node_kind: sp.node_kind.clone(),
+                        display_label,
+                        start_byte: sp.start_byte,
+                        end_byte: sp.end_byte,
+                        sha256_hex: hex_32(&sp.sha256),
+                    });
                 }
                 if state.buffer_cache.len() >= 128 {
                     state.buffer_cache.clear();
@@ -1139,17 +1166,7 @@ fn dispatch_rpc(
                         lang: detected_lang.clone(),
                         buf,
                         tree: None,
-                        ast_spans: Some(
-                            spans
-                                .into_iter()
-                                .map(|sp| CachedAstSpan {
-                                    node_kind: sp.node_kind,
-                                    start_byte: sp.start_byte,
-                                    end_byte: sp.end_byte,
-                                    sha256_hex: hex_32(&sp.sha256),
-                                })
-                                .collect(),
-                        ),
+                        ast_spans: Some(cached_spans),
                     },
                 );
             }
@@ -1194,7 +1211,7 @@ fn dispatch_rpc(
                     HopKind::ModuleSig as u64
                 };
                 let entry = MsgValue::Map(vec![
-                    (MsgValue::Str("kind".into()), MsgValue::Str(sp.node_kind.clone())),
+                    (MsgValue::Str("kind".into()), MsgValue::Str(sp.display_label.clone())),
                     (MsgValue::Str("start_byte".into()), MsgValue::Uint(sp.start_byte as u64)),
                     (MsgValue::Str("end_byte".into()), MsgValue::Uint(sp.end_byte as u64)),
                     (MsgValue::Str("hop".into()), MsgValue::Uint(hop)),
@@ -1951,6 +1968,31 @@ fn dispatch_rpc(
             let eng = state.ast_engine.as_mut().expect("initialized");
             match SemanticGraph::index_workspace(&canon, eng) {
                 Ok((graph, stats)) => {
+                    let mut summary_indices: Vec<usize> = (0..graph.defs.len()).collect();
+                    summary_indices.sort_by(|&a, &b| {
+                        let da = &graph.defs[a];
+                        let db = &graph.defs[b];
+                        db.is_ffi_boundary
+                            .cmp(&da.is_ffi_boundary)
+                            .then_with(|| da.rel_path.cmp(&db.rel_path))
+                            .then_with(|| da.line_start.cmp(&db.line_start))
+                    });
+                    summary_indices.truncate(48);
+                    let top_syms: Vec<MsgValue> = summary_indices
+                        .into_iter()
+                        .map(|id| {
+                            let d = &graph.defs[id];
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("symbol".into()), MsgValue::Str(d.symbol_name.clone())),
+                                (MsgValue::Str("lang".into()), MsgValue::Str(d.language.clone())),
+                                (MsgValue::Str("rel_path".into()), MsgValue::Str(d.rel_path.clone())),
+                                (MsgValue::Str("line_start".into()), MsgValue::Uint(d.line_start as u64)),
+                                (MsgValue::Str("cross_ffi".into()), MsgValue::Bool(d.is_ffi_boundary)),
+                                (MsgValue::Str("node_kind".into()), MsgValue::Str(d.node_kind.clone())),
+                            ])
+                        })
+                        .collect();
+
                     state.semantic_graphs.insert(canon, (state.seen_fs_gen, graph));
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -1962,6 +2004,7 @@ fn dispatch_rpc(
                         (MsgValue::Str("skipped_binary".into()), MsgValue::Uint(stats.skipped_binary as u64)),
                         (MsgValue::Str("skipped_unreadable".into()), MsgValue::Uint(stats.skipped_unreadable as u64)),
                         (MsgValue::Str("index_us".into()), MsgValue::Uint(stats.index_us)),
+                        (MsgValue::Str("top_symbols".into()), MsgValue::Array(top_syms)),
                     ])
                 }
                 Err(e) => {
@@ -2266,38 +2309,95 @@ fn dispatch_rpc(
                 }
             }
         }
-        "job_spawn" => {
-            let Some(name_or_path) = as_str(map_get(params, "name_or_path")) else {
-                let ns = t0.elapsed().as_nanos() as u64;
-                return (err_response("missing 'name_or_path'", ns), ns);
-            };
-            let args: Vec<String> = match map_get(params, "args") {
-                Some(MsgValue::Array(arr)) => arr
-                    .iter()
-                    .filter_map(|v| match v {
-                        MsgValue::Str(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
+        "shell_spawn" => {
             let cwd = as_str(map_get(params, "cwd")).map(PathBuf::from);
-            let use_pty = matches!(map_get(params, "use_pty"), Some(MsgValue::Bool(true)));
+            let cols = as_u64(map_get(params, "cols")).unwrap_or(100) as u16;
+            let rows = as_u64(map_get(params, "rows")).unwrap_or(28) as u16;
+            match state
+                .shared
+                .supervisor
+                .spawn_shell(cwd.as_deref(), cols, rows)
+            {
+                Ok(info) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("job_id".into()), MsgValue::Uint(info.job_id)),
+                    (MsgValue::Str("pid".into()), MsgValue::Int(info.pid as i64)),
+                    (MsgValue::Str("tool".into()), MsgValue::Str(info.tool)),
+                    (MsgValue::Str("tier".into()), MsgValue::Uint(info.tier as u64)),
+                    (MsgValue::Str("sha256".into()), MsgValue::Str(info.sha256)),
+                    (MsgValue::Str("use_pty".into()), MsgValue::Bool(info.use_pty)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    let code = match e {
+                        SupervisorError::JobLimitReached => "JOB_LIMIT_REACHED",
+                        SupervisorError::PolicyDenied(_) => "POLICY_DENIED",
+                        SupervisorError::NotFound(_) => "NOT_FOUND",
+                        _ => "SPAWN_FAILED",
+                    };
+                    return (
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                            (MsgValue::Str("code".into()), MsgValue::Str(code.into())),
+                            (MsgValue::Str("error".into()), MsgValue::Str(e.to_string())),
+                            (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+                            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                        ]),
+                        ns,
+                    );
+                }
+            }
+        }
+        "job_interrupt" => {
+            let Some(job_id) = as_u64(map_get(params, "job_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'job_id'", ns), ns);
+            };
+            match state.shared.supervisor.interrupt_job(job_id) {
+                Ok(()) => MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "job_spawn" => {
+            let shell_mode = matches!(map_get(params, "shell_mode"), Some(MsgValue::Bool(true)));
+            let cwd = as_str(map_get(params, "cwd")).map(PathBuf::from);
             let cols = as_u64(map_get(params, "cols")).unwrap_or(80) as u16;
             let rows = as_u64(map_get(params, "rows")).unwrap_or(24) as u16;
-            let confirm_token = as_str(map_get(params, "confirm_token"));
-            let timeout_ms = as_u64(map_get(params, "timeout_ms"));
-
-            match state.shared.supervisor.spawn_job(
-                name_or_path,
-                &args,
-                cwd.as_deref(),
-                use_pty,
-                cols,
-                rows,
-                confirm_token,
-                timeout_ms,
-            ) {
+            let spawn_res = if shell_mode {
+                state.shared.supervisor.spawn_shell(cwd.as_deref(), cols, rows)
+            } else {
+                let Some(name_or_path) = as_str(map_get(params, "name_or_path")) else {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("missing 'name_or_path'", ns), ns);
+                };
+                let args: Vec<String> = match map_get(params, "args") {
+                    Some(MsgValue::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|v| match v {
+                            MsgValue::Str(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let use_pty = matches!(map_get(params, "use_pty"), Some(MsgValue::Bool(true)));
+                let confirm_token = as_str(map_get(params, "confirm_token"));
+                let timeout_ms = as_u64(map_get(params, "timeout_ms"));
+                state.shared.supervisor.spawn_job(
+                    name_or_path,
+                    &args,
+                    cwd.as_deref(),
+                    use_pty,
+                    cols,
+                    rows,
+                    confirm_token,
+                    timeout_ms,
+                )
+            };
+            match spawn_res {
                 Ok(info) => MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                     (MsgValue::Str("job_id".into()), MsgValue::Uint(info.job_id)),
@@ -4086,7 +4186,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.6.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.5.1".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -4395,7 +4495,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("1.6.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("1.5.1"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -4445,7 +4545,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("1.6.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("1.5.1"));
 
         drop(shm_c);
         drop(client_c);
@@ -4786,7 +4886,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("1.6.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("1.5.1"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 

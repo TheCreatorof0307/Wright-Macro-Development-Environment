@@ -134,13 +134,18 @@ SurfaceKind classifySurface(const QString& absPath, const QByteArray& headBytes)
         return SurfaceKind::Mesh3D;
     }
     if (ext == QLatin1String("elf") || ext == QLatin1String("so") || ext == QLatin1String("o") ||
-        ext == QLatin1String("a") || ext == QLatin1String("bin") || ext == QLatin1String("exe") ||
+        ext == QLatin1String("a") || ext == QLatin1String("rlib") || ext == QLatin1String("rmeta") ||
+        ext == QLatin1String("bin") || ext == QLatin1String("exe") ||
         ext == QLatin1String("dll") || ext == QLatin1String("wasm") || ext == QLatin1String("db") ||
-        ext == QLatin1String("sqlite") || ext == QLatin1String("zip") || ext == QLatin1String("gz") ||
-        ext == QLatin1String("tar") || ext == QLatin1String("zst") || ext == QLatin1String("mp4") ||
-        ext == QLatin1String("mp3") || ext == QLatin1String("wav") || ext == QLatin1String("ogg") ||
-        ext == QLatin1String("flac") || ext == QLatin1String("ttf") || ext == QLatin1String("otf") ||
-        ext == QLatin1String("woff2")) {
+        ext == QLatin1String("sqlite") || ext == QLatin1String("sqlite3") || ext == QLatin1String("zip") ||
+        ext == QLatin1String("gz") || ext == QLatin1String("tar") || ext == QLatin1String("zst") ||
+        ext == QLatin1String("xz") || ext == QLatin1String("7z") || ext == QLatin1String("bz2") ||
+        ext == QLatin1String("mp4") || ext == QLatin1String("mp3") || ext == QLatin1String("wav") ||
+        ext == QLatin1String("ogg") || ext == QLatin1String("flac") || ext == QLatin1String("ttf") ||
+        ext == QLatin1String("otf") || ext == QLatin1String("woff2") || ext == QLatin1String("pyc") ||
+        ext == QLatin1String("pyo") || ext == QLatin1String("sdex_enc") || ext == QLatin1String("enc") ||
+        ext == QLatin1String("onnx") || ext == QLatin1String("gguf") || ext == QLatin1String("pt") ||
+        ext == QLatin1String("pth") || ext == QLatin1String("safetensors")) {
         return SurfaceKind::Binary;
     }
 
@@ -148,8 +153,10 @@ SurfaceKind classifySurface(const QString& absPath, const QByteArray& headBytes)
     if (head.isEmpty() && fi.exists() && fi.isFile()) {
         QFile f(absPath);
         if (f.open(QIODevice::ReadOnly)) {
-            head = f.read(512);
+            head = f.read(4096);
         }
+    } else if (head.size() > 4096) {
+        head = head.left(4096);
     }
 
     if (head.startsWith("%PDF-")) return SurfaceKind::Pdf;
@@ -174,14 +181,68 @@ SurfaceKind classifySurface(const QString& absPath, const QByteArray& headBytes)
         return SurfaceKind::Binary;
     }
 
-    // Extensionless binaries inside target/build or executable ELF without extension
-    if (ext.isEmpty() && !base.endsWith(QLatin1String("rc")) && !head.isEmpty()) {
+    // Strict UTF-8 validation + > 8% non-printable ASCII control byte density across up to 4096 bytes.
+    if (!head.isEmpty()) {
+        int i = 0;
+        const int n = head.size();
         int nonPrintable = 0;
-        for (const char ch : head) {
-            const auto b = static_cast<unsigned char>(ch);
-            if (b < 0x09 || (b > 0x0D && b < 0x20)) ++nonPrintable;
+        bool invalidUtf8 = false;
+        while (i < n) {
+            const auto b0 = static_cast<unsigned char>(head.at(i));
+            if (b0 < 0x80u) {
+                if ((b0 < 0x20u && b0 != '\t' && b0 != '\n' && b0 != '\r' && b0 != 0x0Cu && b0 != 0x1Bu) ||
+                    b0 == 0x7Fu) {
+                    ++nonPrintable;
+                }
+                ++i;
+            } else {
+                int seqLen = 0;
+                uint32_t cp = 0;
+                if ((b0 & 0xE0u) == 0xC0u && b0 >= 0xC2u) {
+                    seqLen = 2;
+                    cp = b0 & 0x1Fu;
+                } else if ((b0 & 0xF0u) == 0xE0u) {
+                    seqLen = 3;
+                    cp = b0 & 0x0Fu;
+                } else if ((b0 & 0xF8u) == 0xF0u && b0 <= 0xF4u) {
+                    seqLen = 4;
+                    cp = b0 & 0x07u;
+                } else {
+                    invalidUtf8 = true;
+                    break;
+                }
+                if (i + seqLen > n) {
+                    // Tolerate only a multi-byte char split across the 4096-byte probe boundary
+                    if (n >= 4096) {
+                        for (int k = i + 1; k < n; ++k) {
+                            if ((static_cast<unsigned char>(head.at(k)) & 0xC0u) != 0x80u) {
+                                invalidUtf8 = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    invalidUtf8 = true;
+                    break;
+                }
+                for (int k = 1; k < seqLen; ++k) {
+                    const auto bk = static_cast<unsigned char>(head.at(i + k));
+                    if ((bk & 0xC0u) != 0x80u) {
+                        invalidUtf8 = true;
+                        break;
+                    }
+                    cp = (cp << 6) | (bk & 0x3Fu);
+                }
+                if (invalidUtf8) break;
+                if ((seqLen == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) ||
+                    (seqLen == 4 && (cp < 0x10000u || cp > 0x10FFFFu))) {
+                    invalidUtf8 = true;
+                    break;
+                }
+                i += seqLen;
+            }
         }
-        if (nonPrintable * 8 > head.size()) {
+        if (invalidUtf8 || (nonPrintable * 100 > n * 8)) {
             return SurfaceKind::Binary;
         }
     }

@@ -1418,6 +1418,23 @@ IndexWorkspaceGraphResult WrightKernelClient::indexWorkspaceGraph(const QString&
             res.refEdges = asUint(mapFind(m, QStringLiteral("ref_edges")));
             res.ffiEdges = asUint(mapFind(m, QStringLiteral("ffi_edges")));
             res.indexUs = asUint(mapFind(m, QStringLiteral("index_us")));
+            if (const auto* tv = mapFind(m, QStringLiteral("top_symbols"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&tv->data)) {
+                    for (const auto& entry : *arr) {
+                        const auto* sm = std::get_if<MsgMap>(&entry.data);
+                        if (!sm) continue;
+                        res.topSymbols.push_back(SemanticNode{
+                            asQString(mapFind(*sm, QStringLiteral("rel_path"))),
+                            asQString(mapFind(*sm, QStringLiteral("lang"))),
+                            asQString(mapFind(*sm, QStringLiteral("symbol"))),
+                            asQString(mapFind(*sm, QStringLiteral("node_kind"))),
+                            asUint(mapFind(*sm, QStringLiteral("line_start"))),
+                            asUint(mapFind(*sm, QStringLiteral("line_start"))),
+                            asBool(mapFind(*sm, QStringLiteral("cross_ffi"))),
+                        });
+                    }
+                }
+            }
         });
 }
 
@@ -1701,6 +1718,47 @@ JobCancelResult WrightKernelClient::jobCancel(uint64_t jobId, bool force, int ti
         res.reaped = asBool(mapFind(m, QStringLiteral("reaped")));
         res.exitCode = parseOptInt(mapFind(m, QStringLiteral("exit_code")));
     });
+}
+
+JobSpawnResult WrightKernelClient::shellSpawn(
+    const QString& cwd,
+    uint16_t cols,
+    uint16_t rows,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("shell_spawn")},
+        {MsgValue::fromStr("cols"), MsgValue(static_cast<uint64_t>(cols))},
+        {MsgValue::fromStr("rows"), MsgValue(static_cast<uint64_t>(rows))},
+    };
+    if (!cwd.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("cwd"), MsgValue(cwd));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<JobSpawnResult>(resp, err, "shell_spawn", [](const MsgMap& m, JobSpawnResult& res) {
+        res.jobId = asUint(mapFind(m, QStringLiteral("job_id")));
+        res.pid = asInt(mapFind(m, QStringLiteral("pid")));
+        res.tool = asQString(mapFind(m, QStringLiteral("tool")));
+        res.tier = asUint(mapFind(m, QStringLiteral("tier")));
+        res.sha256 = asQString(mapFind(m, QStringLiteral("sha256")));
+        res.usePty = asBool(mapFind(m, QStringLiteral("use_pty")));
+        res.code = asQString(mapFind(m, QStringLiteral("code")));
+    });
+}
+
+bool WrightKernelClient::jobInterrupt(uint64_t jobId, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("job_interrupt")},
+        {MsgValue::fromStr("job_id"), MsgValue(jobId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        if (!err.isEmpty()) lastError_ = err;
+        return false;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    return m && asBool(mapFind(*m, QStringLiteral("ok")));
 }
 
 JobDiagnosticsResult WrightKernelClient::jobDiagnostics(uint64_t jobId, int timeoutMs) {

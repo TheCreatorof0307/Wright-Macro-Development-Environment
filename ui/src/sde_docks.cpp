@@ -4,6 +4,7 @@
 
 #include <QBrush>
 #include <QClipboard>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -17,6 +18,7 @@
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QMenu>
+#include <QMetaObject>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QVBoxLayout>
@@ -24,6 +26,7 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#include <thread>
 
 namespace wright::ui {
 
@@ -69,6 +72,10 @@ bool isIgnoredDirName(const QString& name) {
         QStringLiteral("node_modules"),
         QStringLiteral("CMakeFiles"),
         QStringLiteral("__pycache__"),
+        QStringLiteral(".venv"),
+        QStringLiteral("venv"),
+        QStringLiteral("dist"),
+        QStringLiteral("backups"),
     };
     return kIgnoredDirs.contains(name);
 }
@@ -83,7 +90,11 @@ bool isIgnoredFileName(const QString& name) {
            lower.endsWith(QStringLiteral(".d")) ||
            lower.endsWith(QStringLiteral(".db")) ||
            lower.endsWith(QStringLiteral(".db-shm")) ||
-           lower.endsWith(QStringLiteral(".db-wal"));
+           lower.endsWith(QStringLiteral(".db-wal")) ||
+           lower.endsWith(QStringLiteral(".onnx")) ||
+           lower.endsWith(QStringLiteral(".gguf")) ||
+           lower.endsWith(QStringLiteral(".pyc")) ||
+           lower.endsWith(QStringLiteral(".pyo"));
 }
 
 QColor diffStatusColor(const QString& status) {
@@ -291,9 +302,7 @@ WorkspacePanel::WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent)
     treeView_->setSortingEnabled(true);
     treeView_->sortByColumn(0, Qt::AscendingOrder);
     treeView_->setContextMenuPolicy(Qt::CustomContextMenu);
-    treeView_->header()->setStretchLastSection(false);
-    treeView_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
-    treeView_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    lockColumnGeometry();
 
     layout->addWidget(rootLabel_);
     layout->addWidget(statsLabel_);
@@ -387,11 +396,22 @@ QStringList WorkspacePanel::topLevelNodeNames() const {
     return names;
 }
 
+void WorkspacePanel::lockColumnGeometry() {
+    if (!treeView_ || !treeView_->header()) return;
+    treeView_->header()->setStretchLastSection(false);
+    treeView_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    treeView_->header()->setSectionResizeMode(1, QHeaderView::Fixed);
+    treeView_->setColumnWidth(1, 56);
+}
+
 void WorkspacePanel::setWorkspaceRoot(const QString& root) {
+    ++indexGen_;
+    indexing_ = false;
     if (root.trimmed().isEmpty()) {
         workspaceRoot_.clear();
         allFiles_.clear();
         treeModel_->removeRows(0, treeModel_->rowCount());
+        lockColumnGeometry();
         rootLabel_->setText(QStringLiteral("Workspace: No Project Selected"));
         statsLabel_->setText(QStringLiteral("Open a project folder to index symbols & FFI"));
         return;
@@ -401,6 +421,7 @@ void WorkspacePanel::setWorkspaceRoot(const QString& root) {
         workspaceRoot_.clear();
         allFiles_.clear();
         treeModel_->removeRows(0, treeModel_->rowCount());
+        lockColumnGeometry();
         rootLabel_->setText(QStringLiteral("Workspace: Scope Blocked ($HOME / root)"));
         statsLabel_->setText(QStringLiteral("Select a project directory (Ctrl+Shift+O)"));
         return;
@@ -414,6 +435,76 @@ void WorkspacePanel::setWorkspaceRoot(const QString& root) {
     } else {
         populateDirectoryTree();
     }
+}
+
+void WorkspacePanel::setWorkspaceRootAsync(const QString& root, const QString& socketPath) {
+    ++indexGen_;
+    indexing_ = false;
+    if (root.trimmed().isEmpty()) {
+        setWorkspaceRoot(root);
+        return;
+    }
+    const QString abs = QDir(root).absolutePath();
+    if (abs == QStringLiteral("/") || abs == QDir::homePath()) {
+        setWorkspaceRoot(root);
+        return;
+    }
+    workspaceRoot_ = abs;
+    rootLabel_->setText(QFileInfo(workspaceRoot_).fileName());
+    rootLabel_->setToolTip(workspaceRoot_);
+    populateDirectoryTree();
+    applyFilter(filterEdit_->text());
+    if (client_.isConnected() && !socketPath.isEmpty()) {
+        startAsyncGraphIndex(socketPath);
+    }
+}
+
+void WorkspacePanel::startAsyncGraphIndex(const QString& socketPath) {
+    if (workspaceRoot_.isEmpty() || !client_.isConnected() || socketPath.isEmpty()) {
+        return;
+    }
+    const uint64_t expectedGen = ++indexGen_;
+    const QString targetRoot = workspaceRoot_;
+    indexing_ = true;
+    statsLabel_->setText(QStringLiteral("Indexing %1...").arg(QFileInfo(targetRoot).fileName()));
+    QPointer<WorkspacePanel> self(this);
+
+    std::thread([self, expectedGen, targetRoot, socketPath]() {
+        ipc::WrightKernelClient bgClient;
+        ipc::IndexWorkspaceGraphResult idx;
+        if (!bgClient.connectToKernel(socketPath, 1500)) {
+            idx.error = bgClient.lastError();
+        } else {
+            (void)bgClient.watchWorkspace(targetRoot, 10000);
+            idx = bgClient.indexWorkspaceGraph(targetRoot, 60000);
+            bgClient.disconnectFromKernel();
+        }
+        if (QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(
+                QCoreApplication::instance(),
+                [self, expectedGen, idx]() {
+                    if (!self || self->indexGen_.load() != expectedGen) {
+                        return;
+                    }
+                    self->indexing_ = false;
+                    self->lastGraph_ = idx;
+                    if (idx.ok) {
+                        self->statsLabel_->setText(
+                            QStringLiteral("Graph: %1f · %2 syms · %3 refs · %4 FFI (%5 ms)")
+                                .arg(idx.filesIndexed)
+                                .arg(idx.symbols)
+                                .arg(idx.refEdges)
+                                .arg(idx.ffiEdges)
+                                .arg(static_cast<double>(idx.indexUs) / 1000.0, 0, 'f', 1));
+                        emit self->graphIndexed(idx);
+                    } else {
+                        self->statsLabel_->setText(QStringLiteral("Graph Blocked: ") + idx.error);
+                        emit self->statusNotification(QStringLiteral("Workspace graph index notice: ") + idx.error, true);
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    }).detach();
 }
 
 ipc::IndexWorkspaceGraphResult WorkspacePanel::refreshWorkspace() {
@@ -506,6 +597,7 @@ void WorkspacePanel::populateDirectoryTree() {
         return a.first < b.first;
     });
     proxyModel_->sort(0, Qt::AscendingOrder);
+    lockColumnGeometry();
 }
 
 void WorkspacePanel::promptNewFile(const QString& parentDirAbs) {
@@ -594,7 +686,7 @@ AstProximityPanel::AstProximityPanel(QWidget* parent)
     metaLabel_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
 
     astTree_ = new QTreeWidget(this);
-    astTree_->setHeaderLabels({QStringLiteral("Hop"), QStringLiteral("Node Kind"), QStringLiteral("Bytes")});
+    astTree_->setHeaderLabels({QStringLiteral("Hop"), QStringLiteral("Symbol"), QStringLiteral("Bytes")});
     astTree_->setRootIsDecorated(false);
     astTree_->setIndentation(4);
     astTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
@@ -751,11 +843,42 @@ void SemanticGraphPanel::setActiveBuffer(
     baselineContent_ = baselineContent;
     currentContent_ = currentContent;
     if (path.isEmpty()) {
-        hopTree_->clear();
         ffiBadge_->setText(QStringLiteral("FFI: Clean"));
         ffiBadge_->setStyleSheet(QStringLiteral("color: #94A3B8; font-weight: 600; font-size: 11px;"));
         auditLabel_->setText(QStringLiteral("AST Audit: Ready"));
         auditLabel_->setStyleSheet(QStringLiteral("color: #64748B; font-size: 11px;"));
+    }
+}
+
+void SemanticGraphPanel::populateWorkspaceOverview(const ipc::IndexWorkspaceGraphResult& idx) {
+    hopTree_->clear();
+    if (!idx.ok) {
+        return;
+    }
+    if (idx.ffiEdges > 0) {
+        ffiBadge_->setText(
+            QStringLiteral("Graph Overview: %1 syms · %2 FFI").arg(idx.symbols).arg(idx.ffiEdges));
+        ffiBadge_->setStyleSheet(QStringLiteral("color: #38BDF8; font-weight: 700; font-size: 11px;"));
+    } else {
+        ffiBadge_->setText(
+            QStringLiteral("Graph Overview: %1f · %2 syms").arg(idx.filesIndexed).arg(idx.symbols));
+        ffiBadge_->setStyleSheet(QStringLiteral("color: #22C55E; font-weight: 600; font-size: 11px;"));
+    }
+    for (const auto& n : idx.topSymbols) {
+        auto* item = new QTreeWidgetItem(hopTree_);
+        item->setText(0, QStringLiteral("Index"));
+        item->setText(1, n.symbolName);
+        item->setText(2, n.language);
+        item->setText(3, QStringLiteral("%1:%2").arg(n.relPath).arg(n.lineStart));
+        item->setText(4, n.crossFfi ? QStringLiteral("[FFI]") : QStringLiteral("-"));
+        item->setToolTip(1, QStringLiteral("%1 (%2)").arg(n.symbolName, n.nodeKind));
+        item->setToolTip(3, QStringLiteral("%1:%2").arg(n.relPath).arg(n.lineStart));
+        if (n.crossFfi) {
+            item->setForeground(4, QBrush(QColor(0xef, 0x44, 0x44)));
+        }
+        item->setData(0, Qt::UserRole, n.relPath);
+        item->setData(1, Qt::UserRole, static_cast<uint32_t>(std::max<uint64_t>(1, n.lineStart)));
+        item->setData(2, Qt::UserRole, 1u);
     }
 }
 
@@ -769,8 +892,12 @@ ipc::NhopProximityResult SemanticGraphPanel::inspectNhop(const QString& path, ui
         return {};
     }
     if (workspaceRoot_.isEmpty() || path.isEmpty()) {
-        ffiBadge_->setText(QStringLiteral("N-Hop: Open project & file"));
-        emit statusNotification(QStringLiteral("Open a project workspace and source file before N-Hop inspection."), true);
+        ffiBadge_->setText(QStringLiteral("Open a source file for N-Hop inspection"));
+        ffiBadge_->setStyleSheet(QStringLiteral("color: #94A3B8; font-weight: 600; font-size: 11px;"));
+        if (client_.isConnected() && !workspaceRoot_.isEmpty()) {
+            const auto& g = client_.indexWorkspaceGraph(workspaceRoot_);
+            populateWorkspaceOverview(g);
+        }
         return {};
     }
     lastNhop_ = client_.queryNhopProximity(workspaceRoot_, path, byteOffset, maxHops);
@@ -866,8 +993,8 @@ ipc::PremiseAstResult SemanticGraphPanel::auditCurrentBuffer() {
         return {};
     }
     if (currentPath_.isEmpty()) {
-        auditLabel_->setText(QStringLiteral("AST Audit: Open a source file first"));
-        emit statusNotification(QStringLiteral("Open a source file before running AST Premise audit."), true);
+        auditLabel_->setText(QStringLiteral("AST Audit: Non-code or Welcome tab active — open a source file to inspect"));
+        auditLabel_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
         return {};
     }
     lastAudit_ = client_.validatePremiseAst(currentPath_, baselineContent_, currentContent_, {});
@@ -1458,6 +1585,17 @@ ipc::QuarantinedPatchResult SynthesisTelemetryPanel::runAstSynthesis(
         emit statusNotification(QStringLiteral("Open a source file tab before running AST synthesis."), true);
         return {};
     }
+    if (transformKind == QStringLiteral("wrap_with_premise_guard") && guardExpr.trimmed().isEmpty()) {
+        const QString msg = QStringLiteral(
+            "Enter a boolean invariant in Guard (e.g. amount >= 0 or x.is_finite()) before synthesizing");
+        summaryLabel_->setText(msg);
+        summaryLabel_->setStyleSheet(QStringLiteral("color: #F59E0B; font-size: 11px; font-weight: 600;"));
+        if (guardEdit_) {
+            guardEdit_->setFocus();
+        }
+        emit statusNotification(msg, true);
+        return {};
+    }
     lastPatch_ = client_.synthesizeTransform(
         target,
         transformKind,
@@ -1911,11 +2049,18 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     termLayout->setSpacing(4);
 
     auto* statusRow = new QHBoxLayout();
-    statusRow->setSpacing(6);
-    jobStatusLabel_ = new QLabel(QStringLiteral("Supervisor: Idle (0.0% polling)"), terminalWidget_);
+    statusRow->setSpacing(4);
+    jobStatusLabel_ = new QLabel(QStringLiteral("Shell: Ready (0.0% idle CPU)"), terminalWidget_);
     jobStatusLabel_->setTextFormat(Qt::PlainText);
     jobStatusLabel_->setStyleSheet(
         QStringLiteral("color: #64748B; font-family: 'JetBrains Mono', monospace; font-size: 11px;"));
+    interruptBtn_ = new QPushButton(QStringLiteral("Ctrl+C"), terminalWidget_);
+    interruptBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
+    interruptBtn_->setToolTip(QStringLiteral("Send SIGINT (\\x03) to foreground command without killing shell"));
+    interruptBtn_->setEnabled(false);
+    restartShellBtn_ = new QPushButton(QStringLiteral("Restart"), terminalWidget_);
+    restartShellBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
+    restartShellBtn_->setToolTip(QStringLiteral("Start fresh persistent interactive POSIX shell"));
     cancelBtn_ = new QPushButton(QStringLiteral("Kill"), terminalWidget_);
     cancelBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
     cancelBtn_->setIcon(icons::makeIcon(icons::IconId::CloseX, 12, QColor(0xef, 0x44, 0x44)));
@@ -1924,6 +2069,8 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     clearBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
 
     statusRow->addWidget(jobStatusLabel_, 1);
+    statusRow->addWidget(interruptBtn_);
+    statusRow->addWidget(restartShellBtn_);
     statusRow->addWidget(cancelBtn_);
     statusRow->addWidget(clearBtn_);
 
@@ -1933,7 +2080,7 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     consoleEdit_->setFont(theme::monoFont(9));
     consoleEdit_->setStyleSheet(
         QStringLiteral("QPlainTextEdit { background: #090C12; color: #E2E8F0; border: 1px solid #1B2434; border-radius: 5px; }"));
-    consoleEdit_->setPlaceholderText(QStringLiteral("Sovereign PTY supervisor ready. Type a command below and press Enter..."));
+    consoleEdit_->setPlaceholderText(QStringLiteral("Interactive POSIX shell ($SHELL). Supports cd, pipes, env vars, Ctrl+C..."));
     consoleEdit_->installEventFilter(this);
 
     auto* promptFrame = new QFrame(terminalWidget_);
@@ -1950,10 +2097,10 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     promptEdit_->setFont(theme::monoFont(9));
     promptEdit_->setStyleSheet(
         QStringLiteral("QLineEdit { background: transparent; border: none; color: #F1F5F9; padding: 2px 0px; }"));
-    promptEdit_->setPlaceholderText(QStringLiteral("Run command when idle or send stdin while running..."));
+    promptEdit_->setPlaceholderText(QStringLiteral("Type POSIX shell command (cd, ls | wc -l, cargo check)..."));
     promptEdit_->installEventFilter(this);
 
-    submitBtn_ = new QPushButton(QStringLiteral("Run"), promptFrame);
+    submitBtn_ = new QPushButton(QStringLiteral("Send"), promptFrame);
     submitBtn_->setFixedHeight(22);
 
     promptRow->addWidget(dollarLbl);
@@ -1964,8 +2111,23 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     termLayout->addWidget(consoleEdit_, 1);
     termLayout->addWidget(promptFrame);
 
-    // 2. Clickable Diagnostics Widget
-    diagTree_ = new QTreeWidget();
+    // 2. Clickable Diagnostics Widget ([Check Workspace] strip + Diagnostics Tree)
+    diagnosticsWidget_ = new QWidget();
+    auto* diagLayout = new QVBoxLayout(diagnosticsWidget_);
+    diagLayout->setContentsMargins(6, 6, 6, 6);
+    diagLayout->setSpacing(4);
+
+    auto* diagBar = new QHBoxLayout();
+    diagBar->setSpacing(6);
+    diagSummaryLabel_ = new QLabel(QStringLiteral("Diagnostics: 0 errors, 0 warnings · Open file or click Check Workspace"), diagnosticsWidget_);
+    diagSummaryLabel_->setTextFormat(Qt::PlainText);
+    diagSummaryLabel_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
+    checkWsBtn_ = new QPushButton(QStringLiteral("Check Workspace"), diagnosticsWidget_);
+    checkWsBtn_->setFixedHeight(22);
+    diagBar->addWidget(diagSummaryLabel_, 1);
+    diagBar->addWidget(checkWsBtn_);
+
+    diagTree_ = new QTreeWidget(diagnosticsWidget_);
     diagTree_->setHeaderLabels({QStringLiteral("Severity"), QStringLiteral("Tool"),
                                 QStringLiteral("Location"), QStringLiteral("Code"), QStringLiteral("Message")});
     diagTree_->setRootIsDecorated(false);
@@ -1975,6 +2137,9 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     diagTree_->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     diagTree_->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     diagTree_->header()->setSectionResizeMode(4, QHeaderView::Stretch);
+
+    diagLayout->addLayout(diagBar);
+    diagLayout->addWidget(diagTree_, 1);
 
     // 3. Kernel Event Log Widget
     kernelLogEdit_ = new QPlainTextEdit();
@@ -1987,11 +2152,15 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     connect(pollTimer_, &QTimer::timeout, this, &TerminalDiagnosticsController::onPollTick);
     connect(submitBtn_, &QPushButton::clicked, this, [this]() { (void)submitPromptInput(); });
     connect(promptEdit_, &QLineEdit::returnPressed, this, [this]() { (void)submitPromptInput(); });
+    connect(interruptBtn_, &QPushButton::clicked, this, [this]() { (void)sendInterrupt(); });
+    connect(restartShellBtn_, &QPushButton::clicked, this, [this]() { (void)startInteractiveShell(); });
     connect(cancelBtn_, &QPushButton::clicked, this, [this]() { (void)cancelActiveJob(false); });
+    connect(checkWsBtn_, &QPushButton::clicked, this, [this]() { emit checkWorkspaceRequested(); });
     connect(clearBtn_, &QPushButton::clicked, this, [this]() {
         consoleEdit_->clear();
         diagTree_->clear();
         lastDiagnostics_.clear();
+        setDiagnosticsSummary(QStringLiteral("Diagnostics cleared · 0 errors, 0 warnings"), false);
         emit diagnosticCountChanged(0);
     });
 
@@ -2020,8 +2189,8 @@ TerminalDiagnosticsController::~TerminalDiagnosticsController() {
     if (terminalWidget_ && !terminalWidget_->parent()) {
         delete terminalWidget_.data();
     }
-    if (diagTree_ && !diagTree_->parent()) {
-        delete diagTree_.data();
+    if (diagnosticsWidget_ && !diagnosticsWidget_->parent()) {
+        delete diagnosticsWidget_.data();
     }
     if (kernelLogEdit_ && !kernelLogEdit_->parent()) {
         delete kernelLogEdit_.data();
@@ -2077,35 +2246,88 @@ bool TerminalDiagnosticsController::eventFilter(QObject* obj, QEvent* event) {
     return QObject::eventFilter(obj, event);
 }
 
-bool TerminalDiagnosticsController::submitPromptInput() {
-    const QString text = promptEdit_->text();
-    if (jobRunning_ && activeJobId_ > 0) {
-        const QByteArray payload = (text + QStringLiteral("\n")).toUtf8();
-        const auto wr = client_.jobWrite(activeJobId_, payload);
-        if (!wr.ok) {
-            jobStatusLabel_->setText(QStringLiteral("PTY Write Error: ") + wr.error);
-            emit statusNotification(QStringLiteral("PTY stdin write failed: ") + wr.error, true);
-            return false;
-        }
-        promptEdit_->clear();
-        return true;
+ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell() {
+    if (!client_.isConnected()) {
+        jobStatusLabel_->setText(QStringLiteral("Shell: Disconnected from wright-kerneld"));
+        return {};
     }
+    if (jobRunning_ && activeJobId_ > 0) {
+        (void)cancelActiveJob(true);
+    }
+    streamOffset_ = 0;
+    idleDrainTicks_ = 0;
+    auto [autoCols, autoRows] = computeViewportGrid();
+    const auto sp = client_.shellSpawn(defaultCwd_, autoCols, autoRows);
+    if (!sp.ok) {
+        jobStatusLabel_->setText(QStringLiteral("Shell Spawn Failed (%1): %2").arg(sp.code, sp.error));
+        appendKernelEvent(QStringLiteral("Interactive shell spawn failed: ") + sp.error, true);
+        emit statusNotification(QStringLiteral("Interactive shell failed: ") + sp.error, true);
+        return sp;
+    }
+    activeJobId_ = sp.jobId;
+    jobRunning_ = true;
+    shellMode_ = true;
+    interruptBtn_->setEnabled(true);
+    cancelBtn_->setEnabled(true);
+    submitBtn_->setText(QStringLiteral("Send"));
+    jobStatusLabel_->setText(
+        QStringLiteral("Shell: %1 #%2 pid=%3")
+            .arg(sp.tool)
+            .arg(sp.jobId)
+            .arg(sp.pid));
+    appendKernelEvent(
+        QStringLiteral("Started interactive %1 shell #%2 pid=%3 (%4x%5)")
+            .arg(sp.tool)
+            .arg(sp.jobId)
+            .arg(sp.pid)
+            .arg(autoCols)
+            .arg(autoRows));
+    emit jobStarted(sp.jobId);
+    pollTimer_->start();
+    return sp;
+}
 
-    const QString trimmed = text.trimmed();
-    if (trimmed.isEmpty()) {
+bool TerminalDiagnosticsController::sendInterrupt() {
+    if (!jobRunning_ || activeJobId_ == 0 || !client_.isConnected()) {
         return false;
     }
-    if (cmdHistory_.isEmpty() || cmdHistory_.last() != trimmed) {
+    const bool ok = client_.jobInterrupt(activeJobId_);
+    if (ok) {
+        idleDrainTicks_ = 0;
+        if (!pollTimer_->isActive()) {
+            pollTimer_->start();
+        }
+    }
+    return ok;
+}
+
+bool TerminalDiagnosticsController::submitPromptInput() {
+    const QString text = promptEdit_->text();
+    const QString trimmed = text.trimmed();
+    if (!trimmed.isEmpty() && (cmdHistory_.isEmpty() || cmdHistory_.last() != trimmed)) {
         cmdHistory_.append(trimmed);
     }
     historyCursor_ = -1;
-    const QStringList parts = splitShellArgs(trimmed);
-    if (parts.isEmpty()) {
+
+    if (!jobRunning_ || activeJobId_ == 0) {
+        const auto sh = startInteractiveShell();
+        if (!sh.ok) {
+            return false;
+        }
+    }
+    const QByteArray payload = (text + QStringLiteral("\n")).toUtf8();
+    const auto wr = client_.jobWrite(activeJobId_, payload);
+    if (!wr.ok) {
+        jobStatusLabel_->setText(QStringLiteral("PTY Write Error: ") + wr.error);
+        emit statusNotification(QStringLiteral("PTY stdin write failed: ") + wr.error, true);
         return false;
     }
     promptEdit_->clear();
-    const auto sp = spawnPtyCommand(parts.first(), parts.mid(1), true);
-    return sp.ok;
+    idleDrainTicks_ = 0;
+    if (!pollTimer_->isActive()) {
+        pollTimer_->start();
+    }
+    return true;
 }
 
 ipc::JobSpawnResult TerminalDiagnosticsController::spawnPtyCommand(
@@ -2124,6 +2346,7 @@ ipc::JobSpawnResult TerminalDiagnosticsController::spawnPtyCommand(
     lastDiagnostics_.clear();
     emit diagnosticCountChanged(0);
     streamOffset_ = 0;
+    idleDrainTicks_ = 0;
 
     auto [autoCols, autoRows] = computeViewportGrid();
     const uint16_t effCols = cols > 0 ? cols : autoCols;
@@ -2139,6 +2362,8 @@ ipc::JobSpawnResult TerminalDiagnosticsController::spawnPtyCommand(
 
     activeJobId_ = sp.jobId;
     jobRunning_ = true;
+    shellMode_ = false;
+    interruptBtn_->setEnabled(usePty);
     cancelBtn_->setEnabled(true);
     submitBtn_->setText(QStringLiteral("Send"));
     jobStatusLabel_->setText(QStringLiteral("Running #%1 pid=%2 (%3)").arg(sp.jobId).arg(sp.pid).arg(sp.tool));
@@ -2160,8 +2385,10 @@ ipc::JobCancelResult TerminalDiagnosticsController::cancelActiveJob(bool force) 
     }
     const auto res = client_.jobCancel(activeJobId_, force);
     jobRunning_ = false;
+    shellMode_ = false;
+    interruptBtn_->setEnabled(false);
     cancelBtn_->setEnabled(false);
-    submitBtn_->setText(QStringLiteral("Run"));
+    submitBtn_->setText(QStringLiteral("Send"));
     jobStatusLabel_->setText(
         QStringLiteral("Cancelled #%1 (reaped=%2)")
             .arg(activeJobId_)
@@ -2193,7 +2420,7 @@ void TerminalDiagnosticsController::appendAnsiChunk(const QString& rawChunk) {
     chunk.replace(QLatin1Char('\r'), QLatin1Char('\n'));
 
     static const QRegularExpression kAnsiRe(
-        QStringLiteral(R"(\x1B\[([0-9;]*)m|\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\))"));
+        QStringLiteral(R"(\x1B\[([0-9;]*)m|\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B\([A-Z0-9]|\x1B[=>])"));
 
     QTextCursor cur = consoleEdit_->textCursor();
     cur.movePosition(QTextCursor::End);
@@ -2228,22 +2455,39 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
     if (!rd.ok) {
         stopPolling();
         jobRunning_ = false;
+        shellMode_ = false;
+        interruptBtn_->setEnabled(false);
         cancelBtn_->setEnabled(false);
-        submitBtn_->setText(QStringLiteral("Run"));
+        submitBtn_->setText(QStringLiteral("Send"));
         jobStatusLabel_->setText(QStringLiteral("Read Error: ") + rd.error);
         return;
     }
     streamOffset_ = rd.nextOffset;
     if (!rd.chunk.isEmpty()) {
+        idleDrainTicks_ = 0;
         appendAnsiChunk(rd.chunk);
+        if (shellMode_) {
+            const auto dRes = client_.jobDiagnostics(activeJobId_);
+            if (dRes.ok && dRes.diagnostics.size() > lastDiagnostics_.size()) {
+                populateDiagnostics(dRes.diagnostics);
+            }
+        }
+    } else if (shellMode_ && !rd.exited) {
+        ++idleDrainTicks_;
+        if (idleDrainTicks_ >= 8) {
+            // Pause polling once live shell output settles -> 0.0% idle CPU while shell stays alive.
+            stopPolling();
+        }
     }
 
     if (rd.exited) {
         // Invariant I3: immediately stop QTimer when job completes -> 0.0% idle CPU.
         stopPolling();
         jobRunning_ = false;
+        shellMode_ = false;
+        interruptBtn_->setEnabled(false);
         cancelBtn_->setEnabled(false);
-        submitBtn_->setText(QStringLiteral("Run"));
+        submitBtn_->setText(QStringLiteral("Send"));
         const auto dRes = client_.jobDiagnostics(activeJobId_);
         if (dRes.ok) {
             populateDiagnostics(dRes.diagnostics);
@@ -2263,11 +2507,74 @@ void TerminalDiagnosticsController::stopPolling() {
     }
 }
 
+void TerminalDiagnosticsController::setDiagnosticsSummary(const QString& text, bool isError) {
+    if (!diagSummaryLabel_) return;
+    diagSummaryLabel_->setText(text);
+    diagSummaryLabel_->setStyleSheet(
+        isError ? QStringLiteral("color: #EF4444; font-size: 11px; font-weight: 600;")
+                : QStringLiteral("color: #22C55E; font-size: 11px;"));
+}
+
+void TerminalDiagnosticsController::setWorkspaceDiagnostics(
+    const std::vector<ipc::DiagnosticItem>& diags,
+    const QString& summary,
+    bool isError) {
+    populateDiagnostics(diags);
+    setDiagnosticsSummary(summary, isError);
+}
+
+void TerminalDiagnosticsController::setFileDiagnostics(
+    const QString& filePath,
+    const std::vector<ipc::InlineDiagnostic>& inlineDiags,
+    const QString& note) {
+    std::vector<ipc::DiagnosticItem> conv;
+    conv.reserve(inlineDiags.size());
+    int errs = 0;
+    int warns = 0;
+    for (const auto& id : inlineDiags) {
+        QString sev = id.severity.toLower();
+        if (sev == QStringLiteral("error")) ++errs;
+        else if (sev == QStringLiteral("warn")) {
+            sev = QStringLiteral("warning");
+            ++warns;
+        }
+        conv.push_back(ipc::DiagnosticItem{
+            filePath,
+            id.line,
+            id.colStart,
+            sev,
+            id.code,
+            id.source,
+            id.message,
+        });
+    }
+    populateDiagnostics(conv);
+    if (!note.isEmpty()) {
+        setDiagnosticsSummary(note, errs > 0);
+    } else if (conv.empty()) {
+        setDiagnosticsSummary(
+            QStringLiteral("0 errors, 0 warnings · %1 clean")
+                .arg(QFileInfo(filePath).fileName()),
+            false);
+    } else {
+        setDiagnosticsSummary(
+            QStringLiteral("%1 error(s), %2 warning(s)/info · %3")
+                .arg(errs)
+                .arg(warns)
+                .arg(QFileInfo(filePath).fileName()),
+            errs > 0);
+    }
+}
+
 void TerminalDiagnosticsController::populateDiagnostics(const std::vector<ipc::DiagnosticItem>& diags) {
     diagTree_->clear();
     lastDiagnostics_ = diags;
     emit diagnosticCountChanged(static_cast<int>(diags.size()));
+    int errCnt = 0;
+    int warnCnt = 0;
     for (const auto& d : diags) {
+        if (d.severity == QStringLiteral("error")) ++errCnt;
+        else ++warnCnt;
         auto* item = new QTreeWidgetItem(diagTree_);
         item->setText(0, d.severity);
         item->setText(1, d.tool);
@@ -2282,6 +2589,11 @@ void TerminalDiagnosticsController::populateDiagnostics(const std::vector<ipc::D
         item->setData(0, Qt::UserRole, d.file);
         item->setData(1, Qt::UserRole, static_cast<uint32_t>(d.line));
         item->setData(2, Qt::UserRole, static_cast<uint32_t>(d.col));
+    }
+    if (!diags.empty()) {
+        setDiagnosticsSummary(
+            QStringLiteral("%1 error(s), %2 warning(s)/info").arg(errCnt).arg(warnCnt),
+            errCnt > 0);
     }
 }
 
@@ -2606,7 +2918,17 @@ ipc::PipelineRunResult PipelineStudioPanel::runPipeline(
     bool useAgentPlugin) {
     if (workspaceRoot_.isEmpty()) {
         ipc::PipelineRunResult err;
+        err.code = QStringLiteral("NO_WORKSPACE");
         err.error = QStringLiteral("Open a project workspace before running a pipeline");
+        applyRunToUi(err);
+        emit statusNotification(err.error, true);
+        return err;
+    }
+    if (!client_.isConnected()) {
+        ipc::PipelineRunResult err;
+        err.code = QStringLiteral("DISCONNECTED");
+        err.error = QStringLiteral("Kernel disconnected — click Reconnect before running pipeline");
+        applyRunToUi(err);
         emit statusNotification(err.error, true);
         return err;
     }
@@ -2655,8 +2977,23 @@ ipc::PipelineRunResult PipelineStudioPanel::killPipeline() {
 ipc::AgentSessionState PipelineStudioPanel::attachNmiAgent(
     const QString& agentName,
     const QStringList& capabilities) {
+    if (!client_.isConnected()) {
+        ipc::AgentSessionState err;
+        err.error = QStringLiteral("Kernel disconnected — cannot attach NMI co-processor");
+        statusLabel_->setText(err.error);
+        statusLabel_->setStyleSheet(QStringLiteral("color: #EF4444; font-size: 10px; font-weight: 600;"));
+        emit statusNotification(err.error, true);
+        return err;
+    }
     const auto s = client_.attachAgent(agentName, capabilities, allowAgentsCheck_->isChecked());
     applyAgentToUi(s);
+    if (s.ok) {
+        statusLabel_->setText(QStringLiteral("NMI Co-Processor attached: %1 (Quarantine Gate Active)").arg(s.agentName));
+        statusLabel_->setStyleSheet(QStringLiteral("color: #38BDF8; font-size: 10px; font-weight: 600;"));
+    } else {
+        statusLabel_->setText(QStringLiteral("NMI Attach Failed: ") + s.error);
+        statusLabel_->setStyleSheet(QStringLiteral("color: #EF4444; font-size: 10px; font-weight: 600;"));
+    }
     emit statusNotification(
         s.ok ? QStringLiteral("NMI Co-Processor attached: ") + s.agentName : s.error, !s.ok);
     return s;

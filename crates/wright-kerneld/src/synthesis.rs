@@ -1024,13 +1024,18 @@ pub fn synthesize_transform(
     let after = match transform_kind {
         "wrap_with_premise_guard" => {
             let expr = guard_expr
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(match lang.as_str() {
-                    "rust" => "core::mem::size_of::<usize>() >= 4",
-                    "c" | "cpp" => "sizeof(void*) >= 4",
-                    "python" => "True",
-                    _ => "true",
-                });
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SynthesisError::InvalidInput(
+                        "Enter a boolean invariant in Guard (e.g. amount >= 0 or x.is_finite()); blank guards are rejected".into(),
+                    )
+                })?;
+            if matches!(expr, "True" | "assert (True)") {
+                return Err(SynthesisError::InvalidInput(
+                    "Refusing trivial no-op Python guard 'True'; provide a real invariant (e.g. amount >= 0)".into(),
+                ));
+            }
             if before.contains("[wright:premise_guard]") {
                 before.clone()
             } else if let Some((ins_byte, indent)) =
@@ -1977,5 +1982,51 @@ int main(void) {
             t_shim[N / 2],
             t_ast[N / 2]
         );
+    }
+
+    #[test]
+    fn test_m185_synthesis_rejects_empty_noop_guard() {
+        let rules = parse_premise_conf(DEFAULT_PREMISE_CONF);
+        let py_src = "def step(amount: float) -> float:\n    return amount * 2.0\n";
+        let err_blank = synthesize_transform(
+            None,
+            "src/app.py",
+            "wrap_with_premise_guard",
+            Some("step"),
+            Some("   "),
+            Some(py_src),
+            None,
+            &rules,
+        )
+        .expect_err("blank guard must be rejected");
+        let msg = err_blank.to_string();
+        assert!(msg.contains("Guard") || msg.contains("invariant"), "unexpected error: {msg}");
+
+        let err_none = synthesize_transform(
+            None,
+            "src/app.py",
+            "wrap_with_premise_guard",
+            Some("step"),
+            None,
+            Some(py_src),
+            None,
+            &rules,
+        )
+        .expect_err("None guard must be rejected");
+        assert!(!err_none.to_string().contains("assert (True)"));
+
+        let ok_real = synthesize_transform(
+            None,
+            "src/app.py",
+            "wrap_with_premise_guard",
+            Some("step"),
+            Some("amount >= 0.0"),
+            Some(py_src),
+            None,
+            &rules,
+        )
+        .expect("real invariant should succeed");
+        assert!(ok_real.synthesized_content.contains("assert (amount >= 0.0)"));
+        assert!(!ok_real.synthesized_content.contains("assert (True)"));
     }
 }

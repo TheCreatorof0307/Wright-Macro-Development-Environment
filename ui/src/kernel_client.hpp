@@ -280,16 +280,6 @@ struct VerifiedTransactionResult {
     QString error;
 };
 
-struct IndexWorkspaceGraphResult {
-    bool ok{false};
-    uint64_t filesIndexed{0};
-    uint64_t symbols{0};
-    uint64_t refEdges{0};
-    uint64_t ffiEdges{0};
-    uint64_t indexUs{0};
-    QString error;
-};
-
 struct SemanticNode {
     QString relPath;
     QString language;
@@ -298,6 +288,17 @@ struct SemanticNode {
     uint64_t lineStart{0};
     uint64_t lineEnd{0};
     bool crossFfi{false};
+};
+
+struct IndexWorkspaceGraphResult {
+    bool ok{false};
+    uint64_t filesIndexed{0};
+    uint64_t symbols{0};
+    uint64_t refEdges{0};
+    uint64_t ffiEdges{0};
+    uint64_t indexUs{0};
+    std::vector<SemanticNode> topSymbols;
+    QString error;
 };
 
 struct NhopProximityResult {
@@ -946,6 +947,12 @@ public:
         uint64_t jobId,
         bool force = false,
         int timeoutMs = 10000);
+    [[nodiscard]] JobSpawnResult shellSpawn(
+        const QString& cwd = {},
+        uint16_t cols = 100,
+        uint16_t rows = 28,
+        int timeoutMs = 10000);
+    [[nodiscard]] bool jobInterrupt(uint64_t jobId, int timeoutMs = 5000);
     [[nodiscard]] JobDiagnosticsResult jobDiagnostics(uint64_t jobId, int timeoutMs = 5000);
     [[nodiscard]] JobListResult jobList(int timeoutMs = 5000);
 

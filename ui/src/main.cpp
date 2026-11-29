@@ -6,11 +6,13 @@
 #include <QBrush>
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QImage>
 #include <QKeySequence>
 #include <QMenu>
@@ -739,7 +741,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.6.0"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.5.1"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -1455,14 +1457,14 @@ bool PatchStagingPanel::validateCurrentDiff() {
 }
 
 // ============================================================================
-// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.6.0)
+// WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.5.1)
 // ============================================================================
 
 WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QWidget* parent)
     : QMainWindow(parent),
       socketPath_(std::move(socketPath)),
       workspaceRoot_(std::move(workspaceRoot)) {
-    setWindowTitle(QStringLiteral("Wright SDE v1.6.0"));
+    setWindowTitle(QStringLiteral("Wright SDE v1.5.1"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -1811,15 +1813,39 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
         dockHost_->updatePanelBadge(
             QStringLiteral("panel.graph"),
             st.ffiEdges > 0 ? QStringLiteral("%1").arg(st.ffiEdges) : QString());
+        semanticPanel_->populateWorkspaceOverview(st);
+        hideBanner();
         // Record heavy operation duration separately — NEVER clobber SHM transportRttUs_!
         recordOperationDuration(QStringLiteral("Index"), st.indexUs);
         refreshWelcomeDashboard();
+    });
+    connect(semanticPanel_, &SemanticGraphPanel::astAuditReported, this, [this](const ipc::PremiseAstResult& res) {
+        std::vector<ipc::DiagnosticItem> items;
+        items.reserve(res.violations.size());
+        for (const auto& v : res.violations) {
+            items.push_back(ipc::DiagnosticItem{
+                codeView() ? codeView()->currentPath() : QString(),
+                1,
+                1,
+                QStringLiteral("error"),
+                v.kind,
+                QStringLiteral("Premise-AST"),
+                v.detail,
+            });
+        }
+        const QString summary = res.ok
+                                    ? QStringLiteral("0 errors, 0 warnings · AST Premise PASS (%1)").arg(res.lang)
+                                    : QStringLiteral("%1 AST Premise violation(s) in %2").arg(items.size()).arg(res.lang);
+        ptyCtrl_->setWorkspaceDiagnostics(items, summary, !res.ok);
     });
     connect(semanticPanel_, &SemanticGraphPanel::navigateRequested, this, [this](const QString& file, uint32_t line, uint32_t col) {
         (void)navigateToLocation(file, line, col);
     });
     connect(ptyCtrl_, &TerminalDiagnosticsController::navigateRequested, this, [this](const QString& file, uint32_t line, uint32_t col) {
         (void)navigateToLocation(file, line, col);
+    });
+    connect(ptyCtrl_, &TerminalDiagnosticsController::checkWorkspaceRequested, this, [this]() {
+        runWorkspaceCheck();
     });
     connect(ptyCtrl_, &TerminalDiagnosticsController::jobStarted, this, [this](uint64_t jobId) {
         synthesisPanel_->setActiveJobId(jobId);
@@ -2063,7 +2089,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         rightGrp,
         dock::DockPanel{
             QStringLiteral("panel.pipeline"),
-            QStringLiteral("Pipeline"),
+            QStringLiteral("Pipe"),
             icons::makeIcon(icons::IconId::SynthesisSpark, 13, QColor(0x38, 0xbd, 0xf8)),
             {},
             false,
@@ -2347,8 +2373,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright SDE v1.6.0")
-                : QStringLiteral("Wright SDE v1.6.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright SDE v1.5.1")
+                : QStringLiteral("Wright SDE v1.5.1 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2376,7 +2402,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
         pipelinePanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright SDE v1.6.0 (Kernel v%1) — %2%3%4")
+        setWindowTitle(QStringLiteral("Wright SDE v1.5.1 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -2419,7 +2445,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
     setWindowTitle(
-        QStringLiteral("Wright SDE v1.6.0 (Kernel v%1) — %2%3")
+        QStringLiteral("Wright SDE v1.5.1 (Kernel v%1) — %2%3")
             .arg(kernelVersion_, absPath, cv->isDirty() ? QStringLiteral(" •") : QString()));
     updateStatusBar(transportKernelUs_, transportRttUs_);
 }
@@ -2531,7 +2557,7 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright SDE v1.6.0 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright SDE v1.5.1 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
         refreshLspStatus();
@@ -2611,7 +2637,38 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
     return false;
 }
 
+void WrightMainWindow::closeCleanTabsForWorkspace(const QString& previousWorkspace) {
+    if (previousWorkspace.isEmpty() || !dockHost_) {
+        return;
+    }
+    const QString prefix = QDir(previousWorkspace).absolutePath() + QLatin1Char('/');
+    const auto ids = openEditorPanelIds();
+    for (const QString& pid : ids) {
+        if (!pid.startsWith(QStringLiteral("editor:"))) {
+            continue;
+        }
+        const QString filePath = pid.mid(7);
+        if (!filePath.startsWith(prefix)) {
+            continue;
+        }
+        bool isDirtyTab = false;
+        if (auto* page = editorPageForPanel(pid)) {
+            if (auto* cv = page->codeView()) {
+                isDirtyTab = cv->isDirty();
+            } else if (auto* sf = page->surface()) {
+                isDirtyTab = sf->isDirty();
+            }
+        }
+        if (!isDirtyTab) {
+            (void)dockHost_->removePanelById(pid, true);
+        }
+    }
+    ensureWelcomePanelSync();
+    syncUiToActivePanel();
+}
+
 void WrightMainWindow::setWorkspaceRoot(const QString& root) {
+    const QString prevRoot = workspaceRoot_;
     if (root.trimmed().isEmpty()) {
         workspaceRoot_.clear();
     } else {
@@ -2623,13 +2680,22 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
             workspaceRoot_ = abs;
         }
     }
+    if (!prevRoot.isEmpty() && prevRoot != workspaceRoot_) {
+        closeCleanTabsForWorkspace(prevRoot);
+    }
+    if (!workspaceRoot_.isEmpty()) {
+        hideBanner();
+    }
     commandHeader_->setWorkspaceRoot(workspaceRoot_);
-    workspacePanel_->setWorkspaceRoot(workspaceRoot_);
+    workspacePanel_->setWorkspaceRootAsync(workspaceRoot_, socketPath_);
     semanticPanel_->setWorkspaceRoot(workspaceRoot_);
     vcsPanel_->setWorkspaceRoot(workspaceRoot_);
     synthesisPanel_->setWorkspaceRoot(workspaceRoot_);
     pipelinePanel_->setWorkspaceRoot(workspaceRoot_);
     ptyCtrl_->setWorkingDir(workspaceRoot_);
+    if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
+        (void)ptyCtrl_->startInteractiveShell();
+    }
     refreshWelcomeDashboard();
 }
 
@@ -2711,6 +2777,7 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
             surf->setWorkspaceRoot(workspaceRoot_);
         }
         astPanel_->clearView();
+        hideBanner();
         syncUiToActivePanel();
         return true;
     }
@@ -2783,6 +2850,7 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
             const auto diags = client_.intelDiagnostics(fpath, content, baseline);
             if (diags.ok) {
                 cv->setInlineDiagnostics(diags.diagnostics);
+                ptyCtrl_->setFileDiagnostics(fpath, diags.diagnostics);
             }
         }
     });
@@ -2805,6 +2873,7 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
         }
     }
     astPanel_->populateSpans({}, buf.spans);
+    hideBanner();
     refreshActiveDiagnostics();
     syncUiToActivePanel();
     return true;
@@ -3046,7 +3115,154 @@ void WrightMainWindow::refreshActiveDiagnostics() {
     const auto res = client_.intelDiagnostics(cv->currentPath(), cv->toPlainText(), cv->baselineContent());
     if (res.ok) {
         cv->setInlineDiagnostics(res.diagnostics);
+        ptyCtrl_->setFileDiagnostics(cv->currentPath(), res.diagnostics);
     }
+}
+
+void WrightMainWindow::runWorkspaceCheck() {
+    (void)dockHost_->focusPanel(QStringLiteral("panel.diagnostics"));
+    if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
+        ptyCtrl_->setWorkspaceDiagnostics(
+            {},
+            QStringLiteral("Diagnostics: Open a connected project workspace first"),
+            true);
+        return;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    std::vector<ipc::DiagnosticItem> found;
+    QSet<QString> seenKeys;
+    auto pushDiag = [&](const ipc::DiagnosticItem& d) {
+        const QString key = QStringLiteral("%1:%2:%3:%4:%5")
+                                .arg(d.file)
+                                .arg(d.line)
+                                .arg(d.col)
+                                .arg(d.code, d.message);
+        if (!seenKeys.contains(key)) {
+            seenKeys.insert(key);
+            found.push_back(d);
+        }
+    };
+
+    // 1. Check all currently open dirty/clean code views first
+    for (const QString& pid : openEditorPanelIds()) {
+        if (auto* page = editorPageForPanel(pid)) {
+            if (auto* cv = page->codeView(); cv && !cv->currentPath().isEmpty()) {
+                const auto res = client_.intelDiagnostics(cv->currentPath(), cv->toPlainText(), cv->baselineContent());
+                if (res.ok) {
+                    cv->setInlineDiagnostics(res.diagnostics);
+                    for (const auto& d : res.diagnostics) {
+                        QString sev = d.severity.toLower();
+                        if (sev == QStringLiteral("warn")) sev = QStringLiteral("warning");
+                        pushDiag(ipc::DiagnosticItem{cv->currentPath(), d.line, d.colStart, sev, d.code, d.source, d.message});
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan workspace source files via Premise/AST inline checks (bounded up to 120 source files)
+    QStringList checkedPyFiles;
+    int scannedFiles = 0;
+    for (const auto& entry : workspacePanel_->allFiles()) {
+        if (scannedFiles >= 120) break;
+        const QString& abs = entry.second;
+        const QString ext = QFileInfo(abs).suffix().toLower();
+        if (ext != QStringLiteral("rs") && ext != QStringLiteral("c") && ext != QStringLiteral("cpp") &&
+            ext != QStringLiteral("h") && ext != QStringLiteral("hpp") && ext != QStringLiteral("py") &&
+            ext != QStringLiteral("go")) {
+            continue;
+        }
+        ++scannedFiles;
+        QFile f(abs);
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        const QString text = QString::fromUtf8(f.read(512 * 1024));
+        const auto res = client_.intelDiagnostics(abs, text, text);
+        if (res.ok) {
+            for (const auto& d : res.diagnostics) {
+                QString sev = d.severity.toLower();
+                if (sev == QStringLiteral("warn")) sev = QStringLiteral("warning");
+                pushDiag(ipc::DiagnosticItem{abs, d.line, d.colStart, sev, d.code, d.source, d.message});
+            }
+        }
+        if (ext == QStringLiteral("py") && checkedPyFiles.size() < 8) {
+            checkedPyFiles.append(abs);
+        }
+    }
+
+    // 3. Auto-detect workspace toolchain (`cargo check --offline`, `python3 -m py_compile`, `enforceTypes`)
+    QString toolUsed = QStringLiteral("Premise-AST");
+    if (QFileInfo::exists(workspaceRoot_ + QStringLiteral("/Cargo.toml"))) {
+        toolUsed = QStringLiteral("cargo check --offline");
+        const auto execRes = client_.execCapability(
+            QStringLiteral("cargo"),
+            {QStringLiteral("check"), QStringLiteral("--offline"), QStringLiteral("--message-format=short"), QStringLiteral("-j"), QStringLiteral("2")},
+            workspaceRoot_,
+            {},
+            30000);
+        const QString combined = execRes.stdoutText + QLatin1Char('\n') + execRes.stderrText;
+        static const QRegularExpression kShortRe(
+            QStringLiteral(R"(^(.+?):(\d+):(\d+):\s*(error|warning)(?:\[([^\]]+)\])?:\s*(.+)$)"),
+            QRegularExpression::MultilineOption);
+        auto it = kShortRe.globalMatch(combined);
+        while (it.hasNext()) {
+            const auto m = it.next();
+            pushDiag(ipc::DiagnosticItem{
+                resolveWorkspacePath(m.captured(1).trimmed()),
+                m.captured(2).toULongLong(),
+                m.captured(3).toULongLong(),
+                m.captured(4),
+                m.captured(5).isEmpty() ? QStringLiteral("rustc") : m.captured(5),
+                QStringLiteral("cargo"),
+                m.captured(6).trimmed(),
+            });
+        }
+    } else if (!checkedPyFiles.isEmpty()) {
+        toolUsed = QStringLiteral("python3 -m py_compile + Premise-AST");
+        for (const QString& py : checkedPyFiles) {
+            const auto execRes = client_.execCapability(
+                QStringLiteral("python3"),
+                {QStringLiteral("-m"), QStringLiteral("py_compile"), py},
+                workspaceRoot_,
+                {},
+                5000);
+            if (execRes.exitCode != 0 && !execRes.stderrText.trimmed().isEmpty()) {
+                uint64_t lineNo = 1;
+                static const QRegularExpression kPyLineRe(QStringLiteral(R"(line\s+(\d+))"));
+                const auto lm = kPyLineRe.match(execRes.stderrText);
+                if (lm.hasMatch()) lineNo = lm.captured(1).toULongLong();
+                const QStringList errLines = execRes.stderrText.trimmed().split(QLatin1Char('\n'));
+                pushDiag(ipc::DiagnosticItem{
+                    py,
+                    lineNo,
+                    1,
+                    QStringLiteral("error"),
+                    QStringLiteral("SyntaxError"),
+                    QStringLiteral("python3"),
+                    errLines.isEmpty() ? execRes.stderrText.trimmed() : errLines.last().trimmed(),
+                });
+            }
+        }
+    }
+
+    int errCount = 0;
+    int warnCount = 0;
+    for (const auto& d : found) {
+        if (d.severity == QStringLiteral("error")) ++errCount;
+        else ++warnCount;
+    }
+    const QString summary = QStringLiteral("%1 error(s), %2 warning(s)/info · Checked %3 file(s) via %4 in %5 ms")
+                                .arg(errCount)
+                                .arg(warnCount)
+                                .arg(scannedFiles)
+                                .arg(toolUsed)
+                                .arg(timer.elapsed());
+    ptyCtrl_->setWorkspaceDiagnostics(found, summary, errCount > 0);
+    if (errCount == 0) {
+        hideBanner();
+    }
+    recordOperationDuration(QStringLiteral("CheckWS"), static_cast<uint64_t>(timer.elapsed()) * 1000ULL);
 }
 
 void WrightMainWindow::refreshLspStatus() {
@@ -3095,7 +3311,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.6.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.5.1 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -3144,7 +3360,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright SDE v1.6.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
+        QStringLiteral("Wright SDE v1.5.1 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -3422,6 +3638,13 @@ int runRealRepoFalsification(const QString& socketPath) {
         std::cerr << "FAIL F11: failed to connect read-only real-repo window to kernel\n";
         return 1;
     }
+    {
+        const auto idxDl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (win.workspacePanel()->isIndexing() && std::chrono::steady_clock::now() < idxDl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
     QCoreApplication::processEvents();
 
     // 1. Hierarchical Explorer must have collapsible folder nodes (crates, ui, include), NOT flat "crates/wright-kerneld/sr..."
@@ -3556,9 +3779,9 @@ int runRealRepoFalsification(const QString& socketPath) {
     win.resize(1440, 900);
     QCoreApplication::processEvents();
 
-    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.6.0 status
+    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.5.1 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.6.0 (Kernel v1.6.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.1 (Kernel v1.5.1)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -4233,6 +4456,264 @@ int runPipelineStudioM18Gate(const QString& socketPath) {
     return 0;
 }
 
+int runDailyDriverM185Gate(const QString& socketPath) {
+    struct M185SpaceSandbox {
+        std::filesystem::path root;
+        std::filesystem::path altRoot;
+        M185SpaceSandbox() {
+            const auto pid = static_cast<long>(::getpid());
+            const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+            root = std::filesystem::path("/tmp") /
+                   ("wright-m185-space repo-" + std::to_string(pid) + "-" + std::to_string(now));
+            altRoot = std::filesystem::path("/tmp") /
+                      ("wright-m185-prev-" + std::to_string(pid) + "-" + std::to_string(now));
+            std::filesystem::create_directories(root / "subdir");
+            std::filesystem::create_directories(root / "include");
+            std::filesystem::create_directories(root / "src");
+            std::filesystem::create_directories(altRoot / "src");
+        }
+        ~M185SpaceSandbox() {
+            for (const auto& p : {root, altRoot}) {
+                if (p.string().rfind("/tmp/wright-m185-", 0) == 0) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(p, ec);
+                }
+            }
+        }
+        M185SpaceSandbox(const M185SpaceSandbox&) = delete;
+        M185SpaceSandbox& operator=(const M185SpaceSandbox&) = delete;
+        [[nodiscard]] QString qpath(const char* rel = nullptr) const {
+            return rel ? QString::fromStdString((root / rel).string())
+                       : QString::fromStdString(root.string());
+        }
+        [[nodiscard]] QString altQpath(const char* rel = nullptr) const {
+            return rel ? QString::fromStdString((altRoot / rel).string())
+                       : QString::fromStdString(altRoot.string());
+        }
+    };
+
+    auto writeBytes = [](const std::filesystem::path& p, const QByteArray& bytes) {
+        if (p.string().rfind("/tmp/wright-m185-", 0) != 0) {
+            std::abort();
+        }
+        std::filesystem::create_directories(p.parent_path());
+        QFile f(QString::fromStdString(p.string()));
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            std::abort();
+        }
+        f.write(bytes);
+    };
+
+    M185SpaceSandbox sb;
+    writeBytes(sb.altRoot / "src" / "legacy.txt", QByteArray("clean legacy file\n"));
+    writeBytes(
+        sb.root / "include" / "abi_guard.h",
+        QByteArray("#ifndef WRIGHT_SYNTHESIS_ABI_H\n"
+                   "#define WRIGHT_SYNTHESIS_ABI_H\n"
+                   "#include <stdint.h>\n"
+                   "int compute_kernel(int n);\n"
+                   "#endif\n"));
+    writeBytes(
+        sb.root / "src" / "app.py",
+        QByteArray("def scale_flux(amount: float) -> float:\n"
+                   "    return amount * 2.0\n"));
+    writeBytes(
+        sb.root / "src" / "calc.rs",
+        QByteArray("pub fn quad_step(x: f64) -> f128 {\n"
+                   "    x as f128\n"
+                   "}\n"));
+
+    // High-entropy encrypted binary containing ZERO 0x00 NUL bytes
+    QByteArray encBytes(4096, Qt::Uninitialized);
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    for (int i = 0; i < encBytes.size(); ++i) {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        const uint8_t b = std::max<uint8_t>(1, static_cast<uint8_t>((rng >> 24) & 0xFFu));
+        encBytes[i] = static_cast<char>(b);
+    }
+    writeBytes(sb.root / "vault.sdex_enc", encBytes);
+
+    WrightMainWindow win(socketPath, sb.altQpath());
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.connectKernel()) {
+        std::cerr << "FAIL F13.5: connectKernel failed\n";
+        return 1;
+    }
+
+    // 1. Version parity check: exact v1.5.1 on UI + Kernel
+    if (!win.windowTitle().contains(QStringLiteral("Wright SDE v1.5.1 (Kernel v1.5.1)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.1 (Kernel v1.5.1)"))) {
+        std::cerr << "FAIL F13.5: version skew title='" << win.windowTitle().toStdString()
+                  << "' status='" << win.statusBarText().toStdString() << "'\n";
+        return 1;
+    }
+
+    // Open clean legacy tab then switch to spaces-in-path repo -> legacy clean tab closes cleanly
+    if (!win.openFileInViewport(QStringLiteral("src/legacy.txt"), false)) {
+        std::cerr << "FAIL F13.5: failed opening src/legacy.txt\n";
+        return 1;
+    }
+    win.setWorkspaceRoot(sb.qpath());
+    {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (win.workspacePanel()->isIndexing() && std::chrono::steady_clock::now() < dl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    QCoreApplication::processEvents();
+    if (win.tabCount() != 0) {
+        std::cerr << "FAIL F13.5: stale clean tab from previous workspace survived switch (tabCount="
+                  << win.tabCount() << ")\n";
+        return 1;
+    }
+
+    // 2. Explorer Col 0 (Name) locked width >= 140px
+    const int nameColW = win.workspacePanel()->treeView()->header()->sectionSize(0);
+    if (nameColW < 140) {
+        std::cerr << "FAIL F13.5: Explorer Col 0 Name collapsed to " << nameColW << " px\n";
+        return 1;
+    }
+
+    // 3. Persistent interactive POSIX shell (`cd subdir` + `pwd`)
+    win.ptyPanel()->promptEdit()->setText(QStringLiteral("cd subdir"));
+    win.ptyPanel()->submitButton()->click();
+    {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        while (std::chrono::steady_clock::now() < dl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
+    win.ptyPanel()->promptEdit()->setText(QStringLiteral("pwd"));
+    win.ptyPanel()->submitButton()->click();
+    {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!win.ptyPanel()->consoleText().contains(QStringLiteral("subdir")) &&
+               std::chrono::steady_clock::now() < dl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
+    const QString termTxt = win.ptyPanel()->consoleText();
+    if (!termTxt.contains(QStringLiteral("subdir")) ||
+        termTxt.contains(QStringLiteral("job or tool not found: cd"))) {
+        std::cerr << "FAIL F13.5: persistent shell cd/pwd failed: " << termTxt.toStdString() << "\n";
+        return 1;
+    }
+
+    // 4. Encrypted zero-NUL vault.sdex_enc MUST open in BinaryInspectorSurface (NOT MmapCodeView) & status BINARY
+    if (!win.openFileInViewport(QStringLiteral("vault.sdex_enc"), false) ||
+        win.codeView() != nullptr ||
+        !win.activeSurface() ||
+        win.activeSurface()->surfaceKind() != wright::surfaces::SurfaceKind::Binary) {
+        std::cerr << "FAIL F13.5: vault.sdex_enc leaked out of BinaryInspectorSurface\n";
+        return 1;
+    }
+    bool statusShowsBinary = false;
+    for (const QLabel* lbl : win.statusBar()->findChildren<QLabel*>()) {
+        if (lbl->text().contains(QStringLiteral("BINARY"))) {
+            statusShowsBinary = true;
+            break;
+        }
+    }
+    if (!statusShowsBinary) {
+        std::cerr << "FAIL F13.5: StatusBar missing BINARY surface readout\n";
+        return 1;
+    }
+
+    // 5. Readable AST Symbols (no preproc_def / preproc_include)
+    if (!win.openFileInViewport(QStringLiteral("include/abi_guard.h"), false)) {
+        std::cerr << "FAIL F13.5: failed opening include/abi_guard.h\n";
+        return 1;
+    }
+    QTreeWidget* astTree = win.astPanel()->astTree();
+    bool sawReadableMacro = false;
+    for (int i = 0; i < astTree->topLevelItemCount(); ++i) {
+        const QString lbl = astTree->topLevelItem(i)->text(1);
+        if (lbl == QStringLiteral("preproc_def") || lbl == QStringLiteral("preproc_include")) {
+            std::cerr << "FAIL F13.5: raw tree-sitter node kind leaked into AST Symbols: "
+                      << lbl.toStdString() << "\n";
+            return 1;
+        }
+        if (lbl.contains(QStringLiteral("WRIGHT_SYNTHESIS_ABI_H")) ||
+            lbl.contains(QStringLiteral("compute_kernel"))) {
+            sawReadableMacro = true;
+        }
+    }
+    if (!sawReadableMacro) {
+        std::cerr << "FAIL F13.5: AST Symbols missing readable macro/function identifiers\n";
+        return 1;
+    }
+
+    // 6. Live Programmatic Diagnostics + [Check Workspace] on mixed precision `src/calc.rs`
+    if (!win.openFileInViewport(QStringLiteral("src/calc.rs"), false)) {
+        std::cerr << "FAIL F13.5: failed opening src/calc.rs\n";
+        return 1;
+    }
+    win.ptyPanel()->checkWorkspaceButton()->click();
+    QCoreApplication::processEvents();
+    if (win.ptyPanel()->diagnosticCount() < 1) {
+        std::cerr << "FAIL F13.5: Check Workspace returned 0 diagnostics on mixed f64/f128 src/calc.rs\n";
+        return 1;
+    }
+
+    // 7. Live Pipeline + Attach NMI inside spaces-in-path repo
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.pipeline"));
+    const auto sess = win.pipelinePanel()->attachNmiAgent(QStringLiteral("Konektika-NMI"));
+    const auto pipeRun = win.pipelinePanel()->runPipeline(
+        QStringLiteral("premise_ffi_audit_synth"),
+        QStringLiteral("Verify spaces-in-path Python synthesis"),
+        QStringLiteral("src/app.py"),
+        true,
+        false);
+    QCoreApplication::processEvents();
+    if (!sess.attached ||
+        !win.pipelinePanel()->nmiStatusText().contains(QStringLiteral("Konektika-NMI")) ||
+        !pipeRun.ok ||
+        win.pipelinePanel()->dagStepCount() != 7) {
+        std::cerr << "FAIL F13.5: Pipeline/NMI failed in spaces-in-path workspace: "
+                  << pipeRun.error.toStdString() << "\n";
+        return 1;
+    }
+
+    // Wait briefly so shell prompt output settles & timer stops polling cleanly before grab
+    const auto settleDl = std::chrono::steady_clock::now() + std::chrono::milliseconds(650);
+    while (win.ptyPanel()->isPolling() && std::chrono::steady_clock::now() < settleDl) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    // Split Diagnostics side-by-side next to Terminal for showcase capture, keeping Explorer + Editor + Pipe
+    if (auto* termGrp = win.dockHost()->findGroupForPanel(QStringLiteral("panel.terminal"))) {
+        (void)win.dockHost()->movePanel(QStringLiteral("panel.diagnostics"), termGrp, wright::dock::DropZone::Right);
+    }
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.explorer"));
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.terminal"));
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.pipeline"));
+    win.resize(1440, 900);
+    QCoreApplication::processEvents();
+
+    const QString m185Cap = QStringLiteral("/mnt/kira1/build/wright-sde/m185_daily_driver_fix.png");
+    const QPixmap capPix = win.grab();
+    if (capPix.width() != 1440 || capPix.height() != 900 || !capPix.save(m185Cap)) {
+        std::cerr << "FAIL F13.5: failed saving " << m185Cap.toStdString()
+                  << " (" << capPix.width() << "x" << capPix.height() << ")\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M185: " << m185Cap.toStdString()
+              << " (" << capPix.width() << "x" << capPix.height()
+              << ", " << QFileInfo(m185Cap).size() << " bytes)\n";
+
+    (void)win.pipelinePanel()->detachNmiAgent();
+    std::cout << "PASS F13.5: M18.5 DailyDriverHardening (v1.5.1 Parity + AsyncIdx + LockedExplorer("
+              << nameColW << "px) + PersistentShell(cd/pwd) + EncryptedBinaryGuard + ReadableAST + CheckWorkspace("
+              << win.ptyPanel()->diagnosticCount() << " diags) + SpacesPathPipeline(7/7)) OK\n";
+    return 0;
+}
+
 int runCodeIntelligenceM19Gate(const QString& socketPath) {
     struct M19Sandbox {
         std::filesystem::path root;
@@ -4503,8 +4984,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("1.6.0")) {
-        std::cerr << "FAIL: expected kernel version 1.6.0, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("1.5.1")) {
+        std::cerr << "FAIL: expected kernel version 1.5.1, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -4526,7 +5007,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.6.0 (Kernel v1.6.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.1 (Kernel v1.5.1)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }
@@ -4772,12 +5253,13 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     win.hideBanner();
 
     win.ptyPanel()->promptEdit()->setText(QStringLiteral(
-        "/usr/bin/python3 -u -c \"import sys; print('\\x1b[32mPTY_READY\\x1b[0m', flush=True); "
+        "/usr/bin/python3 -u -c \"import sys; print(chr(27)+'[32mPTY_READY'+chr(27)+'[0m', flush=True); "
         "line = sys.stdin.readline().strip(); print('ECHO:' + line, flush=True)\""));
     win.ptyPanel()->submitButton()->click();
     if (!win.ptyPanel()->isJobRunning()) return 1;
-    const auto ptyReadyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (!win.ptyPanel()->consoleText().contains(QStringLiteral("PTY_READY")) &&
+    const auto ptyReadyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    const QRegularExpression kReadyLineRe(QStringLiteral(R"((?:^|\n)PTY_READY(?:\r|\n|$))"));
+    while (!kReadyLineRe.match(win.ptyPanel()->consoleText()).hasMatch() &&
            std::chrono::steady_clock::now() < ptyReadyDeadline) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -4785,15 +5267,18 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     win.synthesisPanel()->probeJobButton()->click();
     win.ptyPanel()->promptEdit()->setText(QStringLiteral("M16_INTERACTIVE_OK"));
     win.ptyPanel()->submitButton()->click();
-    const auto ptyEchoDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while (win.ptyPanel()->isJobRunning() && std::chrono::steady_clock::now() < ptyEchoDeadline) {
+    const auto ptyEchoDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    const QRegularExpression kEchoLineRe(QStringLiteral(R"((?:^|\n)ECHO:M16_INTERACTIVE_OK(?:\r|\n|$))"));
+    while ((win.ptyPanel()->isPolling() ||
+            !kEchoLineRe.match(win.ptyPanel()->consoleText()).hasMatch()) &&
+           std::chrono::steady_clock::now() < ptyEchoDeadline) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
     const QString ptyOut = win.ptyPanel()->consoleText();
-    if (!ptyOut.contains(QStringLiteral("PTY_READY")) ||
-        !ptyOut.contains(QStringLiteral("ECHO:M16_INTERACTIVE_OK")) ||
+    if (!kReadyLineRe.match(ptyOut).hasMatch() ||
+        !kEchoLineRe.match(ptyOut).hasMatch() ||
         ptyOut.contains(QStringLiteral("\x1b[32m")) ||
         ptyOut.contains(QStringLiteral("x1b[32m")) ||
         win.ptyPanel()->isPolling()) {
@@ -4801,6 +5286,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         return 1;
     }
 
+    win.synthesisPanel()->guardEdit()->setText(QStringLiteral("core::mem::size_of::<usize>() >= 4"));
     win.synthesisPanel()->synthAstButton()->click();
     if (!win.patchPanel()->isApplyUnlocked()) return 1;
     win.patchPanel()->applyButton()->click();
@@ -4956,6 +5442,9 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         return 1;
     }
     if (runPipelineStudioM18Gate(win.socketPath()) != 0) {
+        return 1;
+    }
+    if (runDailyDriverM185Gate(win.socketPath()) != 0) {
         return 1;
     }
     if (runCodeIntelligenceM19Gate(win.socketPath()) != 0) {

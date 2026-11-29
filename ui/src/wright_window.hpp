@@ -34,6 +34,7 @@
 #include <QTreeWidget>
 #include <QWidget>
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -356,6 +357,9 @@ public:
     explicit WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent = nullptr);
 
     void setWorkspaceRoot(const QString& root);
+    void setWorkspaceRootAsync(const QString& root, const QString& socketPath);
+    void startAsyncGraphIndex(const QString& socketPath);
+    [[nodiscard]] bool isIndexing() const { return indexing_; }
     [[nodiscard]] const QString& workspaceRoot() const { return workspaceRoot_; }
     ipc::IndexWorkspaceGraphResult refreshWorkspace();
     void applyFilter(const QString& filterText);
@@ -383,6 +387,7 @@ signals:
 
 private:
     void populateDirectoryTree();
+    void lockColumnGeometry();
     void showContextMenu(const QPoint& pos);
     void promptNewFile(const QString& parentDirAbs);
 
@@ -398,6 +403,8 @@ private:
     ExplorerFilterProxyModel* proxyModel_{nullptr};
     std::vector<std::pair<QString, QString>> allFiles_;
     ipc::IndexWorkspaceGraphResult lastGraph_;
+    std::atomic<uint64_t> indexGen_{0};
+    bool indexing_{false};
 };
 
 class AstProximityPanel final : public QWidget {
@@ -434,6 +441,7 @@ public:
         const QString& path,
         const QString& baselineContent,
         const QString& currentContent);
+    void populateWorkspaceOverview(const ipc::IndexWorkspaceGraphResult& idx);
 
     ipc::NhopProximityResult inspectNhop(const QString& path, uint32_t byteOffset, uint32_t maxHops = 3);
     ipc::FindReferencesResult runFindReferences(const QString& symbolName);
@@ -608,6 +616,7 @@ public:
     [[nodiscard]] QString summaryText() const { return summaryLabel_->text(); }
     [[nodiscard]] int telemetryRowCount() const { return telemetryTree_->topLevelItemCount(); }
     [[nodiscard]] QTreeWidget* telemetryTree() const { return telemetryTree_; }
+    [[nodiscard]] QLineEdit* guardEdit() const { return guardEdit_; }
     [[nodiscard]] QPushButton* synthAstButton() const { return synthAstBtn_; }
     [[nodiscard]] QPushButton* scrubButton() const { return scrubBtn_; }
     [[nodiscard]] QPushButton* enforceButton() const { return enforceBtn_; }
@@ -769,6 +778,8 @@ public:
     void setWorkingDir(const QString& cwd) { defaultCwd_ = cwd; }
     void appendKernelEvent(const QString& msg, bool isError = false);
 
+    ipc::JobSpawnResult startInteractiveShell();
+    bool sendInterrupt();
     ipc::JobSpawnResult spawnPtyCommand(
         const QString& tool,
         const QStringList& args,
@@ -779,13 +790,23 @@ public:
     bool submitPromptInput();
     ipc::JobCancelResult cancelActiveJob(bool force = false);
     void activateDiagnosticRow(int row);
+    void setFileDiagnostics(
+        const QString& filePath,
+        const std::vector<ipc::InlineDiagnostic>& inlineDiags,
+        const QString& note = {});
+    void setWorkspaceDiagnostics(
+        const std::vector<ipc::DiagnosticItem>& diags,
+        const QString& summary,
+        bool isError = false);
+    void setDiagnosticsSummary(const QString& text, bool isError = false);
 
     [[nodiscard]] QWidget* terminalWidget() const { return terminalWidget_; }
-    [[nodiscard]] QWidget* diagnosticsWidget() const { return diagTree_; }
+    [[nodiscard]] QWidget* diagnosticsWidget() const { return diagnosticsWidget_; }
     [[nodiscard]] QWidget* kernelLogWidget() const { return kernelLogEdit_; }
 
     [[nodiscard]] bool isPolling() const { return pollTimer_ && pollTimer_->isActive(); }
     [[nodiscard]] bool isJobRunning() const { return jobRunning_; }
+    [[nodiscard]] bool isShellActive() const { return shellMode_ && jobRunning_; }
     [[nodiscard]] uint64_t activeJobId() const { return activeJobId_; }
     [[nodiscard]] QString consoleText() const { return consoleEdit_ ? consoleEdit_->toPlainText() : QString(); }
     [[nodiscard]] int diagnosticCount() const { return diagTree_ ? diagTree_->topLevelItemCount() : 0; }
@@ -793,6 +814,12 @@ public:
     [[nodiscard]] QLineEdit* promptEdit() const { return promptEdit_; }
     [[nodiscard]] QPushButton* submitButton() const { return submitBtn_; }
     [[nodiscard]] QPushButton* cancelButton() const { return cancelBtn_; }
+    [[nodiscard]] QPushButton* interruptButton() const { return interruptBtn_; }
+    [[nodiscard]] QPushButton* restartShellButton() const { return restartShellBtn_; }
+    [[nodiscard]] QPushButton* checkWorkspaceButton() const { return checkWsBtn_; }
+    [[nodiscard]] QString diagnosticsSummaryText() const {
+        return diagSummaryLabel_ ? diagSummaryLabel_->text() : QString();
+    }
     [[nodiscard]] QString statusText() const { return jobStatusLabel_ ? jobStatusLabel_->text() : QString(); }
     [[nodiscard]] std::pair<uint16_t, uint16_t> computeViewportGrid() const;
     [[nodiscard]] QString kernelLogText() const { return kernelLogEdit_ ? kernelLogEdit_->toPlainText() : QString(); }
@@ -803,6 +830,7 @@ signals:
     void jobFinished(uint64_t jobId, std::optional<int64_t> exitCode);
     void diagnosticCountChanged(int count);
     void focusTerminalRequested();
+    void checkWorkspaceRequested();
     void statusNotification(const QString& msg, bool isError);
 
 protected:
@@ -822,15 +850,22 @@ private:
     uint64_t activeJobId_{0};
     uint64_t streamOffset_{0};
     bool jobRunning_{false};
+    bool shellMode_{false};
+    int idleDrainTicks_{0};
     QTimer* pollTimer_{nullptr};
 
     QPointer<QWidget> terminalWidget_;
     QLabel* jobStatusLabel_{nullptr};
+    QPushButton* interruptBtn_{nullptr};
+    QPushButton* restartShellBtn_{nullptr};
     QPushButton* cancelBtn_{nullptr};
     QPushButton* clearBtn_{nullptr};
     QPlainTextEdit* consoleEdit_{nullptr};
     QLineEdit* promptEdit_{nullptr};
     QPushButton* submitBtn_{nullptr};
+    QPointer<QWidget> diagnosticsWidget_;
+    QLabel* diagSummaryLabel_{nullptr};
+    QPushButton* checkWsBtn_{nullptr};
     QPointer<QTreeWidget> diagTree_;
     QPointer<QPlainTextEdit> kernelLogEdit_;
 
@@ -955,6 +990,8 @@ public:
     void triggerQuickFix();
     void refreshActiveDiagnostics();
     void refreshLspStatus();
+    void runWorkspaceCheck();
+    void closeCleanTabsForWorkspace(const QString& previousWorkspace);
 
 public slots:
     void showCommandPalette();

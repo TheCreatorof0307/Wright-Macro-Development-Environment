@@ -446,6 +446,133 @@ impl JobSupervisor {
         })
     }
 
+    /// Spawns a persistent interactive POSIX shell (`$SHELL`, fallback `/bin/bash`, `/bin/sh`)
+    /// inside an isolated PTY process group (`use_pty=true`, zero auto-timeout).
+    pub fn spawn_shell(
+        &self,
+        cwd: Option<&Path>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<JobSpawnInfo, SupervisorError> {
+        {
+            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let active = guard.values().filter(|j| j.state == JobState::Running).count();
+            if active >= MAX_CONCURRENT_JOBS {
+                return Err(SupervisorError::JobLimitReached);
+            }
+        }
+
+        let (base_name, canon_shell) = resolve_interactive_shell()?;
+        let sha256 = sha256_file_hex(&canon_shell)
+            .map_err(|_| SupervisorError::NotFound(base_name.clone()))?;
+
+        let exec_c = CString::new(canon_shell.to_string_lossy().as_bytes())
+            .map_err(|_| SupervisorError::InvalidArg("NUL byte in shell path".into()))?;
+        let arg_i = CString::new("-i").expect("valid cstr");
+        let argv_ptrs: [*const c_char; 3] = [exec_c.as_ptr(), arg_i.as_ptr(), std::ptr::null()];
+
+        let env_strs = build_safe_envp();
+        let mut env_ptrs: Vec<*const c_char> = env_strs.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
+
+        let cwd_c = match cwd {
+            Some(p) => {
+                if !p.is_dir() {
+                    return Err(SupervisorError::InvalidArg(format!(
+                        "cwd is not a directory: {}",
+                        p.display()
+                    )));
+                }
+                Some(
+                    CString::new(p.to_string_lossy().as_bytes())
+                        .map_err(|_| SupervisorError::InvalidArg("NUL byte in cwd".into()))?,
+                )
+            }
+            None => None,
+        };
+        let cwd_ptr = cwd_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+
+        let mut pid: c_int = -1;
+        let mut out_fd: c_int = -1;
+        let mut in_fd: c_int = -1;
+
+        // SAFETY: All C strings remain alive and NUL-terminated across `wright_spawn_job`.
+        let rc = unsafe {
+            wright_spawn_job(
+                exec_c.as_ptr(),
+                argv_ptrs.as_ptr(),
+                env_ptrs.as_ptr(),
+                cwd_ptr,
+                1,
+                cols.max(40),
+                rows.max(8),
+                &mut pid,
+                &mut out_fd,
+                &mut in_fd,
+            )
+        };
+        if rc != 0 || pid <= 1 || out_fd < 0 {
+            return Err(SupervisorError::Syscall(rc));
+        }
+
+        let job_id = self.inner.next_job_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut guard = self.inner.jobs.lock().expect("jobs lock");
+            guard.insert(
+                job_id,
+                JobRecord {
+                    job_id,
+                    pid,
+                    use_pty: true,
+                    master_or_stdout_fd: out_fd,
+                    stdin_fd: in_fd,
+                    tool: base_name.clone(),
+                    args: vec!["-i".into()],
+                    tier: CapabilityTier::Tier0Read,
+                    sha256: sha256.clone(),
+                    state: JobState::Running,
+                    exit_code: None,
+                    signal: None,
+                    deadline: None,
+                    cancel_requested: false,
+                    ring: OutputRing::default(),
+                },
+            );
+        }
+        self.wake();
+
+        Ok(JobSpawnInfo {
+            job_id,
+            pid,
+            tool: base_name,
+            tier: CapabilityTier::Tier0Read,
+            sha256,
+            use_pty: true,
+        })
+    }
+
+    /// Sends SIGINT cleanly to the foreground process (`\x03` ETX over PTY line discipline,
+    /// preserving the persistent interactive shell itself).
+    pub fn interrupt_job(&self, job_id: u64) -> Result<(), SupervisorError> {
+        let (use_pty, pid) = {
+            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let job = guard
+                .get(&job_id)
+                .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
+            if job.state != JobState::Running {
+                return Err(SupervisorError::InvalidArg("job is not running".into()));
+            }
+            (job.use_pty, job.pid)
+        };
+        if use_pty {
+            let _ = self.write_job(job_id, b"\x03")?;
+        } else {
+            // SAFETY: Sends SIGINT strictly to the isolated non-PTY job pgroup.
+            unsafe { wright_kill_pgroup(pid, libc::SIGINT) };
+        }
+        Ok(())
+    }
+
     pub fn read_job(
         &self,
         job_id: u64,
@@ -992,6 +1119,34 @@ fn resolve_capability_checked(
     Ok(resolved)
 }
 
+fn resolve_interactive_shell() -> Result<(String, PathBuf), SupervisorError> {
+    let mut candidates = Vec::new();
+    if let Ok(sh) = std::env::var("SHELL") {
+        let trimmed = sh.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    candidates.push(PathBuf::from("/bin/bash"));
+    candidates.push(PathBuf::from("/usr/bin/bash"));
+    candidates.push(PathBuf::from("/bin/sh"));
+
+    for cand in candidates {
+        if let Ok(meta) = fs::metadata(&cand)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            let canon = fs::canonicalize(&cand).unwrap_or(cand);
+            let base = canon
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "sh".into());
+            return Ok((base, canon));
+        }
+    }
+    Err(SupervisorError::NotFound("POSIX shell ($SHELL / /bin/bash / /bin/sh)".into()))
+}
+
 fn build_safe_envp() -> Vec<CString> {
     let mut vars: Vec<(String, String)> = Vec::new();
     for key in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"] {
@@ -1003,6 +1158,8 @@ fn build_safe_envp() -> Vec<CString> {
         vars.push(("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()));
     }
     vars.push(("TERM".into(), "xterm-256color".into()));
+    vars.push(("COLORTERM".into(), "truecolor".into()));
+    vars.push(("PS1".into(), "wright:\\w$ ".into()));
     vars.push(("CARGO_BUILD_JOBS".into(), "2".into()));
     vars.push(("GOMAXPROCS".into(), "2".into()));
     vars.push(("MAKEFLAGS".into(), "-j2".into()));
@@ -1655,5 +1812,99 @@ mod tests {
         println!(
             "M9_RELEASE_BENCH: parse_diag_1k p50={dp50}us p99={dp99}us | job_spawn_reap p50={sp50}us p99={sp99}us"
         );
+    }
+
+    #[test]
+    fn test_m185_persistent_shell_cd_pipes_and_sigint() {
+        struct M185ShellSandbox {
+            root: PathBuf,
+        }
+        impl M185ShellSandbox {
+            fn new() -> Self {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let root = PathBuf::from(format!("/tmp/wright-m185-shell-{nanos}"));
+                fs::create_dir_all(root.join("subdir")).expect("mkdir m185");
+                Self { root }
+            }
+        }
+        impl Drop for M185ShellSandbox {
+            fn drop(&mut self) {
+                if self.root.to_string_lossy().starts_with("/tmp/wright-m185-") {
+                    let _ = fs::remove_dir_all(&self.root);
+                }
+            }
+        }
+
+        let sb = M185ShellSandbox::new();
+        let db = sb.root.join("caps.db");
+        let sup = JobSupervisor::new(db, [0x42; 32]).expect("start supervisor");
+        let sh = sup
+            .spawn_shell(Some(&sb.root), 100, 30)
+            .expect("spawn persistent shell");
+        assert!(sh.use_pty);
+
+        let mut offset = 0u64;
+        let mut acc = String::new();
+        let read_until = |sup: &JobSupervisor, jid: u64, off: &mut u64, acc: &mut String, needle: &str| {
+            let dl = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < dl {
+                if let Ok(r) = sup.read_job(jid, *off, 65536) {
+                    *off = r.next_offset;
+                    if !r.data.is_empty() {
+                        acc.push_str(&strip_ansi_sequences(&String::from_utf8_lossy(&r.data)));
+                    }
+                    if acc.contains(needle) {
+                        return true;
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+
+        // 1. Stateful `cd subdir` + subsequent separate `pwd`
+        sup.write_job(sh.job_id, b"cd subdir\n").expect("write cd");
+        thread::sleep(Duration::from_millis(80));
+        sup.write_job(sh.job_id, b"pwd\n").expect("write pwd");
+        let expected_sub = sb.root.join("subdir").to_string_lossy().into_owned();
+        assert!(
+            read_until(&sup, sh.job_id, &mut offset, &mut acc, &expected_sub),
+            "persistent shell lost cd cwd: {acc}"
+        );
+
+        // 2. POSIX pipes + count
+        sup.write_job(sh.job_id, b"printf \"a\\nb\\nc\\n\" | wc -l | awk '{print \"PIPE_CNT=\"$1}'\n")
+            .expect("write pipe");
+        assert!(
+            read_until(&sup, sh.job_id, &mut offset, &mut acc, "PIPE_CNT=3"),
+            "pipe failed in shell: {acc}"
+        );
+
+        // 3. Ctrl+C (\x03) interrupts long-running child without killing persistent shell
+        sup.write_job(sh.job_id, b"sleep 30\n").expect("write sleep");
+        thread::sleep(Duration::from_millis(120));
+        sup.interrupt_job(sh.job_id).expect("send ctrl-c");
+        thread::sleep(Duration::from_millis(120));
+        sup.write_job(sh.job_id, b"echo ALIVE_AFTER_CTRL_C\n")
+            .expect("write echo after ctrl-c");
+        assert!(
+            read_until(&sup, sh.job_id, &mut offset, &mut acc, "ALIVE_AFTER_CTRL_C"),
+            "shell died on Ctrl+C: {acc}"
+        );
+        assert_eq!(sup.read_job(sh.job_id, offset, 64).unwrap().state, JobState::Running);
+
+        // 4. Clean exit & 0 zombies
+        sup.write_job(sh.job_id, b"exit 0\n").expect("exit shell");
+        let wait_dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < wait_dl {
+            if sup.read_job(sh.job_id, offset, 64).unwrap().state != JobState::Running {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(sup.read_job(sh.job_id, offset, 64).unwrap().state, JobState::Running);
     }
 }
