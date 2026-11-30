@@ -388,6 +388,7 @@ struct JobReadResult {
     std::optional<int64_t> exitCode;
     std::optional<int64_t> signal;
     QString chunk;
+    QByteArray rawData;
     uint64_t nextOffset{0};
     uint64_t streamOffset{0};
     uint64_t headOffset{0};
@@ -802,6 +803,173 @@ struct LspStatusResult {
     QString error;
 };
 
+// M20 Flagship Major Upgrade: GDB/MI3 Debugger, Visual Git Workbench, Workspace Search/Replace
+struct DebugBreakpointInfo {
+    bool ok{false};
+    QString id;
+    QString file;
+    uint32_t line{0};
+    bool verified{false};
+    QString addr;
+    QString error;
+};
+
+struct DebugStackFrame {
+    uint32_t level{0};
+    QString func;
+    QString file;
+    uint32_t line{0};
+    QString addr;
+};
+
+struct DebugVarInfo {
+    QString name;
+    QString typeName;
+    QString value;
+};
+
+struct DebugRegisterInfo {
+    QString name;
+    QString value;
+};
+
+struct DebugLaunchResult {
+    bool ok{false};
+    QString sessionId;
+    QString state;
+    QString stopReason;
+    QString file;
+    uint32_t line{0};
+    QString func;
+    std::vector<DebugBreakpointInfo> breakpoints;
+    QStringList output;
+    QString error;
+};
+
+struct DebugStepResult {
+    bool ok{false};
+    QString sessionId;
+    QString state;
+    QString stopReason;
+    QString file;
+    uint32_t line{0};
+    QString func;
+    QStringList output;
+    QString error;
+};
+
+struct DebugInspectResult {
+    bool ok{false};
+    std::vector<DebugStackFrame> frames;
+    std::vector<DebugVarInfo> locals;
+    std::vector<DebugVarInfo> watches;
+    std::vector<DebugRegisterInfo> registers;
+    QString memoryAddr;
+    QString memoryHex;
+    QString error;
+};
+
+struct GitFileStatusItem {
+    QString path;
+    QString indexStatus;
+    QString worktreeStatus;
+    QString badge;
+    bool staged{false};
+    bool unstaged{false};
+};
+
+struct GitStatusResult {
+    bool ok{false};
+    bool isRepo{false};
+    QString repoRoot;
+    QString branch;
+    QString headShort;
+    std::vector<GitFileStatusItem> files;
+    QString error;
+};
+
+struct GitHunkItem {
+    uint32_t hunkIndex{0};
+    QString header;
+    QStringList lines;
+    QString patchText;
+};
+
+struct GitDiffHunksResult {
+    bool ok{false};
+    std::vector<GitHunkItem> hunks;
+    QString error;
+};
+
+struct GitBranchItem {
+    QString name;
+    bool current{false};
+};
+
+struct GitBranchesResult {
+    bool ok{false};
+    std::vector<GitBranchItem> branches;
+    QString error;
+};
+
+struct GitLogItem {
+    QString graph;
+    QString shortHash;
+    QString refs;
+    QString author;
+    QString date;
+    QString subject;
+};
+
+struct GitLogResult {
+    bool ok{false};
+    std::vector<GitLogItem> entries;
+    QString error;
+};
+
+struct GitBlameItem {
+    uint32_t line{0};
+    QString shortHash;
+    QString author;
+    QString date;
+    QString summary;
+};
+
+struct GitBlameResult {
+    bool ok{false};
+    std::vector<GitBlameItem> lines;
+    QString error;
+};
+
+struct GitOpResult {
+    bool ok{false};
+    QString commitSha;
+    QString error;
+};
+
+struct WorkspaceSearchMatch {
+    QString file;
+    uint32_t line{0};
+    uint32_t col{0};
+    QString lineText;
+    uint32_t matchStart{0};
+    uint32_t matchEnd{0};
+};
+
+struct WorkspaceSearchResult {
+    bool ok{false};
+    std::vector<WorkspaceSearchMatch> matches;
+    QString error;
+};
+
+struct WorkspaceReplaceResult {
+    bool ok{false};
+    uint64_t filesTouched{0};
+    uint64_t totalReplacements{0};
+    QuarantinedPatchBundleResult bundle;
+    QString error;
+};
+
 class WrightKernelClient : public QObject {
     Q_OBJECT
 
@@ -1091,6 +1259,90 @@ public:
         uint32_t line,
         int timeoutMs = 5000);
     [[nodiscard]] LspStatusResult lspStatus(int timeoutMs = 3000);
+
+    // M20 Native GDB/MI3 Debugger (6 RPCs)
+    [[nodiscard]] DebugLaunchResult debugLaunch(
+        const QString& workspaceRoot,
+        const QString& binaryPath,
+        const QStringList& args = {},
+        const std::vector<std::pair<QString, uint32_t>>& breakpoints = {},
+        int timeoutMs = 15000);
+    [[nodiscard]] DebugBreakpointInfo debugSetBreakpoint(
+        const QString& sessionId,
+        const QString& file,
+        uint32_t line,
+        int timeoutMs = 8000);
+    [[nodiscard]] bool debugRemoveBreakpoint(
+        const QString& sessionId,
+        const QString& bpId,
+        int timeoutMs = 8000);
+    [[nodiscard]] DebugStepResult debugCommand(
+        const QString& sessionId,
+        const QString& action,
+        int timeoutMs = 10000);
+    [[nodiscard]] DebugInspectResult debugInspect(
+        const QString& sessionId,
+        const QStringList& watchExprs = {},
+        const QString& memAddr = {},
+        uint32_t memLen = 64,
+        int timeoutMs = 10000);
+    [[nodiscard]] bool debugStop(const QString& sessionId, int timeoutMs = 8000);
+
+    // M20 Offline Visual Git Workbench & Blame (12 RPCs)
+    [[nodiscard]] GitStatusResult gitStatus(const QString& workspaceRoot, int timeoutMs = 8000);
+    [[nodiscard]] GitDiffHunksResult gitDiffHunks(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        bool staged = false,
+        int timeoutMs = 8000);
+    [[nodiscard]] GitOpResult gitStageFile(const QString& workspaceRoot, const QString& relPath, int timeoutMs = 8000);
+    [[nodiscard]] GitOpResult gitUnstageFile(const QString& workspaceRoot, const QString& relPath, int timeoutMs = 8000);
+    [[nodiscard]] GitOpResult gitDiscardFile(const QString& workspaceRoot, const QString& relPath, int timeoutMs = 8000);
+    [[nodiscard]] GitOpResult gitStageHunk(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        uint32_t hunkIndex,
+        int timeoutMs = 8000);
+    [[nodiscard]] GitOpResult gitUnstageHunk(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        uint32_t hunkIndex,
+        int timeoutMs = 8000);
+    [[nodiscard]] GitOpResult gitCommitVerified(
+        const QString& workspaceRoot,
+        const QString& message,
+        int timeoutMs = 15000);
+    [[nodiscard]] GitBranchesResult gitBranches(const QString& workspaceRoot, int timeoutMs = 8000);
+    [[nodiscard]] GitOpResult gitCheckoutBranch(
+        const QString& workspaceRoot,
+        const QString& branch,
+        bool create = false,
+        int timeoutMs = 8000);
+    [[nodiscard]] GitLogResult gitLogGraph(
+        const QString& workspaceRoot,
+        uint32_t limit = 50,
+        int timeoutMs = 8000);
+    [[nodiscard]] GitBlameResult gitBlame(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        int timeoutMs = 10000);
+
+    // M20 Workspace Search & Quarantine Replace (2 RPCs)
+    [[nodiscard]] WorkspaceSearchResult workspaceSearch(
+        const QString& workspaceRoot,
+        const QString& query,
+        bool regex = false,
+        bool caseSensitive = false,
+        const QString& globFilter = {},
+        int timeoutMs = 12000);
+    [[nodiscard]] WorkspaceReplaceResult workspaceReplaceQuarantine(
+        const QString& workspaceRoot,
+        const QString& query,
+        const QString& replacement,
+        bool regex = false,
+        bool caseSensitive = false,
+        const QStringList& selectedFiles = {},
+        int timeoutMs = 20000);
 
 private:
     std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);

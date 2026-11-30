@@ -1674,6 +1674,14 @@ JobReadResult WrightKernelClient::jobRead(uint64_t jobId, uint64_t sinceOffset, 
         res.exitCode = parseOptInt(mapFind(m, QStringLiteral("exit_code")));
         res.signal = parseOptInt(mapFind(m, QStringLiteral("signal")));
         res.chunk = asQString(mapFind(m, QStringLiteral("data")));
+        if (const auto* rv = mapFind(m, QStringLiteral("raw_data"))) {
+            if (const auto* ba = std::get_if<QByteArray>(&rv->data)) {
+                res.rawData = *ba;
+            }
+        }
+        if (res.rawData.isEmpty() && !res.chunk.isEmpty()) {
+            res.rawData = res.chunk.toUtf8();
+        }
         res.nextOffset = asUint(mapFind(m, QStringLiteral("next_offset")));
         res.streamOffset = asUint(mapFind(m, QStringLiteral("stream_offset")));
         res.headOffset = asUint(mapFind(m, QStringLiteral("head_offset")));
@@ -2763,6 +2771,540 @@ LspStatusResult WrightKernelClient::lspStatus(int timeoutMs) {
                         info.lastError = asQString(mapFind(*sm, QStringLiteral("last_error")));
                         res.servers.push_back(std::move(info));
                     }
+                }
+            }
+        });
+}
+
+// ============================================================================
+// M20 Native GDB/MI3 Debugger RPCs
+// ============================================================================
+
+DebugLaunchResult WrightKernelClient::debugLaunch(
+    const QString& workspaceRoot,
+    const QString& binaryPath,
+    const QStringList& args,
+    const std::vector<std::pair<QString, uint32_t>>& breakpoints,
+    int timeoutMs) {
+    QString err;
+    MsgArray argsArr;
+    for (const auto& a : args) argsArr.emplace_back(a);
+    MsgArray bpArr;
+    for (const auto& [f, ln] : breakpoints) {
+        bpArr.emplace_back(MsgMap{
+            {MsgValue::fromStr("file"), MsgValue(f)},
+            {MsgValue::fromStr("line"), MsgValue(static_cast<uint64_t>(ln))},
+        });
+    }
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("debug_launch")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("binary_path"), MsgValue(binaryPath)},
+        {MsgValue::fromStr("args"), MsgValue(std::move(argsArr))},
+        {MsgValue::fromStr("breakpoints"), MsgValue(std::move(bpArr))},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<DebugLaunchResult>(
+        resp, err, "debug_launch", [](const MsgMap& m, DebugLaunchResult& res) {
+            res.sessionId = asQString(mapFind(m, QStringLiteral("session_id")));
+            res.state = asQString(mapFind(m, QStringLiteral("state")));
+            res.stopReason = asQString(mapFind(m, QStringLiteral("stop_reason")));
+            res.file = asQString(mapFind(m, QStringLiteral("file")));
+            res.line = static_cast<uint32_t>(asUint(mapFind(m, QStringLiteral("line"))));
+            res.func = asQString(mapFind(m, QStringLiteral("func")));
+            if (const auto* bv = mapFind(m, QStringLiteral("breakpoints"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&bv->data)) {
+                    for (const auto& entry : *arr) {
+                        const auto* bm = std::get_if<MsgMap>(&entry.data);
+                        if (!bm) continue;
+                        DebugBreakpointInfo bp;
+                        bp.ok = true;
+                        bp.id = asQString(mapFind(*bm, QStringLiteral("id")));
+                        bp.file = asQString(mapFind(*bm, QStringLiteral("file")));
+                        bp.line = static_cast<uint32_t>(asUint(mapFind(*bm, QStringLiteral("line"))));
+                        bp.verified = asBool(mapFind(*bm, QStringLiteral("verified")));
+                        bp.addr = asQString(mapFind(*bm, QStringLiteral("addr")));
+                        res.breakpoints.push_back(std::move(bp));
+                    }
+                }
+            }
+            if (const auto* ov = mapFind(m, QStringLiteral("output"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&ov->data)) {
+                    for (const auto& e : *arr) res.output.append(asQString(&e));
+                }
+            }
+        });
+}
+
+DebugBreakpointInfo WrightKernelClient::debugSetBreakpoint(
+    const QString& sessionId,
+    const QString& file,
+    uint32_t line,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("debug_set_breakpoint")},
+        {MsgValue::fromStr("session_id"), MsgValue(sessionId)},
+        {MsgValue::fromStr("file"), MsgValue(file)},
+        {MsgValue::fromStr("line"), MsgValue(static_cast<uint64_t>(line))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<DebugBreakpointInfo>(
+        resp, err, "debug_set_breakpoint", [](const MsgMap& m, DebugBreakpointInfo& res) {
+            res.id = asQString(mapFind(m, QStringLiteral("id")));
+            res.file = asQString(mapFind(m, QStringLiteral("file")));
+            res.line = static_cast<uint32_t>(asUint(mapFind(m, QStringLiteral("line"))));
+            res.verified = asBool(mapFind(m, QStringLiteral("verified")));
+            res.addr = asQString(mapFind(m, QStringLiteral("addr")));
+        });
+}
+
+bool WrightKernelClient::debugRemoveBreakpoint(
+    const QString& sessionId,
+    const QString& bpId,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("debug_remove_breakpoint")},
+        {MsgValue::fromStr("session_id"), MsgValue(sessionId)},
+        {MsgValue::fromStr("bp_id"), MsgValue(bpId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    const auto r = parseRpcResponse<GitOpResult>(resp, err, "debug_remove_breakpoint", [](const MsgMap&, GitOpResult&) {});
+    return r.ok;
+}
+
+DebugStepResult WrightKernelClient::debugCommand(
+    const QString& sessionId,
+    const QString& action,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("debug_command")},
+        {MsgValue::fromStr("session_id"), MsgValue(sessionId)},
+        {MsgValue::fromStr("action"), MsgValue(action)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<DebugStepResult>(
+        resp, err, "debug_command", [](const MsgMap& m, DebugStepResult& res) {
+            res.sessionId = asQString(mapFind(m, QStringLiteral("session_id")));
+            res.state = asQString(mapFind(m, QStringLiteral("state")));
+            res.stopReason = asQString(mapFind(m, QStringLiteral("stop_reason")));
+            res.file = asQString(mapFind(m, QStringLiteral("file")));
+            res.line = static_cast<uint32_t>(asUint(mapFind(m, QStringLiteral("line"))));
+            res.func = asQString(mapFind(m, QStringLiteral("func")));
+            if (const auto* ov = mapFind(m, QStringLiteral("output"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&ov->data)) {
+                    for (const auto& e : *arr) res.output.append(asQString(&e));
+                }
+            }
+        });
+}
+
+DebugInspectResult WrightKernelClient::debugInspect(
+    const QString& sessionId,
+    const QStringList& watchExprs,
+    const QString& memAddr,
+    uint32_t memLen,
+    int timeoutMs) {
+    QString err;
+    MsgArray wArr;
+    for (const auto& w : watchExprs) wArr.emplace_back(w);
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("debug_inspect")},
+        {MsgValue::fromStr("session_id"), MsgValue(sessionId)},
+        {MsgValue::fromStr("watch_exprs"), MsgValue(std::move(wArr))},
+        {MsgValue::fromStr("mem_addr"), MsgValue(memAddr)},
+        {MsgValue::fromStr("mem_len"), MsgValue(static_cast<uint64_t>(memLen))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<DebugInspectResult>(
+        resp, err, "debug_inspect", [](const MsgMap& m, DebugInspectResult& res) {
+            if (const auto* fv = mapFind(m, QStringLiteral("frames"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&fv->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* fm = std::get_if<MsgMap>(&e.data);
+                        if (!fm) continue;
+                        DebugStackFrame fr;
+                        fr.level = static_cast<uint32_t>(asUint(mapFind(*fm, QStringLiteral("level"))));
+                        fr.func = asQString(mapFind(*fm, QStringLiteral("func")));
+                        fr.file = asQString(mapFind(*fm, QStringLiteral("file")));
+                        fr.line = static_cast<uint32_t>(asUint(mapFind(*fm, QStringLiteral("line"))));
+                        fr.addr = asQString(mapFind(*fm, QStringLiteral("addr")));
+                        res.frames.push_back(std::move(fr));
+                    }
+                }
+            }
+            auto fillVars = [](const MsgValue* v, std::vector<DebugVarInfo>& out) {
+                if (!v) return;
+                if (const auto* arr = std::get_if<MsgArray>(&v->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* vm = std::get_if<MsgMap>(&e.data);
+                        if (!vm) continue;
+                        DebugVarInfo info;
+                        info.name = asQString(mapFind(*vm, QStringLiteral("name")));
+                        info.typeName = asQString(mapFind(*vm, QStringLiteral("type_name")));
+                        info.value = asQString(mapFind(*vm, QStringLiteral("value")));
+                        out.push_back(std::move(info));
+                    }
+                }
+            };
+            fillVars(mapFind(m, QStringLiteral("locals")), res.locals);
+            fillVars(mapFind(m, QStringLiteral("watches")), res.watches);
+            if (const auto* rv = mapFind(m, QStringLiteral("registers"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&rv->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* rm = std::get_if<MsgMap>(&e.data);
+                        if (!rm) continue;
+                        res.registers.push_back(DebugRegisterInfo{
+                            asQString(mapFind(*rm, QStringLiteral("name"))),
+                            asQString(mapFind(*rm, QStringLiteral("value"))),
+                        });
+                    }
+                }
+            }
+            res.memoryAddr = asQString(mapFind(m, QStringLiteral("memory_addr")));
+            res.memoryHex = asQString(mapFind(m, QStringLiteral("memory_hex")));
+        });
+}
+
+bool WrightKernelClient::debugStop(const QString& sessionId, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("debug_stop")},
+        {MsgValue::fromStr("session_id"), MsgValue(sessionId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitOpResult>(resp, err, "debug_stop", [](const MsgMap&, GitOpResult&) {}).ok;
+}
+
+// ============================================================================
+// M20 Offline Visual Git Workbench & Blame RPCs
+// ============================================================================
+
+GitStatusResult WrightKernelClient::gitStatus(const QString& workspaceRoot, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_status")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitStatusResult>(
+        resp, err, "git_status", [](const MsgMap& m, GitStatusResult& res) {
+            res.isRepo = asBool(mapFind(m, QStringLiteral("is_repo")));
+            res.repoRoot = asQString(mapFind(m, QStringLiteral("repo_root")));
+            res.branch = asQString(mapFind(m, QStringLiteral("branch")));
+            res.headShort = asQString(mapFind(m, QStringLiteral("head_short")));
+            if (const auto* fv = mapFind(m, QStringLiteral("files"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&fv->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* fm = std::get_if<MsgMap>(&e.data);
+                        if (!fm) continue;
+                        GitFileStatusItem it;
+                        it.path = asQString(mapFind(*fm, QStringLiteral("path")));
+                        it.indexStatus = asQString(mapFind(*fm, QStringLiteral("index_status")));
+                        it.worktreeStatus = asQString(mapFind(*fm, QStringLiteral("worktree_status")));
+                        it.badge = asQString(mapFind(*fm, QStringLiteral("badge")));
+                        it.staged = asBool(mapFind(*fm, QStringLiteral("staged")));
+                        it.unstaged = asBool(mapFind(*fm, QStringLiteral("unstaged")));
+                        res.files.push_back(std::move(it));
+                    }
+                }
+            }
+        });
+}
+
+GitDiffHunksResult WrightKernelClient::gitDiffHunks(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    bool staged,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_diff_hunks")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        {MsgValue::fromStr("staged"), MsgValue(staged)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitDiffHunksResult>(
+        resp, err, "git_diff_hunks", [](const MsgMap& m, GitDiffHunksResult& res) {
+            if (const auto* hv = mapFind(m, QStringLiteral("hunks"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&hv->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* hm = std::get_if<MsgMap>(&e.data);
+                        if (!hm) continue;
+                        GitHunkItem h;
+                        h.hunkIndex = static_cast<uint32_t>(asUint(mapFind(*hm, QStringLiteral("hunk_index"))));
+                        h.header = asQString(mapFind(*hm, QStringLiteral("header")));
+                        h.patchText = asQString(mapFind(*hm, QStringLiteral("patch_text")));
+                        if (const auto* lv = mapFind(*hm, QStringLiteral("lines"))) {
+                            if (const auto* larr = std::get_if<MsgArray>(&lv->data)) {
+                                for (const auto& ln : *larr) h.lines.append(asQString(&ln));
+                            }
+                        }
+                        res.hunks.push_back(std::move(h));
+                    }
+                }
+            }
+        });
+}
+
+GitOpResult WrightKernelClient::gitStageFile(const QString& workspaceRoot, const QString& relPath, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_stage_file")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitOpResult>(resp, err, "git_stage_file", [](const MsgMap&, GitOpResult&) {});
+}
+
+GitOpResult WrightKernelClient::gitUnstageFile(const QString& workspaceRoot, const QString& relPath, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_unstage_file")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitOpResult>(resp, err, "git_unstage_file", [](const MsgMap&, GitOpResult&) {});
+}
+
+GitOpResult WrightKernelClient::gitDiscardFile(const QString& workspaceRoot, const QString& relPath, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_discard_file")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitOpResult>(resp, err, "git_discard_file", [](const MsgMap&, GitOpResult&) {});
+}
+
+GitOpResult WrightKernelClient::gitStageHunk(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    uint32_t hunkIndex,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_stage_hunk")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        {MsgValue::fromStr("hunk_index"), MsgValue(static_cast<uint64_t>(hunkIndex))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitOpResult>(resp, err, "git_stage_hunk", [](const MsgMap&, GitOpResult&) {});
+}
+
+GitOpResult WrightKernelClient::gitUnstageHunk(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    uint32_t hunkIndex,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_unstage_hunk")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        {MsgValue::fromStr("hunk_index"), MsgValue(static_cast<uint64_t>(hunkIndex))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitOpResult>(resp, err, "git_unstage_hunk", [](const MsgMap&, GitOpResult&) {});
+}
+
+GitOpResult WrightKernelClient::gitCommitVerified(
+    const QString& workspaceRoot,
+    const QString& message,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_commit_verified")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("message"), MsgValue(message)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitOpResult>(resp, err, "git_commit_verified", [](const MsgMap& m, GitOpResult& res) {
+        res.commitSha = asQString(mapFind(m, QStringLiteral("commit_sha")));
+    });
+}
+
+GitBranchesResult WrightKernelClient::gitBranches(const QString& workspaceRoot, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_branches")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitBranchesResult>(
+        resp, err, "git_branches", [](const MsgMap& m, GitBranchesResult& res) {
+            if (const auto* bv = mapFind(m, QStringLiteral("branches"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&bv->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* bm = std::get_if<MsgMap>(&e.data);
+                        if (!bm) continue;
+                        res.branches.push_back(GitBranchItem{
+                            asQString(mapFind(*bm, QStringLiteral("name"))),
+                            asBool(mapFind(*bm, QStringLiteral("current"))),
+                        });
+                    }
+                }
+            }
+        });
+}
+
+GitOpResult WrightKernelClient::gitCheckoutBranch(
+    const QString& workspaceRoot,
+    const QString& branch,
+    bool create,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_checkout_branch")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("branch"), MsgValue(branch)},
+        {MsgValue::fromStr("create"), MsgValue(create)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitOpResult>(resp, err, "git_checkout_branch", [](const MsgMap&, GitOpResult&) {});
+}
+
+GitLogResult WrightKernelClient::gitLogGraph(
+    const QString& workspaceRoot,
+    uint32_t limit,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_log_graph")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("limit"), MsgValue(static_cast<uint64_t>(limit))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitLogResult>(
+        resp, err, "git_log_graph", [](const MsgMap& m, GitLogResult& res) {
+            if (const auto* ev = mapFind(m, QStringLiteral("entries"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&ev->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* lm = std::get_if<MsgMap>(&e.data);
+                        if (!lm) continue;
+                        GitLogItem it;
+                        it.graph = asQString(mapFind(*lm, QStringLiteral("graph")));
+                        it.shortHash = asQString(mapFind(*lm, QStringLiteral("short_hash")));
+                        it.refs = asQString(mapFind(*lm, QStringLiteral("refs")));
+                        it.author = asQString(mapFind(*lm, QStringLiteral("author")));
+                        it.date = asQString(mapFind(*lm, QStringLiteral("date")));
+                        it.subject = asQString(mapFind(*lm, QStringLiteral("subject")));
+                        res.entries.push_back(std::move(it));
+                    }
+                }
+            }
+        });
+}
+
+GitBlameResult WrightKernelClient::gitBlame(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("git_blame")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<GitBlameResult>(
+        resp, err, "git_blame", [](const MsgMap& m, GitBlameResult& res) {
+            if (const auto* lv = mapFind(m, QStringLiteral("lines"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&lv->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* bm = std::get_if<MsgMap>(&e.data);
+                        if (!bm) continue;
+                        GitBlameItem it;
+                        it.line = static_cast<uint32_t>(asUint(mapFind(*bm, QStringLiteral("line"))));
+                        it.shortHash = asQString(mapFind(*bm, QStringLiteral("short_hash")));
+                        it.author = asQString(mapFind(*bm, QStringLiteral("author")));
+                        it.date = asQString(mapFind(*bm, QStringLiteral("date")));
+                        it.summary = asQString(mapFind(*bm, QStringLiteral("summary")));
+                        res.lines.push_back(std::move(it));
+                    }
+                }
+            }
+        });
+}
+
+// ============================================================================
+// M20 Workspace Search & Quarantine Replace RPCs
+// ============================================================================
+
+WorkspaceSearchResult WrightKernelClient::workspaceSearch(
+    const QString& workspaceRoot,
+    const QString& query,
+    bool regex,
+    bool caseSensitive,
+    const QString& globFilter,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("workspace_search")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("query"), MsgValue(query)},
+        {MsgValue::fromStr("regex"), MsgValue(regex)},
+        {MsgValue::fromStr("case_sensitive"), MsgValue(caseSensitive)},
+        {MsgValue::fromStr("glob"), MsgValue(globFilter)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<WorkspaceSearchResult>(
+        resp, err, "workspace_search", [](const MsgMap& m, WorkspaceSearchResult& res) {
+            if (const auto* mv = mapFind(m, QStringLiteral("matches"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&mv->data)) {
+                    for (const auto& e : *arr) {
+                        const auto* mm = std::get_if<MsgMap>(&e.data);
+                        if (!mm) continue;
+                        WorkspaceSearchMatch hit;
+                        hit.file = asQString(mapFind(*mm, QStringLiteral("file")));
+                        hit.line = static_cast<uint32_t>(asUint(mapFind(*mm, QStringLiteral("line"))));
+                        hit.col = static_cast<uint32_t>(asUint(mapFind(*mm, QStringLiteral("col"))));
+                        hit.lineText = asQString(mapFind(*mm, QStringLiteral("line_text")));
+                        hit.matchStart = static_cast<uint32_t>(asUint(mapFind(*mm, QStringLiteral("match_start"))));
+                        hit.matchEnd = static_cast<uint32_t>(asUint(mapFind(*mm, QStringLiteral("match_end"))));
+                        res.matches.push_back(std::move(hit));
+                    }
+                }
+            }
+        });
+}
+
+WorkspaceReplaceResult WrightKernelClient::workspaceReplaceQuarantine(
+    const QString& workspaceRoot,
+    const QString& query,
+    const QString& replacement,
+    bool regex,
+    bool caseSensitive,
+    const QStringList& selectedFiles,
+    int timeoutMs) {
+    QString err;
+    MsgArray filesArr;
+    for (const auto& f : selectedFiles) filesArr.emplace_back(f);
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("workspace_replace_quarantine")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("query"), MsgValue(query)},
+        {MsgValue::fromStr("replacement"), MsgValue(replacement)},
+        {MsgValue::fromStr("regex"), MsgValue(regex)},
+        {MsgValue::fromStr("case_sensitive"), MsgValue(caseSensitive)},
+        {MsgValue::fromStr("selected_files"), MsgValue(std::move(filesArr))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<WorkspaceReplaceResult>(
+        resp, err, "workspace_replace_quarantine", [](const MsgMap& m, WorkspaceReplaceResult& res) {
+            res.filesTouched = asUint(mapFind(m, QStringLiteral("files_touched")));
+            res.totalReplacements = asUint(mapFind(m, QStringLiteral("total_replacements")));
+            if (const auto* bv = mapFind(m, QStringLiteral("bundle"))) {
+                if (const auto* bm = std::get_if<MsgMap>(&bv->data)) {
+                    res.bundle.ok = true;
+                    fillBundleResult(*bm, res.bundle);
                 }
             }
         });

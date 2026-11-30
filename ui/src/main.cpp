@@ -146,6 +146,30 @@ void LineNumberArea::paintEvent(QPaintEvent* event) {
     editor_->lineNumberAreaPaintEvent(event);
 }
 
+void LineNumberArea::mousePressEvent(QMouseEvent* event) {
+    editor_->lineNumberAreaMousePressEvent(event);
+}
+
+void MmapCodeView::lineNumberAreaMousePressEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton && !currentPath_.isEmpty()) {
+        QTextBlock block = firstVisibleBlock();
+        int blockNumber = block.blockNumber();
+        int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
+        int bottom = top + qRound(blockBoundingRect(block).height());
+        const int y = event->pos().y();
+        while (block.isValid()) {
+            if (block.isVisible() && y >= top && y < bottom) {
+                emit breakpointToggleRequested(currentPath_, static_cast<uint32_t>(blockNumber + 1));
+                return;
+            }
+            block = block.next();
+            top = bottom;
+            bottom = top + qRound(blockBoundingRect(block).height());
+            ++blockNumber;
+        }
+    }
+}
+
 MmapCodeView::MmapCodeView(QWidget* parent)
     : QPlainTextEdit(parent),
       lineNumberArea_(new LineNumberArea(this)),
@@ -182,7 +206,11 @@ int MmapCodeView::lineNumberAreaWidth() const {
         maxLines /= 10;
         ++digits;
     }
-    return 20 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * std::max(3, digits);
+    int baseW = 24 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * std::max(3, digits);
+    if (blameEnabled_) {
+        baseW += 176;
+    }
+    return baseW;
 }
 
 void MmapCodeView::lineNumberAreaPaintEvent(QPaintEvent* event) {
@@ -197,16 +225,56 @@ void MmapCodeView::lineNumberAreaPaintEvent(QPaintEvent* event) {
     int blockNumber = block.blockNumber();
     int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
     int bottom = top + qRound(blockBoundingRect(block).height());
+    const int numRightEdge = blameEnabled_ ? (lineNumberArea_->width() - 186) : (lineNumberArea_->width() - 10);
 
     while (block.isValid() && top <= event->rect().bottom()) {
         if (block.isVisible() && bottom >= event->rect().top()) {
-            const QString number = QString::number(blockNumber + 1);
+            const uint32_t lineNum = static_cast<uint32_t>(blockNumber + 1);
+            const QString number = QString::number(lineNum);
+
+            // Crimson breakpoint circle on left edge of gutter
+            if (breakpoints_.count(lineNum) > 0) {
+                painter.save();
+                painter.setRenderHint(QPainter::Antialiasing, true);
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor(0xEF, 0x44, 0x44));
+                const int d = 8;
+                const int cy = top + (fontMetrics().height() - d) / 2;
+                painter.drawEllipse(4, cy, d, d);
+                painter.restore();
+            }
+
+            // Active GDB instruction pointer marker
+            if (debugActiveLine_ == lineNum && debugActiveLine_ > 0) {
+                painter.save();
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor(0x34, 0xD3, 0x99));
+                const int midY = top + fontMetrics().height() / 2;
+                QPolygon arrow;
+                arrow << QPoint(4, midY - 4) << QPoint(12, midY) << QPoint(4, midY + 4);
+                painter.drawPolygon(arrow);
+                painter.restore();
+            }
+
             painter.setPen(blockNumber == curBlock ? QColor(0x38, 0xbd, 0xf8) : QColor(0x47, 0x55, 0x69));
-            painter.drawText(0, top, lineNumberArea_->width() - 10, fontMetrics().height(),
+            painter.drawText(14, top, std::max(10, numRightEdge - 14), fontMetrics().height(),
                              Qt::AlignRight, number);
 
+            // Optional inline Git Blame column
+            if (blameEnabled_) {
+                const auto it = blameByLine_.find(lineNum);
+                if (it != blameByLine_.end()) {
+                    const QString shortAuth = it->second.author.left(10);
+                    const QString blameStr = QStringLiteral("%1 · %2 · %3")
+                                                 .arg(it->second.shortHash.left(7), shortAuth, it->second.date);
+                    painter.setPen(QColor(0x64, 0x74, 0x8B));
+                    painter.drawText(numRightEdge + 8, top, 170, fontMetrics().height(),
+                                     Qt::AlignLeft | Qt::TextSingleLine,
+                                     fontMetrics().elidedText(blameStr, Qt::ElideRight, 168));
+                }
+            }
+
             // Gutter marker for Premise/FFI/LSP inline diagnostics on this 1-based line.
-            const uint32_t lineNum = static_cast<uint32_t>(blockNumber + 1);
             int sevRank = 0;
             for (const auto& d : inlineDiagnostics_) {
                 if (d.line == lineNum) {
@@ -383,7 +451,175 @@ void MmapCodeView::rebuildExtraSelections() {
     curLine.cursor.clearSelection();
     extra.append(curLine);
 
+    if (debugActiveLine_ > 0) {
+        const QTextBlock dbBlk = document()->findBlockByNumber(static_cast<int>(debugActiveLine_ - 1));
+        if (dbBlk.isValid()) {
+            QTextEdit::ExtraSelection dbgSel;
+            dbgSel.format.setBackground(QColor(0x1E, 0x3A, 0x2F));
+            dbgSel.format.setProperty(QTextFormat::FullWidthSelection, true);
+            dbgSel.cursor = QTextCursor(dbBlk);
+            extra.append(dbgSel);
+        }
+    }
+
+    for (const QTextCursor& ec : extraCursors_) {
+        if (ec.hasSelection()) {
+            QTextEdit::ExtraSelection ms;
+            ms.format.setBackground(QColor(0x1D, 0x4E, 0xD8, 130));
+            ms.format.setForeground(QBrush(QColor(0xF8, 0xFA, 0xFC)));
+            ms.cursor = ec;
+            extra.append(ms);
+        }
+    }
+
     setExtraSelections(extra);
+}
+
+void MmapCodeView::setBreakpoints(std::set<uint32_t> lines) {
+    breakpoints_ = std::move(lines);
+    lineNumberArea_->update();
+}
+
+void MmapCodeView::setDebugActiveLine(uint32_t line) {
+    debugActiveLine_ = line;
+    rebuildExtraSelections();
+    lineNumberArea_->update();
+}
+
+void MmapCodeView::setGitBlameLines(std::vector<ipc::GitBlameItem> blameLines, bool enabled) {
+    blameEnabled_ = enabled;
+    blameByLine_.clear();
+    for (const auto& b : blameLines) {
+        if (b.line > 0) blameByLine_[b.line] = b;
+    }
+    updateLineNumberAreaWidth(0);
+    lineNumberArea_->update();
+}
+
+void MmapCodeView::addNextOccurrence() {
+    QTextCursor primary = textCursor();
+    if (!primary.hasSelection()) {
+        primary.select(QTextCursor::WordUnderCursor);
+        setTextCursor(primary);
+    }
+    const QString needle = primary.selectedText();
+    if (needle.isEmpty()) return;
+
+    int searchFrom = primary.selectionEnd();
+    if (!extraCursors_.empty()) {
+        searchFrom = std::max(searchFrom, extraCursors_.back().selectionEnd());
+    }
+    QTextCursor found = document()->find(needle, searchFrom, QTextDocument::FindCaseSensitively);
+    if (found.isNull()) {
+        found = document()->find(needle, 0, QTextDocument::FindCaseSensitively);
+    }
+    if (found.isNull()) return;
+    if (found.position() == primary.position() && found.anchor() == primary.anchor()) return;
+    for (const auto& ec : extraCursors_) {
+        if (ec.position() == found.position() && ec.anchor() == found.anchor()) return;
+    }
+    extraCursors_.push_back(found);
+    rebuildExtraSelections();
+    viewport()->update();
+    emit extraCursorsChanged(activeCursorCount());
+}
+
+void MmapCodeView::toggleExtraCursorAtPos(const QPoint& pos) {
+    const QTextCursor clicked = cursorForPosition(pos);
+    const int cpos = clicked.position();
+    for (std::size_t i = 0; i < extraCursors_.size(); ++i) {
+        if (extraCursors_[i].position() == cpos) {
+            extraCursors_.erase(extraCursors_.begin() + static_cast<std::ptrdiff_t>(i));
+            rebuildExtraSelections();
+            viewport()->update();
+            emit extraCursorsChanged(activeCursorCount());
+            return;
+        }
+    }
+    if (cpos != textCursor().position()) {
+        extraCursors_.push_back(clicked);
+        rebuildExtraSelections();
+        viewport()->update();
+        emit extraCursorsChanged(activeCursorCount());
+    }
+}
+
+void MmapCodeView::collapseExtraCursors() {
+    if (extraCursors_.empty()) return;
+    extraCursors_.clear();
+    rebuildExtraSelections();
+    viewport()->update();
+    emit extraCursorsChanged(1);
+}
+
+void MmapCodeView::applyMultiCursorEdit(const QString& insertedText, int delLeft, int delRight) {
+    QTextCursor primary = textCursor();
+    std::vector<QTextCursor> all;
+    all.reserve(1 + extraCursors_.size());
+    all.push_back(primary);
+    for (const auto& ec : extraCursors_) all.push_back(ec);
+
+    std::vector<int> indices(all.size());
+    for (std::size_t i = 0; i < all.size(); ++i) indices[i] = static_cast<int>(i);
+    // Apply edits back-to-front so earlier cursor positions remain exact
+    std::sort(indices.begin(), indices.end(), [&](int a, int b) {
+        return std::max(all[a].position(), all[a].anchor()) >
+               std::max(all[b].position(), all[b].anchor());
+    });
+
+    all[0].beginEditBlock();
+    for (int idx : indices) {
+        QTextCursor& c = all[static_cast<std::size_t>(idx)];
+        if (c.hasSelection()) {
+            c.removeSelectedText();
+        } else {
+            for (int k = 0; k < delLeft; ++k) c.deletePreviousChar();
+            for (int k = 0; k < delRight; ++k) c.deleteChar();
+        }
+        if (!insertedText.isEmpty()) {
+            c.insertText(insertedText);
+        }
+    }
+    all[0].endEditBlock();
+
+    setTextCursor(all[0]);
+    extraCursors_.assign(all.begin() + 1, all.end());
+    rebuildExtraSelections();
+    viewport()->update();
+}
+
+void MmapCodeView::moveMultiCursors(QTextCursor::MoveOperation op, bool keepAnchor) {
+    const auto mode = keepAnchor ? QTextCursor::KeepAnchor : QTextCursor::MoveAnchor;
+    QTextCursor primary = textCursor();
+    primary.movePosition(op, mode);
+    setTextCursor(primary);
+    for (auto& ec : extraCursors_) {
+        ec.movePosition(op, mode);
+    }
+    rebuildExtraSelections();
+    viewport()->update();
+}
+
+void MmapCodeView::mousePressEvent(QMouseEvent* event) {
+    if ((event->modifiers() & Qt::AltModifier) && event->button() == Qt::LeftButton) {
+        toggleExtraCursorAtPos(event->pos());
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton && !extraCursors_.empty() && !(event->modifiers() & Qt::AltModifier)) {
+        collapseExtraCursors();
+    }
+    QPlainTextEdit::mousePressEvent(event);
+}
+
+void MmapCodeView::paintEvent(QPaintEvent* event) {
+    QPlainTextEdit::paintEvent(event);
+    if (extraCursors_.empty()) return;
+    QPainter p(viewport());
+    for (const QTextCursor& ec : extraCursors_) {
+        const QRect cr = cursorRect(ec);
+        p.fillRect(QRect(cr.left(), cr.top(), 2, std::max(4, cr.height())), QColor(0x22, 0xD3, 0xEE));
+    }
 }
 
 QPoint MmapCodeView::cursorPopupGlobalPos() const {
@@ -504,6 +740,57 @@ void MmapCodeView::keyPressEvent(QKeyEvent* event) {
         emit quickFixRequested();
         event->accept();
         return;
+    }
+
+    if (!extraCursors_.empty()) {
+        if (event->key() == Qt::Key_Escape) {
+            collapseExtraCursors();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Backspace && mods == Qt::NoModifier) {
+            applyMultiCursorEdit(QString(), 1, 0);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Delete && mods == Qt::NoModifier) {
+            applyMultiCursorEdit(QString(), 0, 1);
+            event->accept();
+            return;
+        }
+        if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) && mods == Qt::NoModifier) {
+            applyMultiCursorEdit(QStringLiteral("\n"), 0, 0);
+            event->accept();
+            return;
+        }
+        const bool keepAnchor = (mods & Qt::ShiftModifier) != 0;
+        if (event->key() == Qt::Key_Left) {
+            moveMultiCursors(QTextCursor::Left, keepAnchor);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Right) {
+            moveMultiCursors(QTextCursor::Right, keepAnchor);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Home) {
+            moveMultiCursors(QTextCursor::StartOfLine, keepAnchor);
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_End) {
+            moveMultiCursors(QTextCursor::EndOfLine, keepAnchor);
+            event->accept();
+            return;
+        }
+        const QString typedMulti = event->text();
+        if (!typedMulti.isEmpty() && !(mods & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier)) &&
+            typedMulti.at(0).unicode() >= 0x20) {
+            applyMultiCursorEdit(typedMulti, 0, 0);
+            event->accept();
+            return;
+        }
     }
 
     const QString typed = event->text();
@@ -741,7 +1028,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v1.5.1"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v2.0.0"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -977,16 +1264,22 @@ ActivityRail::ActivityRail(QWidget* parent)
 
     explorerBtn_ = makeRailBtn(icons::IconId::Explorer, QStringLiteral("Workspace Explorer (Ctrl+1)"), true);
     astBtn_ = makeRailBtn(icons::IconId::AstNodes, QStringLiteral("AST Proximity Symbols (Ctrl+2)"), true);
+    searchBtn_ = makeRailBtn(icons::IconId::SearchMagnifier, QStringLiteral("Workspace Search & Replace (Ctrl+Shift+F)"), true);
+    gitBtn_ = makeRailBtn(icons::IconId::VcsBranch, QStringLiteral("Git Workbench & Hunk Diff"), true);
+    debugBtn_ = makeRailBtn(icons::IconId::ProbePulse, QStringLiteral("Native GDB/MI3 Debugger"), true);
     explorerBtn_->setChecked(true);
 
     bottomToggleBtn_ = makeRailBtn(icons::IconId::ToggleBottom, QStringLiteral("Focus Terminal Panel (Ctrl+`)"), true);
     bottomToggleBtn_->setChecked(true);
     rightToggleBtn_ = makeRailBtn(icons::IconId::ToggleRight, QStringLiteral("Focus Graph / Inspector Panel (Ctrl+B)"), true);
     rightToggleBtn_->setChecked(true);
-    probeBtn_ = makeRailBtn(icons::IconId::ProbePulse, QStringLiteral("Run System Integrity Probe"), false);
+    probeBtn_ = makeRailBtn(icons::IconId::ShieldStage, QStringLiteral("Run System Integrity Probe"), false);
 
     col->addWidget(explorerBtn_);
     col->addWidget(astBtn_);
+    col->addWidget(searchBtn_);
+    col->addWidget(gitBtn_);
+    col->addWidget(debugBtn_);
     col->addStretch(1);
     col->addWidget(bottomToggleBtn_);
     col->addWidget(rightToggleBtn_);
@@ -994,6 +1287,9 @@ ActivityRail::ActivityRail(QWidget* parent)
 
     connect(explorerBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(0); });
     connect(astBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(1); });
+    connect(searchBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(2); });
+    connect(gitBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(3); });
+    connect(debugBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(4); });
     connect(bottomToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleBottomRequested);
     connect(rightToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleRightRequested);
     connect(probeBtn_, &QPushButton::clicked, this, &ActivityRail::systemProbeRequested);
@@ -1003,10 +1299,19 @@ void ActivityRail::setActiveLeftIndex(int idx) {
     activeLeftIdx_ = idx;
     explorerBtn_->setChecked(leftVisible_ && idx == 0);
     astBtn_->setChecked(leftVisible_ && idx == 1);
+    searchBtn_->setChecked(idx == 2);
+    gitBtn_->setChecked(idx == 3);
+    debugBtn_->setChecked(idx == 4);
     explorerBtn_->setIcon(icons::makeIcon(
         icons::IconId::Explorer, 18, (leftVisible_ && idx == 0) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
     astBtn_->setIcon(icons::makeIcon(
         icons::IconId::AstNodes, 18, (leftVisible_ && idx == 1) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
+    searchBtn_->setIcon(icons::makeIcon(
+        icons::IconId::SearchMagnifier, 18, (idx == 2) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
+    gitBtn_->setIcon(icons::makeIcon(
+        icons::IconId::VcsBranch, 18, (idx == 3) ? QColor(0x22, 0xc5, 0x5e) : QColor(0x94, 0xa3, 0xb8)));
+    debugBtn_->setIcon(icons::makeIcon(
+        icons::IconId::ProbePulse, 18, (idx == 4) ? QColor(0xf5, 0x9e, 0x0b) : QColor(0x94, 0xa3, 0xb8)));
 }
 
 void ActivityRail::setLeftVisible(bool visible) {
@@ -1464,7 +1769,7 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     : QMainWindow(parent),
       socketPath_(std::move(socketPath)),
       workspaceRoot_(std::move(workspaceRoot)) {
-    setWindowTitle(QStringLiteral("Wright SDE v1.5.1"));
+    setWindowTitle(QStringLiteral("Wright SDE v2.0.0"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -1516,7 +1821,11 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     vcsPanel_ = new VcsPanel(client_, this);
     synthesisPanel_ = new SynthesisTelemetryPanel(client_, this);
     pipelinePanel_ = new PipelineStudioPanel(client_, this);
+    pipelinePanel_->setSocketPath(socketPath_);
     patchPanel_ = new PatchStagingPanel(client_, this);
+    debuggerPanel_ = new wright::v2::DebuggerPanel(client_, this);
+    gitPanel_ = new wright::v2::GitWorkbenchPanel(client_, this);
+    searchPanel_ = new wright::v2::WorkspaceSearchPanel(client_, this);
     ptyCtrl_ = new TerminalDiagnosticsController(client_, this);
 
     buildDefaultBspLayout();
@@ -1626,6 +1935,18 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     quickFixAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+.")));
     connect(quickFixAct_, &QAction::triggered, this, [this]() { triggerQuickFix(); });
 
+    addNextOccurAct_ = editMenu->addAction(QStringLiteral("Multi-Cursor: Add Next Occurrence"));
+    connect(addNextOccurAct_, &QAction::triggered, this, [this]() {
+        if (auto* cv = codeView()) cv->addNextOccurrence();
+    });
+    workspaceSearchAct_ = editMenu->addAction(QStringLiteral("Workspace Search & Replace..."));
+    connect(workspaceSearchAct_, &QAction::triggered, this, [this]() {
+        (void)dockHost_->focusPanel(QStringLiteral("panel.search"));
+        searchPanel_->focusSearchInput();
+    });
+    keymapsAct_ = editMenu->addAction(QStringLiteral("Keyboard Shortcuts..."));
+    connect(keymapsAct_, &QAction::triggered, this, &WrightMainWindow::openKeymapEditor);
+
     editMenu->addSeparator();
     auto* zoomInAct = editMenu->addAction(QStringLiteral("Zoom In"));
     zoomInAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+=")));
@@ -1687,6 +2008,34 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     verifyMenu->addAction(QStringLiteral("Run ECC RS(4,2) Scrub"), this, [this]() { dispatchPaletteAction(QStringLiteral("ecc_scrub")); });
     verifyMenu->addAction(QStringLiteral("Enforce Cross-FFI Types"), this, [this]() { dispatchPaletteAction(QStringLiteral("enforce_types")); });
     verifyMenu->addAction(QStringLiteral("Probe System Telemetry"), this, [this]() { dispatchPaletteAction(QStringLiteral("probe_system")); });
+    blameAct_ = verifyMenu->addAction(QStringLiteral("Toggle Inline Git Blame"));
+    blameAct_->setCheckable(true);
+    connect(blameAct_, &QAction::triggered, this, &WrightMainWindow::toggleInlineBlame);
+
+    auto* dbgMenu = menuBar()->addMenu(QStringLiteral("Debug"));
+    toggleBpAct_ = dbgMenu->addAction(QStringLiteral("Toggle Breakpoint"));
+    connect(toggleBpAct_, &QAction::triggered, this, [this]() {
+        if (auto* cv = codeView()) {
+            debuggerPanel_->toggleBreakpoint(cv->currentPath(), static_cast<uint32_t>(cv->cursorLine()));
+        }
+    });
+    dbgContinueAct_ = dbgMenu->addAction(QStringLiteral("Launch / Continue"));
+    connect(dbgContinueAct_, &QAction::triggered, this, [this]() {
+        (void)dockHost_->focusPanel(QStringLiteral("panel.debug"));
+        debuggerPanel_->launchOrContinue();
+    });
+    dbgOverAct_ = dbgMenu->addAction(QStringLiteral("Step Over"));
+    connect(dbgOverAct_, &QAction::triggered, debuggerPanel_, &wright::v2::DebuggerPanel::stepOver);
+    dbgIntoAct_ = dbgMenu->addAction(QStringLiteral("Step Into"));
+    connect(dbgIntoAct_, &QAction::triggered, debuggerPanel_, &wright::v2::DebuggerPanel::stepInto);
+    auto* dbgOutAct = dbgMenu->addAction(QStringLiteral("Step Out"));
+    dbgOutAct->setShortcut(QKeySequence(QStringLiteral("Shift+F11")));
+    connect(dbgOutAct, &QAction::triggered, debuggerPanel_, &wright::v2::DebuggerPanel::stepOut);
+    auto* dbgStopAct = dbgMenu->addAction(QStringLiteral("Stop Debugger"));
+    dbgStopAct->setShortcut(QKeySequence(QStringLiteral("Shift+F5")));
+    connect(dbgStopAct, &QAction::triggered, debuggerPanel_, &wright::v2::DebuggerPanel::stopSession);
+
+    applyKeymapShortcuts();
 
     // Wire CommandHeader, ActivityRail, Welcome, and DockHost signals
     connect(commandHeader_, &CommandHeader::openFolderRequested, openWsAct, &QAction::trigger);
@@ -1702,13 +2051,19 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     connect(welcomeSurface_, &WelcomeSurface::systemProbeRequested, this, [this]() { dispatchPaletteAction(QStringLiteral("probe_system")); });
 
     connect(activityRail_, &ActivityRail::leftTabClicked, this, [this](int idx) {
-        const QString pid = (idx == 0) ? QStringLiteral("panel.explorer") : QStringLiteral("panel.ast");
+        QString pid = QStringLiteral("panel.explorer");
+        if (idx == 1) pid = QStringLiteral("panel.ast");
+        else if (idx == 2) pid = QStringLiteral("panel.search");
+        else if (idx == 3) pid = QStringLiteral("panel.git");
+        else if (idx == 4) pid = QStringLiteral("panel.debug");
         if (dock::DockTabGroup* grp = dockHost_->findGroupForPanel(pid)) {
             if (!grp->isVisible()) {
                 grp->setVisible(true);
             }
             (void)dockHost_->focusPanel(pid);
-            activityRail_->setLeftVisible(true);
+            if (idx <= 1) activityRail_->setLeftVisible(true);
+            else if (idx == 2) activityRail_->setBottomVisible(true);
+            else activityRail_->setRightVisible(true);
             activityRail_->setActiveLeftIndex(idx);
         }
     });
@@ -1748,6 +2103,71 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     connect(patchPanel_, &PatchStagingPanel::statusNotification, this, wireBanner);
     connect(synthesisPanel_, &SynthesisTelemetryPanel::statusNotification, this, wireBanner);
     connect(pipelinePanel_, &PipelineStudioPanel::statusNotification, this, wireBanner);
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::statusNotification, this, wireBanner);
+    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::statusNotification, this, wireBanner);
+    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::statusNotification, this, wireBanner);
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::breakpointsChanged, this, [this]() {
+        for (const QString& pid : openEditorPanelIds()) {
+            if (auto* page = editorPageForPanel(pid)) {
+                if (auto* cv = page->codeView()) {
+                    cv->setBreakpoints(debuggerPanel_->breakpointsForFile(cv->currentPath()));
+                }
+            }
+        }
+    });
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::stoppedAt, this, [this](const QString& file, uint32_t line, const QString&) {
+        if (!file.isEmpty() && line > 0) {
+            (void)navigateToLocation(file, line, 1);
+            if (auto* cv = codeView()) {
+                cv->setDebugActiveLine(line);
+            }
+        }
+    });
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::sessionEnded, this, [this]() {
+        for (const QString& pid : openEditorPanelIds()) {
+            if (auto* page = editorPageForPanel(pid)) {
+                if (auto* cv = page->codeView()) cv->setDebugActiveLine(0);
+            }
+        }
+    });
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::navigateRequested, this, [this](const QString& f, uint32_t ln, uint32_t col) {
+        (void)navigateToLocation(f, ln, col);
+    });
+    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::repoStateUpdated, this, [this](const std::vector<ipc::GitFileStatusItem>& files) {
+        workspacePanel_->setGitBadges(files);
+    });
+    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::blameRefreshRequested, this, [this]() {
+        if (auto* cv = codeView(); cv && cv->blameEnabled() && !workspaceRoot_.isEmpty()) {
+            const QString rel = QDir(workspaceRoot_).relativeFilePath(cv->currentPath());
+            const auto br = client_.gitBlame(workspaceRoot_, rel);
+            if (br.ok) cv->setGitBlameLines(br.lines, true);
+        }
+    });
+    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::navigateRequested, this, [this](const QString& f, uint32_t ln, uint32_t col) {
+        (void)navigateToLocation(f, ln, col);
+    });
+    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::bundleStaged, this,
+            [this](const ipc::QuarantinedPatchBundleResult& bundle, int filesTouched, int totalRepl) {
+                if (!bundle.items.empty()) {
+                    patchPanel_->stageQuarantinedPatch(bundle.items[0].patch);
+                }
+                if (bundle.rejectedCount > 0) {
+                    patchPanel_->lockApplyWithError(
+                        QStringLiteral("WORKSPACE_REPLACE_REJECTED (%1): Premise invariant violation")
+                            .arg(bundle.bundleId));
+                    showBanner(
+                        QStringLiteral("Replace quarantine blocked %1 file(s) due to Premise violation")
+                            .arg(bundle.rejectedCount),
+                        true);
+                } else {
+                    (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
+                    showBanner(
+                        QStringLiteral("Staged %1 replacements across %2 file(s) in quarantine (0 disk bytes mutated)")
+                            .arg(totalRepl)
+                            .arg(filesTouched),
+                        false);
+                }
+            });
     connect(pipelinePanel_, &PipelineStudioPanel::operationCompleted, this,
             [this](const QString& opName, uint64_t durationUs) {
                 recordOperationDuration(opName, durationUs);
@@ -1979,6 +2399,9 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
 }
 
 WrightMainWindow::~WrightMainWindow() {
+    if (debuggerPanel_) {
+        debuggerPanel_->stopSession();
+    }
     if (dockHost_) {
         dockHost_->blockSignals(true);
     }
@@ -2088,6 +2511,32 @@ void WrightMainWindow::buildDefaultBspLayout() {
     dockHost_->addPanelToGroup(
         rightGrp,
         dock::DockPanel{
+            QStringLiteral("panel.git"),
+            QStringLiteral("Git"),
+            icons::makeIcon(icons::IconId::VcsBranch, 13, QColor(0x34, 0xd3, 0x99)),
+            {},
+            false,
+            dock::DockRole::Inspector,
+            QStringLiteral("Visual Git Workbench, Hunk Staging, Graph & Blame"),
+            gitPanel_,
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        rightGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.debug"),
+            QStringLiteral("Debug"),
+            icons::makeIcon(icons::IconId::ProbePulse, 13, QColor(0xf5, 0x9e, 0x0b)),
+            {},
+            false,
+            dock::DockRole::Inspector,
+            QStringLiteral("Native Air-Gapped GDB/MI3 Debugger"),
+            debuggerPanel_,
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        rightGrp,
+        dock::DockPanel{
             QStringLiteral("panel.pipeline"),
             QStringLiteral("Pipe"),
             icons::makeIcon(icons::IconId::SynthesisSpark, 13, QColor(0x38, 0xbd, 0xf8)),
@@ -2110,7 +2559,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             {},
             false,
             dock::DockRole::Tool,
-            QStringLiteral("Supervised PTY Terminal"),
+            QStringLiteral("True VT100 / xterm-256color Native PTY Terminal"),
             ptyCtrl_->terminalWidget(),
         },
         true);
@@ -2125,6 +2574,19 @@ void WrightMainWindow::buildDefaultBspLayout() {
             dock::DockRole::Tool,
             QStringLiteral("Clickable Compiler / AST Diagnostics"),
             ptyCtrl_->diagnosticsWidget(),
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        bottomGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.search"),
+            QStringLiteral("Search"),
+            icons::makeIcon(icons::IconId::SearchMagnifier, 13, QColor(0x38, 0xbd, 0xf8)),
+            {},
+            false,
+            dock::DockRole::Tool,
+            QStringLiteral("Workspace Search & Quarantined Replace (Ctrl+Shift+F)"),
+            searchPanel_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -2145,7 +2607,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         bottomSp->setSizes({610, 220});
     }
     if (auto* rightSp = qobject_cast<QSplitter*>(rightGrp->parentWidget())) {
-        rightSp->setSizes({655, 540});
+        rightSp->setSizes({565, 610});
     }
     if (auto* leftSp = qobject_cast<QSplitter*>(leftGrp->parentWidget())) {
         leftSp->setSizes({245, 1195});
@@ -2373,8 +2835,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright SDE v1.5.1")
-                : QStringLiteral("Wright SDE v1.5.1 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright SDE v2.0.0")
+                : QStringLiteral("Wright SDE v2.0.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2402,7 +2864,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
         pipelinePanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright SDE v1.5.1 (Kernel v%1) — %2%3%4")
+        setWindowTitle(QStringLiteral("Wright SDE v2.0.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -2557,7 +3019,7 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright SDE v1.5.1 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright SDE v2.0.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
         refreshLspStatus();
@@ -2691,7 +3153,11 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     semanticPanel_->setWorkspaceRoot(workspaceRoot_);
     vcsPanel_->setWorkspaceRoot(workspaceRoot_);
     synthesisPanel_->setWorkspaceRoot(workspaceRoot_);
+    pipelinePanel_->setSocketPath(socketPath_);
     pipelinePanel_->setWorkspaceRoot(workspaceRoot_);
+    debuggerPanel_->setWorkspaceRoot(workspaceRoot_);
+    gitPanel_->setWorkspaceRoot(workspaceRoot_);
+    searchPanel_->setWorkspaceRoot(workspaceRoot_);
     ptyCtrl_->setWorkingDir(workspaceRoot_);
     if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
         (void)ptyCtrl_->startInteractiveShell();
@@ -2854,6 +3320,12 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
             }
         }
     });
+    connect(cv, &MmapCodeView::breakpointToggleRequested, this, [this](const QString& fpath, uint32_t line) {
+        debuggerPanel_->toggleBreakpoint(fpath, line);
+    });
+    connect(cv, &MmapCodeView::extraCursorsChanged, this, [this](int) {
+        updateStatusBar(transportKernelUs_, transportRttUs_);
+    });
 
     mountInTargetGroup(dock::DockPanel{
         panelId,
@@ -2973,6 +3445,9 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
     (void)refreshProximity(absPath, cv->cursorByteOffset());
     if (QFileInfo::exists(workspaceRoot_ + QStringLiteral("/.wright/oplog.db"))) {
         (void)vcsPanel_->refreshLog();
+    }
+    if (!workspaceRoot_.isEmpty()) {
+        gitPanel_->refreshAll();
     }
     patchPanel_->reportStatus(
         QStringLiteral("VERIFIED SAVE APPLIED (files=%1, snapshot=%2)")
@@ -3311,7 +3786,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v1.5.1 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v2.0.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -3339,11 +3814,14 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
             .arg(indexedTools_));
 
     if (auto* cv = codeView(); cv && !cv->currentPath().isEmpty()) {
+        const QString mc = cv->activeCursorCount() > 1
+                               ? QStringLiteral(" (%1 cursors)").arg(cv->activeCursorCount())
+                               : QString();
         statusCursorSeg_->setText(
-            QStringLiteral("Ln %1, Col %2 | %3 | UTF-8")
+            QStringLiteral("Ln %1, Col %2%3 | %4 | UTF-8")
                 .arg(cv->cursorLine())
                 .arg(cv->cursorColumn())
-                .arg(inferLanguageLabel(cv->currentPath())));
+                .arg(mc, inferLanguageLabel(cv->currentPath())));
     } else if (auto* surf = activeSurface()) {
         statusCursorSeg_->setText(
             QStringLiteral("%1 | %2")
@@ -3360,7 +3838,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright SDE v1.5.1 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
+        QStringLiteral("Wright SDE v2.0.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -3434,7 +3912,61 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         applyLayoutPreset(QStringLiteral("zen_focus"));
     } else if (actionId == QStringLiteral("reset_layout")) {
         resetLayout();
+    } else if (actionId == QStringLiteral("workspace_search")) {
+        (void)dockHost_->focusPanel(QStringLiteral("panel.search"));
+        searchPanel_->focusSearchInput();
+    } else if (actionId == QStringLiteral("add_next_occurrence")) {
+        if (auto* cv = codeView()) cv->addNextOccurrence();
+    } else if (actionId == QStringLiteral("toggle_breakpoint")) {
+        if (auto* cv = codeView()) {
+            debuggerPanel_->toggleBreakpoint(cv->currentPath(), static_cast<uint32_t>(cv->cursorLine()));
+        }
+    } else if (actionId == QStringLiteral("toggle_blame")) {
+        toggleInlineBlame();
+    } else if (actionId == QStringLiteral("open_keymaps")) {
+        openKeymapEditor();
     }
+}
+
+void WrightMainWindow::toggleInlineBlame() {
+    auto* cv = codeView();
+    if (!cv || cv->currentPath().isEmpty() || workspaceRoot_.isEmpty()) return;
+    if (cv->blameEnabled()) {
+        cv->setGitBlameLines({}, false);
+        if (blameAct_) blameAct_->setChecked(false);
+        return;
+    }
+    const QString rel = QDir(workspaceRoot_).relativeFilePath(cv->currentPath());
+    const auto res = client_.gitBlame(workspaceRoot_, rel);
+    if (!res.ok) {
+        showBanner(QStringLiteral("Git Blame failed: ") + res.error, true);
+        if (blameAct_) blameAct_->setChecked(false);
+        return;
+    }
+    cv->setGitBlameLines(res.lines, true);
+    if (blameAct_) blameAct_->setChecked(true);
+}
+
+void WrightMainWindow::openKeymapEditor() {
+    wright::v2::KeymapDialog dlg(keymapMgr_, this);
+    connect(&dlg, &wright::v2::KeymapDialog::keymapsUpdated, this, &WrightMainWindow::applyKeymapShortcuts);
+    dlg.exec();
+}
+
+void WrightMainWindow::applyKeymapShortcuts() {
+    if (saveAct_) saveAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("save_verified")));
+    if (paletteAct_) paletteAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("command_palette")));
+    if (workspaceSearchAct_) workspaceSearchAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("workspace_search")));
+    if (addNextOccurAct_) addNextOccurAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("add_next_occurrence")));
+    if (gotoDefAct_) gotoDefAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("go_to_definition")));
+    if (peekDefAct_) peekDefAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("peek_definition")));
+    if (quickFixAct_) quickFixAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("quick_fix")));
+    if (toggleBpAct_) toggleBpAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("toggle_breakpoint")));
+    if (dbgContinueAct_) dbgContinueAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("debug_continue")));
+    if (dbgOverAct_) dbgOverAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("debug_step_over")));
+    if (dbgIntoAct_) dbgIntoAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("debug_step_into")));
+    if (blameAct_) blameAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("toggle_blame")));
+    if (keymapsAct_) keymapsAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("open_keymaps")));
 }
 
 CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
@@ -3452,6 +3984,11 @@ CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
         {QStringLiteral("layout_audit"), QStringLiteral("Layout Preset: Verification / Audit"), QStringLiteral("")},
         {QStringLiteral("layout_zen"), QStringLiteral("Layout Preset: Zen Focus"), QStringLiteral("")},
         {QStringLiteral("reset_layout"), QStringLiteral("Reset Default Layout"), QStringLiteral("")},
+        {QStringLiteral("workspace_search"), QStringLiteral("Workspace Search & Replace"), QStringLiteral("Ctrl+Shift+F")},
+        {QStringLiteral("add_next_occurrence"), QStringLiteral("Multi-Cursor: Add Next Occurrence"), QStringLiteral("Ctrl+D")},
+        {QStringLiteral("toggle_breakpoint"), QStringLiteral("Debug: Toggle Gutter Breakpoint"), QStringLiteral("F9")},
+        {QStringLiteral("toggle_blame"), QStringLiteral("Git: Toggle Inline Blame Gutter"), QStringLiteral("Ctrl+Alt+B")},
+        {QStringLiteral("open_keymaps"), QStringLiteral("Edit Customizable Keymaps JSON"), QStringLiteral("Ctrl+Alt+K")},
     };
     auto* dlg = new CommandPaletteDialog(client_, std::move(actions), workspacePanel_->allFiles(), this);
     connect(dlg, &CommandPaletteDialog::actionTriggered, this, &WrightMainWindow::dispatchPaletteAction);
@@ -3779,9 +4316,9 @@ int runRealRepoFalsification(const QString& socketPath) {
     win.resize(1440, 900);
     QCoreApplication::processEvents();
 
-    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v1.5.1 status
+    // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v2.0.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.1 (Kernel v1.5.1)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -4542,9 +5079,9 @@ int runDailyDriverM185Gate(const QString& socketPath) {
         return 1;
     }
 
-    // 1. Version parity check: exact v1.5.1 on UI + Kernel
-    if (!win.windowTitle().contains(QStringLiteral("Wright SDE v1.5.1 (Kernel v1.5.1)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.1 (Kernel v1.5.1)"))) {
+    // 1. Version parity check: exact v2.0.0 on UI + Kernel
+    if (!win.windowTitle().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)"))) {
         std::cerr << "FAIL F13.5: version skew title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -4578,8 +5115,7 @@ int runDailyDriverM185Gate(const QString& socketPath) {
     }
 
     // 3. Persistent interactive POSIX shell (`cd subdir` + `pwd`)
-    win.ptyPanel()->promptEdit()->setText(QStringLiteral("cd subdir"));
-    win.ptyPanel()->submitButton()->click();
+    win.ptyPanel()->dispatchShellText(QStringLiteral("cd subdir\n"));
     {
         const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
         while (std::chrono::steady_clock::now() < dl) {
@@ -4587,8 +5123,7 @@ int runDailyDriverM185Gate(const QString& socketPath) {
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
         }
     }
-    win.ptyPanel()->promptEdit()->setText(QStringLiteral("pwd"));
-    win.ptyPanel()->submitButton()->click();
+    win.ptyPanel()->dispatchShellText(QStringLiteral("pwd\n"));
     {
         const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(4);
         while (!win.ptyPanel()->consoleText().contains(QStringLiteral("subdir")) &&
@@ -4708,7 +5243,7 @@ int runDailyDriverM185Gate(const QString& socketPath) {
               << ", " << QFileInfo(m185Cap).size() << " bytes)\n";
 
     (void)win.pipelinePanel()->detachNmiAgent();
-    std::cout << "PASS F13.5: M18.5 DailyDriverHardening (v1.5.1 Parity + AsyncIdx + LockedExplorer("
+    std::cout << "PASS F13.5: M18.5 DailyDriverHardening (v2.0.0 Parity + AsyncIdx + LockedExplorer("
               << nameColW << "px) + PersistentShell(cd/pwd) + EncryptedBinaryGuard + ReadableAST + CheckWorkspace("
               << win.ptyPanel()->diagnosticCount() << " diags) + SpacesPathPipeline(7/7)) OK\n";
     return 0;
@@ -4969,6 +5504,341 @@ int runCodeIntelligenceM19Gate(const QString& socketPath) {
     return 0;
 }
 
+int runFlagshipV200Gate(const QString& sockPath) {
+    struct M20Sandbox {
+        std::filesystem::path root;
+        explicit M20Sandbox(const char* tag) {
+            const auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
+            root = std::filesystem::path("/tmp") /
+                   ("wright-m20-" + std::string(tag) + "-" + std::to_string(::getpid()) + "-" + std::to_string(ns));
+            std::filesystem::create_directories(root / "src");
+            std::filesystem::create_directories(root / "build");
+        }
+        ~M20Sandbox() {
+            qunsetenv("WRIGHT_KEYMAPS_PATH");
+            const std::string s = root.string();
+            if (s.rfind("/tmp/wright-m20-", 0) == 0) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+        QString qpath(const char* rel = nullptr) const {
+            return rel ? QString::fromStdString((root / rel).string())
+                       : QString::fromStdString(root.string());
+        }
+    } sb("f15");
+
+    const QString keymapsTmp = sb.qpath("keymaps.json");
+    qputenv("WRIGHT_KEYMAPS_PATH", keymapsTmp.toUtf8());
+
+    auto writeText = [&](const char* rel, const QByteArray& content) {
+        QFile f(sb.qpath(rel));
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        f.write(content);
+        return true;
+    };
+    auto readText = [&](const char* rel) -> QString {
+        QFile f(sb.qpath(rel));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        return QString::fromUtf8(f.readAll());
+    };
+    auto runHost = [&](const QString& prog, const QStringList& args, const QString& cwd) -> bool {
+        QProcess p;
+        p.setWorkingDirectory(cwd);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+        p.setProcessEnvironment(env);
+        p.start(prog, args);
+        return p.waitForFinished(10000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    };
+
+    if (!writeText(
+            "src/dbg_demo.c",
+            "int compute_sum(int a, int b) {\n"
+            "    int total = a + b;\n"
+            "    return total * 2;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    return compute_sum(13, 29) == 84 ? 0 : 1;\n"
+            "}\n") ||
+        !writeText(
+            "src/alpha.rs",
+            "pub fn alpha(x: f128) -> f128 {\n"
+            "    x\n"
+            "}\n"
+            "// pad1\n// pad2\n// pad3\n// pad4\n// pad5\n// pad6\n// pad7\n// pad8\n// pad9\n"
+            "pub fn beta(y: i64) -> i64 {\n"
+            "    y + 1\n"
+            "}\n") ||
+        !writeText(
+            "src/mc.rs",
+            "pub fn alpha() -> i32 { 1 }\n"
+            "pub fn use_alpha() -> i32 { alpha() + alpha() }\n")) {
+        std::cerr << "FAIL F15: failed writing sandbox fixtures\n";
+        return 1;
+    }
+
+    const QString cc = QFileInfo::exists(QStringLiteral("/usr/bin/clang"))
+                           ? QStringLiteral("/usr/bin/clang")
+                           : QStringLiteral("/usr/bin/gcc");
+    if (!runHost(cc, {QStringLiteral("-g"), QStringLiteral("-O0"), sb.qpath("src/dbg_demo.c"), QStringLiteral("-o"), sb.qpath("build/dbg_demo")}, sb.qpath())) {
+        std::cerr << "FAIL F15: failed compiling dbg_demo.c\n";
+        return 1;
+    }
+
+    if (!runHost(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-b"), QStringLiteral("main")}, sb.qpath()) ||
+        !runHost(QStringLiteral("git"), {QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("M Operator")}, sb.qpath()) ||
+        !runHost(QStringLiteral("git"), {QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("m@polyarch.local")}, sb.qpath()) ||
+        !runHost(QStringLiteral("git"), {QStringLiteral("add"), QStringLiteral(".")}, sb.qpath()) ||
+        !runHost(QStringLiteral("git"), {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("initial v2.0.0 repo")}, sb.qpath())) {
+        std::cerr << "FAIL F15: git fixture initialization failed\n";
+        return 1;
+    }
+
+    WrightMainWindow win(sockPath, sb.qpath());
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.connectKernel()) {
+        std::cerr << "FAIL F15: connectKernel failed\n";
+        return 1;
+    }
+    if (!win.windowTitle().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)"))) {
+        std::cerr << "FAIL F15: v2.0.0 version parity failed: title='" << win.windowTitle().toStdString()
+                  << "' status='" << win.statusBarText().toStdString() << "'\n";
+        return 1;
+    }
+
+    // Wait briefly for initial async graph indexing
+    const auto idxDl = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    while (win.workspacePanel()->isIndexing() && std::chrono::steady_clock::now() < idxDl) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    // 1. True VT100 / xterm-256color / TrueColor Terminal Grid test
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.terminal"));
+    auto* termGrid = win.ptyPanel()->terminalGrid();
+    if (!termGrid) {
+        std::cerr << "FAIL F15: missing WrightTerminalWidget\n";
+        return 1;
+    }
+    win.ptyPanel()->dispatchShellText(
+        QStringLiteral("stty size && printf '\\033[38;5;196mVT256_RED \\033[38;2;56;189;248mTC_CYAN\\033[0m\\n'\n"));
+    const QString expectedDims = QStringLiteral("%1 %2").arg(termGrid->rows()).arg(termGrid->cols());
+    const auto vtDl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!win.ptyPanel()->consoleText().contains(expectedDims) ||
+            !win.ptyPanel()->consoleText().contains(QStringLiteral("TC_CYAN"))) &&
+           std::chrono::steady_clock::now() < vtDl) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    const QString vtText = win.ptyPanel()->consoleText();
+    if (!vtText.contains(expectedDims) || !vtText.contains(QStringLiteral("VT256_RED")) ||
+        !vtText.contains(QStringLiteral("TC_CYAN")) || vtText.contains(QChar(0x1B))) {
+        std::cerr << "FAIL F15: VT100 terminal grid check failed (expected='" << expectedDims.toStdString()
+                  << "'): " << vtText.toStdString() << "\n";
+        return 1;
+    }
+
+    // 2. Native GDB/MI3 Debugger + gutter breakpoint + inline Git Blame + Visual Capture #1
+    if (!win.openFileInViewport(sb.qpath("src/dbg_demo.c"), false)) {
+        std::cerr << "FAIL F15: failed opening src/dbg_demo.c\n";
+        return 1;
+    }
+    auto* dbgCv = win.codeView();
+    if (!dbgCv) return 1;
+    win.toggleInlineBlame();
+    if (!dbgCv->blameEnabled() || dbgCv->blameLineCount() < 5) {
+        std::cerr << "FAIL F15: inline git blame did not populate\n";
+        return 1;
+    }
+    win.debuggerPanel()->toggleBreakpoint(dbgCv->currentPath(), 2);
+    win.debuggerPanel()->setTargetBinary(QStringLiteral("build/dbg_demo"));
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.debug"));
+    win.debuggerPanel()->launchButton()->click();
+    QCoreApplication::processEvents();
+    if (!win.debuggerPanel()->isSessionActive() || win.debuggerPanel()->activeStopLine() != 2) {
+        std::cerr << "FAIL F15: GDB did not stop on breakpoint line 2 (state="
+                  << win.debuggerPanel()->activeState().toStdString()
+                  << " line=" << win.debuggerPanel()->activeStopLine() << ")\n";
+        return 1;
+    }
+    win.debuggerPanel()->stepOver();
+    QCoreApplication::processEvents();
+    if (win.debuggerPanel()->activeStopLine() != 3 ||
+        win.debuggerPanel()->stackFrameCount() < 1 ||
+        win.debuggerPanel()->localsCount() < 1 ||
+        win.debuggerPanel()->registerCount() < 10 ||
+        dbgCv->debugActiveLine() != 3) {
+        std::cerr << "FAIL F15: GDB stepOver/inspect failed (line=" << win.debuggerPanel()->activeStopLine()
+                  << " frames=" << win.debuggerPanel()->stackFrameCount()
+                  << " locals=" << win.debuggerPanel()->localsCount()
+                  << " regs=" << win.debuggerPanel()->registerCount() << ")\n";
+        return 1;
+    }
+
+    QCoreApplication::processEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    QCoreApplication::processEvents();
+    const QString capDebugPath = QStringLiteral("/mnt/kira1/build/wright-sde/m20_v2_debug_and_vt100.png");
+    const QPixmap capDebug = win.grab();
+    if (!capDebug.save(capDebugPath)) {
+        std::cerr << "FAIL F15: failed saving " << capDebugPath.toStdString() << "\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M20_1: " << capDebugPath.toStdString()
+              << " (" << capDebug.width() << "x" << capDebug.height()
+              << ", " << QFileInfo(capDebugPath).size() << " bytes)\n";
+
+    win.debuggerPanel()->stopSession();
+    if (win.debuggerPanel()->isSessionActive()) {
+        std::cerr << "FAIL F15: debugger session remained active after Stop\n";
+        return 1;
+    }
+    win.toggleInlineBlame();
+
+    // 3. Multi-Cursor Editing (Ctrl+D x2 -> 3 cursors -> synchronized edit -> Esc collapse)
+    if (!win.openFileInViewport(sb.qpath("src/mc.rs"), false)) {
+        std::cerr << "FAIL F15: failed opening src/mc.rs\n";
+        return 1;
+    }
+    auto* mcCv = win.codeView();
+    mcCv->jumpToLine(1, 9);  // on `alpha`
+    mcCv->addNextOccurrence();
+    mcCv->addNextOccurrence();
+    if (mcCv->activeCursorCount() != 3) {
+        std::cerr << "FAIL F15: expected 3 multi-cursors after Ctrl+D x2, got " << mcCv->activeCursorCount() << "\n";
+        return 1;
+    }
+    mcCv->setFocus();
+    {
+        QKeyEvent rightKey(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
+        QApplication::sendEvent(mcCv, &rightKey);
+        QKeyEvent typeV2(QEvent::KeyPress, Qt::Key_Underscore, Qt::ShiftModifier, QStringLiteral("_v2"));
+        QApplication::sendEvent(mcCv, &typeV2);
+        QCoreApplication::processEvents();
+    }
+    const QString mcText = mcCv->toPlainText();
+    if (mcText.count(QStringLiteral("alpha_v2")) != 3) {
+        std::cerr << "FAIL F15: multi-cursor edit failed: " << mcText.toStdString() << "\n";
+        return 1;
+    }
+    {
+        QKeyEvent escKey(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(mcCv, &escKey);
+    }
+    if (mcCv->activeCursorCount() != 1) {
+        std::cerr << "FAIL F15: Esc did not collapse extra cursors cleanly\n";
+        return 1;
+    }
+    if (!win.saveCurrentFile(QStringLiteral("save multi-cursor alpha_v2"))) {
+        std::cerr << "FAIL F15: failed saving multi-cursor file\n";
+        return 1;
+    }
+
+    // 4. Visual Git Workbench (Explorer badge + 2-hunk diff + Stage Hunk 0 + Premise-verified commit)
+    if (!writeText(
+            "src/alpha.rs",
+            "pub fn alpha(x: f128) -> f128 {\n"
+            "    x * 2.0\n"
+            "}\n"
+            "// pad1\n// pad2\n// pad3\n// pad4\n// pad5\n// pad6\n// pad7\n// pad8\n// pad9\n"
+            "pub fn beta(y: i64) -> i64 {\n"
+            "    y + 99\n"
+            "}\n")) {
+        return 1;
+    }
+    win.gitPanel()->refreshAll();
+    win.gitPanel()->loadDiffForFile(QStringLiteral("src/alpha.rs"), false);
+    if (win.gitPanel()->unstagedFileCount() < 1 || win.gitPanel()->renderedHunkCount() != 2) {
+        std::cerr << "FAIL F15: expected 2 disjoint hunks in GitWorkbenchPanel, got "
+                  << win.gitPanel()->renderedHunkCount() << "\n";
+        return 1;
+    }
+    QPushButton* stageHunkBtn = win.gitPanel()->firstStageHunkButton();
+    if (!stageHunkBtn) {
+        std::cerr << "FAIL F15: missing [Stage Hunk] button\n";
+        return 1;
+    }
+    stageHunkBtn->click();
+    QCoreApplication::processEvents();
+    if (win.gitPanel()->stagedFileCount() < 1 || win.gitPanel()->unstagedFileCount() < 1) {
+        std::cerr << "FAIL F15: hunk 0 staging did not split staged/unstaged state cleanly\n";
+        return 1;
+    }
+
+    // 5. Ctrl+Shift+F Workspace Search & Quarantine Replace + Visual Capture #2
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.git"));
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.search"));
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.explorer"));
+    win.searchPanel()->setSearchParams(QStringLiteral("alpha_v2"), QStringLiteral("alpha_v3"), false, true);
+    win.searchPanel()->searchButton()->click();
+    QCoreApplication::processEvents();
+    if (win.searchPanel()->totalMatchCount() < 2 || win.searchPanel()->groupedFileCount() < 1) {
+        std::cerr << "FAIL F15: Workspace Search returned insufficient hits ("
+                  << win.searchPanel()->totalMatchCount() << ")\n";
+        return 1;
+    }
+    win.searchPanel()->replaceButton()->click();
+    QCoreApplication::processEvents();
+    if (readText("src/mc.rs").contains(QStringLiteral("alpha_v3")) ||
+        !win.patchPanel()->isApplyUnlocked()) {
+        std::cerr << "FAIL F15: quarantine replace mutated disk prematurely or failed staging\n";
+        return 1;
+    }
+
+    QCoreApplication::processEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    QCoreApplication::processEvents();
+    const QString capGitPath = QStringLiteral("/mnt/kira1/build/wright-sde/m20_v2_git_and_search.png");
+    const QPixmap capGit = win.grab();
+    if (!capGit.save(capGitPath)) {
+        std::cerr << "FAIL F15: failed saving " << capGitPath.toStdString() << "\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M20_2: " << capGitPath.toStdString()
+              << " (" << capGit.width() << "x" << capGit.height()
+              << ", " << QFileInfo(capGitPath).size() << " bytes)\n";
+
+    // Complete Git commit test now that Capture 2 has snapped split Staged + Unstaged view
+    win.gitPanel()->commitEdit()->setText(QStringLiteral("v2.0.0 verified hunk commit"));
+    win.gitPanel()->commitButton()->click();
+    QCoreApplication::processEvents();
+    if (win.gitPanel()->historyRowCount() < 2) {
+        std::cerr << "FAIL F15: verified Git commit did not appear in History graph\n";
+        return 1;
+    }
+
+    // 6. Custom JSON Keymaps round-trip inside RAII keymapsTmp
+    if (!win.keymapManager().setBinding(QStringLiteral("open_keymaps"), QStringLiteral("Ctrl+Alt+Y")) ||
+        !win.keymapManager().save() ||
+        !win.keymapManager().load() ||
+        win.keymapManager().binding(QStringLiteral("open_keymaps")) != QStringLiteral("Ctrl+Alt+Y")) {
+        std::cerr << "FAIL F15: JSON keymaps round-trip failed\n";
+        return 1;
+    }
+    win.keymapManager().resetDefaults();
+    win.applyKeymapShortcuts();
+
+    // 7. Non-Blocking Async Pipeline execution
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.pipeline"));
+    win.pipelinePanel()->runButton()->click();
+    const auto pipeDl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (win.pipelinePanel()->isPipelineBusy() && std::chrono::steady_clock::now() < pipeDl) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (win.pipelinePanel()->isPipelineBusy() || win.pipelinePanel()->dagStepCount() != 7) {
+        std::cerr << "FAIL F15: async pipeline execution failed or hung\n";
+        return 1;
+    }
+
+    std::cout << "PASS F15: M20 Flagship v2.0.0 (GDB/MI3 Breakpoint+Step+Regs + VisualGit Hunks/Blame/Commit + TrueVT100 Grid + MultiCursor(3) + Search/QuarantineReplace + JSON Keymaps + AsyncPipeline) OK\n";
+    return 0;
+}
+
 int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpawn) {
     win.resize(1440, 900);
     win.show();
@@ -4984,8 +5854,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("1.5.1")) {
-        std::cerr << "FAIL: expected kernel version 1.5.1, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("2.0.0")) {
+        std::cerr << "FAIL: expected kernel version 2.0.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -5007,7 +5877,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v1.5.1 (Kernel v1.5.1)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }
@@ -5252,10 +6122,9 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     if (polRes.ok || !win.bannerText().contains(QStringLiteral("POLICY_BLOCKED"))) return 1;
     win.hideBanner();
 
-    win.ptyPanel()->promptEdit()->setText(QStringLiteral(
+    win.ptyPanel()->dispatchShellText(QStringLiteral(
         "/usr/bin/python3 -u -c \"import sys; print(chr(27)+'[32mPTY_READY'+chr(27)+'[0m', flush=True); "
-        "line = sys.stdin.readline().strip(); print('ECHO:' + line, flush=True)\""));
-    win.ptyPanel()->submitButton()->click();
+        "line = sys.stdin.readline().strip(); print('ECHO:' + line, flush=True)\"\n"));
     if (!win.ptyPanel()->isJobRunning()) return 1;
     const auto ptyReadyDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     const QRegularExpression kReadyLineRe(QStringLiteral(R"((?:^|\n)PTY_READY(?:\r|\n|$))"));
@@ -5265,8 +6134,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     win.synthesisPanel()->probeJobButton()->click();
-    win.ptyPanel()->promptEdit()->setText(QStringLiteral("M16_INTERACTIVE_OK"));
-    win.ptyPanel()->submitButton()->click();
+    win.ptyPanel()->dispatchShellText(QStringLiteral("M16_INTERACTIVE_OK\n"));
     const auto ptyEchoDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     const QRegularExpression kEchoLineRe(QStringLiteral(R"((?:^|\n)ECHO:M16_INTERACTIVE_OK(?:\r|\n|$))"));
     while ((win.ptyPanel()->isPolling() ||
@@ -5448,6 +6316,9 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         return 1;
     }
     if (runCodeIntelligenceM19Gate(win.socketPath()) != 0) {
+        return 1;
+    }
+    if (runFlagshipV200Gate(win.socketPath()) != 0) {
         return 1;
     }
 

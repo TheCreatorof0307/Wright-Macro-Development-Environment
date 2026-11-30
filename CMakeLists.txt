@@ -49,6 +49,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_intel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_surfaces.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_surfaces.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
     )
     target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror)

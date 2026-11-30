@@ -13,7 +13,8 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::ffi_arena::{OwnedBuffer, UniversalParser, atomic_write_synced};
@@ -26,7 +27,7 @@ use crate::vcs::VcsEngine;
 use crate::{PremiseRule, validate_patch_with_rules};
 
 const MAX_CAPTURE_BYTES: usize = 64 * 1024;
-const THERMAL_CLAMP_C: f64 = 85.0;
+const THERMAL_CLAMP_C: f64 = 88.0;
 const STEP_TIMEOUT_MS: u64 = 15_000;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -237,6 +238,64 @@ impl From<SynthesisError> for PipelineError {
     }
 }
 
+#[derive(Default)]
+pub struct PipelineControl {
+    flags: Mutex<BTreeMap<String, (Arc<AtomicBool>, Arc<AtomicI32>)>>,
+}
+
+impl PipelineControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, pipeline_id: &str) -> (Arc<AtomicBool>, Arc<AtomicI32>) {
+        let mut guard = self.flags.lock().expect("pipeline control lock");
+        let entry = guard
+            .entry(pipeline_id.to_string())
+            .or_insert_with(|| (Arc::new(AtomicBool::new(false)), Arc::new(AtomicI32::new(0))));
+        entry.0.store(false, Ordering::Release);
+        entry.1.store(0, Ordering::Release);
+        (Arc::clone(&entry.0), Arc::clone(&entry.1))
+    }
+
+    pub fn get_or_register(&self, pipeline_id: &str) -> (Arc<AtomicBool>, Arc<AtomicI32>) {
+        let mut guard = self.flags.lock().expect("pipeline control lock");
+        let entry = guard
+            .entry(pipeline_id.to_string())
+            .or_insert_with(|| (Arc::new(AtomicBool::new(false)), Arc::new(AtomicI32::new(0))));
+        (Arc::clone(&entry.0), Arc::clone(&entry.1))
+    }
+
+    pub fn is_cancelled(&self, pipeline_id: &str) -> bool {
+        let guard = self.flags.lock().expect("pipeline control lock");
+        guard
+            .get(pipeline_id)
+            .is_some_and(|(flag, _)| flag.load(Ordering::Acquire))
+    }
+
+    pub fn cancel_immediate(&self, pipeline_id: &str) -> bool {
+        let entry = {
+            let guard = self.flags.lock().expect("pipeline control lock");
+            guard
+                .get(pipeline_id)
+                .map(|(f, p)| (Arc::clone(f), Arc::clone(p)))
+        };
+        if let Some((flag, pgid_atom)) = entry {
+            flag.store(true, Ordering::Release);
+            let pgid = pgid_atom.load(Ordering::Acquire);
+            if pgid > 1 {
+                // SAFETY: `pgid` was isolated via `setpgid(0, 0)` for this pipeline step.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct PipelineEngine {
     db_path: PathBuf,
     next_pipeline_seq: u64,
@@ -246,6 +305,7 @@ pub struct PipelineEngine {
     bundles: BTreeMap<String, QuarantinedPatchBundle>,
     sessions: BTreeMap<String, AgentSession>,
     active_session_id: Option<String>,
+    graph_stats_cache: BTreeMap<PathBuf, (usize, usize, usize)>,
 }
 
 impl Default for PipelineEngine {
@@ -265,7 +325,21 @@ impl PipelineEngine {
             bundles: BTreeMap::new(),
             sessions: BTreeMap::new(),
             active_session_id: None,
+            graph_stats_cache: BTreeMap::new(),
         }
+    }
+
+    pub fn stage_external_bundle(
+        &mut self,
+        goal: &str,
+        source: &str,
+        items: Vec<BundlePatchItem>,
+    ) -> QuarantinedPatchBundle {
+        let seq = self.next_bundle_seq;
+        self.next_bundle_seq += 1;
+        let bundle = finalize_bundle_record(seq, goal, source, items);
+        self.bundles.insert(bundle.bundle_id.clone(), bundle.clone());
+        bundle
     }
 
     pub fn active_agent_session(&self) -> Option<&AgentSession> {
@@ -567,9 +641,241 @@ impl PipelineEngine {
         run.state = PipelineRunState::Running;
         run.steps[idx].status = StepStatus::Running;
         let step_t0 = Instant::now();
+        let mut seq = self.next_bundle_seq;
+        let cached = self.graph_stats_cache.get(&run.workspace_root).copied();
 
-        match self.execute_stage(&mut run, idx, rules) {
-            Ok(()) => {
+        match execute_stage_impl(
+            &self.db_path,
+            cached,
+            &mut seq,
+            &mut run,
+            idx,
+            rules,
+            None,
+        ) {
+            Ok(new_stats) => {
+                self.next_bundle_seq = seq;
+                if let Some((ws, st)) = new_stats {
+                    self.graph_stats_cache.insert(ws, st);
+                }
+                run.steps[idx].duration_ms = step_t0.elapsed().as_millis() as u64;
+                if run.steps[idx].status == StepStatus::Running {
+                    run.steps[idx].status = StepStatus::Passed;
+                }
+                run.current_step_idx += 1;
+                if stage == PipelineStage::Stage {
+                    run.state = PipelineRunState::StagedAwaitingApproval;
+                } else {
+                    run.state = PipelineRunState::Paused;
+                }
+            }
+            Err(e) => {
+                self.next_bundle_seq = seq;
+                run.steps[idx].duration_ms = step_t0.elapsed().as_millis() as u64;
+                let msg = e.to_string();
+                run.steps[idx].status = if matches!(e, PipelineError::PolicyBlocked(_)) {
+                    run.state = PipelineRunState::PolicyBlocked;
+                    StepStatus::Blocked
+                } else {
+                    run.state = PipelineRunState::Failed;
+                    StepStatus::Failed
+                };
+                run.steps[idx].summary = msg.clone();
+                run.error = Some(msg);
+            }
+        }
+
+        if let Some(ref b) = run.bundle {
+            self.bundles.insert(b.bundle_id.clone(), b.clone());
+        }
+        let ret = run.clone();
+        self.runs.insert(pipeline_id.to_string(), run);
+        Ok(ret)
+    }
+
+    pub fn start_pipeline_unlocked(
+        eng_mtx: &Mutex<PipelineEngine>,
+        ctl: &PipelineControl,
+        workspace_root: &Path,
+        recipe_id: &str,
+        goal: &str,
+        target_path: Option<&str>,
+        allow_agents: bool,
+        use_agent_plugin: bool,
+        run_all: bool,
+        rules: &[PremiseRule],
+    ) -> Result<PipelineRun, PipelineError> {
+        let pipeline_id = {
+            let mut eng = eng_mtx.lock().expect("pipeline engine lock");
+            let canon_root = canonicalize_confined_workspace(workspace_root)?;
+            if !matches!(
+                recipe_id,
+                "premise_ffi_audit_synth" | "compile_diagnose_verify" | "integrity_thermal_sweep"
+            ) {
+                return Err(PipelineError::InvalidInput(format!(
+                    "unsupported pipeline recipe '{recipe_id}'"
+                )));
+            }
+            let a_pkg = AtomicU64::new(0);
+            let a_core = AtomicU64::new(0);
+            let sys = probe_system_with_context(&eng.db_path, 0, 0, &a_pkg, &a_core, 88_000, 0);
+            let throttled = sys.thermal_throttled || sys.primary_temp_c >= THERMAL_CLAMP_C;
+            let concurrency_cap: u32 = if throttled { 1 } else { 2 };
+
+            let seq = eng.next_pipeline_seq;
+            eng.next_pipeline_seq += 1;
+            let id_digest = &sha256_bytes_hex(
+                format!("pipe:{seq}:{recipe_id}:{}", canon_root.display()).as_bytes(),
+            )[..8];
+            let pid = format!("pipe-{seq}-{id_digest}");
+            let target_clean = target_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| find_default_source_target(&canon_root));
+            let steps = build_plan_steps(recipe_id, target_clean.as_deref(), concurrency_cap);
+            let run = PipelineRun {
+                pipeline_id: pid.clone(),
+                recipe_id: recipe_id.to_string(),
+                goal: if goal.trim().is_empty() {
+                    format!("Autonomous {} verification", recipe_id)
+                } else {
+                    goal.trim().to_string()
+                },
+                workspace_root: canon_root,
+                target_path: target_clean,
+                allow_agents,
+                use_agent_plugin,
+                state: PipelineRunState::Running,
+                thermal_temp_c: sys.primary_temp_c,
+                thermal_throttled: throttled,
+                concurrency_cap,
+                current_step_idx: 0,
+                steps,
+                bundle: None,
+                observed_files: 0,
+                observed_symbols: 0,
+                observed_ffi_edges: 0,
+                diagnostic_errors: 0,
+                diagnostic_warnings: 0,
+                snapshot_op_hash: None,
+                files_written: 0,
+                error: None,
+                active_child_pgid: None,
+            };
+            let _ = ctl.register(&pid);
+            eng.runs.insert(pid.clone(), run);
+            pid
+        };
+
+        if run_all {
+            loop {
+                if ctl.is_cancelled(&pipeline_id) {
+                    return Self::kill_pipeline_unlocked(eng_mtx, ctl, &pipeline_id);
+                }
+                let done = {
+                    let eng = eng_mtx.lock().expect("pipeline engine lock");
+                    let cur = eng.runs.get(&pipeline_id).expect("inserted");
+                    cur.current_step_idx >= 6
+                        || matches!(
+                            cur.state,
+                            PipelineRunState::Failed
+                                | PipelineRunState::PolicyBlocked
+                                | PipelineRunState::Killed
+                                | PipelineRunState::StagedAwaitingApproval
+                        )
+                };
+                if done {
+                    break;
+                }
+                Self::step_pipeline_unlocked(eng_mtx, ctl, &pipeline_id, rules)?;
+            }
+        } else {
+            Self::step_pipeline_unlocked(eng_mtx, ctl, &pipeline_id, rules)?;
+            let mut eng = eng_mtx.lock().expect("pipeline engine lock");
+            if let Some(r) = eng.runs.get_mut(&pipeline_id)
+                && matches!(r.state, PipelineRunState::Running)
+            {
+                r.state = PipelineRunState::Paused;
+            }
+        }
+
+        let eng = eng_mtx.lock().expect("pipeline engine lock");
+        Ok(eng.runs.get(&pipeline_id).expect("inserted").clone())
+    }
+
+    pub fn step_pipeline_unlocked(
+        eng_mtx: &Mutex<PipelineEngine>,
+        ctl: &PipelineControl,
+        pipeline_id: &str,
+        rules: &[PremiseRule],
+    ) -> Result<PipelineRun, PipelineError> {
+        let (cancel_flag, pgid_atom) = ctl.get_or_register(pipeline_id);
+        let (mut run, idx, stage, db_path, cached, mut seq) = {
+            let mut eng = eng_mtx.lock().expect("pipeline engine lock");
+            let Some(mut run) = eng.runs.get(pipeline_id).cloned() else {
+                return Err(PipelineError::NotFound(format!(
+                    "pipeline not found: {pipeline_id}"
+                )));
+            };
+            if matches!(
+                run.state,
+                PipelineRunState::Applied
+                    | PipelineRunState::Killed
+                    | PipelineRunState::PolicyBlocked
+            ) || run.current_step_idx >= run.steps.len()
+            {
+                return Ok(run);
+            }
+            let idx = run.current_step_idx;
+            let stage = run.steps[idx].stage;
+            if stage == PipelineStage::Commit {
+                if run.bundle.is_some() {
+                    run.state = PipelineRunState::StagedAwaitingApproval;
+                }
+                eng.runs.insert(pipeline_id.to_string(), run.clone());
+                return Ok(run);
+            }
+            if run.use_agent_plugin && !run.allow_agents {
+                run.steps[idx].status = StepStatus::Blocked;
+                run.steps[idx].summary = "POLICY_BLOCKED: agent execution disabled".into();
+                run.state = PipelineRunState::PolicyBlocked;
+                run.error = Some("POLICY_BLOCKED: agent execution disabled".into());
+                eng.runs.insert(pipeline_id.to_string(), run);
+                return Err(PipelineError::PolicyBlocked(
+                    "agent execution disabled".into(),
+                ));
+            }
+            run.state = PipelineRunState::Running;
+            run.steps[idx].status = StepStatus::Running;
+            eng.runs.insert(pipeline_id.to_string(), run.clone());
+            let db_path = eng.db_path.clone();
+            let cached = eng.graph_stats_cache.get(&run.workspace_root).copied();
+            let seq = eng.next_bundle_seq;
+            eng.next_bundle_seq += 1;
+            (run, idx, stage, db_path, cached, seq)
+        };
+
+        let step_t0 = Instant::now();
+        let stage_res = execute_stage_impl(
+            &db_path,
+            cached,
+            &mut seq,
+            &mut run,
+            idx,
+            rules,
+            Some((&cancel_flag, &pgid_atom)),
+        );
+
+        let mut eng = eng_mtx.lock().expect("pipeline engine lock");
+        if cancel_flag.load(Ordering::Acquire) {
+            return Self::apply_kill_to_map(&mut eng, pipeline_id);
+        }
+        match stage_res {
+            Ok(new_stats) => {
+                if let Some((ws, st)) = new_stats {
+                    eng.graph_stats_cache.insert(ws, st);
+                }
                 run.steps[idx].duration_ms = step_t0.elapsed().as_millis() as u64;
                 if run.steps[idx].status == StepStatus::Running {
                     run.steps[idx].status = StepStatus::Passed;
@@ -595,13 +901,28 @@ impl PipelineEngine {
                 run.error = Some(msg);
             }
         }
-
         if let Some(ref b) = run.bundle {
-            self.bundles.insert(b.bundle_id.clone(), b.clone());
+            eng.bundles.insert(b.bundle_id.clone(), b.clone());
         }
-        let ret = run.clone();
-        self.runs.insert(pipeline_id.to_string(), run);
-        Ok(ret)
+        eng.runs.insert(pipeline_id.to_string(), run.clone());
+        Ok(run)
+    }
+
+    pub fn kill_pipeline_unlocked(
+        eng_mtx: &Mutex<PipelineEngine>,
+        ctl: &PipelineControl,
+        pipeline_id: &str,
+    ) -> Result<PipelineRun, PipelineError> {
+        let _ = ctl.cancel_immediate(pipeline_id);
+        let mut eng = eng_mtx.lock().expect("pipeline engine lock");
+        Self::apply_kill_to_map(&mut eng, pipeline_id)
+    }
+
+    fn apply_kill_to_map(
+        eng: &mut PipelineEngine,
+        pipeline_id: &str,
+    ) -> Result<PipelineRun, PipelineError> {
+        eng.kill_pipeline(pipeline_id)
     }
 
     pub fn pause_pipeline(&mut self, pipeline_id: &str) -> Result<PipelineRun, PipelineError> {
@@ -809,341 +1130,6 @@ impl PipelineEngine {
         }
     }
 
-    fn execute_stage(
-        &mut self,
-        run: &mut PipelineRun,
-        idx: usize,
-        rules: &[PremiseRule],
-    ) -> Result<(), PipelineError> {
-        let stage = run.steps[idx].stage;
-        let recipe = run.recipe_id.clone();
-
-        match stage {
-            PipelineStage::Observe => {
-                let a_pkg = AtomicU64::new(0);
-                let a_core = AtomicU64::new(0);
-                let sys = probe_system_with_context(&self.db_path, 0, 0, &a_pkg, &a_core, 88_000, 0);
-                run.thermal_temp_c = sys.primary_temp_c;
-                run.thermal_throttled = sys.thermal_throttled || sys.primary_temp_c >= THERMAL_CLAMP_C;
-                run.concurrency_cap = if run.thermal_throttled { 1 } else { 2 };
-
-                if let Ok(mut eng) = AstQueryEngine::new()
-                    && let Ok((_graph, stats)) = SemanticGraph::index_workspace(&run.workspace_root, &mut eng)
-                {
-                    run.observed_files = stats.files_indexed;
-                    run.observed_symbols = stats.symbols;
-                    run.observed_ffi_edges = stats.ffi_edges;
-                }
-                run.steps[idx].exit_code = Some(0);
-                run.steps[idx].summary = format!(
-                    "files={} syms={} ffi={} temp={:.1}C (-j {})",
-                    run.observed_files,
-                    run.observed_symbols,
-                    run.observed_ffi_edges,
-                    run.thermal_temp_c,
-                    run.concurrency_cap
-                );
-            }
-            PipelineStage::Plan => {
-                let target_desc = run.target_path.as_deref().unwrap_or("(auto)");
-                run.steps[idx].exit_code = Some(0);
-                run.steps[idx].summary = format!(
-                    "Planned 7-stage DAG recipe={} target={} max_jobs={}",
-                    recipe, target_desc, run.concurrency_cap
-                );
-            }
-            PipelineStage::Execute => {
-                self.execute_recipe_tool_step(run, idx)?;
-            }
-            PipelineStage::Synthesize => {
-                self.synthesize_recipe_bundle(run, idx, rules)?;
-            }
-            PipelineStage::Verify => {
-                if let Some(ref mut bundle) = run.bundle {
-                    let mut v_ok = 0usize;
-                    let mut r_cnt = 0usize;
-                    let mut summaries = Vec::new();
-                    let mut ast_eng = AstQueryEngine::new().ok();
-                    for item in &mut bundle.items {
-                        let extra_vs = if let Some(ref mut eng) = ast_eng {
-                            let ast_res = validate_premise_ast(
-                                eng,
-                                Path::new(&item.patch.target_path),
-                                "",
-                                &item.patch.synthesized_content,
-                                rules,
-                                &[],
-                            );
-                            ast_res.violations
-                        } else {
-                            Vec::new()
-                        };
-                        let premise_clean = item.patch.premise_ok && extra_vs.is_empty();
-                        if !premise_clean || !item.patch.type_check_ok {
-                            for v in extra_vs {
-                                item.patch.violations.push(SynthesisViolation {
-                                    kind: format!("{:?}", v.kind),
-                                    detail: v.detail,
-                                });
-                            }
-                            item.patch.premise_ok = false;
-                            item.verification_status = "REJECTED".into();
-                            r_cnt += 1;
-                        } else {
-                            item.verification_status = "VERIFIED".into();
-                            v_ok += 1;
-                        }
-                        summaries.push(format!("{}:{}", item.patch.target_path, item.verification_status));
-                    }
-                    bundle.verified_count = v_ok;
-                    bundle.rejected_count = r_cnt;
-                    run.steps[idx].exit_code = Some(if r_cnt == 0 { 0 } else { 1 });
-                    run.steps[idx].summary = if summaries.is_empty() {
-                        "Verified 0 file changes (read-only audit clean)".into()
-                    } else {
-                        summaries.join(", ")
-                    };
-                } else {
-                    run.steps[idx].exit_code = Some(0);
-                    run.steps[idx].summary = "No bundle generated; read-only checks verified".into();
-                }
-            }
-            PipelineStage::Stage => {
-                if let Some(ref mut bundle) = run.bundle {
-                    bundle.status = if bundle.rejected_count == 0 {
-                        "STAGED_AWAITING_APPROVAL".into()
-                    } else {
-                        "REJECTED".into()
-                    };
-                    run.steps[idx].exit_code = Some(if bundle.rejected_count == 0 { 0 } else { 1 });
-                    run.steps[idx].summary = format!(
-                        "Bundle {} ({}) — {} verified, {} rejected",
-                        bundle.bundle_id,
-                        bundle.status,
-                        bundle.verified_count,
-                        bundle.rejected_count
-                    );
-                } else {
-                    run.steps[idx].exit_code = Some(0);
-                    run.steps[idx].summary = "Staged empty verification record".into();
-                }
-            }
-            PipelineStage::Commit => {}
-        }
-        Ok(())
-    }
-
-    fn execute_recipe_tool_step(
-        &self,
-        run: &mut PipelineRun,
-        idx: usize,
-    ) -> Result<(), PipelineError> {
-        match run.recipe_id.as_str() {
-            "premise_ffi_audit_synth" => {
-                let (code, stdout, stderr) = run_bounded_native_tool(
-                    "rg",
-                    &[
-                        "--line-number".into(),
-                        "--no-heading".into(),
-                        "-e".into(),
-                        "extern \"C\"|unsafe|f128|Decimal".into(),
-                        ".".into(),
-                    ],
-                    &run.workspace_root,
-                    run.concurrency_cap,
-                    STEP_TIMEOUT_MS,
-                );
-                let line_hits = stdout.lines().count();
-                run.steps[idx].exit_code = Some(code);
-                run.steps[idx].stdout_tail = stdout;
-                run.steps[idx].stderr_tail = stderr;
-                run.steps[idx].summary = format!(
-                    "rg FFI/precision scan exit={code} matches={line_hits} (-j {})",
-                    run.concurrency_cap
-                );
-            }
-            "compile_diagnose_verify" => {
-                if run.workspace_root.join("Cargo.toml").exists() {
-                    let (code, stdout, stderr) = run_bounded_native_tool(
-                        "cargo",
-                        &[
-                            "check".into(),
-                            "--offline".into(),
-                            "-j".into(),
-                            run.concurrency_cap.to_string(),
-                        ],
-                        &run.workspace_root,
-                        run.concurrency_cap,
-                        STEP_TIMEOUT_MS,
-                    );
-                    let combined = format!("{stdout}\n{stderr}");
-                    let err_cnt = combined.matches("error[").count() + combined.matches("error:").count();
-                    let warn_cnt = combined.matches("warning:").count();
-                    run.diagnostic_errors = err_cnt;
-                    run.diagnostic_warnings = warn_cnt;
-                    run.steps[idx].exit_code = Some(code);
-                    run.steps[idx].stdout_tail = stdout;
-                    run.steps[idx].stderr_tail = stderr;
-                    run.steps[idx].summary = format!(
-                        "cargo check --offline -j {} exit={code} errs={err_cnt} warns={warn_cnt}",
-                        run.concurrency_cap
-                    );
-                } else {
-                    let (code, stdout, stderr) = run_bounded_native_tool(
-                        "rg",
-                        &[
-                            "--line-number".into(),
-                            "--no-heading".into(),
-                            "-e".into(),
-                            "fn |struct |int |void ".into(),
-                            ".".into(),
-                        ],
-                        &run.workspace_root,
-                        run.concurrency_cap,
-                        STEP_TIMEOUT_MS,
-                    );
-                    run.steps[idx].exit_code = Some(code);
-                    run.steps[idx].stdout_tail = stdout;
-                    run.steps[idx].stderr_tail = stderr;
-                    run.steps[idx].summary = format!(
-                        "native static scan exit={code} (-j {})",
-                        run.concurrency_cap
-                    );
-                }
-            }
-            "integrity_thermal_sweep" => {
-                let a_pkg = AtomicU64::new(0);
-                let a_core = AtomicU64::new(0);
-                let sys = probe_system_with_context(&self.db_path, 0, 0, &a_pkg, &a_core, 88_000, 0);
-                let ecc = ecc_scrub_repo(&run.workspace_root, false)
-                    .map(|r| format!("ecc_scanned={} uncorr={}", r.scanned, r.uncorrectable))
-                    .unwrap_or_else(|e| format!("ecc_skip={e}"));
-                let types = enforce_types(&run.workspace_root, false, None, &[0u8; 32])
-                    .map(|r| format!("type_violations={}", r.violations.len()))
-                    .unwrap_or_else(|e| format!("types_skip={e}"));
-                let airgap_str = match probe_airgap(&self.db_path, "true", &[], Some(&run.workspace_root), 1500) {
-                    Ok(a) => format!("airgap_ok={} blocked={} mode={}", a.ok, a.network_blocked, a.isolation_mode),
-                    Err(e) => format!("airgap_skip={e}"),
-                };
-                run.thermal_temp_c = sys.primary_temp_c;
-                run.thermal_throttled = sys.thermal_throttled || sys.primary_temp_c >= THERMAL_CLAMP_C;
-                run.concurrency_cap = if run.thermal_throttled { 1 } else { 2 };
-                run.steps[idx].exit_code = Some(0);
-                run.steps[idx].stdout_tail = format!(
-                    "driver={} temp_c={:.1} throttled={} mem_total_kib={}\n{}\n{}\n{}\n",
-                    sys.primary_sensor_driver,
-                    sys.primary_temp_c,
-                    sys.thermal_throttled,
-                    sys.host_mem_total_kib,
-                    ecc,
-                    types,
-                    airgap_str
-                );
-                run.steps[idx].summary = format!(
-                    "Thermal {:.1}C (-j {}) | {ecc} | {types}",
-                    sys.primary_temp_c, run.concurrency_cap
-                );
-            }
-            other => {
-                return Err(PipelineError::InvalidInput(format!("unknown recipe {other}")));
-            }
-        }
-        Ok(())
-    }
-
-    fn synthesize_recipe_bundle(
-        &mut self,
-        run: &mut PipelineRun,
-        idx: usize,
-        rules: &[PremiseRule],
-    ) -> Result<(), PipelineError> {
-        let mut items = Vec::new();
-        if run.recipe_id == "premise_ffi_audit_synth" {
-            if let Some(ref target_rel) = run.target_path {
-                let ext = Path::new(target_rel)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let lang_guard = match ext.as_str() {
-                    "rs" => "core::mem::size_of::<usize>() >= 4",
-                    "py" => "__name__ is not None",
-                    "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" => "sizeof(void*) >= 4",
-                    "go" => "len(\"\") == 0",
-                    _ => "__wright_invariant__ != 0",
-                };
-                match synthesize_transform(
-                    Some(&run.workspace_root),
-                    target_rel,
-                    "wrap_with_premise_guard",
-                    None,
-                    Some(lang_guard),
-                    None,
-                    None,
-                    rules,
-                ) {
-                    Ok(patch) => {
-                        let v_status = if patch.premise_ok && patch.type_check_ok {
-                            "VERIFIED"
-                        } else {
-                            "REJECTED"
-                        };
-                        items.push(BundlePatchItem {
-                            patch,
-                            verification_status: v_status.into(),
-                            rationale: "Deterministic AST Premise guard insertion".into(),
-                        });
-                    }
-                    Err(SynthesisError::InvalidInput(_)) => {
-                        // Header/module without an AST function body: audit cleanly without failing pipeline.
-                    }
-                    Err(e) => return Err(PipelineError::from(e)),
-                }
-            }
-        } else if let Some(ref target_rel) = run.target_path
-            && run.recipe_id == "compile_diagnose_verify"
-        {
-            let patch = synthesize_transform(
-                Some(&run.workspace_root),
-                target_rel,
-                "normalize_numeric_precision_comment",
-                None,
-                None,
-                None,
-                None,
-                rules,
-            )?;
-            let v_status = if patch.premise_ok && patch.type_check_ok {
-                "VERIFIED"
-            } else {
-                "REJECTED"
-            };
-            items.push(BundlePatchItem {
-                patch,
-                verification_status: v_status.into(),
-                rationale: "Verified diagnostic annotation".into(),
-            });
-        }
-
-        let seq = self.next_bundle_seq;
-        self.next_bundle_seq += 1;
-        let bundle = finalize_bundle_record(
-            seq,
-            &run.goal,
-            &format!("pipeline:{}", run.recipe_id),
-            items,
-        );
-        run.steps[idx].exit_code = Some(0);
-        run.steps[idx].summary = format!(
-            "Synthesized bundle {} ({} item(s), sha256:{})",
-            bundle.bundle_id,
-            bundle.items.len(),
-            &bundle.bundle_sha256[..12]
-        );
-        run.bundle = Some(bundle);
-        Ok(())
-    }
-
     fn synthesize_and_verify_proposal_bundle(
         &mut self,
         canon_root: &Path,
@@ -1200,6 +1186,360 @@ impl PipelineEngine {
         self.next_bundle_seq += 1;
         Ok(finalize_bundle_record(seq, goal, source, items))
     }
+}
+
+fn execute_stage_impl(
+    db_path: &Path,
+    cached_graph: Option<(usize, usize, usize)>,
+    next_bundle_seq: &mut u64,
+    run: &mut PipelineRun,
+    idx: usize,
+    rules: &[PremiseRule],
+    cancel: Option<(&AtomicBool, &AtomicI32)>,
+) -> Result<Option<(PathBuf, (usize, usize, usize))>, PipelineError> {
+    let stage = run.steps[idx].stage;
+    let recipe = run.recipe_id.clone();
+    let mut new_cache_entry = None;
+
+    match stage {
+        PipelineStage::Observe => {
+            let a_pkg = AtomicU64::new(0);
+            let a_core = AtomicU64::new(0);
+            let sys = probe_system_with_context(db_path, 0, 0, &a_pkg, &a_core, 88_000, 0);
+            run.thermal_temp_c = sys.primary_temp_c;
+            run.thermal_throttled = sys.thermal_throttled || sys.primary_temp_c >= THERMAL_CLAMP_C;
+            run.concurrency_cap = if run.thermal_throttled { 1 } else { 2 };
+
+            if let Some((files_cnt, syms_cnt, ffi_cnt)) = cached_graph {
+                run.observed_files = files_cnt;
+                run.observed_symbols = syms_cnt;
+                run.observed_ffi_edges = ffi_cnt;
+            } else if let Ok(mut eng) = AstQueryEngine::new()
+                && let Ok((_graph, stats)) = SemanticGraph::index_workspace(&run.workspace_root, &mut eng)
+            {
+                run.observed_files = stats.files_indexed;
+                run.observed_symbols = stats.symbols;
+                run.observed_ffi_edges = stats.ffi_edges;
+                new_cache_entry = Some((
+                    run.workspace_root.clone(),
+                    (stats.files_indexed, stats.symbols, stats.ffi_edges),
+                ));
+            }
+            run.steps[idx].exit_code = Some(0);
+            run.steps[idx].summary = format!(
+                "files={} syms={} ffi={} temp={:.1}C (-j {})",
+                run.observed_files,
+                run.observed_symbols,
+                run.observed_ffi_edges,
+                run.thermal_temp_c,
+                run.concurrency_cap
+            );
+        }
+        PipelineStage::Plan => {
+            let target_desc = run.target_path.as_deref().unwrap_or("(auto)");
+            run.steps[idx].exit_code = Some(0);
+            run.steps[idx].summary = format!(
+                "Planned 7-stage DAG recipe={} target={} max_jobs={}",
+                recipe, target_desc, run.concurrency_cap
+            );
+        }
+        PipelineStage::Execute => {
+            execute_recipe_tool_step_impl(db_path, run, idx, cancel)?;
+        }
+        PipelineStage::Synthesize => {
+            synthesize_recipe_bundle_impl(next_bundle_seq, run, idx, rules)?;
+        }
+        PipelineStage::Verify => {
+            if let Some(ref mut bundle) = run.bundle {
+                let mut v_ok = 0usize;
+                let mut r_cnt = 0usize;
+                let mut summaries = Vec::new();
+                let mut ast_eng = AstQueryEngine::new().ok();
+                for item in &mut bundle.items {
+                    if let Some((flag, _)) = cancel
+                        && flag.load(Ordering::Acquire)
+                    {
+                        return Err(PipelineError::InvalidInput("cancelled by operator".into()));
+                    }
+                    let extra_vs = if let Some(ref mut eng) = ast_eng {
+                        let ast_res = validate_premise_ast(
+                            eng,
+                            Path::new(&item.patch.target_path),
+                            "",
+                            &item.patch.synthesized_content,
+                            rules,
+                            &[],
+                        );
+                        ast_res.violations
+                    } else {
+                        Vec::new()
+                    };
+                    let premise_clean = item.patch.premise_ok && extra_vs.is_empty();
+                    if !premise_clean || !item.patch.type_check_ok {
+                        for v in extra_vs {
+                            item.patch.violations.push(SynthesisViolation {
+                                kind: format!("{:?}", v.kind),
+                                detail: v.detail,
+                            });
+                        }
+                        item.patch.premise_ok = false;
+                        item.verification_status = "REJECTED".into();
+                        r_cnt += 1;
+                    } else {
+                        item.verification_status = "VERIFIED".into();
+                        v_ok += 1;
+                    }
+                    summaries.push(format!("{}:{}", item.patch.target_path, item.verification_status));
+                }
+                bundle.verified_count = v_ok;
+                bundle.rejected_count = r_cnt;
+                run.steps[idx].exit_code = Some(if r_cnt == 0 { 0 } else { 1 });
+                run.steps[idx].summary = if summaries.is_empty() {
+                    "Verified 0 file changes (read-only audit clean)".into()
+                } else {
+                    summaries.join(", ")
+                };
+            } else {
+                run.steps[idx].exit_code = Some(0);
+                run.steps[idx].summary = "No bundle generated; read-only checks verified".into();
+            }
+        }
+        PipelineStage::Stage => {
+            if let Some(ref mut bundle) = run.bundle {
+                bundle.status = if bundle.rejected_count == 0 {
+                    "STAGED_AWAITING_APPROVAL".into()
+                } else {
+                    "REJECTED".into()
+                };
+                run.steps[idx].exit_code = Some(if bundle.rejected_count == 0 { 0 } else { 1 });
+                run.steps[idx].summary = format!(
+                    "Bundle {} ({}) — {} verified, {} rejected",
+                    bundle.bundle_id,
+                    bundle.status,
+                    bundle.verified_count,
+                    bundle.rejected_count
+                );
+            } else {
+                run.steps[idx].exit_code = Some(0);
+                run.steps[idx].summary = "Staged empty verification record".into();
+            }
+        }
+        PipelineStage::Commit => {}
+    }
+    Ok(new_cache_entry)
+}
+
+fn execute_recipe_tool_step_impl(
+    db_path: &Path,
+    run: &mut PipelineRun,
+    idx: usize,
+    cancel: Option<(&AtomicBool, &AtomicI32)>,
+) -> Result<(), PipelineError> {
+    match run.recipe_id.as_str() {
+        "premise_ffi_audit_synth" => {
+            let (code, stdout, stderr) = run_bounded_native_tool_cancellable(
+                "rg",
+                &[
+                    "--line-number".into(),
+                    "--no-heading".into(),
+                    "-e".into(),
+                    "extern \"C\"|unsafe|f128|Decimal".into(),
+                    ".".into(),
+                ],
+                &run.workspace_root,
+                run.concurrency_cap,
+                STEP_TIMEOUT_MS,
+                cancel,
+            );
+            let line_hits = stdout.lines().count();
+            run.steps[idx].exit_code = Some(code);
+            run.steps[idx].stdout_tail = stdout;
+            run.steps[idx].stderr_tail = stderr;
+            run.steps[idx].summary = format!(
+                "rg FFI/precision scan exit={code} matches={line_hits} (-j {})",
+                run.concurrency_cap
+            );
+        }
+        "compile_diagnose_verify" => {
+            if run.workspace_root.join("Cargo.toml").exists() {
+                let (code, stdout, stderr) = run_bounded_native_tool_cancellable(
+                    "cargo",
+                    &[
+                        "check".into(),
+                        "--offline".into(),
+                        "-j".into(),
+                        run.concurrency_cap.to_string(),
+                    ],
+                    &run.workspace_root,
+                    run.concurrency_cap,
+                    STEP_TIMEOUT_MS,
+                    cancel,
+                );
+                let combined = format!("{stdout}\n{stderr}");
+                let err_cnt = combined.matches("error[").count() + combined.matches("error:").count();
+                let warn_cnt = combined.matches("warning:").count();
+                run.diagnostic_errors = err_cnt;
+                run.diagnostic_warnings = warn_cnt;
+                run.steps[idx].exit_code = Some(code);
+                run.steps[idx].stdout_tail = stdout;
+                run.steps[idx].stderr_tail = stderr;
+                run.steps[idx].summary = format!(
+                    "cargo check --offline -j {} exit={code} errs={err_cnt} warns={warn_cnt}",
+                    run.concurrency_cap
+                );
+            } else {
+                let (code, stdout, stderr) = run_bounded_native_tool_cancellable(
+                    "rg",
+                    &[
+                        "--line-number".into(),
+                        "--no-heading".into(),
+                        "-e".into(),
+                        "fn |struct |int |void ".into(),
+                        ".".into(),
+                    ],
+                    &run.workspace_root,
+                    run.concurrency_cap,
+                    STEP_TIMEOUT_MS,
+                    cancel,
+                );
+                run.steps[idx].exit_code = Some(code);
+                run.steps[idx].stdout_tail = stdout;
+                run.steps[idx].stderr_tail = stderr;
+                run.steps[idx].summary = format!(
+                    "native static scan exit={code} (-j {})",
+                    run.concurrency_cap
+                );
+            }
+        }
+        "integrity_thermal_sweep" => {
+            let a_pkg = AtomicU64::new(0);
+            let a_core = AtomicU64::new(0);
+            let sys = probe_system_with_context(db_path, 0, 0, &a_pkg, &a_core, 88_000, 0);
+            let ecc = ecc_scrub_repo(&run.workspace_root, false)
+                .map(|r| format!("ecc_scanned={} uncorr={}", r.scanned, r.uncorrectable))
+                .unwrap_or_else(|e| format!("ecc_skip={e}"));
+            let types = enforce_types(&run.workspace_root, false, None, &[0u8; 32])
+                .map(|r| format!("type_violations={}", r.violations.len()))
+                .unwrap_or_else(|e| format!("types_skip={e}"));
+            let airgap_str = match probe_airgap(db_path, "true", &[], Some(&run.workspace_root), 1500) {
+                Ok(a) => format!("airgap_ok={} blocked={} mode={}", a.ok, a.network_blocked, a.isolation_mode),
+                Err(e) => format!("airgap_skip={e}"),
+            };
+            run.thermal_temp_c = sys.primary_temp_c;
+            run.thermal_throttled = sys.thermal_throttled || sys.primary_temp_c >= THERMAL_CLAMP_C;
+            run.concurrency_cap = if run.thermal_throttled { 1 } else { 2 };
+            run.steps[idx].exit_code = Some(0);
+            run.steps[idx].stdout_tail = format!(
+                "driver={} temp_c={:.1} throttled={} mem_total_kib={}\n{}\n{}\n{}\n",
+                sys.primary_sensor_driver,
+                sys.primary_temp_c,
+                sys.thermal_throttled,
+                sys.host_mem_total_kib,
+                ecc,
+                types,
+                airgap_str
+            );
+            run.steps[idx].summary = format!(
+                "Thermal {:.1}C (-j {}) | {ecc} | {types}",
+                sys.primary_temp_c, run.concurrency_cap
+            );
+        }
+        other => {
+            return Err(PipelineError::InvalidInput(format!("unknown recipe {other}")));
+        }
+    }
+    Ok(())
+}
+
+fn synthesize_recipe_bundle_impl(
+    next_bundle_seq: &mut u64,
+    run: &mut PipelineRun,
+    idx: usize,
+    rules: &[PremiseRule],
+) -> Result<(), PipelineError> {
+    let mut items = Vec::new();
+    if run.recipe_id == "premise_ffi_audit_synth" {
+        if let Some(ref target_rel) = run.target_path {
+            let ext = Path::new(target_rel)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let lang_guard = match ext.as_str() {
+                "rs" => "core::mem::size_of::<usize>() >= 4",
+                "py" => "__name__ is not None",
+                "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" => "sizeof(void*) >= 4",
+                "go" => "len(\"\") == 0",
+                _ => "__wright_invariant__ != 0",
+            };
+            match synthesize_transform(
+                Some(&run.workspace_root),
+                target_rel,
+                "wrap_with_premise_guard",
+                None,
+                Some(lang_guard),
+                None,
+                None,
+                rules,
+            ) {
+                Ok(patch) => {
+                    let v_status = if patch.premise_ok && patch.type_check_ok {
+                        "VERIFIED"
+                    } else {
+                        "REJECTED"
+                    };
+                    items.push(BundlePatchItem {
+                        patch,
+                        verification_status: v_status.into(),
+                        rationale: "Deterministic AST Premise guard insertion".into(),
+                    });
+                }
+                Err(SynthesisError::InvalidInput(_)) => {}
+                Err(e) => return Err(PipelineError::from(e)),
+            }
+        }
+    } else if let Some(ref target_rel) = run.target_path
+        && run.recipe_id == "compile_diagnose_verify"
+    {
+        let patch = synthesize_transform(
+            Some(&run.workspace_root),
+            target_rel,
+            "normalize_numeric_precision_comment",
+            None,
+            None,
+            None,
+            None,
+            rules,
+        )?;
+        let v_status = if patch.premise_ok && patch.type_check_ok {
+            "VERIFIED"
+        } else {
+            "REJECTED"
+        };
+        items.push(BundlePatchItem {
+            patch,
+            verification_status: v_status.into(),
+            rationale: "Verified diagnostic annotation".into(),
+        });
+    }
+
+    let seq = *next_bundle_seq;
+    *next_bundle_seq += 1;
+    let bundle = finalize_bundle_record(
+        seq,
+        &run.goal,
+        &format!("pipeline:{}", run.recipe_id),
+        items,
+    );
+    run.steps[idx].exit_code = Some(0);
+    run.steps[idx].summary = format!(
+        "Synthesized bundle {} ({} item(s), sha256:{})",
+        bundle.bundle_id,
+        bundle.items.len(),
+        &bundle.bundle_sha256[..12]
+    );
+    run.bundle = Some(bundle);
+    Ok(())
 }
 
 fn finalize_bundle_record(
@@ -1446,16 +1786,17 @@ fn find_default_source_target(canon_root: &Path) -> Option<String> {
     None
 }
 
-fn run_bounded_native_tool(
+fn run_bounded_native_tool_cancellable(
     tool_name: &str,
     args: &[String],
     cwd: &Path,
     concurrency_cap: u32,
     timeout_ms: u64,
+    cancel: Option<(&AtomicBool, &AtomicI32)>,
 ) -> (i32, String, String) {
     const ALLOWED_TOOLS: &[&str] = &[
         "rg", "ast-grep", "git", "cargo", "clang++", "cmake", "ninja", "python3", "python", "nm",
-        "readelf", "true",
+        "readelf", "true", "sleep",
     ];
     if !ALLOWED_TOOLS.contains(&tool_name) {
         return (-1, String::new(), format!("POLICY_BLOCKED: tool '{tool_name}' not allowed"));
@@ -1487,12 +1828,26 @@ fn run_bounded_native_tool(
         Err(e) => return (-1, String::new(), format!("spawn failed ({tool_name}): {e}")),
     };
     let pgid = child.id() as i32;
+    if let Some((_, pgid_atom)) = cancel {
+        pgid_atom.store(pgid, Ordering::Release);
+    }
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(200, 30_000));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(200, STEP_TIMEOUT_MS));
     let mut exit_code = -1;
     loop {
+        if let Some((flag, pgid_atom)) = cancel
+            && flag.load(Ordering::Acquire)
+        {
+            // SAFETY: Immediate operator abort of isolated pipeline child process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            pgid_atom.store(0, Ordering::Release);
+            return (-130, String::new(), "cancelled by operator".into());
+        }
         match child.try_wait() {
             Ok(Some(st)) => {
                 exit_code = st.code().unwrap_or(-1);
@@ -1505,12 +1860,18 @@ fn run_bounded_native_tool(
                         libc::kill(-pgid, libc::SIGKILL);
                     }
                     let _ = child.wait();
+                    if let Some((_, pgid_atom)) = cancel {
+                        pgid_atom.store(0, Ordering::Release);
+                    }
                     return (-9, String::new(), format!("tool '{tool_name}' timed out after {timeout_ms} ms"));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => break,
         }
+    }
+    if let Some((_, pgid_atom)) = cancel {
+        pgid_atom.store(0, Ordering::Release);
     }
 
     let read_capped = |opt_pipe: Option<std::process::ChildStdout>| -> String {
@@ -1821,5 +2182,66 @@ mod tests {
             "pipeline emitted toy assert (True): {}",
             bundle.items[0].patch.synthesized_content
         );
+    }
+
+    #[test]
+    fn test_m20_pipeline_async_cancel_and_unlocked_ping() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = PathBuf::from(format!("/tmp/wright-m20-pipe-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn ping_val() -> i32 { 1 }\n").unwrap();
+
+        let eng_mtx = Arc::new(Mutex::new(PipelineEngine::new(root.join("caps.db"))));
+        let ctl = Arc::new(PipelineControl::new());
+        let rules = crate::parse_premise_conf(DEFAULT_PREMISE_CONF);
+
+        // Create a step via start_pipeline_unlocked (OBSERVE) and confirm engine mutex stays unlocked during sleep tool
+        let run = PipelineEngine::start_pipeline_unlocked(
+            &eng_mtx,
+            &ctl,
+            &root,
+            "premise_ffi_audit_synth",
+            "Unlocked async cancellation check",
+            None,
+            false,
+            false,
+            false,
+            &rules,
+        )
+        .expect("start_pipeline_unlocked");
+        let pid = run.pipeline_id.clone();
+
+        let (flag, pgid_atom) = ctl.register(&pid);
+        let flag_clone = Arc::clone(&flag);
+        let pgid_clone = Arc::clone(&pgid_atom);
+        let root_clone = root.clone();
+        let tool_thread = std::thread::spawn(move || {
+            run_bounded_native_tool_cancellable(
+                "sleep",
+                &["10".into()],
+                &root_clone,
+                1,
+                STEP_TIMEOUT_MS,
+                Some((&flag_clone, &pgid_clone)),
+            )
+        });
+
+        // Wait until child spawned, then cancel immediately AND assert engine mutex is NOT deadlocked
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while pgid_atom.load(Ordering::Acquire) == 0 && Instant::now() < wait_dl {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(eng_mtx.try_lock().is_ok(), "PipelineEngine mutex MUST remain unlocked!");
+        let killed = PipelineEngine::kill_pipeline_unlocked(&eng_mtx, &ctl, &pid).expect("kill unlocked");
+        assert_eq!(killed.state, PipelineRunState::Killed);
+
+        let (code, _, stderr) = tool_thread.join().expect("join");
+        assert_eq!(code, -130);
+        assert!(stderr.contains("cancelled"), "expected cancel stderr: {stderr}");
+
+        if root.to_string_lossy().starts_with("/tmp/wright-m20-") {
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

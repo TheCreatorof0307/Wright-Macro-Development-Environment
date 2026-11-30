@@ -1,4 +1,6 @@
+pub mod debugger;
 pub mod ffi_arena;
+pub mod git_workbench;
 pub mod integrity;
 pub mod lsp_mux;
 pub mod pipeline;

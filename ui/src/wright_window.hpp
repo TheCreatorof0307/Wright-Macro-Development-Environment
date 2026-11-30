@@ -4,6 +4,8 @@
 #include "wright_docking.hpp"
 #include "wright_intel.hpp"
 #include "wright_surfaces.hpp"
+#include "wright_terminal.hpp"
+#include "wright_v2_panels.hpp"
 
 #include <QAction>
 #include <QCheckBox>
@@ -17,6 +19,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMainWindow>
+#include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -29,6 +32,7 @@
 #include <QStandardItemModel>
 #include <QSyntaxHighlighter>
 #include <QTextCharFormat>
+#include <QTextCursor>
 #include <QTimer>
 #include <QTreeView>
 #include <QTreeWidget>
@@ -36,7 +40,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -70,6 +76,7 @@ public:
 
 protected:
     void paintEvent(QPaintEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
 
 private:
     MmapCodeView* editor_;
@@ -83,6 +90,7 @@ public:
 
     [[nodiscard]] int lineNumberAreaWidth() const;
     void lineNumberAreaPaintEvent(QPaintEvent* event);
+    void lineNumberAreaMousePressEvent(QMouseEvent* event);
 
     bool loadBuffer(const QString& path, ipc::WrightKernelClient& client, ipc::OpenBufferResult& outBuf);
     void markClean(const QString& newBaseline);
@@ -101,6 +109,21 @@ public:
     [[nodiscard]] QString currentWordPrefix() const;
     void setCompletionPopup(wright::intel::CompletionPopup* popup) { completionPopup_ = popup; }
     void setQuickFixPopup(wright::intel::QuickFixPopup* popup) { quickFixPopup_ = popup; }
+
+    // M20 Breakpoints, Active Debug Line, Inline Git Blame & Multi-Cursor Editing
+    void setBreakpoints(std::set<uint32_t> lines);
+    [[nodiscard]] const std::set<uint32_t>& breakpoints() const { return breakpoints_; }
+    void setDebugActiveLine(uint32_t line);
+    [[nodiscard]] uint32_t debugActiveLine() const { return debugActiveLine_; }
+    void setGitBlameLines(std::vector<ipc::GitBlameItem> blameLines, bool enabled);
+    [[nodiscard]] bool blameEnabled() const { return blameEnabled_; }
+    [[nodiscard]] int blameLineCount() const { return static_cast<int>(blameByLine_.size()); }
+
+    void addNextOccurrence();
+    void toggleExtraCursorAtPos(const QPoint& pos);
+    void collapseExtraCursors();
+    [[nodiscard]] const std::vector<QTextCursor>& extraCursors() const { return extraCursors_; }
+    [[nodiscard]] int activeCursorCount() const { return 1 + static_cast<int>(extraCursors_.size()); }
 
     [[nodiscard]] const QString& currentPath() const { return currentPath_; }
     [[nodiscard]] const QString& baselineContent() const { return baselineContent_; }
@@ -123,10 +146,14 @@ signals:
     void quickFixRequested();
     void hoverRequested();
     void diagnosticsDebounced(const QString& path, const QString& content, const QString& baseline);
+    void breakpointToggleRequested(const QString& path, uint32_t line);
+    void extraCursorsChanged(int totalCursors);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void paintEvent(QPaintEvent* event) override;
 
 private slots:
     void updateLineNumberAreaWidth(int);
@@ -136,6 +163,8 @@ private slots:
 
 private:
     void rebuildExtraSelections();
+    void applyMultiCursorEdit(const QString& insertedText, int delLeft, int delRight);
+    void moveMultiCursors(QTextCursor::MoveOperation op, bool keepAnchor);
 
     LineNumberArea* lineNumberArea_{nullptr};
     WrightSyntaxHighlighter* highlighter_{nullptr};
@@ -153,6 +182,12 @@ private:
     QTimer* diagDebounceTimer_{nullptr};
     QPointer<wright::intel::CompletionPopup> completionPopup_;
     QPointer<wright::intel::QuickFixPopup> quickFixPopup_;
+
+    std::set<uint32_t> breakpoints_;
+    uint32_t debugActiveLine_{0};
+    bool blameEnabled_{false};
+    std::map<uint32_t, ipc::GitBlameItem> blameByLine_;
+    std::vector<QTextCursor> extraCursors_;
 };
 
 class BreadcrumbBar final : public QFrame {
@@ -273,6 +308,9 @@ public:
 
     [[nodiscard]] QPushButton* explorerButton() const { return explorerBtn_; }
     [[nodiscard]] QPushButton* astButton() const { return astBtn_; }
+    [[nodiscard]] QPushButton* searchButton() const { return searchBtn_; }
+    [[nodiscard]] QPushButton* gitButton() const { return gitBtn_; }
+    [[nodiscard]] QPushButton* debugButton() const { return debugBtn_; }
 
 signals:
     void leftTabClicked(int index);
@@ -283,6 +321,9 @@ signals:
 private:
     QPushButton* explorerBtn_{nullptr};
     QPushButton* astBtn_{nullptr};
+    QPushButton* searchBtn_{nullptr};
+    QPushButton* gitBtn_{nullptr};
+    QPushButton* debugBtn_{nullptr};
     QPushButton* bottomToggleBtn_{nullptr};
     QPushButton* rightToggleBtn_{nullptr};
     QPushButton* probeBtn_{nullptr};
@@ -362,6 +403,7 @@ public:
     [[nodiscard]] bool isIndexing() const { return indexing_; }
     [[nodiscard]] const QString& workspaceRoot() const { return workspaceRoot_; }
     ipc::IndexWorkspaceGraphResult refreshWorkspace();
+    void setGitBadges(const std::vector<ipc::GitFileStatusItem>& files);
     void applyFilter(const QString& filterText);
     bool expandRelativeDirectory(const QString& relDir);
 
@@ -402,6 +444,7 @@ private:
     QStandardItemModel* treeModel_{nullptr};
     ExplorerFilterProxyModel* proxyModel_{nullptr};
     std::vector<std::pair<QString, QString>> allFiles_;
+    std::map<QString, QString> gitBadges_;
     ipc::IndexWorkspaceGraphResult lastGraph_;
     std::atomic<uint64_t> indexGen_{0};
     bool indexing_{false};
@@ -686,7 +729,18 @@ public:
     explicit PipelineStudioPanel(ipc::WrightKernelClient& client, QWidget* parent = nullptr);
 
     void setWorkspaceRoot(const QString& root) { workspaceRoot_ = root; }
+    void setSocketPath(const QString& path) { socketPath_ = path; }
     void setActiveTarget(const QString& path) { activeTargetPath_ = path; }
+
+    void runPipelineAsync(
+        const QString& recipeId = {},
+        const QString& goal = {},
+        const QString& targetPath = {},
+        bool runAll = true,
+        bool useAgentPlugin = false);
+    void stepPipelineAsync();
+    void killPipelineAsync();
+    [[nodiscard]] bool isPipelineBusy() const { return pipelineBusy_.load(); }
 
     ipc::PipelineRunResult runPipeline(
         const QString& recipeId = {},
@@ -740,8 +794,11 @@ private:
 
     ipc::WrightKernelClient& client_;
     QString workspaceRoot_;
+    QString socketPath_;
     QString activeTargetPath_;
     bool compactMode_{false};
+    std::atomic<bool> pipelineBusy_{false};
+    std::atomic<uint64_t> pipelineGen_{0};
 
     QComboBox* recipeCombo_{nullptr};
     QLineEdit* goalEdit_{nullptr};
@@ -780,6 +837,7 @@ public:
 
     ipc::JobSpawnResult startInteractiveShell();
     bool sendInterrupt();
+    void dispatchShellText(const QString& cmd);
     ipc::JobSpawnResult spawnPtyCommand(
         const QString& tool,
         const QStringList& args,
@@ -801,6 +859,7 @@ public:
     void setDiagnosticsSummary(const QString& text, bool isError = false);
 
     [[nodiscard]] QWidget* terminalWidget() const { return terminalWidget_; }
+    [[nodiscard]] wright::term::WrightTerminalWidget* terminalGrid() const { return termGrid_; }
     [[nodiscard]] QWidget* diagnosticsWidget() const { return diagnosticsWidget_; }
     [[nodiscard]] QWidget* kernelLogWidget() const { return kernelLogEdit_; }
 
@@ -808,11 +867,11 @@ public:
     [[nodiscard]] bool isJobRunning() const { return jobRunning_; }
     [[nodiscard]] bool isShellActive() const { return shellMode_ && jobRunning_; }
     [[nodiscard]] uint64_t activeJobId() const { return activeJobId_; }
-    [[nodiscard]] QString consoleText() const { return consoleEdit_ ? consoleEdit_->toPlainText() : QString(); }
+    [[nodiscard]] QString consoleText() const { return termGrid_ ? termGrid_->plainScreenText() : QString(); }
     [[nodiscard]] int diagnosticCount() const { return diagTree_ ? diagTree_->topLevelItemCount() : 0; }
     [[nodiscard]] const std::vector<ipc::DiagnosticItem>& diagnostics() const { return lastDiagnostics_; }
-    [[nodiscard]] QLineEdit* promptEdit() const { return promptEdit_; }
-    [[nodiscard]] QPushButton* submitButton() const { return submitBtn_; }
+    [[nodiscard]] QLineEdit* promptEdit() const { return nullptr; }
+    [[nodiscard]] QPushButton* submitButton() const { return nullptr; }
     [[nodiscard]] QPushButton* cancelButton() const { return cancelBtn_; }
     [[nodiscard]] QPushButton* interruptButton() const { return interruptBtn_; }
     [[nodiscard]] QPushButton* restartShellButton() const { return restartShellBtn_; }
@@ -833,16 +892,13 @@ signals:
     void checkWorkspaceRequested();
     void statusNotification(const QString& msg, bool isError);
 
-protected:
-    bool eventFilter(QObject* obj, QEvent* event) override;
-
 private slots:
     void onPollTick();
 
 private:
     void drainJobAndCheckExit();
     void stopPolling();
-    void appendAnsiChunk(const QString& chunk);
+    void appendRawPtyBytes(const QByteArray& raw);
     void populateDiagnostics(const std::vector<ipc::DiagnosticItem>& diags);
 
     ipc::WrightKernelClient& client_;
@@ -860,17 +916,13 @@ private:
     QPushButton* restartShellBtn_{nullptr};
     QPushButton* cancelBtn_{nullptr};
     QPushButton* clearBtn_{nullptr};
-    QPlainTextEdit* consoleEdit_{nullptr};
-    QLineEdit* promptEdit_{nullptr};
-    QPushButton* submitBtn_{nullptr};
+    wright::term::WrightTerminalWidget* termGrid_{nullptr};
     QPointer<QWidget> diagnosticsWidget_;
     QLabel* diagSummaryLabel_{nullptr};
     QPushButton* checkWsBtn_{nullptr};
     QPointer<QTreeWidget> diagTree_;
     QPointer<QPlainTextEdit> kernelLogEdit_;
 
-    QStringList cmdHistory_;
-    int historyCursor_{-1};
     std::vector<ipc::DiagnosticItem> lastDiagnostics_;
 };
 
@@ -957,6 +1009,10 @@ public:
     [[nodiscard]] PatchStagingPanel* patchPanel() const { return patchPanel_; }
     [[nodiscard]] SynthesisTelemetryPanel* synthesisPanel() const { return synthesisPanel_; }
     [[nodiscard]] PipelineStudioPanel* pipelinePanel() const { return pipelinePanel_; }
+    [[nodiscard]] wright::v2::DebuggerPanel* debuggerPanel() const { return debuggerPanel_; }
+    [[nodiscard]] wright::v2::GitWorkbenchPanel* gitPanel() const { return gitPanel_; }
+    [[nodiscard]] wright::v2::WorkspaceSearchPanel* searchPanel() const { return searchPanel_; }
+    [[nodiscard]] wright::v2::KeymapManager& keymapManager() { return keymapMgr_; }
     [[nodiscard]] TerminalDiagnosticsController* ptyPanel() const { return ptyCtrl_; }
     [[nodiscard]] EditorTabPage* activeEditorPage() const;
     [[nodiscard]] MmapCodeView* codeView() const;
@@ -992,6 +1048,9 @@ public:
     void refreshLspStatus();
     void runWorkspaceCheck();
     void closeCleanTabsForWorkspace(const QString& previousWorkspace);
+    void toggleInlineBlame();
+    void openKeymapEditor();
+    void applyKeymapShortcuts();
 
 public slots:
     void showCommandPalette();
@@ -1041,7 +1100,20 @@ private:
     PatchStagingPanel* patchPanel_{nullptr};
     SynthesisTelemetryPanel* synthesisPanel_{nullptr};
     PipelineStudioPanel* pipelinePanel_{nullptr};
+    wright::v2::DebuggerPanel* debuggerPanel_{nullptr};
+    wright::v2::GitWorkbenchPanel* gitPanel_{nullptr};
+    wright::v2::WorkspaceSearchPanel* searchPanel_{nullptr};
+    wright::v2::KeymapManager keymapMgr_;
     TerminalDiagnosticsController* ptyCtrl_{nullptr};
+
+    QAction* blameAct_{nullptr};
+    QAction* workspaceSearchAct_{nullptr};
+    QAction* addNextOccurAct_{nullptr};
+    QAction* toggleBpAct_{nullptr};
+    QAction* dbgContinueAct_{nullptr};
+    QAction* dbgOverAct_{nullptr};
+    QAction* dbgIntoAct_{nullptr};
+    QAction* keymapsAct_{nullptr};
 
     QLabel* statusIdentitySeg_{nullptr};
     QLabel* statusTransportSeg_{nullptr};

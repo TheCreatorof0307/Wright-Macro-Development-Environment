@@ -30,6 +30,8 @@ const MASK_L: u64 = 0x0000_d903_0353_0000;
 const _: () = assert!(MASK_S.count_ones() == 15 && MASK_L.count_ones() == 13);
 
 const fn build_gear_table() -> [u64; 256] {
+    // [wright:premise_guard]
+    debug_assert!(core::mem::size_of::<usize>() >= 4);
     let mut table = [0u64; 256];
     let mut i = 0usize;
     let mut z = 0x9e37_79b9_7f4a_7c15u64;

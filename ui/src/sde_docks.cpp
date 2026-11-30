@@ -162,65 +162,6 @@ QStringList splitShellArgs(const QString& raw) {
     return out;
 }
 
-QColor ansiBasicColor(int code, bool bright) {
-    if (!bright) {
-        switch (code) {
-            case 0: return QColor(0x33, 0x41, 0x55);
-            case 1: return QColor(0xef, 0x44, 0x44);
-            case 2: return QColor(0x22, 0xc5, 0x5e);
-            case 3: return QColor(0xf5, 0x9e, 0x0b);
-            case 4: return QColor(0x38, 0xbd, 0xf8);
-            case 5: return QColor(0xa7, 0x8b, 0xfa);
-            case 6: return QColor(0x2d, 0xd4, 0xbf);
-            case 7: return QColor(0xe2, 0xe8, 0xf0);
-            default: break;
-        }
-    } else {
-        switch (code) {
-            case 0: return QColor(0x64, 0x74, 0x8b);
-            case 1: return QColor(0xf8, 0x71, 0x71);
-            case 2: return QColor(0x4a, 0xde, 0x80);
-            case 3: return QColor(0xfb, 0xbf, 0x24);
-            case 4: return QColor(0x7d, 0xd3, 0xfc);
-            case 5: return QColor(0xc4, 0xb5, 0xfd);
-            case 6: return QColor(0x5e, 0xea, 0xd4);
-            case 7: return QColor(0xf8, 0xfa, 0xfc);
-            default: break;
-        }
-    }
-    return QColor(0xe2, 0xe8, 0xf0);
-}
-
-void applySgrCodes(const QString& paramStr, QTextCharFormat& fmt) {
-    if (paramStr.isEmpty()) {
-        fmt = QTextCharFormat();
-        fmt.setForeground(QBrush(QColor(0xe2, 0xe8, 0xf0)));
-        return;
-    }
-    const QStringList parts = paramStr.split(QLatin1Char(';'));
-    for (const QString& p : parts) {
-        bool ok = false;
-        const int code = p.toInt(&ok);
-        if (!ok) continue;
-        if (code == 0) {
-            fmt = QTextCharFormat();
-            fmt.setForeground(QBrush(QColor(0xe2, 0xe8, 0xf0)));
-        } else if (code == 1) {
-            fmt.setFontWeight(QFont::Bold);
-        } else if (code == 2) {
-            fmt.setForeground(QBrush(QColor(0x94, 0xa3, 0xb8)));
-        } else if (code == 22) {
-            fmt.setFontWeight(QFont::Normal);
-        } else if (code == 39) {
-            fmt.setForeground(QBrush(QColor(0xe2, 0xe8, 0xf0)));
-        } else if (code >= 30 && code <= 37) {
-            fmt.setForeground(QBrush(ansiBasicColor(code - 30, false)));
-        } else if (code >= 90 && code <= 97) {
-            fmt.setForeground(QBrush(ansiBasicColor(code - 90, true)));
-        }
-    }
-}
-
 }  // namespace
 
 // ============================================================================
@@ -537,6 +478,50 @@ ipc::IndexWorkspaceGraphResult WorkspacePanel::refreshWorkspace() {
     return lastGraph_;
 }
 
+void WorkspacePanel::setGitBadges(const std::vector<ipc::GitFileStatusItem>& files) {
+    gitBadges_.clear();
+    for (const auto& f : files) {
+        if (!f.path.isEmpty() && !f.badge.isEmpty()) {
+            gitBadges_[f.path] = f.badge;
+        }
+    }
+    std::function<void(QStandardItem*)> updateItem = [&](QStandardItem* parent) {
+        if (!parent) return;
+        for (int r = 0; r < parent->rowCount(); ++r) {
+            QStandardItem* nameItem = parent->child(r, 0);
+            QStandardItem* metaItem = parent->child(r, 1);
+            if (!nameItem || !metaItem) continue;
+            const bool isDir = nameItem->data(kRoleIsDir).toBool();
+            if (isDir) {
+                updateItem(nameItem);
+                continue;
+            }
+            const QString rel = nameItem->data(kRoleRelPath).toString();
+            const auto it = gitBadges_.find(rel);
+            const QFileInfo fi(nameItem->data(kRoleAbsPath).toString());
+            const QString ext = fi.suffix().isEmpty() ? QStringLiteral("file") : fi.suffix();
+            if (it != gitBadges_.end()) {
+                metaItem->setText(QStringLiteral("%1 %2").arg(it->second, ext));
+                if (it->second == QStringLiteral("M")) {
+                    nameItem->setForeground(QBrush(QColor(0xFB, 0xBF, 0x24)));
+                    metaItem->setForeground(QBrush(QColor(0xFB, 0xBF, 0x24)));
+                } else if (it->second == QStringLiteral("A")) {
+                    nameItem->setForeground(QBrush(QColor(0x34, 0xD3, 0x99)));
+                    metaItem->setForeground(QBrush(QColor(0x34, 0xD3, 0x99)));
+                } else if (it->second == QStringLiteral("?")) {
+                    nameItem->setForeground(QBrush(QColor(0x38, 0xBD, 0xF8)));
+                    metaItem->setForeground(QBrush(QColor(0x38, 0xBD, 0xF8)));
+                }
+            } else {
+                nameItem->setForeground(QBrush(QColor(0xE2, 0xE8, 0xF0)));
+                metaItem->setText(ext);
+                metaItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8B)));
+            }
+        }
+    };
+    updateItem(treeModel_->invisibleRootItem());
+}
+
 void WorkspacePanel::populateDirectoryTree() {
     treeModel_->removeRows(0, treeModel_->rowCount());
     allFiles_.clear();
@@ -579,12 +564,25 @@ void WorkspacePanel::populateDirectoryTree() {
                 allFiles_.emplace_back(rel, fi.absoluteFilePath());
                 auto* fileItem = new QStandardItem(icons::iconForFilePath(name), name);
                 const QString ext = fi.suffix().isEmpty() ? QStringLiteral("file") : fi.suffix();
-                auto* extItem = new QStandardItem(ext);
+                const auto badgeIt = gitBadges_.find(rel);
+                auto* extItem = new QStandardItem(
+                    badgeIt != gitBadges_.end()
+                        ? QStringLiteral("%1 %2").arg(badgeIt->second, ext)
+                        : ext);
                 fileItem->setData(fi.absoluteFilePath(), kRoleAbsPath);
                 fileItem->setData(rel, kRoleRelPath);
                 fileItem->setData(false, kRoleIsDir);
                 fileItem->setToolTip(rel);
-                extItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
+                if (badgeIt != gitBadges_.end()) {
+                    const QColor c = badgeIt->second == QStringLiteral("M")
+                                         ? QColor(0xFB, 0xBF, 0x24)
+                                         : (badgeIt->second == QStringLiteral("A") ? QColor(0x34, 0xD3, 0x99)
+                                                                                   : QColor(0x38, 0xBD, 0xF8));
+                    fileItem->setForeground(QBrush(c));
+                    extItem->setForeground(QBrush(c));
+                } else {
+                    extItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
+                }
                 extItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
                 parentItem->appendRow({fileItem, extItem});
                 if (allFiles_.size() >= kMaxListedFiles) break;
@@ -2040,17 +2038,17 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     : QObject(parent),
       client_(client),
       pollTimer_(new QTimer(this)) {
-    pollTimer_->setInterval(50);
+    pollTimer_->setInterval(40);
 
-    // 1. Terminal Widget (unified $ prompt + supervisor pill + ANSI SGR console)
+    // 1. True VT100 / xterm-256color / TrueColor Native Grid Terminal Widget
     terminalWidget_ = new QWidget();
     auto* termLayout = new QVBoxLayout(terminalWidget_);
-    termLayout->setContentsMargins(6, 6, 6, 6);
+    termLayout->setContentsMargins(6, 4, 6, 4);
     termLayout->setSpacing(4);
 
     auto* statusRow = new QHBoxLayout();
     statusRow->setSpacing(4);
-    jobStatusLabel_ = new QLabel(QStringLiteral("Shell: Ready (0.0% idle CPU)"), terminalWidget_);
+    jobStatusLabel_ = new QLabel(QStringLiteral("Shell: Ready (0.0% idle CPU · xterm-256color)"), terminalWidget_);
     jobStatusLabel_->setTextFormat(Qt::PlainText);
     jobStatusLabel_->setStyleSheet(
         QStringLiteral("color: #64748B; font-family: 'JetBrains Mono', monospace; font-size: 11px;"));
@@ -2074,42 +2072,10 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     statusRow->addWidget(cancelBtn_);
     statusRow->addWidget(clearBtn_);
 
-    consoleEdit_ = new QPlainTextEdit(terminalWidget_);
-    consoleEdit_->setReadOnly(true);
-    consoleEdit_->setMaximumBlockCount(4000);
-    consoleEdit_->setFont(theme::monoFont(9));
-    consoleEdit_->setStyleSheet(
-        QStringLiteral("QPlainTextEdit { background: #090C12; color: #E2E8F0; border: 1px solid #1B2434; border-radius: 5px; }"));
-    consoleEdit_->setPlaceholderText(QStringLiteral("Interactive POSIX shell ($SHELL). Supports cd, pipes, env vars, Ctrl+C..."));
-    consoleEdit_->installEventFilter(this);
-
-    auto* promptFrame = new QFrame(terminalWidget_);
-    promptFrame->setStyleSheet(
-        QStringLiteral("QFrame { background: #090C12; border: 1px solid #1B2434; border-radius: 5px; }"));
-    auto* promptRow = new QHBoxLayout(promptFrame);
-    promptRow->setContentsMargins(8, 3, 4, 3);
-    promptRow->setSpacing(6);
-    auto* dollarLbl = new QLabel(QStringLiteral("$"), promptFrame);
-    dollarLbl->setTextFormat(Qt::PlainText);
-    dollarLbl->setStyleSheet(
-        QStringLiteral("color: #38BDF8; font-family: 'JetBrains Mono', monospace; font-weight: 700; background: transparent; border: none;"));
-    promptEdit_ = new QLineEdit(promptFrame);
-    promptEdit_->setFont(theme::monoFont(9));
-    promptEdit_->setStyleSheet(
-        QStringLiteral("QLineEdit { background: transparent; border: none; color: #F1F5F9; padding: 2px 0px; }"));
-    promptEdit_->setPlaceholderText(QStringLiteral("Type POSIX shell command (cd, ls | wc -l, cargo check)..."));
-    promptEdit_->installEventFilter(this);
-
-    submitBtn_ = new QPushButton(QStringLiteral("Send"), promptFrame);
-    submitBtn_->setFixedHeight(22);
-
-    promptRow->addWidget(dollarLbl);
-    promptRow->addWidget(promptEdit_, 1);
-    promptRow->addWidget(submitBtn_);
+    termGrid_ = new wright::term::WrightTerminalWidget(terminalWidget_);
 
     termLayout->addLayout(statusRow);
-    termLayout->addWidget(consoleEdit_, 1);
-    termLayout->addWidget(promptFrame);
+    termLayout->addWidget(termGrid_, 1);
 
     // 2. Clickable Diagnostics Widget ([Check Workspace] strip + Diagnostics Tree)
     diagnosticsWidget_ = new QWidget();
@@ -2150,14 +2116,37 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
         QStringLiteral("QPlainTextEdit { background: #090C12; color: #94A3B8; border: none; padding: 6px; }"));
 
     connect(pollTimer_, &QTimer::timeout, this, &TerminalDiagnosticsController::onPollTick);
-    connect(submitBtn_, &QPushButton::clicked, this, [this]() { (void)submitPromptInput(); });
-    connect(promptEdit_, &QLineEdit::returnPressed, this, [this]() { (void)submitPromptInput(); });
+    connect(termGrid_, &wright::term::WrightTerminalWidget::bytesInput, this, [this](const QByteArray& bytes) {
+        if (!jobRunning_ || activeJobId_ == 0) {
+            const auto sh = startInteractiveShell();
+            if (!sh.ok) return;
+        }
+        const auto wr = client_.jobWrite(activeJobId_, bytes);
+        if (!wr.ok) {
+            jobStatusLabel_->setText(QStringLiteral("PTY Write Error: ") + wr.error);
+            emit statusNotification(QStringLiteral("PTY stdin write failed: ") + wr.error, true);
+            return;
+        }
+        idleDrainTicks_ = 0;
+        if (!pollTimer_->isActive()) {
+            pollTimer_->start();
+        }
+    });
+    connect(termGrid_, &wright::term::WrightTerminalWidget::gridResized, this, [this](uint16_t cols, uint16_t rows) {
+        if (jobRunning_ && activeJobId_ > 0 && client_.isConnected()) {
+            (void)client_.jobResize(activeJobId_, cols, rows);
+            if (shellMode_) {
+                jobStatusLabel_->setText(
+                    QStringLiteral("Shell: %1x%2 · #%3").arg(cols).arg(rows).arg(activeJobId_));
+            }
+        }
+    });
     connect(interruptBtn_, &QPushButton::clicked, this, [this]() { (void)sendInterrupt(); });
     connect(restartShellBtn_, &QPushButton::clicked, this, [this]() { (void)startInteractiveShell(); });
     connect(cancelBtn_, &QPushButton::clicked, this, [this]() { (void)cancelActiveJob(false); });
     connect(checkWsBtn_, &QPushButton::clicked, this, [this]() { emit checkWorkspaceRequested(); });
     connect(clearBtn_, &QPushButton::clicked, this, [this]() {
-        consoleEdit_->clear();
+        termGrid_->clearScreenAndScrollback();
         diagTree_->clear();
         lastDiagnostics_.clear();
         setDiagnosticsSummary(QStringLiteral("Diagnostics cleared · 0 errors, 0 warnings"), false);
@@ -2205,45 +2194,10 @@ void TerminalDiagnosticsController::appendKernelEvent(const QString& msg, bool i
 }
 
 std::pair<uint16_t, uint16_t> TerminalDiagnosticsController::computeViewportGrid() const {
-    const QFontMetrics fm(consoleEdit_->font());
-    const int charW = std::max(6, fm.horizontalAdvance(QLatin1Char('M')));
-    const int charH = std::max(12, fm.height());
-    const QSize vp = consoleEdit_->viewport()->size();
-    const uint16_t cols = static_cast<uint16_t>(std::clamp(vp.width() / charW, 40, 260));
-    const uint16_t rows = static_cast<uint16_t>(std::clamp(vp.height() / charH, 8, 120));
-    return {cols, rows};
-}
-
-bool TerminalDiagnosticsController::eventFilter(QObject* obj, QEvent* event) {
-    if (obj == consoleEdit_ && event->type() == QEvent::Resize) {
-        if (jobRunning_ && activeJobId_ > 0 && client_.isConnected()) {
-            const auto [cols, rows] = computeViewportGrid();
-            (void)client_.jobResize(activeJobId_, cols, rows);
-        }
+    if (termGrid_) {
+        return {termGrid_->cols(), termGrid_->rows()};
     }
-    if (obj == promptEdit_ && event->type() == QEvent::KeyPress) {
-        auto* ke = static_cast<QKeyEvent*>(event);
-        if (ke->key() == Qt::Key_Up && !cmdHistory_.isEmpty()) {
-            if (historyCursor_ < 0) {
-                historyCursor_ = static_cast<int>(cmdHistory_.size()) - 1;
-            } else if (historyCursor_ > 0) {
-                --historyCursor_;
-            }
-            promptEdit_->setText(cmdHistory_.at(historyCursor_));
-            return true;
-        }
-        if (ke->key() == Qt::Key_Down && !cmdHistory_.isEmpty()) {
-            if (historyCursor_ >= 0 && historyCursor_ + 1 < cmdHistory_.size()) {
-                ++historyCursor_;
-                promptEdit_->setText(cmdHistory_.at(historyCursor_));
-            } else {
-                historyCursor_ = -1;
-                promptEdit_->clear();
-            }
-            return true;
-        }
-    }
-    return QObject::eventFilter(obj, event);
+    return {100, 24};
 }
 
 ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell() {
@@ -2269,10 +2223,11 @@ ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell() {
     shellMode_ = true;
     interruptBtn_->setEnabled(true);
     cancelBtn_->setEnabled(true);
-    submitBtn_->setText(QStringLiteral("Send"));
     jobStatusLabel_->setText(
-        QStringLiteral("Shell: %1 #%2 pid=%3")
+        QStringLiteral("Shell: %1 (%2x%3) · #%4 pid=%5")
             .arg(sp.tool)
+            .arg(autoCols)
+            .arg(autoRows)
             .arg(sp.jobId)
             .arg(sp.pid));
     appendKernelEvent(
@@ -2301,31 +2256,21 @@ bool TerminalDiagnosticsController::sendInterrupt() {
     return ok;
 }
 
-bool TerminalDiagnosticsController::submitPromptInput() {
-    const QString text = promptEdit_->text();
-    const QString trimmed = text.trimmed();
-    if (!trimmed.isEmpty() && (cmdHistory_.isEmpty() || cmdHistory_.last() != trimmed)) {
-        cmdHistory_.append(trimmed);
-    }
-    historyCursor_ = -1;
-
+void TerminalDiagnosticsController::dispatchShellText(const QString& cmd) {
     if (!jobRunning_ || activeJobId_ == 0) {
-        const auto sh = startInteractiveShell();
-        if (!sh.ok) {
-            return false;
-        }
+        if (!startInteractiveShell().ok) return;
     }
-    const QByteArray payload = (text + QStringLiteral("\n")).toUtf8();
-    const auto wr = client_.jobWrite(activeJobId_, payload);
-    if (!wr.ok) {
-        jobStatusLabel_->setText(QStringLiteral("PTY Write Error: ") + wr.error);
-        emit statusNotification(QStringLiteral("PTY stdin write failed: ") + wr.error, true);
-        return false;
-    }
-    promptEdit_->clear();
+    const QByteArray payload = cmd.toUtf8();
+    if (!client_.jobWrite(activeJobId_, payload).ok) return;
     idleDrainTicks_ = 0;
     if (!pollTimer_->isActive()) {
         pollTimer_->start();
+    }
+}
+
+bool TerminalDiagnosticsController::submitPromptInput() {
+    if (!jobRunning_ || activeJobId_ == 0) {
+        return startInteractiveShell().ok;
     }
     return true;
 }
@@ -2341,7 +2286,7 @@ ipc::JobSpawnResult TerminalDiagnosticsController::spawnPtyCommand(
         (void)cancelActiveJob(true);
     }
     emit focusTerminalRequested();
-    consoleEdit_->clear();
+    if (termGrid_) termGrid_->clearScreenAndScrollback();
     diagTree_->clear();
     lastDiagnostics_.clear();
     emit diagnosticCountChanged(0);
@@ -2365,7 +2310,6 @@ ipc::JobSpawnResult TerminalDiagnosticsController::spawnPtyCommand(
     shellMode_ = false;
     interruptBtn_->setEnabled(usePty);
     cancelBtn_->setEnabled(true);
-    submitBtn_->setText(QStringLiteral("Send"));
     jobStatusLabel_->setText(QStringLiteral("Running #%1 pid=%2 (%3)").arg(sp.jobId).arg(sp.pid).arg(sp.tool));
     appendKernelEvent(QStringLiteral("Spawned PTY #%1 pid=%2 tool=%3 (%4x%5)")
                           .arg(sp.jobId)
@@ -2388,7 +2332,6 @@ ipc::JobCancelResult TerminalDiagnosticsController::cancelActiveJob(bool force) 
     shellMode_ = false;
     interruptBtn_->setEnabled(false);
     cancelBtn_->setEnabled(false);
-    submitBtn_->setText(QStringLiteral("Send"));
     jobStatusLabel_->setText(
         QStringLiteral("Cancelled #%1 (reaped=%2)")
             .arg(activeJobId_)
@@ -2414,36 +2357,10 @@ void TerminalDiagnosticsController::onPollTick() {
     drainJobAndCheckExit();
 }
 
-void TerminalDiagnosticsController::appendAnsiChunk(const QString& rawChunk) {
-    QString chunk = rawChunk;
-    chunk.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
-    chunk.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-
-    static const QRegularExpression kAnsiRe(
-        QStringLiteral(R"(\x1B\[([0-9;]*)m|\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B\([A-Z0-9]|\x1B[=>])"));
-
-    QTextCursor cur = consoleEdit_->textCursor();
-    cur.movePosition(QTextCursor::End);
-
-    QTextCharFormat fmt;
-    fmt.setForeground(QBrush(QColor(0xe2, 0xe8, 0xf0)));
-
-    qsizetype lastPos = 0;
-    auto it = kAnsiRe.globalMatch(chunk);
-    while (it.hasNext()) {
-        const auto m = it.next();
-        if (m.capturedStart() > lastPos) {
-            cur.insertText(chunk.mid(lastPos, m.capturedStart() - lastPos), fmt);
-        }
-        if (m.captured(0).endsWith(QLatin1Char('m')) && m.captured(0).startsWith(QStringLiteral("\x1b["))) {
-            applySgrCodes(m.captured(1), fmt);
-        }
-        lastPos = m.capturedEnd();
+void TerminalDiagnosticsController::appendRawPtyBytes(const QByteArray& raw) {
+    if (termGrid_ && !raw.isEmpty()) {
+        termGrid_->feedRawBytes(raw);
     }
-    if (lastPos < chunk.size()) {
-        cur.insertText(chunk.mid(lastPos), fmt);
-    }
-    consoleEdit_->setTextCursor(cur);
 }
 
 void TerminalDiagnosticsController::drainJobAndCheckExit() {
@@ -2458,14 +2375,13 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
         shellMode_ = false;
         interruptBtn_->setEnabled(false);
         cancelBtn_->setEnabled(false);
-        submitBtn_->setText(QStringLiteral("Send"));
         jobStatusLabel_->setText(QStringLiteral("Read Error: ") + rd.error);
         return;
     }
     streamOffset_ = rd.nextOffset;
-    if (!rd.chunk.isEmpty()) {
+    if (!rd.rawData.isEmpty()) {
         idleDrainTicks_ = 0;
-        appendAnsiChunk(rd.chunk);
+        appendRawPtyBytes(rd.rawData);
         if (shellMode_) {
             const auto dRes = client_.jobDiagnostics(activeJobId_);
             if (dRes.ok && dRes.diagnostics.size() > lastDiagnostics_.size()) {
@@ -2487,7 +2403,6 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
         shellMode_ = false;
         interruptBtn_->setEnabled(false);
         cancelBtn_->setEnabled(false);
-        submitBtn_->setText(QStringLiteral("Send"));
         const auto dRes = client_.jobDiagnostics(activeJobId_);
         if (dRes.ok) {
             populateDiagnostics(dRes.diagnostics);
@@ -2738,19 +2653,19 @@ PipelineStudioPanel::PipelineStudioPanel(ipc::WrightKernelClient& client, QWidge
     layout->addLayout(applyRow);
 
     connect(runBtn_, &QPushButton::clicked, this, [this]() {
-        (void)runPipeline(recipeCombo_->currentText(), goalEdit_->text().trimmed(), activeTargetPath_, true, false);
+        runPipelineAsync(recipeCombo_->currentText(), goalEdit_->text().trimmed(), activeTargetPath_, true, false);
     });
     connect(stepBtn_, &QPushButton::clicked, this, [this]() {
         if (lastRun_.pipelineId.isEmpty() ||
             lastRun_.state == QStringLiteral("APPLIED") ||
             lastRun_.state == QStringLiteral("KILLED")) {
-            (void)runPipeline(recipeCombo_->currentText(), goalEdit_->text().trimmed(), activeTargetPath_, false, false);
+            runPipelineAsync(recipeCombo_->currentText(), goalEdit_->text().trimmed(), activeTargetPath_, false, false);
         } else {
-            (void)stepPipeline();
+            stepPipelineAsync();
         }
     });
     connect(pauseBtn_, &QPushButton::clicked, this, [this]() { (void)pausePipeline(); });
-    connect(killBtn_, &QPushButton::clicked, this, [this]() { (void)killPipeline(); });
+    connect(killBtn_, &QPushButton::clicked, this, [this]() { killPipelineAsync(); });
     connect(attachNmiBtn_, &QPushButton::clicked, this, [this]() { (void)attachNmiAgent(); });
     connect(detachNmiBtn_, &QPushButton::clicked, this, [this]() { (void)detachNmiAgent(); });
     connect(approveBtn_, &QPushButton::clicked, this, [this]() { (void)approveAndApplyAll(); });
@@ -2908,6 +2823,131 @@ void PipelineStudioPanel::applyAgentToUi(const ipc::AgentSessionState& session) 
             "border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: 700;"));
         detachNmiBtn_->setEnabled(false);
     }
+}
+
+void PipelineStudioPanel::runPipelineAsync(
+    const QString& recipeId,
+    const QString& goal,
+    const QString& targetPath,
+    bool runAll,
+    bool useAgentPlugin) {
+    if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
+        (void)runPipeline(recipeId, goal, targetPath, runAll, useAgentPlugin);
+        return;
+    }
+    const QString sock = socketPath_.isEmpty() ? client_.connectedSocketPath() : socketPath_;
+    if (sock.isEmpty()) {
+        (void)runPipeline(recipeId, goal, targetPath, runAll, useAgentPlugin);
+        return;
+    }
+    const uint64_t gen = ++pipelineGen_;
+    pipelineBusy_.store(true);
+    runBtn_->setEnabled(false);
+    stepBtn_->setEnabled(false);
+    killBtn_->setEnabled(true);
+    statusLabel_->setText(QStringLiteral("Running pipeline off GUI thread ([Kill] active)..."));
+    statusLabel_->setStyleSheet(QStringLiteral("color: #38BDF8; font-size: 10px; font-weight: 600;"));
+
+    const QString ws = workspaceRoot_;
+    const QString rec = recipeId.isEmpty() ? recipeCombo_->currentText() : recipeId;
+    const QString tgt = targetPath.isEmpty() ? activeTargetPath_ : targetPath;
+    const bool allowAg = allowAgentsCheck_->isChecked();
+    QPointer<PipelineStudioPanel> self(this);
+
+    std::thread([self, gen, sock, ws, rec, goal, tgt, allowAg, useAgentPlugin, runAll]() {
+        ipc::WrightKernelClient bg;
+        ipc::PipelineRunResult res;
+        uint64_t kernUs = 0;
+        if (!bg.connectToKernel(sock, 2000)) {
+            res.error = bg.lastError();
+        } else {
+            res = bg.pipelineStart(ws, rec, goal, tgt, allowAg, useAgentPlugin, runAll, 60000);
+            kernUs = static_cast<uint64_t>(bg.lastKernelNs() / 1000ULL);
+            bg.disconnectFromKernel();
+        }
+        if (QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(
+                QCoreApplication::instance(),
+                [self, gen, res, kernUs]() {
+                    if (!self || self->pipelineGen_.load() != gen) return;
+                    self->pipelineBusy_.store(false);
+                    self->runBtn_->setEnabled(true);
+                    self->stepBtn_->setEnabled(true);
+                    emit self->operationCompleted(QStringLiteral("Pipeline"), kernUs);
+                    self->applyRunToUi(res);
+                    if (!res.ok) emit self->statusNotification(res.error, true);
+                },
+                Qt::QueuedConnection);
+        }
+    }).detach();
+}
+
+void PipelineStudioPanel::stepPipelineAsync() {
+    if (lastRun_.pipelineId.isEmpty() || socketPath_.isEmpty()) {
+        (void)stepPipeline();
+        return;
+    }
+    const QString sock = socketPath_.isEmpty() ? client_.connectedSocketPath() : socketPath_;
+    const uint64_t gen = ++pipelineGen_;
+    const QString pid = lastRun_.pipelineId;
+    pipelineBusy_.store(true);
+    runBtn_->setEnabled(false);
+    stepBtn_->setEnabled(false);
+    QPointer<PipelineStudioPanel> self(this);
+
+    std::thread([self, gen, sock, pid]() {
+        ipc::WrightKernelClient bg;
+        ipc::PipelineRunResult res;
+        if (bg.connectToKernel(sock, 2000)) {
+            res = bg.pipelineStep(pid, 60000);
+            bg.disconnectFromKernel();
+        } else {
+            res.error = bg.lastError();
+        }
+        if (QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(
+                QCoreApplication::instance(),
+                [self, gen, res]() {
+                    if (!self || self->pipelineGen_.load() != gen) return;
+                    self->pipelineBusy_.store(false);
+                    self->runBtn_->setEnabled(true);
+                    self->stepBtn_->setEnabled(true);
+                    self->applyRunToUi(res);
+                },
+                Qt::QueuedConnection);
+        }
+    }).detach();
+}
+
+void PipelineStudioPanel::killPipelineAsync() {
+    if (lastRun_.pipelineId.isEmpty()) return;
+    const QString sock = socketPath_.isEmpty() ? client_.connectedSocketPath() : socketPath_;
+    if (sock.isEmpty()) {
+        (void)killPipeline();
+        return;
+    }
+    const QString pid = lastRun_.pipelineId;
+    QPointer<PipelineStudioPanel> self(this);
+    std::thread([self, sock, pid]() {
+        ipc::WrightKernelClient bg;
+        ipc::PipelineRunResult res;
+        if (bg.connectToKernel(sock, 2000)) {
+            res = bg.pipelineKill(pid, 5000);
+            bg.disconnectFromKernel();
+        }
+        if (QCoreApplication::instance() && res.ok) {
+            QMetaObject::invokeMethod(
+                QCoreApplication::instance(),
+                [self, res]() {
+                    if (!self) return;
+                    self->pipelineBusy_.store(false);
+                    self->runBtn_->setEnabled(true);
+                    self->stepBtn_->setEnabled(true);
+                    self->applyRunToUi(res);
+                },
+                Qt::QueuedConnection);
+        }
+    }).detach();
 }
 
 ipc::PipelineRunResult PipelineStudioPanel::runPipeline(

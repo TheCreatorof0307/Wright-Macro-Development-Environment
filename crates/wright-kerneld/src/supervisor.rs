@@ -1907,4 +1907,60 @@ mod tests {
         }
         assert_ne!(sup.read_job(sh.job_id, offset, 64).unwrap().state, JobState::Running);
     }
+
+    #[test]
+    fn test_m20_pty_resize_and_vt100_alt_screen_stream() {
+        struct M20PtyDir(PathBuf);
+        impl Drop for M20PtyDir {
+            fn drop(&mut self) {
+                if self.0.to_string_lossy().starts_with("/tmp/wright-m20-") {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+        }
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = M20PtyDir(PathBuf::from(format!(
+            "/tmp/wright-m20-pty-{}-{nanos}",
+            std::process::id()
+        )));
+        fs::create_dir_all(&dir.0).expect("mkdir");
+        let db = dir.0.join("caps.db");
+        let sup = JobSupervisor::new(db, [7u8; 32]).expect("supervisor");
+        let sh = sup
+            .spawn_shell(Some(&dir.0), 80, 24)
+            .expect("spawn interactive shell");
+
+        sup.resize_pty(sh.job_id, 100, 30).expect("resize 100x30");
+        thread::sleep(Duration::from_millis(60));
+        sup.write_job(
+            sh.job_id,
+            b"stty size && printf '\\033[38;5;196mRED256\\033[38;2;10;200;120mTC\\033[?1049hALT_ON\\033[?1049lALT_OFF\\n'\n",
+        )
+        .expect("write vt100 test");
+
+        let mut offset = 0u64;
+        let mut raw_bytes = Vec::new();
+        let dl = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < dl {
+            let rd = sup.read_job(sh.job_id, offset, 32768).expect("read pty");
+            if !rd.data.is_empty() {
+                raw_bytes.extend_from_slice(&rd.data);
+                offset = rd.next_offset;
+            }
+            let text = String::from_utf8_lossy(&raw_bytes);
+            if text.contains("30 100") && text.contains("ALT_OFF") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let text = String::from_utf8_lossy(&raw_bytes);
+        assert!(text.contains("30 100"), "TIOCSWINSZ resize missing: {text}");
+        assert!(text.contains("\x1b[38;5;196mRED256"), "256-color sequence stripped: {text}");
+        assert!(text.contains("\x1b[38;2;10;200;120mTC"), "TrueColor sequence stripped: {text}");
+        assert!(text.contains("\x1b[?1049hALT_ON"), "alt-screen enter stripped: {text}");
+        assert!(text.contains("\x1b[?1049lALT_OFF"), "alt-screen leave stripped: {text}");
+
+        sup.write_job(sh.job_id, b"exit 0\n").ok();
+        sup.shutdown_all();
+    }
 }

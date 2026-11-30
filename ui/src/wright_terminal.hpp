@@ -1,0 +1,148 @@
+#pragma once
+
+#include <QColor>
+#include <QFont>
+#include <QPoint>
+#include <QString>
+#include <QWidget>
+
+#include <cstdint>
+#include <deque>
+#include <vector>
+
+namespace wright::term {
+
+enum TermAttr : uint8_t {
+    AttrNone = 0,
+    AttrBold = 1 << 0,
+    AttrDim = 1 << 1,
+    AttrItalic = 1 << 2,
+    AttrUnderline = 1 << 3,
+    AttrInverse = 1 << 4,
+};
+
+struct TermCell {
+    char32_t ch{U' '};
+    QColor fg{0xE2, 0xE8, 0xF0};
+    QColor bg{0x07, 0x0B, 0x12};
+    uint8_t attrs{AttrNone};
+};
+
+/// Native C++20 QPainter VT100 / xterm-256color / 24-bit TrueColor character-cell
+/// terminal emulator with alternate-screen support (`?1049h`/`?1049l`), 2000-line
+/// scrollback, mouse selection, direct keyboard capture, and TIOCSWINSZ sizing.
+class WrightTerminalWidget final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit WrightTerminalWidget(QWidget* parent = nullptr);
+
+    void feedRawBytes(const QByteArray& bytes);
+    void clearScreenAndScrollback();
+    void copySelection();
+    void pasteClipboard();
+
+    [[nodiscard]] uint16_t cols() const { return cols_; }
+    [[nodiscard]] uint16_t rows() const { return rows_; }
+    [[nodiscard]] bool isAltScreen() const { return altScreen_; }
+    [[nodiscard]] const QString& terminalTitle() const { return termTitle_; }
+    [[nodiscard]] QString plainScreenText() const;
+    [[nodiscard]] TermCell cellAt(int row, int col) const;
+    [[nodiscard]] QSize sizeHint() const override { return QSize(720, 220); }
+
+signals:
+    void bytesInput(const QByteArray& bytes);
+    void gridResized(uint16_t cols, uint16_t rows);
+    void titleChanged(const QString& title);
+
+protected:
+    void paintEvent(QPaintEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
+    bool focusNextPrevChild(bool next) override;
+
+private:
+    enum class ParseState {
+        Normal,
+        Esc,
+        Charset,
+        Csi,
+        Osc,
+        OscEsc,
+    };
+
+    void updateMetrics();
+    void resizeGrid(uint16_t newCols, uint16_t newRows);
+    void processCodePoint(char32_t cp);
+    void putChar(char32_t cp);
+    void lineFeed();
+    void reverseIndex();
+    void scrollUpRegion(int top, int bottom, int n);
+    void scrollDownRegion(int top, int bottom, int n);
+    void clearCells(int r0, int c0, int r1, int c1);
+    void dispatchCsi(char32_t finalCh);
+    void applySgr(const std::vector<int>& params);
+    void enterAltScreen(bool enter);
+
+    [[nodiscard]] std::vector<TermCell>& activeGrid() {
+        return altScreen_ ? altGrid_ : primaryGrid_;
+    }
+    [[nodiscard]] const std::vector<TermCell>& activeGrid() const {
+        return altScreen_ ? altGrid_ : primaryGrid_;
+    }
+    [[nodiscard]] TermCell blankCell() const;
+    [[nodiscard]] QColor resolve256Color(int idx) const;
+    [[nodiscard]] std::pair<int, int> pointToAbsCell(const QPoint& pos) const;
+    [[nodiscard]] bool isCellSelected(int absRow, int col) const;
+
+    QFont font_;
+    double cellW_{8.0};
+    double cellH_{16.0};
+    double ascent_{12.0};
+    uint16_t cols_{100};
+    uint16_t rows_{24};
+
+    std::vector<TermCell> primaryGrid_;
+    std::vector<TermCell> altGrid_;
+    std::deque<std::vector<TermCell>> scrollback_;
+    static constexpr std::size_t kMaxScrollback = 2000;
+    int scrollOffset_{0};
+
+    int curRow_{0};
+    int curCol_{0};
+    int savedRow_{0};
+    int savedCol_{0};
+    int scrollTop_{0};
+    int scrollBottom_{23};
+    bool wrapPending_{false};
+    bool cursorVisible_{true};
+    bool altScreen_{false};
+    bool appCursorKeys_{false};
+    bool bracketedPaste_{false};
+
+    QColor defaultFg_{0xE2, 0xE8, 0xF0};
+    QColor defaultBg_{0x07, 0x0B, 0x12};
+    QColor curFg_{0xE2, 0xE8, 0xF0};
+    QColor curBg_{0x07, 0x0B, 0x12};
+    uint8_t curAttrs_{AttrNone};
+
+    ParseState parseState_{ParseState::Normal};
+    QString csiBuf_;
+    QString oscBuf_;
+    QString termTitle_;
+
+    // Incremental UTF-8 accumulator across chunk boundaries
+    uint32_t utf8Code_{0};
+    int utf8Need_{0};
+
+    bool selecting_{false};
+    bool hasSelection_{false};
+    std::pair<int, int> selAnchor_{0, 0};
+    std::pair<int, int> selEnd_{0, 0};
+};
+
+}  // namespace wright::term

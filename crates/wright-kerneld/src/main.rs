@@ -14,9 +14,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wright_kerneld::CapabilityTier;
+use wright_kerneld::debugger::DebuggerManager;
 use wright_kerneld::ffi_arena::{
     HopKind, OwnedBuffer, SyntaxTreeHandle, TSInputEdit, TSPoint, UniversalParser,
     atomic_write_synced, detect_language, extract_fallback_proximity,
+};
+use wright_kerneld::git_workbench::{
+    git_blame, git_branches, git_checkout_branch, git_commit_verified, git_diff_hunks,
+    git_discard_file, git_log_graph, git_stage_file, git_stage_hunk, git_status,
+    git_unstage_file, git_unstage_hunk, workspace_replace_quarantine, workspace_search,
 };
 use wright_kerneld::registry::{
     CapabilityRecord, RegistrySummary, compute_confirm_token, count_capabilities_ro,
@@ -30,7 +36,7 @@ use wright_kerneld::lsp_mux::{
     intel_quick_fixes,
 };
 use wright_kerneld::pipeline::{
-    AgentSession, PipelineEngine, PipelineError, PipelineRun, ProposalFileInput,
+    AgentSession, PipelineControl, PipelineEngine, PipelineError, PipelineRun, ProposalFileInput,
     QuarantinedPatchBundle,
 };
 use wright_kerneld::semantic::{
@@ -417,7 +423,9 @@ struct SharedKernelContext {
     prev_core_throttle: AtomicU64,
     supervisor: JobSupervisor,
     pipeline: Mutex<PipelineEngine>,
+    pipeline_ctl: PipelineControl,
     lsp_mux: Mutex<LspMultiplexer>,
+    debugger: DebuggerManager,
 }
 
 impl SharedKernelContext {
@@ -452,7 +460,9 @@ impl SharedKernelContext {
             prev_core_throttle: AtomicU64::new(u64::MAX),
             supervisor,
             pipeline: Mutex::new(pipeline_engine),
+            pipeline_ctl: PipelineControl::new(),
             lsp_mux: Mutex::new(LspMultiplexer::new()),
+            debugger: DebuggerManager::new(),
         })
     }
 
@@ -988,7 +998,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("1.5.1".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("2.0.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -2452,6 +2462,7 @@ fn dispatch_rpc(
                         MsgValue::Str("data".into()),
                         MsgValue::Str(String::from_utf8_lossy(&r.data).into_owned()),
                     ),
+                    (MsgValue::Str("raw_data".into()), MsgValue::Bin(r.data)),
                     (MsgValue::Str("next_offset".into()), MsgValue::Uint(r.next_offset)),
                     (MsgValue::Str("stream_offset".into()), MsgValue::Uint(r.stream_offset)),
                     (MsgValue::Str("head_offset".into()), MsgValue::Uint(r.head_offset)),
@@ -3015,8 +3026,9 @@ fn dispatch_rpc(
                 matches!(map_get(params, "use_agent_plugin"), Some(MsgValue::Bool(true)));
             let run_all = !matches!(map_get(params, "run_all"), Some(MsgValue::Bool(false)));
 
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
-            match eng.start_pipeline(
+            match PipelineEngine::start_pipeline_unlocked(
+                &state.shared.pipeline,
+                &state.shared.pipeline_ctl,
                 Path::new(ws_root),
                 recipe_id,
                 goal,
@@ -3027,7 +3039,13 @@ fn dispatch_rpc(
                 &state.shared.premise_rules,
             ) {
                 Ok(run) => {
-                    let sess = eng.active_agent_session().cloned();
+                    let sess = state
+                        .shared
+                        .pipeline
+                        .lock()
+                        .expect("pipeline engine lock")
+                        .active_agent_session()
+                        .cloned();
                     pipeline_run_to_msg(run, sess)
                 }
                 Err(PipelineError::PolicyBlocked(msg)) => {
@@ -3053,10 +3071,20 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'pipeline_id'", ns), ns);
             };
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
-            match eng.step_pipeline(pid, &state.shared.premise_rules) {
+            match PipelineEngine::step_pipeline_unlocked(
+                &state.shared.pipeline,
+                &state.shared.pipeline_ctl,
+                pid,
+                &state.shared.premise_rules,
+            ) {
                 Ok(run) => {
-                    let sess = eng.active_agent_session().cloned();
+                    let sess = state
+                        .shared
+                        .pipeline
+                        .lock()
+                        .expect("pipeline engine lock")
+                        .active_agent_session()
+                        .cloned();
                     pipeline_run_to_msg(run, sess)
                 }
                 Err(PipelineError::PolicyBlocked(msg)) => {
@@ -3099,10 +3127,19 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'pipeline_id'", ns), ns);
             };
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
-            match eng.kill_pipeline(pid) {
+            match PipelineEngine::kill_pipeline_unlocked(
+                &state.shared.pipeline,
+                &state.shared.pipeline_ctl,
+                pid,
+            ) {
                 Ok(run) => {
-                    let sess = eng.active_agent_session().cloned();
+                    let sess = state
+                        .shared
+                        .pipeline
+                        .lock()
+                        .expect("pipeline engine lock")
+                        .active_agent_session()
+                        .cloned();
                     pipeline_run_to_msg(run, sess)
                 }
                 Err(e) => {
@@ -3616,6 +3653,557 @@ fn dispatch_rpc(
                 (MsgValue::Str("tier_b_fallbacks".into()), MsgValue::Uint(rep.tier_b_fallbacks)),
             ])
         }
+        "debug_launch" => {
+            let Some(ws_root) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(bin_path) = as_str(map_get(params, "binary_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'binary_path'", ns), ns);
+            };
+            let mut args_vec = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "args") {
+                for a in arr {
+                    if let Some(s) = as_str(Some(a)) {
+                        args_vec.push(s.to_string());
+                    }
+                }
+            }
+            let mut bps = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "breakpoints") {
+                for b in arr {
+                    if let MsgValue::Map(m) = b
+                        && let Some(f) = as_str(map_get(m, "file"))
+                        && let Some(ln) = as_u64(map_get(m, "line"))
+                    {
+                        bps.push((f.to_string(), ln as u32));
+                    }
+                }
+            }
+            match state.shared.debugger.debug_launch(
+                Path::new(ws_root),
+                Path::new(bin_path),
+                &args_vec,
+                &bps,
+            ) {
+                Ok(r) => {
+                    let bp_arr: Vec<MsgValue> = r
+                        .breakpoints
+                        .into_iter()
+                        .map(|b| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("id".into()), MsgValue::Str(b.id)),
+                                (MsgValue::Str("file".into()), MsgValue::Str(b.file)),
+                                (MsgValue::Str("line".into()), MsgValue::Uint(b.line as u64)),
+                                (MsgValue::Str("verified".into()), MsgValue::Bool(b.verified)),
+                                (MsgValue::Str("addr".into()), MsgValue::Str(b.addr)),
+                            ])
+                        })
+                        .collect();
+                    let out_arr: Vec<MsgValue> = r.output.into_iter().map(MsgValue::Str).collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("session_id".into()), MsgValue::Str(r.session_id)),
+                        (MsgValue::Str("state".into()), MsgValue::Str(r.state)),
+                        (MsgValue::Str("stop_reason".into()), MsgValue::Str(r.stop_reason)),
+                        (MsgValue::Str("file".into()), MsgValue::Str(r.file)),
+                        (MsgValue::Str("line".into()), MsgValue::Uint(r.line as u64)),
+                        (MsgValue::Str("func".into()), MsgValue::Str(r.func)),
+                        (MsgValue::Str("breakpoints".into()), MsgValue::Array(bp_arr)),
+                        (MsgValue::Str("output".into()), MsgValue::Array(out_arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "debug_set_breakpoint" => {
+            let Some(sid) = as_str(map_get(params, "session_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'session_id'", ns), ns);
+            };
+            let Some(file) = as_str(map_get(params, "file")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'file'", ns), ns);
+            };
+            let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
+            match state.shared.debugger.debug_set_breakpoint(sid, file, line) {
+                Ok(b) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("id".into()), MsgValue::Str(b.id)),
+                    (MsgValue::Str("file".into()), MsgValue::Str(b.file)),
+                    (MsgValue::Str("line".into()), MsgValue::Uint(b.line as u64)),
+                    (MsgValue::Str("verified".into()), MsgValue::Bool(b.verified)),
+                    (MsgValue::Str("addr".into()), MsgValue::Str(b.addr)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "debug_remove_breakpoint" => {
+            let Some(sid) = as_str(map_get(params, "session_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'session_id'", ns), ns);
+            };
+            let Some(bp_id) = as_str(map_get(params, "bp_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'bp_id'", ns), ns);
+            };
+            match state.shared.debugger.debug_remove_breakpoint(sid, bp_id) {
+                Ok(removed) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(removed)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "debug_command" => {
+            let Some(sid) = as_str(map_get(params, "session_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'session_id'", ns), ns);
+            };
+            let Some(action) = as_str(map_get(params, "action")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'action'", ns), ns);
+            };
+            match state.shared.debugger.debug_command(sid, action) {
+                Ok(r) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("session_id".into()), MsgValue::Str(r.session_id)),
+                    (MsgValue::Str("state".into()), MsgValue::Str(r.state)),
+                    (MsgValue::Str("stop_reason".into()), MsgValue::Str(r.stop_reason)),
+                    (MsgValue::Str("file".into()), MsgValue::Str(r.file)),
+                    (MsgValue::Str("line".into()), MsgValue::Uint(r.line as u64)),
+                    (MsgValue::Str("func".into()), MsgValue::Str(r.func)),
+                    (
+                        MsgValue::Str("output".into()),
+                        MsgValue::Array(r.output.into_iter().map(MsgValue::Str).collect()),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "debug_inspect" => {
+            let Some(sid) = as_str(map_get(params, "session_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'session_id'", ns), ns);
+            };
+            let mut watches_in = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "watch_exprs") {
+                for w in arr {
+                    if let Some(s) = as_str(Some(w)) {
+                        watches_in.push(s.to_string());
+                    }
+                }
+            }
+            let mem_addr = as_str(map_get(params, "mem_addr")).unwrap_or("");
+            let mem_len = as_u64(map_get(params, "mem_len")).unwrap_or(64) as usize;
+            match state
+                .shared
+                .debugger
+                .debug_inspect(sid, &watches_in, mem_addr, mem_len)
+            {
+                Ok(ins) => {
+                    let frames_arr = ins
+                        .frames
+                        .into_iter()
+                        .map(|f| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("level".into()), MsgValue::Uint(f.level as u64)),
+                                (MsgValue::Str("func".into()), MsgValue::Str(f.func)),
+                                (MsgValue::Str("file".into()), MsgValue::Str(f.file)),
+                                (MsgValue::Str("line".into()), MsgValue::Uint(f.line as u64)),
+                                (MsgValue::Str("addr".into()), MsgValue::Str(f.addr)),
+                            ])
+                        })
+                        .collect();
+                    let map_vars = |vars: Vec<wright_kerneld::debugger::DebugVar>| -> Vec<MsgValue> {
+                        vars.into_iter()
+                            .map(|v| {
+                                MsgValue::Map(vec![
+                                    (MsgValue::Str("name".into()), MsgValue::Str(v.name)),
+                                    (MsgValue::Str("type_name".into()), MsgValue::Str(v.type_name)),
+                                    (MsgValue::Str("value".into()), MsgValue::Str(v.value)),
+                                ])
+                            })
+                            .collect()
+                    };
+                    let regs_arr = ins
+                        .registers
+                        .into_iter()
+                        .map(|r| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("name".into()), MsgValue::Str(r.name)),
+                                (MsgValue::Str("value".into()), MsgValue::Str(r.value)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("frames".into()), MsgValue::Array(frames_arr)),
+                        (MsgValue::Str("locals".into()), MsgValue::Array(map_vars(ins.locals))),
+                        (MsgValue::Str("watches".into()), MsgValue::Array(map_vars(ins.watches))),
+                        (MsgValue::Str("registers".into()), MsgValue::Array(regs_arr)),
+                        (MsgValue::Str("memory_addr".into()), MsgValue::Str(ins.memory_addr)),
+                        (MsgValue::Str("memory_hex".into()), MsgValue::Str(ins.memory_hex)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "debug_stop" => {
+            let Some(sid) = as_str(map_get(params, "session_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'session_id'", ns), ns);
+            };
+            match state.shared.debugger.debug_stop(sid) {
+                Ok(()) => MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_status" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match git_status(Path::new(ws)) {
+                Ok(st) => {
+                    let files_arr = st
+                        .files
+                        .into_iter()
+                        .map(|f| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("path".into()), MsgValue::Str(f.path)),
+                                (MsgValue::Str("index_status".into()), MsgValue::Str(f.index_status)),
+                                (MsgValue::Str("worktree_status".into()), MsgValue::Str(f.worktree_status)),
+                                (MsgValue::Str("badge".into()), MsgValue::Str(f.badge)),
+                                (MsgValue::Str("staged".into()), MsgValue::Bool(f.staged)),
+                                (MsgValue::Str("unstaged".into()), MsgValue::Bool(f.unstaged)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("is_repo".into()), MsgValue::Bool(st.is_repo)),
+                        (MsgValue::Str("repo_root".into()), MsgValue::Str(st.repo_root)),
+                        (MsgValue::Str("branch".into()), MsgValue::Str(st.branch)),
+                        (MsgValue::Str("head_short".into()), MsgValue::Str(st.head_short)),
+                        (MsgValue::Str("files".into()), MsgValue::Array(files_arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_diff_hunks" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let staged = matches!(map_get(params, "staged"), Some(MsgValue::Bool(true)));
+            match git_diff_hunks(Path::new(ws), rel, staged) {
+                Ok(hunks) => {
+                    let arr = hunks
+                        .into_iter()
+                        .map(|h| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("hunk_index".into()), MsgValue::Uint(h.hunk_index as u64)),
+                                (MsgValue::Str("header".into()), MsgValue::Str(h.header)),
+                                (
+                                    MsgValue::Str("lines".into()),
+                                    MsgValue::Array(h.lines.into_iter().map(MsgValue::Str).collect()),
+                                ),
+                                (MsgValue::Str("patch_text".into()), MsgValue::Str(h.patch_text)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("hunks".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_stage_file" | "git_unstage_file" | "git_discard_file" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let res = match method {
+                "git_stage_file" => git_stage_file(Path::new(ws), rel),
+                "git_unstage_file" => git_unstage_file(Path::new(ws), rel),
+                _ => git_discard_file(Path::new(ws), rel),
+            };
+            match res {
+                Ok(()) => MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_stage_hunk" | "git_unstage_hunk" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let hunk_index = as_u64(map_get(params, "hunk_index")).unwrap_or(0) as usize;
+            let res = if method == "git_stage_hunk" {
+                git_stage_hunk(Path::new(ws), rel, hunk_index)
+            } else {
+                git_unstage_hunk(Path::new(ws), rel, hunk_index)
+            };
+            match res {
+                Ok(()) => MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_commit_verified" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(msg) = as_str(map_get(params, "message")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'message'", ns), ns);
+            };
+            match git_commit_verified(Path::new(ws), msg, &state.shared.premise_rules) {
+                Ok(sha) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("commit_sha".into()), MsgValue::Str(sha)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_branches" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match git_branches(Path::new(ws)) {
+                Ok(branches) => {
+                    let arr = branches
+                        .into_iter()
+                        .map(|b| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("name".into()), MsgValue::Str(b.name)),
+                                (MsgValue::Str("current".into()), MsgValue::Bool(b.current)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("branches".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_checkout_branch" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(branch) = as_str(map_get(params, "branch")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'branch'", ns), ns);
+            };
+            let create = matches!(map_get(params, "create"), Some(MsgValue::Bool(true)));
+            match git_checkout_branch(Path::new(ws), branch, create) {
+                Ok(()) => MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_log_graph" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let limit = as_u64(map_get(params, "limit")).unwrap_or(50) as usize;
+            match git_log_graph(Path::new(ws), limit) {
+                Ok(entries) => {
+                    let arr = entries
+                        .into_iter()
+                        .map(|e| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("graph".into()), MsgValue::Str(e.graph)),
+                                (MsgValue::Str("short_hash".into()), MsgValue::Str(e.short_hash)),
+                                (MsgValue::Str("refs".into()), MsgValue::Str(e.refs)),
+                                (MsgValue::Str("author".into()), MsgValue::Str(e.author)),
+                                (MsgValue::Str("date".into()), MsgValue::Str(e.date)),
+                                (MsgValue::Str("subject".into()), MsgValue::Str(e.subject)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("entries".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "git_blame" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            match git_blame(Path::new(ws), rel) {
+                Ok(lines) => {
+                    let arr = lines
+                        .into_iter()
+                        .map(|l| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("line".into()), MsgValue::Uint(l.line as u64)),
+                                (MsgValue::Str("short_hash".into()), MsgValue::Str(l.short_hash)),
+                                (MsgValue::Str("author".into()), MsgValue::Str(l.author)),
+                                (MsgValue::Str("date".into()), MsgValue::Str(l.date)),
+                                (MsgValue::Str("summary".into()), MsgValue::Str(l.summary)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("lines".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "workspace_search" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let query = as_str(map_get(params, "query")).unwrap_or("");
+            let regex = matches!(map_get(params, "regex"), Some(MsgValue::Bool(true)));
+            let case_sensitive = matches!(map_get(params, "case_sensitive"), Some(MsgValue::Bool(true)));
+            let glob_filter = as_str(map_get(params, "glob")).unwrap_or("");
+            match workspace_search(Path::new(ws), query, regex, case_sensitive, glob_filter) {
+                Ok(hits) => {
+                    let arr = hits
+                        .into_iter()
+                        .map(|m| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("file".into()), MsgValue::Str(m.file)),
+                                (MsgValue::Str("line".into()), MsgValue::Uint(m.line as u64)),
+                                (MsgValue::Str("col".into()), MsgValue::Uint(m.col as u64)),
+                                (MsgValue::Str("line_text".into()), MsgValue::Str(m.line_text)),
+                                (MsgValue::Str("match_start".into()), MsgValue::Uint(m.match_start as u64)),
+                                (MsgValue::Str("match_end".into()), MsgValue::Uint(m.match_end as u64)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("matches".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "workspace_replace_quarantine" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let query = as_str(map_get(params, "query")).unwrap_or("");
+            let replacement = as_str(map_get(params, "replacement")).unwrap_or("");
+            let regex = matches!(map_get(params, "regex"), Some(MsgValue::Bool(true)));
+            let case_sensitive = matches!(map_get(params, "case_sensitive"), Some(MsgValue::Bool(true)));
+            let mut selected = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "selected_files") {
+                for item in arr {
+                    if let Some(s) = as_str(Some(item)) {
+                        selected.push(s.to_string());
+                    }
+                }
+            }
+            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            match workspace_replace_quarantine(
+                Path::new(ws),
+                query,
+                replacement,
+                regex,
+                case_sensitive,
+                &selected,
+                &state.shared.premise_rules,
+                &mut eng,
+            ) {
+                Ok(res) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("files_touched".into()), MsgValue::Uint(res.files_touched as u64)),
+                    (
+                        MsgValue::Str("total_replacements".into()),
+                        MsgValue::Uint(res.total_replacements as u64),
+                    ),
+                    (MsgValue::Str("bundle".into()), bundle_to_msg(res.bundle)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
         other => {
             let ns = t0.elapsed().as_nanos() as u64;
             return (err_response(format!("unknown method: {other}"), ns), ns);
@@ -4003,6 +4591,7 @@ fn serve_uds_with_stop(
         }
     }
 
+    shared.debugger.shutdown_all();
     shared.supervisor.shutdown_all();
     if let Some(ref arena) = shared.shm {
         arena.signal_shutdown();
@@ -4186,7 +4775,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("1.5.1".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("2.0.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -4495,7 +5084,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("1.5.1"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("2.0.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -4545,7 +5134,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("1.5.1"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("2.0.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -4886,7 +5475,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("1.5.1"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("2.0.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 
