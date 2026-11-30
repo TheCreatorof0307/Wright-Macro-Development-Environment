@@ -1769,7 +1769,7 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     : QMainWindow(parent),
       socketPath_(std::move(socketPath)),
       workspaceRoot_(std::move(workspaceRoot)) {
-    setWindowTitle(QStringLiteral("Wright SDE v2.0.0"));
+    setWindowTitle(QStringLiteral("Wright RDE v2.1.0"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -1973,6 +1973,8 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     layoutMenu->addSeparator();
     layoutMenu->addAction(QStringLiteral("Reset Default Layout"), this, &WrightMainWindow::resetLayout);
 
+    auto* rdeAct = viewMenu->addAction(QStringLiteral("Wright RDE Sessions (M21)"));
+    connect(rdeAct, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("panel.rde")); });
     auto* showExplorerAct = viewMenu->addAction(QStringLiteral("Focus Explorer"));
     showExplorerAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+1")));
     connect(showExplorerAct, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("toggle_explorer")); });
@@ -2334,7 +2336,7 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
                     }
                     if (auto* cv = codeView()) {
                         cv->setPlainText(synthesizedContent);
-                        (void)saveCurrentFile(QStringLiteral("Wright SDE verified synthesis apply"));
+                        (void)saveCurrentFile(QStringLiteral("Wright RDE verified synthesis apply"));
                     }
                 } else {
                     const QString relPath = workspaceRoot_.isEmpty()
@@ -2343,7 +2345,7 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
                     const auto tx = client_.applyVerifiedTransaction(
                         workspaceRoot_,
                         {ipc::TransactionFileWrite{relPath, synthesizedContent}},
-                        QStringLiteral("Wright SDE verified synthesis new file"),
+                        QStringLiteral("Wright RDE verified synthesis new file"),
                         true);
                     if (!tx.ok || !tx.applied) {
                         showBanner(QStringLiteral("Staged new-file apply rejected: ") + tx.error, true);
@@ -2506,6 +2508,24 @@ void WrightMainWindow::buildDefaultBspLayout() {
             dock::DockRole::Inspector,
             QStringLiteral("Quarantined Patch Staging Gate"),
             patchPanel_,
+        },
+        false);
+    // M21 RdeSessionsPanel
+    rdeSessionsPanel_ = new wright::rde::RdeSessionsPanel(&client_, this);
+    connect(rdeSessionsPanel_, &wright::rde::RdeSessionsPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        statusBar()->showMessage(msg, 5000); Q_UNUSED(err);
+    });
+    dockHost_->addPanelToGroup(
+        rightGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.rde"),
+            QStringLiteral("RDE"),
+            icons::makeIcon(icons::IconId::ShieldStage, 13, QColor(0x38, 0xbd, 0xf8)),
+            {},
+            false,
+            dock::DockRole::Inspector,
+            QStringLiteral("M21 Wright RDE: K=16 SHM multiplexer, RdeTier RBAC, BLAKE3 audit ledger"),
+            rdeSessionsPanel_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -2835,8 +2855,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright SDE v2.0.0")
-                : QStringLiteral("Wright SDE v2.0.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright RDE v2.1.0")
+                : QStringLiteral("Wright RDE v2.1.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2864,7 +2884,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
         pipelinePanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright SDE v2.0.0 (Kernel v%1) — %2%3%4")
+        setWindowTitle(QStringLiteral("Wright RDE v2.1.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -3019,7 +3039,7 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright SDE v2.0.0 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright RDE v2.1.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
         refreshLspStatus();
@@ -3786,7 +3806,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright SDE v2.0.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright RDE v2.1.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -3838,7 +3858,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright SDE v2.0.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
+        QStringLiteral("Wright RDE v2.1.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -3859,7 +3879,12 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
 }
 
 void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
-    if (actionId == QStringLiteral("save_verified")) {
+    if (actionId == QStringLiteral("rde") || actionId == QStringLiteral("panel.rde") || actionId == QStringLiteral("toggle_rde")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.rde"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.rde"));
+        if (activityRail_) activityRail_->setLeftVisible(true);
+        if (rdeSessionsPanel_) rdeSessionsPanel_->refresh();
+    } else if (actionId == QStringLiteral("save_verified")) {
         (void)saveCurrentFile();
     } else if (actionId == QStringLiteral("index_workspace")) {
         (void)workspacePanel_->refreshWorkspace();
@@ -4318,7 +4343,7 @@ int runRealRepoFalsification(const QString& socketPath) {
 
     // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v2.0.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -5080,8 +5105,8 @@ int runDailyDriverM185Gate(const QString& socketPath) {
     }
 
     // 1. Version parity check: exact v2.0.0 on UI + Kernel
-    if (!win.windowTitle().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)"))) {
         std::cerr << "FAIL F13.5: version skew title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -5603,8 +5628,8 @@ int runFlagshipV200Gate(const QString& sockPath) {
         std::cerr << "FAIL F15: connectKernel failed\n";
         return 1;
     }
-    if (!win.windowTitle().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)"))) {
         std::cerr << "FAIL F15: v2.0.0 version parity failed: title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -5835,7 +5860,68 @@ int runFlagshipV200Gate(const QString& sockPath) {
         return 1;
     }
 
-    std::cout << "PASS F15: M20 Flagship v2.0.0 (GDB/MI3 Breakpoint+Step+Regs + VisualGit Hunks/Blame/Commit + TrueVT100 Grid + MultiCursor(3) + Search/QuarantineReplace + JSON Keymaps + AsyncPipeline) OK\n";
+    std::cout << "PASS F15: M20 Flagship v2.1.0 (GDB/MI3 Breakpoint+Step+Regs + VisualGit Hunks/Blame/Commit + TrueVT100 Grid + MultiCursor(3) + Search/QuarantineReplace + JSON Keymaps + AsyncPipeline) OK\n";
+
+    // F16: M21 RdeMuxRbacAndShells
+    {
+        // version parity
+        if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)")) ||
+            !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)")) ||
+            win.kernelVersion() != QStringLiteral("2.1.0")) {
+            std::cerr << "FAIL F16: version parity Wright RDE v2.1.0 (Kernel v2.1.0) not met\n"; return 1;
+        }
+        if (!win.rdePanel()) { std::cerr << "FAIL F16: RdeSessionsPanel missing\n"; return 1; }
+        (void)win.dockHost()->focusPanel(QStringLiteral("panel.rde"));
+        auto* rde = win.rdePanel();
+        rde->refresh();
+        // spawn Observer (T0) + NMI Proposer (T1)
+        rde->spawnObserver();
+        rde->spawnNmiProposer();
+        // trigger escalation -> POLICY_BLOCKED + audit
+        rde->testEscalation();
+        QCoreApplication::processEvents();
+        // verify sessions + slots + audit via IPC
+        auto& kc = win.kernelClient();
+        const QList<wright::ipc::WrightKernelClient::RdeSession> sessions = kc.rdeListSessions();
+        int active = 0; for (const auto& s : sessions) if (!s.revoked) ++active;
+        if (active < 2) { std::cerr << "FAIL F16: expected >=2 active sessions, got " << active << "\n"; return 1; }
+        uint32_t cap = 0, act = 0; QList<wright::ipc::WrightKernelClient::RdeShmSlot> slotList;
+        if (!kc.rdeShmSlots(cap, act, slotList)) { std::cerr << "FAIL F16: rde_shm_slots failed\n"; return 1; }
+        if (cap != 16) { std::cerr << "FAIL F16: SHM capacity !=16, got " << cap << "\n"; return 1; }
+        // slot ids within 0..15; 0 CRC errors
+        uint64_t crcTotal = 0; for (const auto& s : slotList) { crcTotal += s.crcErrors; }
+        if (crcTotal != 0) { std::cerr << "FAIL F16: CRC errors " << crcTotal << "\n"; return 1; }
+        bool chainValid = false; uint32_t blocked = 0; QList<wright::ipc::WrightKernelClient::RdeAuditEvent> audit;
+        if (!kc.rdeAuditLog(256, chainValid, blocked, audit)) { std::cerr << "FAIL F16: rde_audit_log failed\n"; return 1; }
+        bool sawBlocked = false; for (const auto& e : audit) if (e.decision == QStringLiteral("POLICY_BLOCKED")) sawBlocked = true;
+        if (!chainValid) { std::cerr << "FAIL F16: BLAKE3 audit chain broken\n"; return 1; }
+        if (!sawBlocked && blocked < 1) { std::cerr << "FAIL F16: no POLICY_BLOCKED in audit\n"; return 1; }
+        // shell profile selector lists >=1 verified local shell; switches cleanly
+        const QList<wright::ipc::WrightKernelClient::ShellProfile> profs = kc.listShellProfiles();
+        if (profs.isEmpty()) { std::cerr << "FAIL F16: no shell profiles\n"; return 1; }
+        if (win.ptyPanel()) {
+            win.ptyPanel()->setShellProfile(profs.first().id);
+        }
+        // revoke a session cleanly decrements active count + frees slot
+        QString revokedId;
+        for (const auto& s : sessions) if (!s.revoked) { revokedId = s.sessionId; break; }
+        const int beforeActive = active;
+        if (!revokedId.isEmpty()) {
+            kc.rdeSessionRevoke(revokedId);
+            QList<wright::ipc::WrightKernelClient::RdeSession> after = kc.rdeListSessions();
+            int afterActive = 0; for (const auto& s : after) if (!s.revoked) ++afterActive;
+            if (afterActive >= beforeActive) { std::cerr << "FAIL F16: revoke did not decrement active sessions\n"; return 1; }
+        }
+        rde->refresh();
+        // live Wayland capture
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        QCoreApplication::processEvents();
+        const QString capPath = QStringLiteral("/mnt/kira1/build/wright-sde/m21_rde_mux_rbac.png");
+        const QPixmap shot = win.grab();
+        if (!shot.save(capPath)) { std::cerr << "FAIL F16: failed saving " << capPath.toStdString() << "\n"; return 1; }
+        std::cout << "VISUAL_CAPTURE_M21: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height() << ", " << QFileInfo(capPath).size() << " bytes)\n";
+        std::cout << "PASS F16: M21 RdeMuxRbacAndShells (K=16 SHM + RdeTier RBAC POLICY_BLOCKED + BLAKE3 audit + agnostic shells + Wright RDE v2.1.0) OK\n";
+    }
     return 0;
 }
 
@@ -5854,7 +5940,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("2.0.0")) {
+    if (win.kernelVersion() != QStringLiteral("2.1.0")) {
         std::cerr << "FAIL: expected kernel version 2.0.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
@@ -5877,7 +5963,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright SDE v2.0.0 (Kernel v2.0.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }

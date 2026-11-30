@@ -618,7 +618,7 @@ void WorkspacePanel::promptNewFile(const QString& parentDirAbs) {
     const auto tx = client_.applyVerifiedTransaction(
         workspaceRoot_,
         {ipc::TransactionFileWrite{relFromRoot, QStringLiteral("\n")}},
-        QStringLiteral("Wright SDE create file ") + relFromRoot,
+        QStringLiteral("Wright RDE create file ") + relFromRoot,
         true);
     if (!tx.ok || !tx.applied) {
         emit statusNotification(QStringLiteral("New file rejected: ") + tx.error, true);
@@ -2056,6 +2056,10 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     interruptBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
     interruptBtn_->setToolTip(QStringLiteral("Send SIGINT (\\x03) to foreground command without killing shell"));
     interruptBtn_->setEnabled(false);
+    shellProfileCombo_ = new QComboBox(terminalWidget_);
+    shellProfileCombo_->setObjectName(QStringLiteral("ShellProfileCombo"));
+    shellProfileCombo_->setToolTip(QStringLiteral("Shell profile (verified local shells; restarts PTY preserving TIOCSWINSZ)"));
+    shellProfileCombo_->addItem(QStringLiteral("default"));
     restartShellBtn_ = new QPushButton(QStringLiteral("Restart"), terminalWidget_);
     restartShellBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
     restartShellBtn_->setToolTip(QStringLiteral("Start fresh persistent interactive POSIX shell"));
@@ -2141,6 +2145,14 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
             }
         }
     });
+    connect(shellProfileCombo_, &QComboBox::activated, this, [this](int idx) {
+        if (idx < 0) return;
+        const QString prof = shellProfileCombo_->itemData(idx).toString();
+        shellProfile_ = (prof == QStringLiteral("default")) ? QString() : prof;
+        // switching restarts the PTY cleanly in the chosen shell; TIOCSWINSZ preserved.
+        if (jobRunning_ && activeJobId_ > 0) { (void)cancelActiveJob(true); }
+        (void)startInteractiveShell();
+    });
     connect(interruptBtn_, &QPushButton::clicked, this, [this]() { (void)sendInterrupt(); });
     connect(restartShellBtn_, &QPushButton::clicked, this, [this]() { (void)startInteractiveShell(); });
     connect(cancelBtn_, &QPushButton::clicked, this, [this]() { (void)cancelActiveJob(false); });
@@ -2201,6 +2213,20 @@ std::pair<uint16_t, uint16_t> TerminalDiagnosticsController::computeViewportGrid
 }
 
 ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell() {
+    // populate shell profile selector once on connect (no polling timer)
+    if (shellProfileCombo_ && shellProfileCombo_->count() <= 1 && client_.isConnected()) {
+        const QList<wright::ipc::WrightKernelClient::ShellProfile> profs = client_.listShellProfiles();
+        shellProfileCombo_->blockSignals(true);
+        shellProfileCombo_->clear();
+        shellProfileCombo_->addItem(QStringLiteral("default"), QStringLiteral("default"));
+        int defIdx = 0;
+        for (const auto& p : profs) {
+            shellProfileCombo_->addItem(p.label, p.id);
+            if (p.isDefault && defIdx == 0) defIdx = shellProfileCombo_->count() - 1;
+        }
+        shellProfileCombo_->setCurrentIndex(defIdx);
+        shellProfileCombo_->blockSignals(false);
+    }
     if (!client_.isConnected()) {
         jobStatusLabel_->setText(QStringLiteral("Shell: Disconnected from wright-kerneld"));
         return {};
@@ -2211,7 +2237,7 @@ ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell() {
     streamOffset_ = 0;
     idleDrainTicks_ = 0;
     auto [autoCols, autoRows] = computeViewportGrid();
-    const auto sp = client_.shellSpawn(defaultCwd_, autoCols, autoRows);
+    const auto sp = client_.shellSpawn(defaultCwd_, autoCols, autoRows, 10000, shellProfile_);
     if (!sp.ok) {
         jobStatusLabel_->setText(QStringLiteral("Shell Spawn Failed (%1): %2").arg(sp.code, sp.error));
         appendKernelEvent(QStringLiteral("Interactive shell spawn failed: ") + sp.error, true);

@@ -51,6 +51,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_surfaces.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_rde_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_rde_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"

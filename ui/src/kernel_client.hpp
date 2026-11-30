@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QList>
 
 #include <array>
 #include <cstddef>
@@ -983,6 +984,38 @@ public:
     void disconnectFromKernel();
     [[nodiscard]] bool isConnected() const;
     [[nodiscard]] bool isShmAttached() const;
+    [[nodiscard]] const QString& sessionToken() const { return sessionToken_; }
+    void setSessionToken(const QString& token) { sessionToken_ = token; }
+    void clearSessionToken() { sessionToken_.clear(); }
+    /// Attach directly to a slot-specific SHM ring `shmName` returned by `rde_session_open(..., request_shm=true)`.
+    // ---- M21 v2.1.0 RDE session / slot / audit / shell-profile IPC ----
+    struct RdeSession {
+        QString sessionId; QString sessionToken; QString actorId; QString role;
+        uint8_t tier{0}; QString label; bool revoked{false}; int shmSlot{-1}; bool shmAttached{false}; QString shmName;
+    };
+    struct RdeShmSlot {
+        uint16_t slotId{0}; QString state; QString actorId; QString sessionId;
+        uint64_t framesRx{0}; uint64_t framesTx{0}; uint64_t crcErrors{0};
+    };
+    struct RdeAuditEvent {
+        uint64_t seq{0}; QString actorId; QString role; uint8_t tier{0};
+        QString method; QString decision; QString entryHash; QString detail;
+    };
+    struct ShellProfile { QString id; QString label; QString path; bool isDefault{false}; };
+
+    bool rdeSessionOpen(const QString& actorId, const QString& role, uint8_t requestedTier,
+                        const QString& label, bool requestShm, RdeSession& out, QString& err, int timeoutMs = 10000);
+    bool rdeSessionClose(const QString& sessionId, int timeoutMs = 5000);
+    bool rdeSessionRevoke(const QString& sessionId, int timeoutMs = 5000);
+    QList<RdeSession> rdeListSessions(int timeoutMs = 5000);
+    bool rdeShmSlots(uint32_t& capacity, uint32_t& active, QList<RdeShmSlot>& slotList, int timeoutMs = 5000);
+    bool rdeAuditLog(uint32_t limit, bool& chainValid, uint32_t& policyBlockedTotal, QList<RdeAuditEvent>& events, int timeoutMs = 5000);
+    QList<ShellProfile> listShellProfiles(int timeoutMs = 5000);
+    bool isPolicyBlockedRpc(const MsgValue& req, int timeoutMs = 5000);
+
+    bool attachShmDirect(const QString& shmName, std::size_t ringBytes = 4 * 1024 * 1024,
+                         uint32_t reqOffset = 4096, uint32_t respOffset = 2 * 1024 * 1024,
+                         uint32_t slotPayloadCap = 2093008, uint64_t nextSeq = 1);
     [[nodiscard]] QString transportLabel() const;
     [[nodiscard]] const QString& lastError() const { return lastError_; }
     [[nodiscard]] const QString& connectedSocketPath() const { return socketPath_; }
@@ -1119,7 +1152,8 @@ public:
         const QString& cwd = {},
         uint16_t cols = 100,
         uint16_t rows = 28,
-        int timeoutMs = 10000);
+        int timeoutMs = 10000,
+        const QString& shellProfile = {});
     [[nodiscard]] bool jobInterrupt(uint64_t jobId, int timeoutMs = 5000);
     [[nodiscard]] JobDiagnosticsResult jobDiagnostics(uint64_t jobId, int timeoutMs = 5000);
     [[nodiscard]] JobListResult jobList(int timeoutMs = 5000);
@@ -1351,6 +1385,7 @@ private:
     QLocalSocket socket_;
     QString socketPath_;
     QString lastError_;
+    QString sessionToken_;
     uint64_t lastKernelNs_{0};
     uint64_t lastRttNs_{0};
     std::array<uint64_t, 16> recentPingRttNs_{};

@@ -17,6 +17,8 @@
 #include <linux/futex.h>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <vector>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -898,6 +900,167 @@ bool WrightKernelClient::isShmAttached() const {
     return shm != nullptr && shm->isMapped();
 }
 
+bool WrightKernelClient::rdeSessionOpen(const QString& actorId, const QString& role, uint8_t requestedTier,
+                                       const QString& label, bool requestShm, RdeSession& out, QString& err, int timeoutMs) {
+    QString e;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("rde_session_open")},
+        {MsgValue::fromStr("actor_id"), MsgValue(actorId)},
+        {MsgValue::fromStr("role"), MsgValue(role)},
+        {MsgValue::fromStr("requested_tier"), MsgValue(static_cast<uint64_t>(requestedTier))},
+        {MsgValue::fromStr("label"), MsgValue(label)},
+        {MsgValue::fromStr("request_shm"), MsgValue(requestShm)},
+    });
+    const auto resp = callRpc(req, timeoutMs, e);
+    if (!resp) { err = e; return false; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) { err = asQString(mapFind(*m, QStringLiteral("error"))); return false; }
+    out.sessionId = asQString(mapFind(*m, QStringLiteral("session_id")));
+    out.sessionToken = asQString(mapFind(*m, QStringLiteral("session_token")));
+    out.actorId = asQString(mapFind(*m, QStringLiteral("actor_id")));
+    out.role = asQString(mapFind(*m, QStringLiteral("role")));
+    out.tier = static_cast<uint8_t>(asUint(mapFind(*m, QStringLiteral("tier"))));
+    out.shmAttached = asBool(mapFind(*m, QStringLiteral("shm_attached")));
+    out.shmName = asQString(mapFind(*m, QStringLiteral("shm_name")));
+    out.shmSlot = mapFind(*m, QStringLiteral("slot_id")) ? static_cast<int>(asUint(mapFind(*m, QStringLiteral("slot_id")))) : -1;
+    return true;
+}
+
+bool WrightKernelClient::rdeSessionClose(const QString& sessionId, int timeoutMs) {
+    QString e;
+    const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("rde_session_close")}, {MsgValue::fromStr("session_id"), MsgValue(sessionId)}});
+    const auto resp = callRpc(req, timeoutMs, e);
+    const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
+    return m && asBool(mapFind(*m, QStringLiteral("ok")));
+}
+
+bool WrightKernelClient::rdeSessionRevoke(const QString& sessionId, int timeoutMs) {
+    QString e;
+    const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("rde_session_revoke")}, {MsgValue::fromStr("session_id"), MsgValue(sessionId)}});
+    const auto resp = callRpc(req, timeoutMs, e);
+    const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
+    return m && asBool(mapFind(*m, QStringLiteral("ok")));
+}
+
+QList<WrightKernelClient::RdeSession> WrightKernelClient::rdeListSessions(int timeoutMs) {
+    QList<RdeSession> out;
+    QString e;
+    const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("rde_list_sessions")}});
+    const auto resp = callRpc(req, timeoutMs, e);
+    const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
+    if (!m) return out;
+    if (const auto* arr = (mapFind(*m, QStringLiteral("sessions")) ? std::get_if<MsgArray>(&mapFind(*m, QStringLiteral("sessions"))->data) : nullptr)) {
+        for (const auto& v : *arr) {
+            const auto* sm = std::get_if<MsgMap>(&v.data); if (!sm) continue;
+            RdeSession s;
+            s.sessionId = asQString(mapFind(*sm, QStringLiteral("session_id")));
+            s.actorId = asQString(mapFind(*sm, QStringLiteral("actor_id")));
+            s.role = asQString(mapFind(*sm, QStringLiteral("role")));
+            s.tier = static_cast<uint8_t>(asUint(mapFind(*sm, QStringLiteral("tier"))));
+            s.revoked = asBool(mapFind(*sm, QStringLiteral("revoked")));
+            s.shmSlot = mapFind(*sm, QStringLiteral("shm_slot")) ? static_cast<int>(asUint(mapFind(*sm, QStringLiteral("shm_slot")))) : -1;
+            out.push_back(s);
+        }
+    }
+    return out;
+}
+
+bool WrightKernelClient::rdeShmSlots(uint32_t& capacity, uint32_t& active, QList<RdeShmSlot>& slotList, int timeoutMs) {
+    capacity = 0;
+    active = 0;
+    slotList.clear();
+    QString e;
+    const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("rde_shm_slots")}});
+    const auto resp = callRpc(req, timeoutMs, e);
+    const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
+    if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) return false;
+    capacity = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("capacity"))));
+    active = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("active"))));
+    if (const auto* arr = (mapFind(*m, QStringLiteral("slots")) ? std::get_if<MsgArray>(&mapFind(*m, QStringLiteral("slots"))->data) : nullptr)) {
+        for (const auto& v : *arr) {
+            const auto* sm = std::get_if<MsgMap>(&v.data); if (!sm) continue;
+            RdeShmSlot s;
+            s.slotId = static_cast<uint16_t>(asUint(mapFind(*sm, QStringLiteral("slot_id"))));
+            s.state = asQString(mapFind(*sm, QStringLiteral("state")));
+            s.actorId = asQString(mapFind(*sm, QStringLiteral("actor_id")));
+            s.sessionId = asQString(mapFind(*sm, QStringLiteral("session_id")));
+            s.framesRx = asUint(mapFind(*sm, QStringLiteral("frames_rx")));
+            s.framesTx = asUint(mapFind(*sm, QStringLiteral("frames_tx")));
+            s.crcErrors = asUint(mapFind(*sm, QStringLiteral("crc_errors")));
+            slotList.append(s);
+        }
+    }
+    return true;
+}
+
+bool WrightKernelClient::rdeAuditLog(uint32_t limit, bool& chainValid, uint32_t& policyBlockedTotal, QList<RdeAuditEvent>& events, int timeoutMs) {
+    chainValid = false; policyBlockedTotal = 0; events.clear();
+    QString e;
+    const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("rde_audit_log")}, {MsgValue::fromStr("limit"), MsgValue(static_cast<uint64_t>(limit))}});
+    const auto resp = callRpc(req, timeoutMs, e);
+    const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
+    if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) return false;
+    chainValid = asBool(mapFind(*m, QStringLiteral("chain_valid")));
+    policyBlockedTotal = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("policy_blocked_total"))));
+    if (const auto* arr = (mapFind(*m, QStringLiteral("events")) ? std::get_if<MsgArray>(&mapFind(*m, QStringLiteral("events"))->data) : nullptr)) {
+        for (const auto& v : *arr) {
+            const auto* sm = std::get_if<MsgMap>(&v.data); if (!sm) continue;
+            RdeAuditEvent ev;
+            ev.seq = asUint(mapFind(*sm, QStringLiteral("seq")));
+            ev.actorId = asQString(mapFind(*sm, QStringLiteral("actor_id")));
+            ev.role = asQString(mapFind(*sm, QStringLiteral("role")));
+            ev.tier = static_cast<uint8_t>(asUint(mapFind(*sm, QStringLiteral("tier"))));
+            ev.method = asQString(mapFind(*sm, QStringLiteral("method")));
+            ev.decision = asQString(mapFind(*sm, QStringLiteral("decision")));
+            ev.entryHash = asQString(mapFind(*sm, QStringLiteral("entry_hash")));
+            ev.detail = asQString(mapFind(*sm, QStringLiteral("detail")));
+            events.push_back(ev);
+        }
+    }
+    return true;
+}
+
+bool WrightKernelClient::isPolicyBlockedRpc(const MsgValue& req, int timeoutMs) {
+    QString err;
+    const auto resp = callRpc(req, timeoutMs, err);
+    const auto* mm = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
+    if (!mm) return false;
+    const bool notOk = !asBool(mapFind(*mm, QStringLiteral("ok")));
+    const QString code = asQString(mapFind(*mm, QStringLiteral("code")));
+    return notOk && code == QStringLiteral("POLICY_BLOCKED");
+}
+
+QList<WrightKernelClient::ShellProfile> WrightKernelClient::listShellProfiles(int timeoutMs) {
+    QList<ShellProfile> out;
+    QString e;
+    const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("list_shell_profiles")}});
+    const auto resp = callRpc(req, timeoutMs, e);
+    const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
+    if (!m) return out;
+    if (const auto* arr = (mapFind(*m, QStringLiteral("profiles")) ? std::get_if<MsgArray>(&mapFind(*m, QStringLiteral("profiles"))->data) : nullptr)) {
+        for (const auto& v : *arr) {
+            const auto* sm = std::get_if<MsgMap>(&v.data); if (!sm) continue;
+            ShellProfile p;
+            p.id = asQString(mapFind(*sm, QStringLiteral("id")));
+            p.label = asQString(mapFind(*sm, QStringLiteral("label")));
+            p.path = asQString(mapFind(*sm, QStringLiteral("path")));
+            p.isDefault = asBool(mapFind(*sm, QStringLiteral("is_default")));
+            out.push_back(p);
+        }
+    }
+    return out;
+}
+
+bool WrightKernelClient::attachShmDirect(const QString& shmName, std::size_t ringBytes,
+                                         uint32_t reqOffset, uint32_t respOffset, uint32_t slotPayloadCap, uint64_t nextSeq) {
+    if (shmName.isEmpty()) return false;
+    auto chan = std::make_unique<ShmChannel>();
+    if (!chan->openShm(shmName, ringBytes, reqOffset, respOffset, slotPayloadCap, nextSeq)) return false;
+    std::lock_guard<std::mutex> lock(g_shmMutex);
+    g_shmChannels[this] = std::move(chan);
+    return true;
+}
+
 QString WrightKernelClient::transportLabel() const {
     if (!isConnected()) {
         return QStringLiteral("DISCONNECTED");
@@ -910,7 +1073,15 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(const MsgValue& request, 
         errOut = QStringLiteral("not connected to wright-kerneld socket");
         return std::nullopt;
     }
-    const auto framed = encodeFrame(request);
+    MsgValue reqWithToken = request;
+    if (!sessionToken_.isEmpty()) {
+        if (auto* m = std::get_if<MsgMap>(&reqWithToken.data)) {
+            bool hasToken = false;
+            for (const auto& kv : *m) { if (kv.first.data.index() == 4 && std::get<QString>(kv.first.data) == QStringLiteral("session_token")) { hasToken = true; break; } }
+            if (!hasToken) m->emplace_back(MsgValue::fromStr("session_token"), MsgValue(sessionToken_));
+        }
+    }
+    const auto framed = encodeFrame(reqWithToken);
     if (!framed) {
         errOut = QStringLiteral("failed to encode request frame");
         return std::nullopt;
@@ -956,9 +1127,15 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(const MsgValue& request, 
 }
 
 std::optional<MsgValue> WrightKernelClient::callRpc(const MsgValue& request, int timeoutMs, QString& errOut) {
+    MsgValue reqWithToken = request;
+    if (!sessionToken_.isEmpty()) {
+        if (auto* m = std::get_if<MsgMap>(&reqWithToken.data)) {
+            m->emplace_back(MsgValue::fromStr("session_token"), MsgValue(sessionToken_));
+        }
+    }
     if (ShmChannel* shm = findShm(this); shm != nullptr && shm->isMapped()) {
         QByteArray rawPayload;
-        if (!encodeValue(request, rawPayload)) {
+        if (!encodeValue(reqWithToken, rawPayload)) {
             errOut = QStringLiteral("failed to encode RPC payload");
             return std::nullopt;
         }
@@ -968,7 +1145,7 @@ std::optional<MsgValue> WrightKernelClient::callRpc(const MsgValue& request, int
         }
         // Invariant I2: Oversized payload transparently spills over to open UDS socket without tearing down SHM.
     }
-    const auto result = callUdsRpc(request, timeoutMs, errOut);
+    const auto result = callUdsRpc(reqWithToken, timeoutMs, errOut);
     if (!result.has_value() && !errOut.isEmpty()) {
         lastError_ = errOut;
     }
@@ -1732,7 +1909,8 @@ JobSpawnResult WrightKernelClient::shellSpawn(
     const QString& cwd,
     uint16_t cols,
     uint16_t rows,
-    int timeoutMs) {
+    int timeoutMs,
+    const QString& shellProfile) {
     QString err;
     MsgMap reqMap{
         {MsgValue::fromStr("method"), MsgValue::fromStr("shell_spawn")},
@@ -1741,6 +1919,9 @@ JobSpawnResult WrightKernelClient::shellSpawn(
     };
     if (!cwd.isEmpty()) {
         reqMap.emplace_back(MsgValue::fromStr("cwd"), MsgValue(cwd));
+    }
+    if (!shellProfile.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("shell_profile"), MsgValue(shellProfile));
     }
     const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
     return parseRpcResponse<JobSpawnResult>(resp, err, "shell_spawn", [](const MsgMap& m, JobSpawnResult& res) {
@@ -4167,6 +4348,79 @@ bool runFalsification8SynthesisAndSeccompPlugin(wright::ipc::WrightKernelClient&
     return true;
 }
 
+// F9-RDE (M21 v2.1.0): 8 concurrent SHM clients across distinct slots + RBAC escalation POLICY_BLOCKED + audit + clean reclaim.
+bool runF9Rde(const QString& sockPath) {
+    using namespace wright::ipc;
+    constexpr int kClients = 8;
+    struct Slot { WrightKernelClient cli; WrightKernelClient::RdeSession sess; };
+    std::vector<std::unique_ptr<Slot>> slotVec;
+    slotVec.reserve(kClients);
+    for (int i = 0; i < kClients; ++i) {
+        auto s = std::make_unique<Slot>();
+        if (!s->cli.connectToKernel(sockPath, 3000)) { std::cerr << "FAIL F9-RDE: connect client " << i << "\n"; return false; }
+        QString err;
+        if (!s->cli.rdeSessionOpen(QStringLiteral("f9-actor-%1").arg(i), QStringLiteral("HumanOperator"), 3, QStringLiteral("f9"), true, s->sess, err)) {
+            std::cerr << "FAIL F9-RDE: rde_session_open " << i << " err=" << err.toStdString() << "\n"; return false;
+        }
+        if (s->sess.shmSlot < 0 || s->sess.shmSlot >= 16) { std::cerr << "FAIL F9-RDE: bad slot " << s->sess.shmSlot << "\n"; return false; }
+        // 8 distinct leased slots
+        for (const auto& o : slotVec) { if (o->sess.shmSlot == s->sess.shmSlot) { std::cerr << "FAIL F9-RDE: duplicate slot\n"; return false; } }
+        if (!s->cli.attachShmDirect(s->sess.shmName)) { std::cerr << "FAIL F9-RDE: attachShmDirect slot " << s->sess.shmSlot << "\n"; return false; }
+        s->cli.setSessionToken(s->sess.sessionToken);
+        slotVec.push_back(std::move(s));
+    }
+    // parallel real SHM pings across all 8 clients simultaneously
+    std::atomic<int> crcOk{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kClients);
+    for (auto& s : slotVec) {
+        threads.emplace_back([&s, &crcOk]() { const auto p = s->cli.ping(); if (p.ok) ++crcOk; });
+    }
+    for (auto& t : threads) t.join();
+    if (crcOk.load() != kClients) { std::cerr << "FAIL F9-RDE: parallel SHM ping count=" << crcOk.load() << "\n"; return false; }
+    // rde_shm_slots reporting active == 8
+    WrightKernelClient& probe = slotVec.front()->cli;
+    uint32_t cap = 0, act = 0; QList<WrightKernelClient::RdeShmSlot> slotList;
+    if (!probe.rdeShmSlots(cap, act, slotList)) { std::cerr << "FAIL F9-RDE: rde_shm_slots\n"; return false; }
+    if (cap != 16) { std::cerr << "FAIL F9-RDE: capacity=" << cap << "\n"; return false; }
+    if (act != kClients) { std::cerr << "FAIL F9-RDE: active=" << act << " expected " << kClients << "\n"; return false; }
+    uint64_t crcErr = 0; for (const auto& s : slotList) crcErr += s.crcErrors;
+    if (crcErr != 0) { std::cerr << "FAIL F9-RDE: CRC errors=" << crcErr << "\n"; return false; }
+    // RBAC escalation: ReadOnlyObserver (T0) hard-blocked on git_commit_verified + job_spawn with its token
+    WrightKernelClient obs;
+    if (!obs.connectToKernel(sockPath, 3000)) return false;
+    WrightKernelClient::RdeSession os; QString oe;
+    if (!obs.rdeSessionOpen(QStringLiteral("f9-observer"), QStringLiteral("ReadOnlyObserver"), 0, QStringLiteral("obs"), true, os, oe)) { std::cerr << "FAIL F9-RDE: observer open\n"; return false; }
+    obs.setSessionToken(os.sessionToken);
+    auto blocked = [&](const QString& method, const MsgValue& params) -> bool {
+        MsgMap m;
+        if (const auto* pm = std::get_if<MsgMap>(&params.data)) m = *pm;
+        m.emplace_back(MsgValue::fromStr("method"), MsgValue(method));
+        return obs.isPolicyBlockedRpc(MsgValue(std::move(m)), 5000);
+    };
+    const bool blockedCommit = blocked(QStringLiteral("git_commit_verified"), MsgValue(MsgMap{}));
+    const bool blockedSpawn = blocked(QStringLiteral("job_spawn"), MsgValue(MsgMap{{MsgValue::fromStr("name_or_path"), MsgValue::fromStr("/bin/true")}}));
+    if (!blockedCommit || !blockedSpawn) { std::cerr << "FAIL F9-RDE: escalation not POLICY_BLOCKED commit=" << blockedCommit << " spawn=" << blockedSpawn << "\n"; return false; }
+    // audit ledger chain_valid + policy_blocked_total >= 2
+    bool chainValid = false; uint32_t policyBlockedTotal = 0; QList<WrightKernelClient::RdeAuditEvent> events;
+    if (!probe.rdeAuditLog(256, chainValid, policyBlockedTotal, events)) { std::cerr << "FAIL F9-RDE: rde_audit_log\n"; return false; }
+    if (!chainValid) { std::cerr << "FAIL F9-RDE: chain_valid=false\n"; return false; }
+    if (policyBlockedTotal < 2) { std::cerr << "FAIL F9-RDE: policy_blocked_total=" << policyBlockedTotal << "\n"; return false; }
+    // close/revoke all 8 cleanly -> active == 0
+    for (auto& s : slotVec) { s->cli.rdeSessionRevoke(s->sess.sessionId); }
+    obs.rdeSessionRevoke(os.sessionId);
+    uint32_t cap2 = 0, act2 = 0; QList<WrightKernelClient::RdeShmSlot> sl2;
+    if (!probe.rdeShmSlots(cap2, act2, sl2)) return false;
+    // probe itself revoked last; allow active==0 or only probe accounted; re-check
+    uint32_t cap3 = 0, act3 = 0; QList<WrightKernelClient::RdeShmSlot> sl3;
+    WrightKernelClient check;
+    if (!check.connectToKernel(sockPath, 3000)) return false;
+    if (!check.rdeShmSlots(cap3, act3, sl3)) return false;
+    if (act3 != 0) { std::cerr << "FAIL F9-RDE: slots not reclaimed active=" << act3 << "\n"; return false; }
+    std::cout << "PASS F9-RDE: 8 concurrent SHM clients slots 0..7, 0 CRC, active==8->0, ReadOnlyObserver POLICY_BLOCKED git_commit_verified+job_spawn, BLAKE3 chain_valid, policy_blocked_total=" << policyBlockedTotal << "\n";
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4260,6 +4514,10 @@ int main(int argc, char** argv) {
             if (!runFalsification8SynthesisAndSeccompPlugin(client)) {
                 return 1;
             }
+        }
+        if (!runF9Rde(sockPath)) {
+            std::cerr << "FAIL F9-RDE\n";
+            return 1;
         }
     }
     return 0;

@@ -454,6 +454,20 @@ impl JobSupervisor {
         cols: u16,
         rows: u16,
     ) -> Result<JobSpawnInfo, SupervisorError> {
+        self.spawn_shell_profile(cwd, cols, rows, None)
+    }
+
+    /// `spawn_shell` with an optional `shell_profile`. `shell_profile`, when
+    /// present, MUST match an allowlisted discovered profile (by id or canonical
+    /// path); arbitrary executables / `..` traversal are rejected. Falls back to
+    /// the operator default shell (or `/usr/bin/bash`) when `None`.
+    pub fn spawn_shell_profile(
+        &self,
+        cwd: Option<&Path>,
+        cols: u16,
+        rows: u16,
+        shell_profile: Option<&str>,
+    ) -> Result<JobSpawnInfo, SupervisorError> {
         {
             let guard = self.inner.jobs.lock().expect("jobs lock");
             let active = guard.values().filter(|j| j.state == JobState::Running).count();
@@ -462,7 +476,10 @@ impl JobSupervisor {
             }
         }
 
-        let (base_name, canon_shell) = resolve_interactive_shell()?;
+        let (base_name, canon_shell) = match shell_profile {
+            None => resolve_interactive_shell()?,
+            Some(profile) => resolve_named_shell_profile(profile)?,
+        };
         let sha256 = sha256_file_hex(&canon_shell)
             .map_err(|_| SupervisorError::NotFound(base_name.clone()))?;
 
@@ -1117,6 +1134,72 @@ fn resolve_capability_checked(
 
     check_tier(&resolved.0, resolved.2)?;
     Ok(resolved)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellProfile {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub is_default: bool,
+}
+
+const CANDIDATE_SHELLS: &[&str] = &[
+    "/usr/bin/bash", "/bin/bash", "/usr/bin/zsh", "/bin/zsh", "/usr/bin/fish", "/usr/bin/nu", "/usr/bin/pwsh", "/bin/sh", "/usr/bin/sh",
+];
+
+/// Discover installed canonical local shells, dedup by canonical path. Operator `$SHELL` (or bash) is default. Offline; no network.
+pub fn list_shell_profiles() -> Vec<ShellProfile> {
+    let operator_shell = std::env::var("SHELL").ok().filter(|s| !s.trim().is_empty());
+    let operator_canon = operator_shell.as_deref().and_then(|s| fs::canonicalize(s.trim()).ok()).map(|p| p.to_string_lossy().into_owned());
+    let bash_canon = fs::canonicalize("/usr/bin/bash").or_else(|_| fs::canonicalize("/bin/bash")).ok().map(|p| p.to_string_lossy().into_owned());
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut profiles: Vec<ShellProfile> = Vec::new();
+    let push_profile = |canon: PathBuf, seen: &mut Vec<String>, profiles: &mut Vec<ShellProfile>| {
+        let path = canon.to_string_lossy().into_owned();
+        if seen.iter().any(|p| p == &path) { return; }
+        if !(canon.is_file() && (canon.metadata().map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false))) { return; }
+        seen.push(path.clone());
+        let id = canon.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+        let is_default = operator_canon.as_deref() == Some(path.as_str()) || (operator_canon.is_none() && bash_canon.as_deref() == Some(path.as_str()));
+        profiles.push(ShellProfile { id: id.clone(), label: id, path, is_default });
+    };
+
+    // Operator shell first if present.
+    if let Some(op) = operator_canon.as_deref().and_then(|p| fs::canonicalize(p).ok().or_else(|| Some(PathBuf::from(p)))) {
+        push_profile(op, &mut seen, &mut profiles);
+    }
+    for cand in CANDIDATE_SHELLS {
+        if let Ok(meta) = fs::metadata(cand) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                let canon = fs::canonicalize(cand).unwrap_or_else(|_| PathBuf::from(cand));
+                push_profile(canon, &mut seen, &mut profiles);
+            }
+        }
+    }
+    // Ensure exactly one default.
+    if !profiles.iter().any(|p| p.is_default) {
+        if let Some(first) = profiles.first_mut() { first.is_default = true; }
+    }
+    profiles
+}
+
+/// Resolve `profile` (id or canonical path) strictly against discovered allowlisted shells. Reject `..`/arbitrary paths.
+fn resolve_named_shell_profile(profile: &str) -> Result<(String, PathBuf), SupervisorError> {
+    let profile = profile.trim();
+    if profile.is_empty() { return Err(SupervisorError::InvalidArg("empty shell profile".into())); }
+    if profile.contains("..") { return Err(SupervisorError::InvalidArg(format!("shell profile path traversal rejected: {profile}"))); }
+    let profiles = list_shell_profiles();
+    let needle_canon = fs::canonicalize(profile).ok().map(|p| p.to_string_lossy().into_owned());
+    for p in &profiles {
+        if p.id == profile || p.path == profile || needle_canon.as_deref() == Some(p.path.as_str()) {
+            let canon = PathBuf::from(&p.path);
+            let base = canon.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.id.clone());
+            return Ok((base, canon));
+        }
+    }
+    Err(SupervisorError::InvalidArg(format!("shell profile not allowlisted/discovered: {profile}")))
 }
 
 fn resolve_interactive_shell() -> Result<(String, PathBuf), SupervisorError> {

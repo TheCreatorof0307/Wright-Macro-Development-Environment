@@ -44,11 +44,13 @@ use wright_kerneld::semantic::{
     supplement_c_header_spans,
     is_binary_or_media, is_unbounded_workspace_root, validate_premise_ast, verify_and_attest,
 };
+use wright_kerneld::rbac::RbacBroker;
+use wright_kerneld::shm_mux::ShmMux;
 use wright_kerneld::shm_simd::{
     SHM_ARENA_BYTES, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP, ShmArena, SlotWait,
     avx2_contains_subslice, avx2_line_offsets, default_shm_name,
 };
-use wright_kerneld::supervisor::{JobSupervisor, SupervisorError};
+use wright_kerneld::supervisor::{JobSupervisor, SupervisorError, list_shell_profiles};
 use wright_kerneld::synthesis::{
     QuarantinedPatch, SynthesisError, run_internal_so_worker, run_synthesis_plugin,
     synthesize_ffi_shim, synthesize_transform,
@@ -418,6 +420,9 @@ struct SharedKernelContext {
     watcher: Option<InotifyWatcher>,
     shm: Option<Arc<ShmArena>>,
     shm_lease: Mutex<ShmLease>,
+    shm_mux: Mutex<ShmMux>,
+    shm_slot_listeners: Mutex<std::collections::HashMap<u16, (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>>,
+    rbac: RbacBroker,
     shm_crc_frames_checked: AtomicU64,
     prev_pkg_throttle: AtomicU64,
     prev_core_throttle: AtomicU64,
@@ -455,6 +460,9 @@ impl SharedKernelContext {
                 owner_fd: None,
                 generation: 0,
             }),
+            shm_mux: Mutex::new(ShmMux::new(default_shm_name())),
+            shm_slot_listeners: Mutex::new(std::collections::HashMap::new()),
+            rbac: RbacBroker::new(),
             shm_crc_frames_checked: AtomicU64::new(0),
             prev_pkg_throttle: AtomicU64::new(u64::MAX),
             prev_core_throttle: AtomicU64::new(u64::MAX),
@@ -987,6 +995,27 @@ fn dispatch_rpc(
         _ => root.as_slice(),
     };
 
+    // M21 RBAC: explicit `session_token` MUST be an active non-revoked session with sufficient RdeTier.
+    // No explicit token -> implicit local primary HumanOperator (Tier3Commit) for backward compatibility.
+    let session_token = as_str(map_get(root, "session_token"))
+        .or_else(|| as_str(map_get(params, "session_token")));
+    if method != "rde_session_open" {
+        if let Err(pb) = state.shared.rbac.check(session_token, method) {
+            let ns = t0.elapsed().as_nanos() as u64;
+            return (
+                MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str("POLICY_BLOCKED".into())),
+                    (MsgValue::Str("status".into()), MsgValue::Str("POLICY_BLOCKED".into())),
+                    (MsgValue::Str("error".into()), MsgValue::Str(pb.to_string())),
+                    (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+                    (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                ]),
+                ns,
+            );
+        }
+    }
+
     let resp = match method {
         "ping" => {
             state.sync_fs_generation();
@@ -998,7 +1027,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("2.0.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("2.1.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -1021,6 +1050,132 @@ fn dispatch_rpc(
                     MsgValue::Uint(state.shared.fs_generation.load(Ordering::Acquire)),
                 ),
             ])
+        }
+        // M21: `rde_session_open` (RdeTier role cap + BLAKE3 salted session token + optional SHM slot)
+        "rde_session_open" => {
+            let actor_id = as_str(map_get(params, "actor_id")).unwrap_or("local-operator").to_string();
+            let role_str = as_str(map_get(params, "role")).unwrap_or("ReadOnlyObserver").to_string();
+            let requested_tier = as_u64(map_get(params, "requested_tier")).unwrap_or(0) as u8;
+            let label = as_str(map_get(params, "label")).unwrap_or("").to_string();
+            let request_shm = matches!(map_get(params, "request_shm"), Some(MsgValue::Bool(true)));
+            match state.shared.rbac.open_session(&actor_id, &role_str, requested_tier, &label, request_shm) {
+                Ok(session) => {
+                    let mut slot_id: Option<u16> = None;
+                    let mut shm_name = String::new();
+                    let mut shm_ok = false;
+                    if request_shm {
+                        let pid = std::process::id();
+                        let mut mux = state.shared.shm_mux.lock().expect("shm_mux");
+                        if let Ok(id) = mux.allocate_slot(session.session_id.clone(), session.actor_id.clone(), Some(pid)) {
+                            slot_id = Some(id);
+                            shm_name = mux.shm_name(id).unwrap_or("").to_string();
+                            shm_ok = true;
+                        }
+                        drop(mux);
+                        if let Some(id) = slot_id {
+                            state.shared.rbac.set_shm_slot(&session.session_id, Some(id));
+                            let arena = state.shared.shm_mux.lock().expect("shm_mux").arena(id).cloned();
+                            if let Some(arena) = arena { state.shared.spawn_slot_listener(id, arena); }
+                        }
+                    }
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("session_id".into()), MsgValue::Str(session.session_id)),
+                        (MsgValue::Str("session_token".into()), MsgValue::Str(session.session_token)),
+                        (MsgValue::Str("actor_id".into()), MsgValue::Str(session.actor_id)),
+                        (MsgValue::Str("role".into()), MsgValue::Str(session.role.as_str().into())),
+                        (MsgValue::Str("tier".into()), MsgValue::Uint(session.tier.level() as u64)),
+                        (MsgValue::Str("shm_attached".into()), MsgValue::Bool(shm_ok)),
+                        (MsgValue::Str("slot_id".into()), slot_id.map(|s| MsgValue::Uint(s as u64)).unwrap_or(MsgValue::Nil)),
+                        (MsgValue::Str("shm_name".into()), MsgValue::Str(shm_name)),
+                    ])
+                }
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str("POLICY_BLOCKED".into())),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.to_string())),
+                ]),
+            }
+        }
+        "rde_session_close" => {
+            let sid = as_str(map_get(params, "session_id")).unwrap_or("").to_string();
+            let closed = state.shared.rbac.close_session(&sid);
+            if closed {
+                let slots: Vec<u16> = state.shared.shm_mux.lock().expect("shm_mux").slot_for_session(&sid).into_iter().collect();
+                for id in slots { state.shared.stop_slot_listener(id); }
+                state.shared.shm_mux.lock().expect("shm_mux").release_session(&sid);
+            }
+            MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("closed".into()), MsgValue::Bool(closed))])
+        }
+        "rde_session_revoke" => {
+            let sid = as_str(map_get(params, "session_id")).unwrap_or("").to_string();
+            let slot = state.shared.rbac.revoke_session(&sid);
+            if let Some(id) = slot { state.shared.stop_slot_listener(id); }
+            state.shared.shm_mux.lock().expect("shm_mux").release_session(&sid);
+            if let Some(id) = slot { state.shared.shm_mux.lock().expect("shm_mux").revoke_slot(id); }
+            MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("revoked".into()), MsgValue::Bool(slot.is_some()))])
+        }
+        "rde_list_sessions" => {
+            let sessions = state.shared.rbac.list_sessions();
+            let arr = sessions.into_iter().map(|s| MsgValue::Map(vec![
+                (MsgValue::Str("session_id".into()), MsgValue::Str(s.session_id)),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str(s.actor_id)),
+                (MsgValue::Str("role".into()), MsgValue::Str(s.role.as_str().into())),
+                (MsgValue::Str("tier".into()), MsgValue::Uint(s.tier.level() as u64)),
+                (MsgValue::Str("revoked".into()), MsgValue::Bool(s.revoked)),
+                (MsgValue::Str("shm_slot".into()), s.shm_slot.map(|x| MsgValue::Uint(x as u64)).unwrap_or(MsgValue::Nil)),
+            ])).collect();
+            MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("sessions".into()), MsgValue::Array(arr))])
+        }
+        "rde_shm_slots" => {
+            let mux = state.shared.shm_mux.lock().expect("shm_mux");
+            let slots: Vec<MsgValue> = (0..wright_kerneld::shm_mux::MAX_SHM_SLOTS as u16).map(|id| {
+                let s = mux.slot(id);
+                MsgValue::Map(vec![
+                    (MsgValue::Str("slot_id".into()), MsgValue::Uint(id as u64)),
+                    (MsgValue::Str("state".into()), MsgValue::Str(s.map(|x| x.state.as_str().to_string()).unwrap_or_else(|| "FREE".into()))),
+                    (MsgValue::Str("actor_id".into()), s.and_then(|x| x.actor_id.clone()).map(MsgValue::Str).unwrap_or(MsgValue::Nil)),
+                    (MsgValue::Str("session_id".into()), s.and_then(|x| x.session_id.clone()).map(MsgValue::Str).unwrap_or(MsgValue::Nil)),
+                    (MsgValue::Str("frames_rx".into()), MsgValue::Uint(s.map(|x| x.telemetry.frames_rx).unwrap_or(0))),
+                    (MsgValue::Str("frames_tx".into()), MsgValue::Uint(s.map(|x| x.telemetry.frames_tx).unwrap_or(0))),
+                    (MsgValue::Str("crc_errors".into()), MsgValue::Uint(s.map(|x| x.telemetry.crc_errors).unwrap_or(0))),
+                ])
+            }).collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("capacity".into()), MsgValue::Uint(wright_kerneld::shm_mux::MAX_SHM_SLOTS as u64)),
+                (MsgValue::Str("active".into()), MsgValue::Uint(mux.active_count() as u64)),
+                (MsgValue::Str("slots".into()), MsgValue::Array(slots)),
+            ])
+        }
+        "rde_audit_log" => {
+            let limit = as_u64(map_get(params, "limit")).unwrap_or(128) as usize;
+            let rbac = &state.shared.rbac;
+            let events: Vec<MsgValue> = rbac.audit_log(limit).into_iter().map(|e| MsgValue::Map(vec![
+                (MsgValue::Str("seq".into()), MsgValue::Uint(e.seq)),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str(e.actor_id)),
+                (MsgValue::Str("role".into()), MsgValue::Str(e.role.as_str().into())),
+                (MsgValue::Str("tier".into()), MsgValue::Uint(e.tier.level() as u64)),
+                (MsgValue::Str("method".into()), MsgValue::Str(e.method)),
+                (MsgValue::Str("decision".into()), MsgValue::Str(e.decision.as_str().into())),
+                (MsgValue::Str("entry_hash".into()), MsgValue::Str(e.entry_hash)),
+                (MsgValue::Str("detail".into()), MsgValue::Str(e.detail)),
+            ])).collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("chain_valid".into()), MsgValue::Bool(rbac.verify_audit_chain())),
+                (MsgValue::Str("policy_blocked_total".into()), MsgValue::Uint(rbac.policy_blocked_total())),
+                (MsgValue::Str("events".into()), MsgValue::Array(events)),
+            ])
+        }
+        "list_shell_profiles" => {
+            let profiles: Vec<MsgValue> = list_shell_profiles().into_iter().map(|p| MsgValue::Map(vec![
+                (MsgValue::Str("id".into()), MsgValue::Str(p.id)),
+                (MsgValue::Str("label".into()), MsgValue::Str(p.label)),
+                (MsgValue::Str("path".into()), MsgValue::Str(p.path)),
+                (MsgValue::Str("is_default".into()), MsgValue::Bool(p.is_default)),
+            ])).collect();
+            MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("profiles".into()), MsgValue::Array(profiles))])
         }
         "negotiate_shm" => match state.shared.shm {
             Some(ref arena) => match state.shared.acquire_shm_lease(caller_fd) {
@@ -2323,10 +2478,11 @@ fn dispatch_rpc(
             let cwd = as_str(map_get(params, "cwd")).map(PathBuf::from);
             let cols = as_u64(map_get(params, "cols")).unwrap_or(100) as u16;
             let rows = as_u64(map_get(params, "rows")).unwrap_or(28) as u16;
+            let shell_profile = as_str(map_get(params, "shell_profile")).map(str::to_string);
             match state
                 .shared
                 .supervisor
-                .spawn_shell(cwd.as_deref(), cols, rows)
+                .spawn_shell_profile(cwd.as_deref(), cols, rows, shell_profile.as_deref())
             {
                 Ok(info) => MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -2377,7 +2533,8 @@ fn dispatch_rpc(
             let cols = as_u64(map_get(params, "cols")).unwrap_or(80) as u16;
             let rows = as_u64(map_get(params, "rows")).unwrap_or(24) as u16;
             let spawn_res = if shell_mode {
-                state.shared.supervisor.spawn_shell(cwd.as_deref(), cols, rows)
+                let shell_profile = as_str(map_get(params, "shell_profile")).map(str::to_string);
+                state.shared.supervisor.spawn_shell_profile(cwd.as_deref(), cols, rows, shell_profile.as_deref())
             } else {
                 let Some(name_or_path) = as_str(map_get(params, "name_or_path")) else {
                     let ns = t0.elapsed().as_nanos() as u64;
@@ -4711,6 +4868,122 @@ fn main() {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use wright_kerneld::rbac::RbacBroker;
+    use wright_kerneld::shm_mux::ShmMux;
+
+    fn m21_tmp(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::path::PathBuf::from(format!("/tmp/wright-m21-{tag}-{}-{nanos}", std::process::id()));
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn test_m21_rbac_capability_tiers_escalation_block_and_hash_chain() {
+        let b = RbacBroker::new();
+        let obs = b.open_session("observer", "ReadOnlyObserver", 0, "o", false).unwrap();
+        let nmi = b.open_session("nmi", "NmiWorker", 1, "n", false).unwrap();
+        let ver = b.open_session("verifier", "VerifierNode", 2, "v", false).unwrap();
+        let ops = b.open_session("operator", "HumanOperator", 3, "h", false).unwrap();
+
+        // NmiWorker requesting Tier3Commit at session open is hard-blocked.
+        assert!(matches!(b.open_session("nmi", "NmiWorker", 3, "x", false), Err(wright_kerneld::rbac::RbacError::OverPrivileged { .. })));
+        // VerifierNode can never be Tier3Commit.
+        assert!(matches!(b.open_session("verifier", "VerifierNode", 3, "x", false), Err(wright_kerneld::rbac::RbacError::OverPrivileged { .. })));
+
+        // T0 can ping/read but is POLICY_BLOCKED on workspace_replace_quarantine, job_spawn, git_commit_verified.
+        assert!(b.check(Some(&obs.session_token), "ping").is_ok());
+        assert!(b.check(Some(&obs.session_token), "workspace_replace_quarantine").is_err());
+        assert!(b.check(Some(&obs.session_token), "job_spawn").is_err());
+        assert!(b.check(Some(&obs.session_token), "git_commit_verified").is_err());
+        // T1 can propose into quarantine but is POLICY_BLOCKED on job_spawn and apply_verified_tx.
+        assert!(b.check(Some(&nmi.session_token), "workspace_replace_quarantine").is_ok());
+        assert!(b.check(Some(&nmi.session_token), "job_spawn").is_err());
+        assert!(b.check(Some(&nmi.session_token), "apply_verified_tx").is_err());
+        // VerifierNode T2 can execute but not commit.
+        assert!(b.check(Some(&ver.session_token), "job_spawn").is_ok());
+        assert!(b.check(Some(&ver.session_token), "git_commit_verified").is_err());
+        // HumanOperator T3 can commit.
+        assert!(b.check(Some(&ops.session_token), "git_commit_verified").is_ok());
+        // No explicit token -> implicit local primary Tier3Commit (backward compatible).
+        assert!(b.check(None, "git_commit_verified").is_ok());
+
+        // Revoking a session invalidates its token immediately.
+        assert!(b.revoke_session(&obs.session_id).is_some() || b.close_session(&obs.session_id));
+        assert!(b.check(Some(&obs.session_token), "ping").is_err());
+
+        // BLAKE3 audit hash chain integrity across every event.
+        assert!(b.verify_audit_chain());
+        assert!(b.policy_blocked_total() >= 1);
+    }
+
+    #[test]
+    fn test_m21_multi_actor_concurrent_rpc_stress() {
+        let b = std::sync::Arc::new(RbacBroker::new());
+        let mut mux = ShmMux::new(format!("/wright-m21-stress-{}", std::process::id()));
+        // 8+ concurrent actors; mixed authorized reads + unauthorized escalations; 0 panics/deadlocks.
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let b = b.clone();
+            let (role, tier) = match i % 4 {
+                0 => ("HumanOperator", 3u8),
+                1 => ("NmiWorker", 1u8),
+                2 => ("VerifierNode", 2u8),
+                _ => ("ReadOnlyObserver", 0u8),
+            };
+            let h = std::thread::spawn(move || {
+                let s = b.open_session(&format!("actor{i}"), role, tier, "s", false).unwrap();
+                let mut allows = 0u64; let mut blocks = 0u64;
+                for _ in 0..50 {
+                    if b.check(Some(&s.session_token), "ping").is_ok() { allows += 1; }
+                    if b.check(Some(&s.session_token), "git_commit_verified").is_err() { blocks += 1; }
+                    if b.check(Some(&s.session_token), "job_spawn").is_err() { blocks += 1; }
+                }
+                (allows, blocks)
+            });
+            handles.push(h);
+        }
+        let mut total_allow = 0; let mut total_block = 0;
+        for h in handles { let (a, bl) = h.join().unwrap(); total_allow += a; total_block += bl; }
+        // slot allocation across actors on a shared mux is consistent.
+        for i in 0..8 { let _ = mux.allocate_slot(format!("s{i}"), format!("a{i}"), None); }
+        assert!(mux.active_count() <= wright_kerneld::shm_mux::MAX_SHM_SLOTS);
+        assert!(total_allow >= 8 * 50); // everyone can ping
+        assert!(total_block >= 1);     // escalation attempts blocked
+        // exact audit count parity: no lost events; hash chain valid.
+        assert!(b.verify_audit_chain());
+        let seq = b.seq() as usize;
+        let recorded = b.audit_log(usize::MAX).len();
+        assert_eq!(recorded, seq.min(wright_kerneld::rbac::AUDIT_RING_CAPACITY), "recorded={recorded} seq={seq}");
+        mux.clear();
+
+    }
+
+    #[test]
+    fn test_m21_agnostic_shell_profile_discovery_and_spawn() {
+        let profiles = list_shell_profiles();
+        assert!(!profiles.is_empty());
+        // PolyARCH has bash + sh; zsh if installed. We require >=1 here and bash presence.
+        assert!(profiles.iter().any(|p| p.id == "bash" || p.path.ends_with("bash")));
+        assert_eq!(profiles.iter().filter(|p| p.is_default).count(), 1);
+        // canonical dedup
+        let mut paths: Vec<&str> = profiles.iter().map(|p| p.path.as_str()).collect();
+        paths.sort_unstable(); let before = paths.len(); paths.dedup(); assert_eq!(before, paths.len());
+
+        let root = m21_tmp("shells");
+        let db = root.join("kernel.db");
+        let supervisor = JobSupervisor::new(db, [0u8; 32]).expect("supervisor");
+        // spawn across at least one discovered profile (bash).
+        let info = supervisor.spawn_shell_profile(Some(&root), 80, 24, Some("bash")).expect("spawn bash");
+        let _ = supervisor.cancel_job(info.job_id, true);
+        // reject path-traversal / arbitrary unverified executable.
+        assert!(supervisor.spawn_shell_profile(Some(&root), 80, 24, Some("../bin/sh")).is_err());
+        assert!(supervisor.spawn_shell_profile(Some(&root), 80, 24, Some("/etc/passwd")).is_err());
+        // fall back to default user shell when None.
+        let d = supervisor.spawn_shell_profile(Some(&root), 80, 24, None).expect("default shell");
+        let _ = supervisor.cancel_job(d.job_id, true);
+        let _ = std::fs::remove_dir_all(&root); // RAII-equivalent cleanup; never shell rm -rf
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -4775,7 +5048,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("2.0.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("2.1.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -5084,7 +5357,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("2.0.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("2.1.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -5134,7 +5407,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("2.0.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("2.1.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -5475,7 +5748,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("2.0.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("2.1.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 
@@ -5513,5 +5786,71 @@ mod tests {
         drop(client);
         stop.store(true, Ordering::SeqCst);
         srv_thread.join().unwrap();
+    }
+}
+
+impl SharedKernelContext {
+    /// Spawn a zero-busy-spin futex-blocking listener for a leased ShmMux slot.
+    fn spawn_slot_listener(self: &std::sync::Arc<Self>, slot_id: u16, arena: std::sync::Arc<wright_kerneld::shm_simd::ShmArena>) {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_c = stop.clone();
+        let shared = self.clone();
+        let handle = std::thread::Builder::new()
+            .name(format!("shm-mux-slot-{slot_id}"))
+            .spawn(move || {
+                let mut worker = KernelWorkerState::new(shared.clone());
+                let req_slot = arena.req_slot();
+                let mut expected_seq = req_slot.seq.load(Ordering::Acquire).wrapping_add(1);
+                while !stop_c.load(Ordering::Acquire) {
+                    match arena.wait_slot(req_slot, expected_seq) {
+                        Some(seq) => {
+                            let len = req_slot.payload_len as usize;
+                            let payload = arena.req_payload(len).to_vec();
+                            let seq_for_resp = seq;
+                            // CRC32C verification is performed by ShmArena; record per-slot truth.
+                            {
+                                let mut mux = shared.shm_mux.lock().expect("shm_mux");
+                                mux.record_rx(slot_id, 1);
+                                mux.record_crc_checked(slot_id, 1);
+                            }
+                            let req = match wright_kerneld::wire::decode_raw(&payload) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    arena.record_crc32c_error();
+                                    shared.shm_mux.lock().expect("shm_mux").record_crc_error(slot_id);
+                                    let ns = 0u64;
+                                    let _ = arena.publish_resp(seq_for_resp, &[], ns);
+                                    expected_seq = seq.wrapping_add(1);
+                                    continue;
+                                }
+                            };
+                            let t0 = Instant::now();
+                            let (resp, _ns) = dispatch_rpc(&req, &mut worker, None);
+                            let kernel_ns = t0.elapsed().as_nanos() as u64;
+                            let resp_bytes = wright_kerneld::wire::encode_raw(&resp).unwrap_or_default();
+                            let _ = arena.publish_resp(seq_for_resp, &resp_bytes, kernel_ns);
+                            shared.shm_mux.lock().expect("shm_mux").record_tx(slot_id, 1);
+                            expected_seq = seq.wrapping_add(1);
+                        }
+                        None => {
+                            // Shutdown / reset; loop re-checks stop flag. No busy-spin.
+                        }
+                    }
+                }
+            })
+            .expect("spawn shm-mux slot listener");
+        self.shm_slot_listeners.lock().expect("listeners").insert(slot_id, (stop, handle));
+    }
+
+    /// Signal stop, wake futex, join thread, drop slot SHM (munmap+shm_unlink). Only this slot.
+    fn stop_slot_listener(self: &std::sync::Arc<Self>, slot_id: u16) {
+        let entry = self.shm_slot_listeners.lock().expect("listeners").remove(&slot_id);
+        if let Some((stop, handle)) = entry {
+            stop.store(true, Ordering::Release);
+            if let Some(arena) = self.shm_mux.lock().expect("shm_mux").arena(slot_id).cloned() {
+                arena.signal_shutdown(); // sets shutdown flag + wakes req futex; wait_slot returns None
+            }
+            let _ = handle.join();
+        }
     }
 }

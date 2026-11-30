@@ -1,5 +1,7 @@
 #pragma once
 
+#include "wright_rde_panel.hpp"
+
 #include "kernel_client.hpp"
 #include "wright_docking.hpp"
 #include "wright_intel.hpp"
@@ -908,6 +910,12 @@ private:
     bool jobRunning_{false};
     bool shellMode_{false};
     int idleDrainTicks_{0};
+    QString shellProfile_;
+    class QComboBox* shellProfileCombo_{nullptr};
+    QList<QString> shellProfiles_;
+    [[nodiscard]] QString shellProfile() const { return shellProfile_; }
+public:
+    void setShellProfile(const QString& p) { shellProfile_ = p; }
     QTimer* pollTimer_{nullptr};
 
     QPointer<QWidget> terminalWidget_;
@@ -979,7 +987,8 @@ public:
     void stopOwnedDaemon();
     void setWorkspaceRoot(const QString& root);
     bool openFileInViewport(const QString& path, bool splitRight = false);
-    bool saveCurrentFile(const QString& commitMessage = QStringLiteral("Wright SDE verified save"));
+    bool saveCurrentFile(const QString& commitMessage = QStringLiteral("Wright RDE verified save"));
+    [[nodiscard]] wright::rde::RdeSessionsPanel* rdePanel() const { return rdeSessionsPanel_; }
     bool navigateToLocation(const QString& path, uint32_t line, uint32_t col);
     ipc::ProximityResult refreshProximity(const QString& path, uint32_t byteOffset);
     void updateStatusBar(uint64_t transportKernelUs, uint64_t transportRttUs);
@@ -1068,6 +1077,7 @@ private:
 
     QString socketPath_;
     QString workspaceRoot_;
+    wright::rde::RdeSessionsPanel* rdeSessionsPanel_{nullptr};
     QString kernelVersion_{QStringLiteral("unknown")};
     ipc::WrightKernelClient client_;
     QProcess* ownedDaemon_{nullptr};
