@@ -57,6 +57,7 @@ public:
     explicit DockTabButton(const DockPanel& panel, QWidget* parent = nullptr);
 
     void setPanelMeta(const QString& title, const QIcon& icon, const QString& badge, const QString& tooltip);
+    void setPanelId(const QString& newId) { panelId_ = newId; }
     void setActive(bool active);
 
     [[nodiscard]] const QString& panelId() const { return panelId_; }
@@ -67,6 +68,7 @@ public:
 signals:
     void clicked(const QString& panelId);
     void closeRequested(const QString& panelId);
+    void contextMenuRequested(const QString& panelId, const QPoint& globalPos);
     void dragStarted(const QString& panelId, const QPoint& globalPos);
     void dragMoved(const QPoint& globalPos);
     void dragFinished(const QPoint& globalPos);
@@ -122,6 +124,7 @@ public:
     bool setActivePanel(const QString& panelId);
     bool setActiveIndex(int index);
     void setPanelTitle(const QString& panelId, const QString& title, const QString& tooltip = {});
+    bool renamePanelId(const QString& oldId, const QString& newId, const QString& newTitle, const QString& newTooltip = {});
     void setPanelBadge(const QString& panelId, const QString& badge);
     void setFocusedGroup(bool focused);
 
@@ -134,6 +137,7 @@ public:
     [[nodiscard]] DockRole defaultRole() const { return defaultRole_; }
     [[nodiscard]] bool isFocusedGroup() const { return focused_; }
     [[nodiscard]] const std::vector<DockTabButton*>& tabButtons() const { return tabButtons_; }
+    [[nodiscard]] QPushButton* newTabBtn() const { return newTabBtn_; }
     [[nodiscard]] QPushButton* splitRightBtn() const { return splitRightBtn_; }
     [[nodiscard]] QPushButton* splitDownBtn() const { return splitDownBtn_; }
     [[nodiscard]] QPushButton* floatBtn() const { return floatBtn_; }
@@ -142,6 +146,9 @@ public:
 signals:
     void currentPanelChanged(DockTabGroup* group, const QString& panelId);
     void panelCloseRequested(DockTabGroup* group, const QString& panelId);
+    void panelForceKillRequested(DockTabGroup* group, const QString& panelId);
+    void panelCloseGroupRequested(DockTabGroup* group);
+    void newSurfaceRequested(DockTabGroup* group);
     void groupFocused(DockTabGroup* group);
     void splitRequested(DockTabGroup* group, const QString& panelId, DropZone zone);
     void floatRequested(DockTabGroup* group, const QString& panelId);
@@ -155,6 +162,7 @@ private slots:
     void showOverflowMenu();
 
 private:
+    void showTabContextMenu(const QString& panelId, const QPoint& globalPos);
     void refreshTabActiveStates();
     void updateHeaderActionButtons();
 
@@ -162,6 +170,7 @@ private:
     bool focused_{false};
     QHBoxLayout* tabStripLayout_{nullptr};
     QStackedWidget* stack_{nullptr};
+    QPushButton* newTabBtn_{nullptr};
     QPushButton* splitRightBtn_{nullptr};
     QPushButton* splitDownBtn_{nullptr};
     QPushButton* floatBtn_{nullptr};
@@ -204,6 +213,15 @@ public:
     void syncEditorFallbackVisibility();
 
     DockTabGroup* addPanelToGroup(DockTabGroup* target, const DockPanel& panel, bool activate = true);
+    // M22 Transactional BSP primitives: atomic insert (rollback-on-invalid), recursive empty-split prune & rebalance
+    DockTabGroup* insertPanelTransactional(
+        DockTabGroup* target,
+        DropZone zone,
+        const DockPanel& panel,
+        bool activate = true);
+    bool removePanelAndPrune(const QString& panelId, bool deleteWidget = false);
+    void pruneEmptySubtreesAndRebalance();
+    bool renamePanelId(const QString& oldId, const QString& newId, const QString& newTitle, const QString& newTooltip = {});
     DockTabGroup* splitGroupWithNewGroup(
         DockTabGroup* target,
         DropZone zone,
@@ -222,6 +240,8 @@ public:
     [[nodiscard]] std::vector<DockTabGroup*> allGroups() const;
     [[nodiscard]] const std::vector<FloatingDockWindow*>& floatingWindows() const { return floatingWindows_; }
     [[nodiscard]] int countSplitters() const;
+    [[nodiscard]] int countEmptyGroups() const;
+    [[nodiscard]] int countBrokenSplitters() const;
 
     // JSON layout serialization & restoration (strictly non-destructive to open panels)
     [[nodiscard]] QByteArray saveLayoutJson() const;
@@ -235,6 +255,9 @@ public:
 signals:
     void activePanelChanged(DockTabGroup* group, const QString& panelId);
     void panelClosed(const QString& panelId);
+    void panelForceKillRequested(const QString& panelId);
+    void groupCloseRequested(DockTabGroup* group);
+    void newSurfaceRequested(DockTabGroup* group);
     void layoutChanged();
 
 private:

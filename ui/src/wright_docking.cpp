@@ -139,6 +139,11 @@ void DockTabButton::mousePressEvent(QMouseEvent* event) {
         emit clicked(panelId_);
     } else if (event->button() == Qt::MiddleButton && closable_) {
         emit closeRequested(panelId_);
+    } else if (event->button() == Qt::RightButton) {
+        emit clicked(panelId_);
+        emit contextMenuRequested(panelId_, event->globalPosition().toPoint());
+        event->accept();
+        return;
     }
     QFrame::mousePressEvent(event);
 }
@@ -309,6 +314,18 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
     tabStripLayout_->addStretch(1);
     scrollArea->setWidget(tabContainer);
 
+    newTabBtn_ = new QPushButton(QStringLiteral("+"), hdrBar);
+    newTabBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
+    newTabBtn_->setFixedSize(22, 22);
+    newTabBtn_->setFocusPolicy(Qt::NoFocus);
+    newTabBtn_->setToolTip(
+        defaultRole_ == DockRole::Tool
+            ? QStringLiteral("New Terminal / Surface Tab (Ctrl+Shift+T)")
+            : QStringLiteral("New Tab / Surface (Ctrl+N)"));
+    newTabBtn_->setStyleSheet(
+        QStringLiteral("QPushButton { font-size: 13px; font-weight: 700; color: #94A3B8; padding: 0px; }"
+                       "QPushButton:hover { color: #38BDF8; }"));
+
     splitRightBtn_ = new QPushButton(hdrBar);
     splitRightBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
     splitRightBtn_->setIcon(icons::makeIcon(icons::IconId::SplitRight, 13, QColor(0x94, 0xa3, 0xb8)));
@@ -330,6 +347,7 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
     moreBtn_->setToolTip(QStringLiteral("Open Tabs in Group"));
 
     hdrLayout->addWidget(scrollArea, 1);
+    hdrLayout->addWidget(newTabBtn_);
     hdrLayout->addWidget(splitRightBtn_);
     hdrLayout->addWidget(splitDownBtn_);
     hdrLayout->addWidget(floatBtn_);
@@ -337,6 +355,11 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
 
     layout->addWidget(hdrBar);
     layout->addWidget(stack_, 1);
+
+    connect(newTabBtn_, &QPushButton::clicked, this, [this]() {
+        emit groupFocused(this);
+        emit newSurfaceRequested(this);
+    });
 
     connect(splitRightBtn_, &QPushButton::clicked, this, [this]() {
         if (const DockPanel* ap = activePanel()) {
@@ -364,10 +387,41 @@ void DockTabGroup::resizeEvent(QResizeEvent* event) {
 
 void DockTabGroup::updateHeaderActionButtons() {
     const bool narrow = (width() > 0 && width() < 310);
+    if (newTabBtn_) newTabBtn_->setVisible(true);
     if (splitRightBtn_) splitRightBtn_->setVisible(!narrow);
     if (splitDownBtn_) splitDownBtn_->setVisible(!narrow);
     if (floatBtn_) floatBtn_->setVisible(!narrow);
     if (moreBtn_) moreBtn_->setVisible(true);
+}
+
+void DockTabGroup::showTabContextMenu(const QString& panelId, const QPoint& globalPos) {
+    QMenu menu(this);
+    menu.addAction(QStringLiteral("New Tab (Ctrl+N)"), this, [this]() {
+        emit groupFocused(this);
+        emit newSurfaceRequested(this);
+    });
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Split Right"), this, [this, panelId]() {
+        emit splitRequested(this, panelId, DropZone::Right);
+    });
+    menu.addAction(QStringLiteral("Split Down"), this, [this, panelId]() {
+        emit splitRequested(this, panelId, DropZone::Bottom);
+    });
+    menu.addAction(QStringLiteral("Float Panel Window"), this, [this, panelId]() {
+        emit floatRequested(this, panelId);
+    });
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Close Tab (Ctrl+W)"), this, [this, panelId]() {
+        emit panelCloseRequested(this, panelId);
+    });
+    menu.addAction(QStringLiteral("Close Panel (Ctrl+Shift+W)"), this, [this]() {
+        emit panelCloseGroupRequested(this);
+    });
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Force Kill Surface & Process (Ctrl+Alt+K)"), this, [this, panelId]() {
+        emit panelForceKillRequested(this, panelId);
+    });
+    menu.exec(globalPos);
 }
 
 void DockTabGroup::showOverflowMenu() {
@@ -430,6 +484,9 @@ int DockTabGroup::addPanel(const DockPanel& panel, bool activate) {
     });
     connect(btn, &DockTabButton::closeRequested, this, [this](const QString& pid) {
         emit panelCloseRequested(this, pid);
+    });
+    connect(btn, &DockTabButton::contextMenuRequested, this, [this](const QString& pid, const QPoint& gp) {
+        showTabContextMenu(pid, gp);
     });
     connect(btn, &DockTabButton::dragStarted, this, [this](const QString& pid, const QPoint& gp) {
         emit tabDragMoved(this, pid, gp);
@@ -518,6 +575,30 @@ void DockTabGroup::setPanelTitle(const QString& panelId, const QString& title, c
     }
 }
 
+bool DockTabGroup::renamePanelId(
+    const QString& oldId,
+    const QString& newId,
+    const QString& newTitle,
+    const QString& newTooltip) {
+    if (oldId.isEmpty() || newId.isEmpty()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < panels_.size(); ++i) {
+        if (panels_[i].id == oldId) {
+            panels_[i].id = newId;
+            if (!newTitle.isEmpty()) panels_[i].title = newTitle;
+            if (!newTooltip.isEmpty()) panels_[i].tooltip = newTooltip;
+            tabButtons_[i]->setPanelId(newId);
+            tabButtons_[i]->setPanelMeta(panels_[i].title, panels_[i].icon, panels_[i].badgeText, panels_[i].tooltip);
+            if (activePanel() && activePanel()->id == newId) {
+                emit currentPanelChanged(this, newId);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 void DockTabGroup::setPanelBadge(const QString& panelId, const QString& badge) {
     for (std::size_t i = 0; i < panels_.size(); ++i) {
         if (panels_[i].id == panelId) {
@@ -567,7 +648,7 @@ FloatingDockWindow::FloatingDockWindow(DockTabGroup* group, QWidget* parent)
     : QFrame(parent, Qt::Window),
       group_(group) {
     setObjectName(QStringLiteral("FloatingDockWindow"));
-    setWindowTitle(QStringLiteral("Wright SDE — Floating Panel"));
+    setWindowTitle(QStringLiteral("Wright RDE — Floating Panel"));
     setWindowIcon(icons::loadBrandIcon());
     resize(540, 440);
 
@@ -658,6 +739,15 @@ void DockWorkspaceHost::connectGroup(DockTabGroup* grp) {
     });
     connect(grp, &DockTabGroup::panelCloseRequested, this, [this](DockTabGroup*, const QString& pid) {
         emit panelClosed(pid);
+    });
+    connect(grp, &DockTabGroup::panelForceKillRequested, this, [this](DockTabGroup*, const QString& pid) {
+        emit panelForceKillRequested(pid);
+    });
+    connect(grp, &DockTabGroup::panelCloseGroupRequested, this, [this](DockTabGroup* g) {
+        emit groupCloseRequested(g);
+    });
+    connect(grp, &DockTabGroup::newSurfaceRequested, this, [this](DockTabGroup* g) {
+        emit newSurfaceRequested(g);
     });
     connect(grp, &DockTabGroup::splitRequested, this, [this](DockTabGroup* g, const QString& pid, DropZone zone) {
         if (g->count() > 1) {
@@ -767,6 +857,182 @@ DockTabGroup* DockWorkspaceHost::addPanelToGroup(DockTabGroup* target, const Doc
     }
     emit layoutChanged();
     return dst;
+}
+
+DockTabGroup* DockWorkspaceHost::insertPanelTransactional(
+    DockTabGroup* target,
+    DropZone zone,
+    const DockPanel& panel,
+    bool activate) {
+    // Stage validation BEFORE mutating BSP tree: reject empty id or null widget cleanly with 0 ghost splits.
+    if (panel.id.isEmpty() || panel.widget == nullptr) {
+        return nullptr;
+    }
+    DockTabGroup* dst = target ? target : rootGroup_;
+    if (!dst) {
+        return nullptr;
+    }
+    const auto liveGroups = allGroups();
+    bool targetValid = (std::find(liveGroups.begin(), liveGroups.end(), dst) != liveGroups.end());
+    if (!targetValid) {
+        for (FloatingDockWindow* fw : floatingWindows_) {
+            if (fw && fw->group() == dst) {
+                targetValid = true;
+                break;
+            }
+        }
+    }
+    if (!targetValid) {
+        dst = rootGroup_;
+        if (!dst) return nullptr;
+    }
+
+    if (isSplitZone(zone)) {
+        dst = splitGroupWithNewGroup(dst, zone, 0.5, panel.role);
+        if (!dst) {
+            return nullptr;
+        }
+    }
+    dst->addPanel(panel, activate);
+    if (panel.role == DockRole::Editor) {
+        lastEditorGroup_ = dst;
+    }
+    if (activate) {
+        setFocusedGroupInternal(dst);
+    }
+    emit layoutChanged();
+    return dst;
+}
+
+bool DockWorkspaceHost::removePanelAndPrune(const QString& panelId, bool deleteWidget) {
+    DockTabGroup* grp = findGroupForPanel(panelId);
+    if (!grp) {
+        return false;
+    }
+    const bool ok = grp->removePanel(panelId, deleteWidget);
+    if (!ok) {
+        return false;
+    }
+    for (FloatingDockWindow* fw : floatingWindows_) {
+        if (fw && fw->group() == grp && grp->count() == 0) {
+            cleanupFloatingWindow(fw);
+            pruneEmptySubtreesAndRebalance();
+            emit layoutChanged();
+            return true;
+        }
+    }
+    collapseGroupIfEmpty(grp);
+    pruneEmptySubtreesAndRebalance();
+    emit layoutChanged();
+    return true;
+}
+
+void DockWorkspaceHost::pruneEmptySubtreesAndRebalance() {
+    // Pass 1: recursively collapse any empty non-sole groups (preserving sole Editor root for Welcome).
+    bool progressed = true;
+    int guardIter = 0;
+    while (progressed && guardIter++ < 32) {
+        progressed = false;
+        const auto groups = allGroups();
+        if (groups.size() <= 1) {
+            break;
+        }
+        int editorGroupCnt = 0;
+        for (DockTabGroup* g : groups) {
+            if (g && g->defaultRole() == DockRole::Editor) {
+                ++editorGroupCnt;
+            }
+        }
+        for (DockTabGroup* g : groups) {
+            if (!g || g->count() > 0) continue;
+            if (g->defaultRole() == DockRole::Editor && editorGroupCnt <= 1) {
+                continue;
+            }
+            if (qobject_cast<QSplitter*>(g->parentWidget())) {
+                collapseGroupIfEmpty(g);
+                progressed = true;
+                break;
+            }
+        }
+    }
+
+    // Pass 2: collapse any degenerate QSplitter (< 2 children) and rebalance remaining sibling ratios cleanly.
+    std::function<void(QWidget*)> rebalanceNode = [&](QWidget* node) {
+        auto* sp = qobject_cast<QSplitter*>(node);
+        if (!sp) return;
+        if (sp->count() == 1) {
+            QWidget* onlyChild = sp->widget(0);
+            if (onlyChild) {
+                replaceWidgetInTree(sp, onlyChild);
+                sp->deleteLater();
+                rebalanceNode(onlyChild);
+            }
+            return;
+        }
+        for (int i = 0; i < sp->count(); ++i) {
+            rebalanceNode(sp->widget(i));
+        }
+        const QList<int> curSizes = sp->sizes();
+        if (curSizes.size() >= 2) {
+            int total = 0;
+            bool anyZero = false;
+            for (int sz : curSizes) {
+                total += sz;
+                if (sz <= 0) anyZero = true;
+            }
+            if (anyZero) {
+                const int effTotal = std::max(total, sp->orientation() == Qt::Horizontal ? std::max(400, width()) : std::max(300, height()));
+                const int each = std::max(120, effTotal / static_cast<int>(curSizes.size()));
+                QList<int> balanced(curSizes.size(), each);
+                sp->setSizes(balanced);
+            }
+        }
+    };
+    rebalanceNode(rootNode_);
+}
+
+bool DockWorkspaceHost::renamePanelId(
+    const QString& oldId,
+    const QString& newId,
+    const QString& newTitle,
+    const QString& newTooltip) {
+    if (DockTabGroup* grp = findGroupForPanel(oldId)) {
+        const bool ok = grp->renamePanelId(oldId, newId, newTitle, newTooltip);
+        if (ok) {
+            emit layoutChanged();
+        }
+        return ok;
+    }
+    return false;
+}
+
+int DockWorkspaceHost::countEmptyGroups() const {
+    int n = 0;
+    for (DockTabGroup* g : allGroups()) {
+        if (g && g->count() == 0) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+int DockWorkspaceHost::countBrokenSplitters() const {
+    if (!rootNode_) return 0;
+    int broken = 0;
+    std::vector<QWidget*> stack{rootNode_};
+    while (!stack.empty()) {
+        QWidget* w = stack.back();
+        stack.pop_back();
+        if (auto* sp = qobject_cast<QSplitter*>(w)) {
+            if (sp->count() < 2) {
+                ++broken;
+            }
+            for (int i = 0; i < sp->count(); ++i) {
+                stack.push_back(sp->widget(i));
+            }
+        }
+    }
+    return broken;
 }
 
 void DockWorkspaceHost::replaceWidgetInTree(QWidget* oldWidget, QWidget* newWidget) {

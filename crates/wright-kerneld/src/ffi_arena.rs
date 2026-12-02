@@ -3,13 +3,14 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 unsafe extern "C" {
     fn wright_uring_read_fd(
@@ -241,29 +242,41 @@ impl OwnedBuffer {
 pub fn atomic_write_synced(dest: &Path, bytes: &[u8], explicit_mode: Option<u32>) -> Result<(), ArenaError> {
     let parent = dest.parent().ok_or(ArenaError::OutOfBounds)?;
     fs::create_dir_all(parent)?;
+    let canonical_parent = fs::canonicalize(parent)?;
+    let dest_name = dest.file_name().ok_or(ArenaError::OutOfBounds)?;
+    let canonical_dest = canonical_parent.join(dest_name);
 
     let perm_mode = if let Some(m) = explicit_mode {
         m & 0o777
-    } else if let Ok(meta) = fs::metadata(dest) {
+    } else if let Ok(meta) = fs::symlink_metadata(&canonical_dest) {
         let existing = meta.permissions().mode() & 0o777;
         if existing == 0 { 0o644 } else { existing }
     } else {
         0o644
     };
 
-    let fname = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
+    let fname = dest_name.to_str().unwrap_or("file");
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{fname}.wright-tmp.{}.{seq}", std::process::id()));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = canonical_parent.join(format!(
+        ".{fname}.wright-tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
 
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut f = File::create(&tmp_path)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)?;
         f.write_all(bytes)?;
+        f.set_permissions(fs::Permissions::from_mode(perm_mode))?;
         f.sync_all()?;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(perm_mode))?;
-        fs::rename(&tmp_path, dest)?;
+        fs::rename(&tmp_path, &canonical_dest)?;
+        File::open(&canonical_parent)?.sync_all()?;
         Ok(())
     })();
 

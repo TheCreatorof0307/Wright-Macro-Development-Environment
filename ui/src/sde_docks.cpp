@@ -6,6 +6,7 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDialog>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -17,9 +18,13 @@
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QKeyEvent>
+#include <QListWidget>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMetaObject>
+#include <QShortcut>
 #include <QSignalBlocker>
+#include <QSocketNotifier>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QVBoxLayout>
@@ -28,6 +33,7 @@
 #include <map>
 #include <set>
 #include <thread>
+#include <unistd.h>
 
 namespace wright::ui {
 
@@ -239,6 +245,32 @@ WorkspacePanel::WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent)
     ctrlRow->addWidget(refreshBtn_);
     ctrlRow->addWidget(cancelIndexBtn_);
 
+    // M22 System 2: Compact Sovereign CRUD Action Strip ([+File] [+Dir] [Rename] [Del] [Trash])
+    auto* crudRow = new QHBoxLayout();
+    crudRow->setContentsMargins(0, 0, 0, 0);
+    crudRow->setSpacing(3);
+    auto makeCrudBtn = [this](const QString& text, const QString& tip) {
+        auto* btn = new QPushButton(text, this);
+        btn->setObjectName(QStringLiteral("IconFlatBtn"));
+        btn->setToolTip(tip);
+        btn->setFixedHeight(22);
+        btn->setStyleSheet(
+            QStringLiteral("QPushButton { font-size: 10px; font-weight: 600; padding: 1px 5px; color: #CBD5E1; }"
+                           "QPushButton:hover { color: #38BDF8; }"));
+        return btn;
+    };
+    newFileBtn_ = makeCrudBtn(QStringLiteral("+File"), QStringLiteral("Create Verified File (crud_create)"));
+    newDirBtn_ = makeCrudBtn(QStringLiteral("+Dir"), QStringLiteral("Create Directory (crud_create)"));
+    renameBtn_ = makeCrudBtn(QStringLiteral("Ren"), QStringLiteral("Rename Selected (F2, crud_rename)"));
+    deleteBtn_ = makeCrudBtn(QStringLiteral("Del"), QStringLiteral("Move Selected to Sovereign Trash (Del, crud_delete)"));
+    trashBtn_ = makeCrudBtn(QStringLiteral("Trash"), QStringLiteral("Browse & Restore from Sovereign Trash (crud_restore)"));
+    crudRow->addWidget(newFileBtn_);
+    crudRow->addWidget(newDirBtn_);
+    crudRow->addWidget(renameBtn_);
+    crudRow->addWidget(deleteBtn_);
+    crudRow->addWidget(trashBtn_);
+    crudRow->addStretch(1);
+
     treeModel_->setHorizontalHeaderLabels({QStringLiteral("Name"), QStringLiteral("Kind")});
     proxyModel_->setSourceModel(treeModel_);
     proxyModel_->setFilterKeyColumn(0);
@@ -257,7 +289,41 @@ WorkspacePanel::WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent)
     layout->addWidget(rootLabel_);
     layout->addWidget(statsLabel_);
     layout->addLayout(ctrlRow);
+    layout->addLayout(crudRow);
     layout->addWidget(treeView_, 1);
+
+    connect(newFileBtn_, &QPushButton::clicked, this, [this]() {
+        promptNewFile(selectedTargetDirAbs());
+    });
+    connect(newDirBtn_, &QPushButton::clicked, this, [this]() {
+        promptNewDir(selectedTargetDirAbs());
+    });
+    connect(renameBtn_, &QPushButton::clicked, this, [this]() {
+        const QString rel = selectedRelPath();
+        if (!rel.isEmpty()) promptRenamePath(rel);
+    });
+    connect(deleteBtn_, &QPushButton::clicked, this, [this]() {
+        bool isDir = false;
+        const QString rel = selectedRelPath(&isDir);
+        if (!rel.isEmpty()) promptDeletePath(rel, isDir);
+    });
+    connect(trashBtn_, &QPushButton::clicked, this, [this]() {
+        showTrashRestoreDialog();
+    });
+
+    auto* f2Sc = new QShortcut(QKeySequence(Qt::Key_F2), treeView_);
+    f2Sc->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(f2Sc, &QShortcut::activated, this, [this]() {
+        const QString rel = selectedRelPath();
+        if (!rel.isEmpty()) promptRenamePath(rel);
+    });
+    auto* delSc = new QShortcut(QKeySequence(Qt::Key_Delete), treeView_);
+    delSc->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(delSc, &QShortcut::activated, this, [this]() {
+        bool isDir = false;
+        const QString rel = selectedRelPath(&isDir);
+        if (!rel.isEmpty()) promptDeletePath(rel, isDir);
+    });
 
     connect(filterEdit_, &QLineEdit::textChanged, this, [this](const QString& txt) {
         applyFilter(txt);
@@ -637,58 +703,61 @@ void WorkspacePanel::applyScannedEntries(
     if (expectedGen != scanGen_.load(std::memory_order_acquire) || scannedRoot != workspaceRoot_) {
         return;
     }
-    const QSignalBlocker modelBlock(treeModel_);
     treeView_->setUpdatesEnabled(false);
     proxyModel_->setDynamicSortFilter(false);
-    treeModel_->removeRows(0, treeModel_->rowCount());
-    allFiles_ = files;
+    {
+        const QSignalBlocker modelBlock(treeModel_);
+        treeModel_->removeRows(0, treeModel_->rowCount());
+        allFiles_ = files;
 
-    std::vector<QStandardItem*> itemRefs(entries.size(), nullptr);
-    QStandardItem* rootItem = treeModel_->invisibleRootItem();
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        const ScannedEntry& e = entries[i];
-        QStandardItem* parentItem =
-            (e.parentIndex >= 0 && static_cast<std::size_t>(e.parentIndex) < itemRefs.size() &&
-             itemRefs[static_cast<std::size_t>(e.parentIndex)] != nullptr)
-                ? itemRefs[static_cast<std::size_t>(e.parentIndex)]
-                : rootItem;
-        if (e.isDir) {
-            auto* dirNameItem = new QStandardItem(icons::makeIcon(icons::IconId::Folder, 14, QColor(0x94, 0xa3, 0xb8)), e.name);
-            auto* dirMetaItem = new QStandardItem(QStringLiteral("%1").arg(e.childCount));
-            dirNameItem->setData(e.absPath, kRoleAbsPath);
-            dirNameItem->setData(e.relPath, kRoleRelPath);
-            dirNameItem->setData(true, kRoleIsDir);
-            dirNameItem->setToolTip(e.relPath + QLatin1Char('/'));
-            dirMetaItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
-            dirMetaItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            parentItem->appendRow({dirNameItem, dirMetaItem});
-            itemRefs[i] = dirNameItem;
-        } else {
-            auto* fileItem = new QStandardItem(icons::iconForFilePath(e.name), e.name);
-            const auto badgeIt = gitBadges_.find(e.relPath);
-            auto* extItem = new QStandardItem(
-                badgeIt != gitBadges_.end()
-                    ? QStringLiteral("%1 %2").arg(badgeIt->second, e.ext)
-                    : e.ext);
-            fileItem->setData(e.absPath, kRoleAbsPath);
-            fileItem->setData(e.relPath, kRoleRelPath);
-            fileItem->setData(false, kRoleIsDir);
-            fileItem->setToolTip(e.relPath);
-            if (badgeIt != gitBadges_.end()) {
-                const QColor c = badgeIt->second == QStringLiteral("M")
-                                     ? QColor(0xFB, 0xBF, 0x24)
-                                     : (badgeIt->second == QStringLiteral("A") ? QColor(0x34, 0xD3, 0x99)
-                                                                               : QColor(0x38, 0xBD, 0xF8));
-                fileItem->setForeground(QBrush(c));
-                extItem->setForeground(QBrush(c));
+        std::vector<QStandardItem*> itemRefs(entries.size(), nullptr);
+        QStandardItem* rootItem = treeModel_->invisibleRootItem();
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            const ScannedEntry& e = entries[i];
+            QStandardItem* parentItem =
+                (e.parentIndex >= 0 && static_cast<std::size_t>(e.parentIndex) < itemRefs.size() &&
+                 itemRefs[static_cast<std::size_t>(e.parentIndex)] != nullptr)
+                    ? itemRefs[static_cast<std::size_t>(e.parentIndex)]
+                    : rootItem;
+            if (e.isDir) {
+                auto* dirNameItem = new QStandardItem(icons::makeIcon(icons::IconId::Folder, 14, QColor(0x94, 0xa3, 0xb8)), e.name);
+                auto* dirMetaItem = new QStandardItem(QStringLiteral("%1").arg(e.childCount));
+                dirNameItem->setData(e.absPath, kRoleAbsPath);
+                dirNameItem->setData(e.relPath, kRoleRelPath);
+                dirNameItem->setData(true, kRoleIsDir);
+                dirNameItem->setToolTip(e.relPath + QLatin1Char('/'));
+                dirMetaItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
+                dirMetaItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                parentItem->appendRow({dirNameItem, dirMetaItem});
+                itemRefs[i] = dirNameItem;
             } else {
-                extItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
+                auto* fileItem = new QStandardItem(icons::iconForFilePath(e.name), e.name);
+                const auto badgeIt = gitBadges_.find(e.relPath);
+                auto* extItem = new QStandardItem(
+                    badgeIt != gitBadges_.end()
+                        ? QStringLiteral("%1 %2").arg(badgeIt->second, e.ext)
+                        : e.ext);
+                fileItem->setData(e.absPath, kRoleAbsPath);
+                fileItem->setData(e.relPath, kRoleRelPath);
+                fileItem->setData(false, kRoleIsDir);
+                fileItem->setToolTip(e.relPath);
+                if (badgeIt != gitBadges_.end()) {
+                    const QColor c = badgeIt->second == QStringLiteral("M")
+                                         ? QColor(0xFB, 0xBF, 0x24)
+                                         : (badgeIt->second == QStringLiteral("A") ? QColor(0x34, 0xD3, 0x99)
+                                                                                   : QColor(0x38, 0xBD, 0xF8));
+                    fileItem->setForeground(QBrush(c));
+                    extItem->setForeground(QBrush(c));
+                } else {
+                    extItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
+                }
+                extItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                parentItem->appendRow({fileItem, extItem});
             }
-            extItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-            parentItem->appendRow({fileItem, extItem});
         }
     }
 
+    proxyModel_->invalidate();
     proxyModel_->setDynamicSortFilter(true);
     proxyModel_->sort(0, Qt::AscendingOrder);
     lockColumnGeometry();
@@ -764,6 +833,130 @@ void WorkspacePanel::populateDirectoryTreeAsync() {
     }).detach();
 }
 
+QString WorkspacePanel::selectedRelPath(bool* outIsDir) const {
+    if (outIsDir) *outIsDir = false;
+    if (!treeView_ || !proxyModel_) return {};
+    const QModelIndex proxyIdx = treeView_->currentIndex();
+    if (!proxyIdx.isValid()) return {};
+    const QModelIndex srcIdx = proxyModel_->mapToSource(proxyIdx).siblingAtColumn(0);
+    if (outIsDir) *outIsDir = srcIdx.data(kRoleIsDir).toBool();
+    return srcIdx.data(kRoleRelPath).toString();
+}
+
+QString WorkspacePanel::selectedTargetDirAbs() const {
+    if (!treeView_ || !proxyModel_) return workspaceRoot_;
+    const QModelIndex proxyIdx = treeView_->currentIndex();
+    if (!proxyIdx.isValid()) return workspaceRoot_;
+    const QModelIndex srcIdx = proxyModel_->mapToSource(proxyIdx).siblingAtColumn(0);
+    const QString abs = srcIdx.data(kRoleAbsPath).toString();
+    const bool isDir = srcIdx.data(kRoleIsDir).toBool();
+    if (abs.isEmpty()) return workspaceRoot_;
+    return isDir ? abs : QFileInfo(abs).absolutePath();
+}
+
+ipc::WrightKernelClient::CrudCreateResult WorkspacePanel::createEntry(
+    const QString& relPath,
+    bool isDir,
+    const QString& content,
+    bool overwrite) {
+    ipc::WrightKernelClient::CrudCreateResult res;
+    if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
+        res.error = QStringLiteral("Workspace not bound or kernel disconnected");
+        return res;
+    }
+    res = client_.crudCreate(
+        workspaceRoot_,
+        relPath,
+        isDir ? QStringLiteral("dir") : QStringLiteral("file"),
+        content,
+        overwrite);
+    if (!res.ok) {
+        emit statusNotification(
+            QStringLiteral("Create rejected (%1): %2").arg(res.code, res.error), true);
+        return res;
+    }
+    populateDirectoryTree();
+    if (!isDir) {
+        const QString absPath = QDir(workspaceRoot_).filePath(res.relPath);
+        emit crudFileCreated(absPath);
+        emit statusNotification(QStringLiteral("Created verified file: ") + res.relPath, false);
+    } else {
+        emit statusNotification(QStringLiteral("Created directory: ") + res.relPath, false);
+    }
+    return res;
+}
+
+ipc::WrightKernelClient::CrudRenameResult WorkspacePanel::renameEntry(
+    const QString& fromRel,
+    const QString& toRel,
+    bool overwrite) {
+    ipc::WrightKernelClient::CrudRenameResult res;
+    if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
+        res.error = QStringLiteral("Workspace not bound or kernel disconnected");
+        return res;
+    }
+    res = client_.crudRename(workspaceRoot_, fromRel, toRel, overwrite);
+    if (!res.ok) {
+        emit statusNotification(
+            QStringLiteral("Rename rejected (%1): %2").arg(res.code, res.error), true);
+        return res;
+    }
+    const QString oldAbs = QDir(workspaceRoot_).filePath(res.fromRel);
+    const QString newAbs = QDir(workspaceRoot_).filePath(res.toRel);
+    populateDirectoryTree();
+    emit crudPathRenamed(oldAbs, newAbs);
+    emit statusNotification(QStringLiteral("Renamed %1 -> %2").arg(res.fromRel, res.toRel), false);
+    return res;
+}
+
+ipc::WrightKernelClient::CrudDeleteResult WorkspacePanel::deleteEntry(
+    const QString& relPath,
+    bool recursive) {
+    ipc::WrightKernelClient::CrudDeleteResult res;
+    if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
+        res.error = QStringLiteral("Workspace not bound or kernel disconnected");
+        return res;
+    }
+    res = client_.crudDelete(workspaceRoot_, relPath, recursive);
+    if (!res.ok) {
+        emit statusNotification(
+            QStringLiteral("Delete rejected (%1): %2").arg(res.code, res.error), true);
+        return res;
+    }
+    const QString absPath = QDir(workspaceRoot_).filePath(res.originalRelPath);
+    populateDirectoryTree();
+    emit crudPathDeleted(absPath, res.tombstoneId);
+    return res;
+}
+
+ipc::WrightKernelClient::CrudRestoreResult WorkspacePanel::restoreTombstone(const QString& tombstoneId) {
+    ipc::WrightKernelClient::CrudRestoreResult res;
+    if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
+        res.error = QStringLiteral("Workspace not bound or kernel disconnected");
+        return res;
+    }
+    res = client_.crudRestore(workspaceRoot_, tombstoneId);
+    if (!res.ok) {
+        emit statusNotification(
+            QStringLiteral("Restore rejected (%1): %2").arg(res.code, res.error), true);
+        return res;
+    }
+    const QString absPath = QDir(workspaceRoot_).filePath(res.restoredRelPath);
+    populateDirectoryTree();
+    emit crudPathRestored(absPath);
+    emit statusNotification(
+        QStringLiteral("Restored %1 (BLAKE3 %2)").arg(res.restoredRelPath, res.blake3Hash.left(12)),
+        false);
+    return res;
+}
+
+ipc::WrightKernelClient::CrudListTrashResult WorkspacePanel::listTrash() {
+    if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
+        return {};
+    }
+    return client_.crudListTrash(workspaceRoot_);
+}
+
 void WorkspacePanel::promptNewFile(const QString& parentDirAbs) {
     if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
         emit statusNotification(QStringLiteral("Connect to kernel and open a project workspace first."), true);
@@ -781,17 +974,121 @@ void WorkspacePanel::promptNewFile(const QString& parentDirAbs) {
 
     const QString targetAbs = QDir(parentDirAbs).filePath(relInput);
     const QString relFromRoot = QDir(workspaceRoot_).relativeFilePath(targetAbs);
-    const auto tx = client_.applyVerifiedTransaction(
-        workspaceRoot_,
-        {ipc::TransactionFileWrite{relFromRoot, QStringLiteral("\n")}},
-        QStringLiteral("Wright RDE create file ") + relFromRoot,
-        true);
-    if (!tx.ok || !tx.applied) {
-        emit statusNotification(QStringLiteral("New file rejected: ") + tx.error, true);
+    const auto cr = createEntry(relFromRoot, false, QStringLiteral("\n"), false);
+    if (cr.ok) {
+        emit fileActivated(QDir(workspaceRoot_).filePath(cr.relPath));
+    }
+}
+
+void WorkspacePanel::promptNewDir(const QString& parentDirAbs) {
+    if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
+        emit statusNotification(QStringLiteral("Connect to kernel and open a project workspace first."), true);
         return;
     }
-    populateDirectoryTree();
-    emit fileActivated(targetAbs);
+    bool ok = false;
+    const QString dirInput = QInputDialog::getText(
+        this,
+        QStringLiteral("New Directory"),
+        QStringLiteral("Directory name inside %1:").arg(QFileInfo(parentDirAbs).fileName()),
+        QLineEdit::Normal,
+        QString(),
+        &ok).trimmed();
+    if (!ok || dirInput.isEmpty()) return;
+
+    const QString targetAbs = QDir(parentDirAbs).filePath(dirInput);
+    const QString relFromRoot = QDir(workspaceRoot_).relativeFilePath(targetAbs);
+    (void)createEntry(relFromRoot, true, {}, false);
+}
+
+void WorkspacePanel::promptRenamePath(const QString& relPath) {
+    if (workspaceRoot_.isEmpty() || relPath.isEmpty()) return;
+    bool ok = false;
+    const QString nextRel = QInputDialog::getText(
+        this,
+        QStringLiteral("Rename Path (Atomic)"),
+        QStringLiteral("New workspace-relative path for %1:").arg(relPath),
+        QLineEdit::Normal,
+        relPath,
+        &ok).trimmed();
+    if (!ok || nextRel.isEmpty() || nextRel == relPath) return;
+    (void)renameEntry(relPath, nextRel, false);
+}
+
+void WorkspacePanel::promptDeletePath(const QString& relPath, bool isDir) {
+    if (workspaceRoot_.isEmpty() || relPath.isEmpty()) return;
+    const auto res = deleteEntry(relPath, isDir);
+    (void)res;
+}
+
+void WorkspacePanel::promptDuplicateFile(const QString& relPath) {
+    if (workspaceRoot_.isEmpty() || relPath.isEmpty() || !client_.isConnected()) return;
+    const auto rd = client_.crudRead(workspaceRoot_, relPath);
+    if (!rd.ok) {
+        emit statusNotification(QStringLiteral("Duplicate read failed: ") + rd.error, true);
+        return;
+    }
+    const QFileInfo fi(relPath);
+    const QString suggested = fi.path() == QStringLiteral(".")
+                                  ? QStringLiteral("%1_copy.%2").arg(fi.completeBaseName(), fi.suffix())
+                                  : QStringLiteral("%1/%2_copy.%3").arg(fi.path(), fi.completeBaseName(), fi.suffix());
+    bool ok = false;
+    const QString dst = QInputDialog::getText(
+        this,
+        QStringLiteral("Duplicate File"),
+        QStringLiteral("Destination relative path:"),
+        QLineEdit::Normal,
+        suggested,
+        &ok).trimmed();
+    if (!ok || dst.isEmpty()) return;
+    const auto cr = createEntry(dst, false, rd.content, false);
+    if (cr.ok) {
+        emit fileActivated(QDir(workspaceRoot_).filePath(cr.relPath));
+    }
+}
+
+void WorkspacePanel::showTrashRestoreDialog() {
+    const auto trash = listTrash();
+    if (!trash.ok) {
+        emit statusNotification(QStringLiteral("Failed listing Sovereign Trash: ") + trash.error, true);
+        return;
+    }
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Sovereign Trash — Cryptographic Restore"));
+    dlg.resize(520, 320);
+    auto* lay = new QVBoxLayout(&dlg);
+    auto* list = new QListWidget(&dlg);
+    for (const auto& e : trash.entries) {
+        auto* item = new QListWidgetItem(
+            QStringLiteral("%1 [%2] · %3 B · blake3:%4")
+                .arg(e.originalRelPath, e.kind)
+                .arg(e.byteLen)
+                .arg(e.blake3Hash.left(12)),
+            list);
+        item->setData(Qt::UserRole, e.tombstoneId);
+    }
+    if (trash.entries.empty()) {
+        list->addItem(QStringLiteral("(Sovereign Trash is empty)"));
+    }
+    lay->addWidget(list, 1);
+    auto* row = new QHBoxLayout();
+    auto* restoreBtn = new QPushButton(QStringLiteral("Restore Selected"), &dlg);
+    auto* closeBtn = new QPushButton(QStringLiteral("Close"), &dlg);
+    restoreBtn->setEnabled(!trash.entries.empty());
+    row->addWidget(restoreBtn);
+    row->addStretch(1);
+    row->addWidget(closeBtn);
+    lay->addLayout(row);
+    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(restoreBtn, &QPushButton::clicked, &dlg, [this, list, &dlg]() {
+        auto* cur = list->currentItem();
+        if (!cur) return;
+        const QString tid = cur->data(Qt::UserRole).toString();
+        if (!tid.isEmpty()) {
+            const auto r = restoreTombstone(tid);
+            if (r.ok) dlg.accept();
+        }
+    });
+    dlg.exec();
 }
 
 void WorkspacePanel::showContextMenu(const QPoint& pos) {
@@ -808,10 +1105,10 @@ void WorkspacePanel::showContextMenu(const QPoint& pos) {
 
     QMenu menu(this);
     if (!isDir && !absPath.isEmpty()) {
-        menu.addAction(QStringLiteral("Open"), this, [this, absPath]() {
+        menu.addAction(QStringLiteral("Open in New Tab"), this, [this, absPath]() {
             emit fileActivated(absPath);
         });
-        menu.addAction(QStringLiteral("Open to Side (Split Right)"), this, [this, absPath]() {
+        menu.addAction(QStringLiteral("Open in Split"), this, [this, absPath]() {
             emit fileSplitRightRequested(absPath);
         });
         menu.addSeparator();
@@ -820,7 +1117,22 @@ void WorkspacePanel::showContextMenu(const QPoint& pos) {
     menu.addAction(QStringLiteral("New File..."), this, [this, targetDir]() {
         promptNewFile(targetDir);
     });
+    menu.addAction(QStringLiteral("New Directory..."), this, [this, targetDir]() {
+        promptNewDir(targetDir);
+    });
     if (!relPath.isEmpty()) {
+        menu.addSeparator();
+        if (!isDir) {
+            menu.addAction(QStringLiteral("Duplicate..."), this, [this, relPath]() {
+                promptDuplicateFile(relPath);
+            });
+        }
+        menu.addAction(QStringLiteral("Rename (F2)..."), this, [this, relPath]() {
+            promptRenamePath(relPath);
+        });
+        menu.addAction(QStringLiteral("Delete to Sovereign Trash (Del)"), this, [this, relPath, isDir]() {
+            promptDeletePath(relPath, isDir);
+        });
         menu.addAction(QStringLiteral("Copy Relative Path"), this, [relPath]() {
             if (auto* cb = QGuiApplication::clipboard()) {
                 cb->setText(relPath);
@@ -828,6 +1140,9 @@ void WorkspacePanel::showContextMenu(const QPoint& pos) {
         });
     }
     menu.addSeparator();
+    menu.addAction(QStringLiteral("Sovereign Trash / Restore..."), this, [this]() {
+        showTrashRestoreDialog();
+    });
     menu.addAction(QStringLiteral("Refresh"), this, [this]() {
         (void)refreshWorkspace();
     });
@@ -2298,7 +2613,7 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
             return;
         }
         idleDrainTicks_ = 0;
-        if (!pollTimer_->isActive()) {
+        if (!wakeNotifier_ && !pollTimer_->isActive()) {
             pollTimer_->start();
         }
     });
@@ -2348,6 +2663,7 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
 }
 
 TerminalDiagnosticsController::~TerminalDiagnosticsController() {
+    detachJobWakeNotifier();
     stopPolling();
     if (jobRunning_ && activeJobId_ > 0 && client_.isConnected()) {
         (void)client_.jobCancel(activeJobId_, true);
@@ -2438,7 +2754,7 @@ ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell(bool fo
             .arg(autoCols)
             .arg(autoRows));
     emit jobStarted(sp.jobId);
-    pollTimer_->start();
+    attachJobWakeNotifier(sp.jobId);
     return sp;
 }
 
@@ -2449,7 +2765,7 @@ bool TerminalDiagnosticsController::sendInterrupt() {
     const bool ok = client_.jobInterrupt(activeJobId_);
     if (ok) {
         idleDrainTicks_ = 0;
-        if (!pollTimer_->isActive()) {
+        if (!wakeNotifier_ && !pollTimer_->isActive()) {
             pollTimer_->start();
         }
     }
@@ -2463,7 +2779,7 @@ void TerminalDiagnosticsController::dispatchShellText(const QString& cmd) {
     const QByteArray payload = cmd.toUtf8();
     if (!client_.jobWrite(activeJobId_, payload).ok) return;
     idleDrainTicks_ = 0;
-    if (!pollTimer_->isActive()) {
+    if (!wakeNotifier_ && !pollTimer_->isActive()) {
         pollTimer_->start();
     }
 }
@@ -2518,11 +2834,12 @@ ipc::JobSpawnResult TerminalDiagnosticsController::spawnPtyCommand(
                           .arg(effCols)
                           .arg(effRows));
     emit jobStarted(sp.jobId);
-    pollTimer_->start();
+    attachJobWakeNotifier(sp.jobId);
     return sp;
 }
 
 ipc::JobCancelResult TerminalDiagnosticsController::cancelActiveJob(bool force) {
+    detachJobWakeNotifier();
     stopPolling();
     if (activeJobId_ == 0) {
         return {};
@@ -2551,6 +2868,71 @@ void TerminalDiagnosticsController::activateDiagnosticRow(int row) {
     if (!file.isEmpty()) {
         emit navigateRequested(file, std::max<uint32_t>(1, line), std::max<uint32_t>(1, col));
     }
+}
+
+void TerminalDiagnosticsController::attachJobWakeNotifier(uint64_t jobId) {
+    detachJobWakeNotifier();
+    stopPolling();
+    pollInFlight_ = false;
+    drainPending_ = false;
+    const int fd = client_.subscribeJobWake(jobId);
+    if (fd >= 0) {
+        wakeFd_ = fd;
+        wakeNotifier_ = new QSocketNotifier(wakeFd_, QSocketNotifier::Read, this);
+        connect(wakeNotifier_, &QSocketNotifier::activated, this, &TerminalDiagnosticsController::onWakeFdActivated);
+        drainJobAndCheckExit();
+    } else if (pollTimer_) {
+        pollTimer_->start();
+    }
+}
+
+void TerminalDiagnosticsController::detachJobWakeNotifier() {
+    if (wakeNotifier_) {
+        wakeNotifier_->setEnabled(false);
+        wakeNotifier_->disconnect(this);
+        wakeNotifier_->deleteLater();
+        wakeNotifier_ = nullptr;
+    }
+    if (wakeFd_ >= 0) {
+        ::close(wakeFd_);
+        wakeFd_ = -1;
+    }
+    drainPending_ = false;
+}
+
+void TerminalDiagnosticsController::forceKillAndDetach() {
+    const uint64_t jid = activeJobId_;
+    detachJobWakeNotifier();
+    stopPolling();
+    jobRunning_ = false;
+    shellMode_ = false;
+    pollInFlight_ = false;
+    activeJobId_ = 0;
+    if (interruptBtn_) interruptBtn_->setEnabled(false);
+    if (cancelBtn_) cancelBtn_->setEnabled(false);
+    if (jobStatusLabel_) {
+        jobStatusLabel_->setText(QStringLiteral("Surface force-killed (0 orphans)"));
+    }
+    if (jid > 0 && client_.isConnected()) {
+        (void)client_.jobCancel(jid, true);
+    }
+}
+
+void TerminalDiagnosticsController::onWakeFdActivated() {
+    if (wakeFd_ >= 0) {
+        uint64_t val = 0;
+        while (::read(wakeFd_, &val, sizeof(val)) > 0) {
+        }
+    }
+    if (!jobRunning_ || activeJobId_ == 0) {
+        detachJobWakeNotifier();
+        return;
+    }
+    if (pollInFlight_) {
+        drainPending_ = true;
+        return;
+    }
+    drainJobAndCheckExit();
 }
 
 void TerminalDiagnosticsController::onPollTick() {
@@ -2585,10 +2967,10 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
         nullptr,
         this,
         [this, expectedJobId](std::optional<ipc::MsgValue> respOpt, QString err) {
-            pollInFlight_ = false;
             if (!jobRunning_ || activeJobId_ != expectedJobId) {
                 return;
             }
+            pollInFlight_ = false;
             auto findField = [](const ipc::MsgMap& m, const char* key) -> const ipc::MsgValue* {
                 const QString qk = QString::fromUtf8(key);
                 for (const auto& [k, v] : m) {
@@ -2634,6 +3016,7 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
                 }
             }
             if (!rd.ok) {
+                detachJobWakeNotifier();
                 stopPolling();
                 jobRunning_ = false;
                 shellMode_ = false;
@@ -2653,15 +3036,16 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
             if (!rd.rawData.isEmpty()) {
                 idleDrainTicks_ = 0;
                 appendRawPtyBytes(rd.rawData);
-            } else if (shellMode_ && !rd.exited) {
+            } else if (!wakeNotifier_ && shellMode_ && !rd.exited) {
                 ++idleDrainTicks_;
                 if (idleDrainTicks_ >= 8) {
-                    // Pause polling once live shell output settles -> 0.0% idle CPU while shell stays alive.
+                    // Fallback-timer safety only when eventfd wake-up is unavailable.
                     stopPolling();
                 }
             }
 
             if (rd.exited) {
+                detachJobWakeNotifier();
                 stopPolling();
                 if (!shellMode_) {
                     const auto dRes = client_.jobDiagnostics(expectedJobId);
@@ -2679,6 +3063,9 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
                         .arg(rd.exitCode.has_value() ? QString::number(*rd.exitCode) : QStringLiteral("sig"))
                         .arg(lastDiagnostics_.size()));
                 emit jobFinished(expectedJobId, rd.exitCode);
+            } else if (wakeNotifier_ && (drainPending_ || rd.rawData.size() >= 65536)) {
+                drainPending_ = false;
+                drainJobAndCheckExit();
             }
         });
 }

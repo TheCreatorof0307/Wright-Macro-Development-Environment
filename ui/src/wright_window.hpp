@@ -1,6 +1,7 @@
 #pragma once
 
 #include "wright_rde_panel.hpp"
+#include "wright_cicd_panel.hpp"
 
 #include "kernel_client.hpp"
 #include "wright_docking.hpp"
@@ -98,6 +99,13 @@ public:
     void lineNumberAreaMousePressEvent(QMouseEvent* event);
 
     bool loadBuffer(const QString& path, ipc::WrightKernelClient& client, ipc::OpenBufferResult& outBuf);
+    void loadUntitled(const QString& displayTitle);
+    void updateFilePath(const QString& newAbsPath);
+    void setLastEtag(const QString& etag) { lastEtag_ = etag; }
+    [[nodiscard]] const QString& lastEtag() const { return lastEtag_; }
+    [[nodiscard]] bool isUntitled() const { return untitled_; }
+    void bumpAsyncGeneration() { ++asyncGen_; }
+    [[nodiscard]] uint64_t asyncGeneration() const { return asyncGen_; }
     void markClean(const QString& newBaseline);
     void jumpToLine(uint32_t line, uint32_t col = 1);
     void adjustZoom(int deltaPt);
@@ -177,6 +185,9 @@ private:
     WrightSyntaxHighlighter* highlighter_{nullptr};
     QString currentPath_;
     QString baselineContent_;
+    QString lastEtag_;
+    bool untitled_{false};
+    uint64_t asyncGen_{1};
     uint64_t lastByteLen_{0};
     uint64_t lastLineCount_{0};
     QString lastSha256_;
@@ -320,6 +331,7 @@ public:
     [[nodiscard]] QPushButton* searchButton() const { return searchBtn_; }
     [[nodiscard]] QPushButton* gitButton() const { return gitBtn_; }
     [[nodiscard]] QPushButton* debugButton() const { return debugBtn_; }
+    [[nodiscard]] QPushButton* cicdButton() const { return cicdBtn_; }
 
 signals:
     void leftTabClicked(int index);
@@ -333,6 +345,7 @@ private:
     QPushButton* searchBtn_{nullptr};
     QPushButton* gitBtn_{nullptr};
     QPushButton* debugBtn_{nullptr};
+    QPushButton* cicdBtn_{nullptr};
     QPushButton* bottomToggleBtn_{nullptr};
     QPushButton* rightToggleBtn_{nullptr};
     QPushButton* probeBtn_{nullptr};
@@ -429,13 +442,38 @@ public:
     [[nodiscard]] QStandardItemModel* treeModel() const { return treeModel_; }
     [[nodiscard]] QPushButton* refreshButton() const { return refreshBtn_; }
     [[nodiscard]] QPushButton* cancelIndexButton() const { return cancelIndexBtn_; }
+    [[nodiscard]] QPushButton* newFileButton() const { return newFileBtn_; }
+    [[nodiscard]] QPushButton* newDirButton() const { return newDirBtn_; }
+    [[nodiscard]] QPushButton* renameButton() const { return renameBtn_; }
+    [[nodiscard]] QPushButton* deleteButton() const { return deleteBtn_; }
+    [[nodiscard]] QPushButton* trashButton() const { return trashBtn_; }
     [[nodiscard]] QLineEdit* filterEdit() const { return filterEdit_; }
+
+    // M22 System 2 — Sovereign Transactional CRUD APIs
+    ipc::WrightKernelClient::CrudCreateResult createEntry(
+        const QString& relPath,
+        bool isDir,
+        const QString& content = {},
+        bool overwrite = false);
+    ipc::WrightKernelClient::CrudRenameResult renameEntry(
+        const QString& fromRel,
+        const QString& toRel,
+        bool overwrite = false);
+    ipc::WrightKernelClient::CrudDeleteResult deleteEntry(
+        const QString& relPath,
+        bool recursive = false);
+    ipc::WrightKernelClient::CrudRestoreResult restoreTombstone(const QString& tombstoneId);
+    ipc::WrightKernelClient::CrudListTrashResult listTrash();
 
 signals:
     void fileActivated(const QString& absPath);
     void fileSplitRightRequested(const QString& absPath);
     void graphIndexed(const ipc::IndexWorkspaceGraphResult& stats);
     void openFolderRequested();
+    void crudFileCreated(const QString& absPath);
+    void crudPathRenamed(const QString& oldAbsPath, const QString& newAbsPath);
+    void crudPathDeleted(const QString& absPath, const QString& tombstoneId);
+    void crudPathRestored(const QString& absPath);
     void statusNotification(const QString& msg, bool isError);
 
 private:
@@ -459,6 +497,13 @@ private:
     void lockColumnGeometry();
     void showContextMenu(const QPoint& pos);
     void promptNewFile(const QString& parentDirAbs);
+    void promptNewDir(const QString& parentDirAbs);
+    void promptRenamePath(const QString& relPath);
+    void promptDeletePath(const QString& relPath, bool isDir);
+    void promptDuplicateFile(const QString& relPath);
+    void showTrashRestoreDialog();
+    [[nodiscard]] QString selectedRelPath(bool* outIsDir = nullptr) const;
+    [[nodiscard]] QString selectedTargetDirAbs() const;
 
     ipc::WrightKernelClient& client_;
     QString workspaceRoot_;
@@ -468,6 +513,11 @@ private:
     QPushButton* openBtn_{nullptr};
     QPushButton* refreshBtn_{nullptr};
     QPushButton* cancelIndexBtn_{nullptr};
+    QPushButton* newFileBtn_{nullptr};
+    QPushButton* newDirBtn_{nullptr};
+    QPushButton* renameBtn_{nullptr};
+    QPushButton* deleteBtn_{nullptr};
+    QPushButton* trashBtn_{nullptr};
     QTreeView* treeView_{nullptr};
     QStandardItemModel* treeModel_{nullptr};
     ExplorerFilterProxyModel* proxyModel_{nullptr};
@@ -879,6 +929,10 @@ public:
         std::optional<uint64_t> timeoutMs = std::nullopt);
     bool submitPromptInput();
     ipc::JobCancelResult cancelActiveJob(bool force = false);
+    void detachJobWakeNotifier();
+    void forceKillAndDetach();
+    void setSurfaceId(const QString& sid) { surfaceId_ = sid; }
+    [[nodiscard]] const QString& surfaceId() const { return surfaceId_; }
     void activateDiagnosticRow(int row);
     void setFileDiagnostics(
         const QString& filePath,
@@ -896,6 +950,7 @@ public:
     [[nodiscard]] QWidget* kernelLogWidget() const { return kernelLogEdit_; }
 
     [[nodiscard]] bool isPolling() const { return pollTimer_ && pollTimer_->isActive(); }
+    [[nodiscard]] bool hasEventWake() const { return wakeNotifier_ != nullptr && wakeFd_ >= 0; }
     [[nodiscard]] bool isJobRunning() const { return jobRunning_; }
     [[nodiscard]] bool isShellActive() const { return shellMode_ && jobRunning_; }
     [[nodiscard]] uint64_t activeJobId() const { return activeJobId_; }
@@ -926,8 +981,10 @@ signals:
 
 private slots:
     void onPollTick();
+    void onWakeFdActivated();
 
 private:
+    void attachJobWakeNotifier(uint64_t jobId);
     void drainJobAndCheckExit();
     void stopPolling();
     void appendRawPtyBytes(const QByteArray& raw);
@@ -935,11 +992,15 @@ private:
 
     ipc::WrightKernelClient& client_;
     QString defaultCwd_;
+    QString surfaceId_;
     uint64_t activeJobId_{0};
     uint64_t streamOffset_{0};
     bool jobRunning_{false};
     bool shellMode_{false};
     bool pollInFlight_{false};
+    bool drainPending_{false};
+    int wakeFd_{-1};
+    class QSocketNotifier* wakeNotifier_{nullptr};
     uint64_t lastDroppedBytes_{0};
     int idleDrainTicks_{0};
     QString shellProfile_;
@@ -1011,7 +1072,22 @@ class WrightMainWindow final : public QMainWindow {
     Q_OBJECT
 
 public:
-    explicit WrightMainWindow(QString socketPath, QString workspaceRoot = {}, QWidget* parent = nullptr);
+    struct ManagedSurface {
+        QString surfaceId;
+        QString panelId;
+        QString kind;
+        uint64_t asyncGen{1};
+        uint64_t jobId{0};
+        QString filePath;
+        QPointer<QWidget> widget;
+        QPointer<TerminalDiagnosticsController> extraTerminal;
+    };
+
+    explicit WrightMainWindow(
+        QString socketPath,
+        QString workspaceRoot = {},
+        bool secondaryWindow = false,
+        QWidget* parent = nullptr);
     ~WrightMainWindow() override;
 
     bool connectKernel();
@@ -1021,6 +1097,29 @@ public:
     bool openFileInViewport(const QString& path, bool splitRight = false);
     bool saveCurrentFile(const QString& commitMessage = QStringLiteral("Wright RDE verified save"));
     [[nodiscard]] wright::rde::RdeSessionsPanel* rdePanel() const { return rdeSessionsPanel_; }
+    [[nodiscard]] wright::cicd::CiCdPanel* cicdPanel() const { return cicdPanel_; }
+
+    // M22 System 1 — Atomic Transactional Surface Lifecycle (Tabs, Panels & Detached Windows)
+    QString openSurfaceAtomic(
+        const QString& kind,
+        const QString& targetArg = {},
+        dock::DockTabGroup* targetGroup = nullptr,
+        dock::DropZone zone = dock::DropZone::Center);
+    bool closeSurfaceAtomic(const QString& panelOrSurfaceId, bool forceDiscard = false);
+    bool killSurfaceAtomic(const QString& panelOrSurfaceId);
+    WrightMainWindow* openWindowAtomic(const QString& workspaceRoot = {});
+    bool closeWindowAtomic(WrightMainWindow* secWin, bool forceKill = false);
+    void closeAllOwnedSurfaces(bool forceKill = false);
+
+    [[nodiscard]] QString surfaceIdForPanel(const QString& panelId) const;
+    [[nodiscard]] QString panelIdForSurface(const QString& surfaceId) const;
+    [[nodiscard]] std::size_t managedSurfaceCount() const { return managedSurfaces_.size(); }
+    [[nodiscard]] std::size_t secondaryWindowCount() const;
+    [[nodiscard]] TerminalDiagnosticsController* terminalForPanel(const QString& panelId) const;
+    [[nodiscard]] const QString& windowId() const { return windowId_; }
+    [[nodiscard]] bool isSecondaryWindow() const { return isSecondaryWindow_; }
+    [[nodiscard]] const QString& lastDeletedTombstoneId() const { return lastDeletedTombstoneId_; }
+    void showBannerWithUndo(const QString& text, const QString& tombstoneId);
     bool navigateToLocation(const QString& path, uint32_t line, uint32_t col);
     ipc::ProximityResult refreshProximity(const QString& path, uint32_t byteOffset);
     void updateStatusBar(uint64_t transportKernelUs, uint64_t transportRttUs);
@@ -1102,6 +1201,7 @@ public:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
+    void closeEvent(QCloseEvent* event) override;
 
 public slots:
     void showCommandPalette();
@@ -1110,6 +1210,8 @@ private:
     void buildDefaultBspLayout();
     void scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitStatus exitStatus);
     void sweepStaleDaemonArtifacts();
+    void handleCrudPathRenamed(const QString& oldAbsPath, const QString& newAbsPath);
+    void handleCrudPathDeleted(const QString& absPath, const QString& tombstoneId);
     [[nodiscard]] std::vector<QString> openEditorPanelIds() const;
     [[nodiscard]] EditorTabPage* editorPageForPanel(const QString& panelId) const;
     void ensureWelcomePanelSync();
@@ -1121,7 +1223,17 @@ private:
 
     QString socketPath_;
     QString workspaceRoot_;
+    QString windowId_;
+    bool isSecondaryWindow_{false};
+    QString auxWindowSurfaceId_;
+    uint64_t untitledSeq_{0};
+    uint64_t extraTermSeq_{0};
+    QString lastDeletedTombstoneId_;
+    std::map<QString, ManagedSurface> managedSurfaces_;       // keyed by panelId
+    std::map<QString, QString> surfaceIdToPanelId_;           // surfaceId -> panelId
+    std::vector<QPointer<WrightMainWindow>> secondaryWindows_;
     wright::rde::RdeSessionsPanel* rdeSessionsPanel_{nullptr};
+    wright::cicd::CiCdPanel* cicdPanel_{nullptr};
     QString kernelVersion_{QStringLiteral("unknown")};
     ipc::WrightKernelClient client_;
     QProcess* ownedDaemon_{nullptr};
@@ -1144,6 +1256,7 @@ private:
     dock::DockWorkspaceHost* dockHost_{nullptr};
     QFrame* bannerFrame_{nullptr};
     QLabel* bannerLabel_{nullptr};
+    QPushButton* bannerUndoBtn_{nullptr};
     QPushButton* bannerCloseBtn_{nullptr};
 
     WelcomeSurface* welcomeSurface_{nullptr};
@@ -1177,7 +1290,13 @@ private:
     QLabel* statusSecuritySeg_{nullptr};
 
     QAction* saveAct_{nullptr};
+    QAction* newTabAct_{nullptr};
     QAction* closeTabAct_{nullptr};
+    QAction* newTerminalAct_{nullptr};
+    QAction* closePanelAct_{nullptr};
+    QAction* newWindowAct_{nullptr};
+    QAction* forceKillSurfaceAct_{nullptr};
+    QAction* focusCicdAct_{nullptr};
     QAction* nextTabAct_{nullptr};
     QAction* reconnectAct_{nullptr};
     QAction* paletteAct_{nullptr};

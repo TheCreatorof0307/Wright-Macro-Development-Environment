@@ -819,12 +819,16 @@ impl SemanticGraph {
                 skipped_binary += 1;
                 continue;
             }
-            let Ok((buf, _full_len, _trunc)) =
+            let Ok((buf, full_len, truncated)) =
                 OwnedBuffer::open_bounded(&f.abs_path, MAX_SEMANTIC_FILE_BYTES)
             else {
                 skipped_unreadable += 1;
                 continue;
             };
+            if truncated || full_len > MAX_SEMANTIC_FILE_BYTES as u64 {
+                skipped_unreadable += 1;
+                continue;
+            }
             let bytes = buf.as_bytes();
             if bytes.is_empty() {
                 continue;
@@ -944,6 +948,8 @@ impl SemanticGraph {
         let mut seen_pair: BTreeSet<(usize, usize)> = BTreeSet::new();
         let mut ref_edges = 0usize;
         let mut ffi_edges = 0usize;
+        let mut pair_attempts = 0usize;
+        const MAX_EDGE_PAIR_ATTEMPTS: usize = 4_000_000;
 
         let mut add_undirected = |u: usize, v: usize, cross_file: bool, cross_ffi: bool| {
             if u == v || adj[u].len() >= MAX_EDGES_PER_DEF || adj[v].len() >= MAX_EDGES_PER_DEF {
@@ -984,6 +990,13 @@ impl SemanticGraph {
             };
             let src_def = &self.defs[src_id];
             for &dst_id in targets {
+                pair_attempts += 1;
+                if pair_attempts > MAX_EDGE_PAIR_ATTEMPTS {
+                    return Err("semantic edge pair-attempt budget exceeded".into());
+                }
+                if pair_attempts % 1024 == 0 && cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err("CANCELLED: edge target iteration cancelled".into());
+                }
                 if dst_id == src_id {
                     continue;
                 }
@@ -1004,6 +1017,13 @@ impl SemanticGraph {
             let cap = ids.len().min(64);
             for i in 0..cap {
                 for j in (i + 1)..cap {
+                    pair_attempts += 1;
+                    if pair_attempts > MAX_EDGE_PAIR_ATTEMPTS {
+                        return Err("semantic FFI pair-attempt budget exceeded".into());
+                    }
+                    if pair_attempts % 1024 == 0 && cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err("CANCELLED: FFI pair iteration cancelled".into());
+                    }
                     let a = &self.defs[ids[i]];
                     let b = &self.defs[ids[j]];
                     if a.is_ffi_boundary && b.is_ffi_boundary && is_cross_ffi_pair(a, b) {
@@ -1086,9 +1106,12 @@ impl SemanticGraph {
             if is_binary_or_media(Path::new(&rel), &[]).is_some() {
                 continue;
             }
-            let Ok((buf, _, _)) = OwnedBuffer::open_bounded(&abs, MAX_SEMANTIC_FILE_BYTES) else {
+            let Ok((buf, full_len, truncated)) = OwnedBuffer::open_bounded(&abs, MAX_SEMANTIC_FILE_BYTES) else {
                 continue;
             };
+            if truncated || full_len > MAX_SEMANTIC_FILE_BYTES as u64 {
+                continue;
+            }
             let bytes = buf.as_bytes();
             if bytes.is_empty() {
                 continue;

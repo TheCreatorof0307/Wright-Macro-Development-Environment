@@ -207,9 +207,8 @@ impl ShmMux {
     pub fn release_slot(&mut self, slot_id: u16) -> bool {
         let Some(slot) = self.slots.get_mut(slot_id as usize) else { return false };
         let was_active = matches!(slot.state, ShmSlotState::Leased | ShmSlotState::Revoked);
-        if let Some(ref arena) = slot.arena {
-            arena.signal_shutdown();
-        }
+        // Listener shutdown is coordinated by SharedKernelContext before reclamation. Do not
+        // signal here: a listener may still need to publish its final close/revoke response.
         slot.arena.take(); // drops ShmArena -> munmap + shm_unlink exactly this ring
         slot.state = ShmSlotState::Free;
         slot.session_id = None;

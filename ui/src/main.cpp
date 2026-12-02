@@ -5,6 +5,7 @@
 #include <QAbstractEventDispatcher>
 #include <QApplication>
 #include <QBrush>
+#include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -15,9 +16,11 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImage>
+#include <QInputDialog>
 #include <QKeySequence>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPixmap>
 #include <QPixmapCache>
@@ -323,6 +326,8 @@ bool MmapCodeView::loadBuffer(const QString& path, ipc::WrightKernelClient& clie
     diagDebounceTimer_->stop();
     inlineDiagnostics_.clear();
     currentPath_ = path;
+    untitled_ = false;
+    lastEtag_.clear();
     baselineContent_ = QString::fromUtf8(bytes);
     fullByteLen_ = outBuf.fullByteLen > 0 ? outBuf.fullByteLen : std::max<uint64_t>(outBuf.byteLen, diskBytes);
     truncatedReadOnly_ = outBuf.truncatedReadOnly || (fullByteLen_ > static_cast<uint64_t>(kMaxEditorBytes)) ||
@@ -337,6 +342,31 @@ bool MmapCodeView::loadBuffer(const QString& path, ipc::WrightKernelClient& clie
     emit dirtyChanged(false);
     applyProximityHighlights({}, outBuf.spans);
     return true;
+}
+
+void MmapCodeView::loadUntitled(const QString& displayTitle) {
+    suppressDirty_ = true;
+    diagDebounceTimer_->stop();
+    inlineDiagnostics_.clear();
+    currentPath_ = displayTitle;
+    baselineContent_.clear();
+    lastEtag_.clear();
+    untitled_ = true;
+    fullByteLen_ = 0;
+    truncatedReadOnly_ = false;
+    lastByteLen_ = 0;
+    lastLineCount_ = 1;
+    lastSha256_.clear();
+    setReadOnly(false);
+    setPlainText(QString());
+    dirty_ = false;
+    suppressDirty_ = false;
+    emit dirtyChanged(false);
+}
+
+void MmapCodeView::updateFilePath(const QString& newAbsPath) {
+    currentPath_ = newAbsPath;
+    untitled_ = false;
 }
 
 void MmapCodeView::markClean(const QString& newBaseline) {
@@ -1062,7 +1092,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT SDE  v2.0.0"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT RDE  v2.2.0"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -1301,6 +1331,7 @@ ActivityRail::ActivityRail(QWidget* parent)
     searchBtn_ = makeRailBtn(icons::IconId::SearchMagnifier, QStringLiteral("Workspace Search & Replace (Ctrl+Shift+F)"), true);
     gitBtn_ = makeRailBtn(icons::IconId::VcsBranch, QStringLiteral("Git Workbench & Hunk Diff"), true);
     debugBtn_ = makeRailBtn(icons::IconId::ProbePulse, QStringLiteral("Native GDB/MI3 Debugger"), true);
+    cicdBtn_ = makeRailBtn(icons::IconId::Check, QStringLiteral("Air-Gapped CI/CD Engine (Ctrl+Shift+B)"), true);
     explorerBtn_->setChecked(true);
 
     bottomToggleBtn_ = makeRailBtn(icons::IconId::ToggleBottom, QStringLiteral("Focus Terminal Panel (Ctrl+`)"), true);
@@ -1314,6 +1345,7 @@ ActivityRail::ActivityRail(QWidget* parent)
     col->addWidget(searchBtn_);
     col->addWidget(gitBtn_);
     col->addWidget(debugBtn_);
+    col->addWidget(cicdBtn_);
     col->addStretch(1);
     col->addWidget(bottomToggleBtn_);
     col->addWidget(rightToggleBtn_);
@@ -1324,6 +1356,7 @@ ActivityRail::ActivityRail(QWidget* parent)
     connect(searchBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(2); });
     connect(gitBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(3); });
     connect(debugBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(4); });
+    connect(cicdBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(5); });
     connect(bottomToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleBottomRequested);
     connect(rightToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleRightRequested);
     connect(probeBtn_, &QPushButton::clicked, this, &ActivityRail::systemProbeRequested);
@@ -1336,6 +1369,7 @@ void ActivityRail::setActiveLeftIndex(int idx) {
     searchBtn_->setChecked(idx == 2);
     gitBtn_->setChecked(idx == 3);
     debugBtn_->setChecked(idx == 4);
+    if (cicdBtn_) cicdBtn_->setChecked(idx == 5);
     explorerBtn_->setIcon(icons::makeIcon(
         icons::IconId::Explorer, 18, (leftVisible_ && idx == 0) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
     astBtn_->setIcon(icons::makeIcon(
@@ -1346,6 +1380,10 @@ void ActivityRail::setActiveLeftIndex(int idx) {
         icons::IconId::VcsBranch, 18, (idx == 3) ? QColor(0x22, 0xc5, 0x5e) : QColor(0x94, 0xa3, 0xb8)));
     debugBtn_->setIcon(icons::makeIcon(
         icons::IconId::ProbePulse, 18, (idx == 4) ? QColor(0xf5, 0x9e, 0x0b) : QColor(0x94, 0xa3, 0xb8)));
+    if (cicdBtn_) {
+        cicdBtn_->setIcon(icons::makeIcon(
+            icons::IconId::Check, 18, (idx == 5) ? QColor(0x4a, 0xde, 0x80) : QColor(0x94, 0xa3, 0xb8)));
+    }
 }
 
 void ActivityRail::setLeftVisible(bool visible) {
@@ -1379,7 +1417,7 @@ CommandHeader::CommandHeader(QWidget* parent)
     brandMark->setFixedSize(22, 22);
     brandMark->setStyleSheet(QStringLiteral("background: transparent;"));
 
-    auto* brandTitle = new QLabel(QStringLiteral("WRIGHT SDE"), this);
+    auto* brandTitle = new QLabel(QStringLiteral("WRIGHT RDE"), this);
     brandTitle->setTextFormat(Qt::PlainText);
     brandTitle->setObjectName(QStringLiteral("BrandTitle"));
 
@@ -1799,11 +1837,18 @@ bool PatchStagingPanel::validateCurrentDiff() {
 // WrightMainWindow (Bespoke BSP Spatial Docking Shell v1.5.1)
 // ============================================================================
 
-WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QWidget* parent)
+WrightMainWindow::WrightMainWindow(
+    QString socketPath,
+    QString workspaceRoot,
+    bool secondaryWindow,
+    QWidget* parent)
     : QMainWindow(parent),
       socketPath_(std::move(socketPath)),
-      workspaceRoot_(std::move(workspaceRoot)) {
-    setWindowTitle(QStringLiteral("Wright RDE v2.1.0"));
+      workspaceRoot_(std::move(workspaceRoot)),
+      isSecondaryWindow_(secondaryWindow) {
+    static std::atomic<uint64_t> sWindowSeq{1};
+    windowId_ = QStringLiteral("win_%1").arg(sWindowSeq.fetch_add(1, std::memory_order_relaxed));
+    setWindowTitle(QStringLiteral("Wright RDE v2.2.0"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -1828,10 +1873,22 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     bannerLabel_ = new QLabel(bannerFrame_);
     bannerLabel_->setTextFormat(Qt::PlainText);
     bannerLabel_->setWordWrap(true);
+    bannerUndoBtn_ = new QPushButton(QStringLiteral("Undo Delete"), bannerFrame_);
+    bannerUndoBtn_->setFixedHeight(22);
+    bannerUndoBtn_->setVisible(false);
     bannerCloseBtn_ = new QPushButton(QStringLiteral("Dismiss"), bannerFrame_);
     bannerCloseBtn_->setFixedHeight(22);
     bannerLayout->addWidget(bannerLabel_, 1);
+    bannerLayout->addWidget(bannerUndoBtn_);
     bannerLayout->addWidget(bannerCloseBtn_);
+    connect(bannerUndoBtn_, &QPushButton::clicked, this, [this]() {
+        if (!lastDeletedTombstoneId_.isEmpty() && workspacePanel_) {
+            const QString tid = lastDeletedTombstoneId_;
+            lastDeletedTombstoneId_.clear();
+            bannerUndoBtn_->setVisible(false);
+            (void)workspacePanel_->restoreTombstone(tid);
+        }
+    });
     connect(bannerCloseBtn_, &QPushButton::clicked, this, &WrightMainWindow::hideBanner);
     rootLayout->addWidget(bannerFrame_);
 
@@ -1924,14 +1981,54 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     saveAct_->setShortcut(QKeySequence::Save);
     connect(saveAct_, &QAction::triggered, this, [this]() { (void)saveCurrentFile(); });
 
-    closeTabAct_ = fileMenu->addAction(QStringLiteral("Close Tab"));
+    newTabAct_ = fileMenu->addAction(QStringLiteral("New Tab (Atomic)"));
+    newTabAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+N")));
+    connect(newTabAct_, &QAction::triggered, this, [this]() {
+        (void)openSurfaceAtomic(QStringLiteral("EditorTab"));
+    });
+
+    closeTabAct_ = fileMenu->addAction(QStringLiteral("Close Tab (Atomic)"));
     closeTabAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
     connect(closeTabAct_, &QAction::triggered, this, [this]() {
         const QString pid = activeEditorPanelId();
         if (!pid.isEmpty()) {
-            (void)dockHost_->removePanelById(pid, true);
-            ensureWelcomePanelSync();
-            syncUiToActivePanel();
+            (void)closeSurfaceAtomic(pid, false);
+        }
+    });
+
+    newTerminalAct_ = fileMenu->addAction(QStringLiteral("New Terminal Surface (Atomic PTY)"));
+    newTerminalAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
+    connect(newTerminalAct_, &QAction::triggered, this, [this]() {
+        (void)openSurfaceAtomic(QStringLiteral("TerminalPanel"));
+    });
+
+    closePanelAct_ = fileMenu->addAction(QStringLiteral("Close Active Panel / Window"));
+    closePanelAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+W")));
+    connect(closePanelAct_, &QAction::triggered, this, [this]() {
+        if (isSecondaryWindow_) {
+            close();
+            return;
+        }
+        if (auto* g = dockHost_->activeGroup()) {
+            if (const auto* ap = g->activePanel()) {
+                (void)closeSurfaceAtomic(ap->id, false);
+            }
+        }
+    });
+
+    newWindowAct_ = fileMenu->addAction(QStringLiteral("New Detached Window"));
+    newWindowAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+N")));
+    connect(newWindowAct_, &QAction::triggered, this, [this]() {
+        (void)openWindowAtomic(workspaceRoot_);
+    });
+
+    forceKillSurfaceAct_ = fileMenu->addAction(QStringLiteral("Force Kill Active Surface & Process"));
+    forceKillSurfaceAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+K")));
+    connect(forceKillSurfaceAct_, &QAction::triggered, this, [this]() {
+        if (auto* g = dockHost_->activeGroup()) {
+            if (const auto* ap = g->activePanel()) {
+                (void)killSurfaceAtomic(ap->id);
+            }
         }
     });
 
@@ -2009,6 +2106,9 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
 
     auto* rdeAct = viewMenu->addAction(QStringLiteral("Wright RDE Sessions (M21)"));
     connect(rdeAct, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("panel.rde")); });
+    focusCicdAct_ = viewMenu->addAction(QStringLiteral("Sovereign CI/CD Engine (M22)"));
+    focusCicdAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+B")));
+    connect(focusCicdAct_, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("panel.cicd")); });
     auto* showExplorerAct = viewMenu->addAction(QStringLiteral("Focus Explorer"));
     showExplorerAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+1")));
     connect(showExplorerAct, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("toggle_explorer")); });
@@ -2092,6 +2192,7 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
         else if (idx == 2) pid = QStringLiteral("panel.search");
         else if (idx == 3) pid = QStringLiteral("panel.git");
         else if (idx == 4) pid = QStringLiteral("panel.debug");
+        else if (idx == 5) pid = QStringLiteral("panel.cicd");
         if (dock::DockTabGroup* grp = dockHost_->findGroupForPanel(pid)) {
             if (!grp->isVisible()) {
                 grp->setVisible(true);
@@ -2101,6 +2202,9 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
             else if (idx == 2) activityRail_->setBottomVisible(true);
             else activityRail_->setRightVisible(true);
             activityRail_->setActiveLeftIndex(idx);
+            if (idx == 5 && cicdPanel_) {
+                cicdPanel_->refreshAll();
+            }
         }
     });
     connect(activityRail_, &ActivityRail::toggleRightRequested, this, [this]() { dispatchPaletteAction(QStringLiteral("toggle_right")); });
@@ -2111,9 +2215,23 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
         syncUiToActivePanel();
     });
     connect(dockHost_, &dock::DockWorkspaceHost::panelClosed, this, [this](const QString& pid) {
-        (void)dockHost_->removePanelById(pid, pid.startsWith(QStringLiteral("editor:")));
-        ensureWelcomePanelSync();
-        syncUiToActivePanel();
+        (void)closeSurfaceAtomic(pid, false);
+    });
+    connect(dockHost_, &dock::DockWorkspaceHost::panelForceKillRequested, this, [this](const QString& pid) {
+        (void)killSurfaceAtomic(pid);
+    });
+    connect(dockHost_, &dock::DockWorkspaceHost::groupCloseRequested, this, [this](dock::DockTabGroup* grp) {
+        if (!grp) return;
+        if (const auto* ap = grp->activePanel()) {
+            (void)closeSurfaceAtomic(ap->id, false);
+        }
+    });
+    connect(dockHost_, &dock::DockWorkspaceHost::newSurfaceRequested, this, [this](dock::DockTabGroup* grp) {
+        if (grp && grp->defaultRole() == dock::DockRole::Tool) {
+            (void)openSurfaceAtomic(QStringLiteral("TerminalPanel"), {}, grp, dock::DropZone::Center);
+        } else {
+            (void)openSurfaceAtomic(QStringLiteral("EditorTab"), {}, grp, dock::DropZone::Center);
+        }
     });
 
     connect(astPanel_, &AstProximityPanel::spanActivated, this, [this](uint32_t byteOff) {
@@ -2262,6 +2380,8 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
     connect(workspacePanel_, &WorkspacePanel::fileSplitRightRequested, this, [this](const QString& absPath) {
         (void)openFileInViewport(absPath, true);
     });
+    connect(workspacePanel_, &WorkspacePanel::crudPathRenamed, this, &WrightMainWindow::handleCrudPathRenamed);
+    connect(workspacePanel_, &WorkspacePanel::crudPathDeleted, this, &WrightMainWindow::handleCrudPathDeleted);
     connect(workspacePanel_, &WorkspacePanel::graphIndexed, this, [this](const ipc::IndexWorkspaceGraphResult& st) {
         graphFiles_ = st.filesIndexed;
         graphSymbols_ = st.symbols;
@@ -2467,15 +2587,54 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
     return QMainWindow::eventFilter(watched, event);
 }
 
+void WrightMainWindow::closeEvent(QCloseEvent* event) {
+    closeAllOwnedSurfaces(false);
+    if (cicdPanel_) {
+        cicdPanel_->detachStageWakeNotifier();
+    }
+    if (ptyCtrl_) {
+        ptyCtrl_->forceKillAndDetach();
+    }
+    if (isSecondaryWindow_ && !auxWindowSurfaceId_.isEmpty() && client_.isConnected()) {
+        (void)client_.surfaceClose(auxWindowSurfaceId_, false);
+        auxWindowSurfaceId_.clear();
+    }
+    QMainWindow::closeEvent(event);
+}
+
 WrightMainWindow::~WrightMainWindow() {
     stoppingOwnedDaemon_ = true;
+    hide();
+    const auto secs = secondaryWindows_;
+    secondaryWindows_.clear();
+    for (const auto& sw : secs) {
+        if (sw) {
+            (void)closeWindowAtomic(sw.data(), true);
+        }
+    }
+    closeAllOwnedSurfaces(true);
+    if (cicdPanel_) {
+        cicdPanel_->detachStageWakeNotifier();
+    }
+    if (ptyCtrl_) {
+        ptyCtrl_->forceKillAndDetach();
+    }
+    if (isSecondaryWindow_ && !auxWindowSurfaceId_.isEmpty() && client_.isConnected()) {
+        (void)client_.surfaceClose(auxWindowSurfaceId_, true);
+        auxWindowSurfaceId_.clear();
+    }
     if (debuggerPanel_) {
         debuggerPanel_->stopSession();
     }
     if (dockHost_) {
         dockHost_->blockSignals(true);
     }
-    stopOwnedDaemon();
+    if (!isSecondaryWindow_) {
+        stopOwnedDaemon();
+    } else {
+        client_.cancelAllAsyncRpc();
+        client_.disconnectFromKernel();
+    }
 }
 
 void WrightMainWindow::buildDefaultBspLayout() {
@@ -2633,6 +2792,26 @@ void WrightMainWindow::buildDefaultBspLayout() {
             dock::DockRole::Inspector,
             QStringLiteral("Autonomous Synthesis DAG Pipeline & NMI Co-Processor Bridge"),
             pipelinePanel_,
+        },
+        false);
+    // M22 Air-Gapped Sovereign CI/CD Panel
+    cicdPanel_ = new wright::cicd::CiCdPanel(&client_, this);
+    cicdPanel_->setSocketPath(socketPath_);
+    connect(cicdPanel_, &wright::cicd::CiCdPanel::statusNotification, this, [this](const QString& msg, bool err) {
+        showBanner(msg, err);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, err);
+    });
+    dockHost_->addPanelToGroup(
+        rightGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.cicd"),
+            QStringLiteral("CI/CD"),
+            icons::makeIcon(icons::IconId::Check, 13, QColor(0x4a, 0xde, 0x80)),
+            {},
+            false,
+            dock::DockRole::Inspector,
+            QStringLiteral("M22 Sovereign Air-Gapped CI/CD Engine (DAG, Provenance & Atomic Local CD)"),
+            cicdPanel_,
         },
         false);
 
@@ -2876,20 +3055,491 @@ bool WrightMainWindow::closeTab(int index) {
     if (index < 0 || index >= static_cast<int>(ids.size())) {
         return false;
     }
-    const bool ok = dockHost_->removePanelById(ids[static_cast<std::size_t>(index)], true);
-    ensureWelcomePanelSync();
-    syncUiToActivePanel();
-    return ok;
+    return closeSurfaceAtomic(ids[static_cast<std::size_t>(index)], true);
 }
 
 bool WrightMainWindow::closeEditorByPath(const QString& absPath) {
-    const bool ok = dockHost_->removePanelById(QStringLiteral("editor:") + absPath, true);
+    return closeSurfaceAtomic(QStringLiteral("editor:") + absPath, true);
+}
+
+QString WrightMainWindow::surfaceIdForPanel(const QString& panelId) const {
+    auto it = managedSurfaces_.find(panelId);
+    return it != managedSurfaces_.end() ? it->second.surfaceId : QString();
+}
+
+QString WrightMainWindow::panelIdForSurface(const QString& surfaceId) const {
+    auto it = surfaceIdToPanelId_.find(surfaceId);
+    return it != surfaceIdToPanelId_.end() ? it->second : QString();
+}
+
+std::size_t WrightMainWindow::secondaryWindowCount() const {
+    std::size_t n = 0;
+    for (const auto& sw : secondaryWindows_) {
+        if (sw) ++n;
+    }
+    return n;
+}
+
+TerminalDiagnosticsController* WrightMainWindow::terminalForPanel(const QString& panelId) const {
+    if (panelId == QStringLiteral("panel.terminal")) {
+        return ptyCtrl_;
+    }
+    auto it = managedSurfaces_.find(panelId);
+    return (it != managedSurfaces_.end()) ? it->second.extraTerminal.data() : nullptr;
+}
+
+QString WrightMainWindow::openSurfaceAtomic(
+    const QString& kind,
+    const QString& targetArg,
+    dock::DockTabGroup* targetGroup,
+    dock::DropZone zone) {
+    if (kind == QStringLiteral("EditorTab")) {
+        if (!targetArg.isEmpty()) {
+            const QString absPath = resolveWorkspacePath(targetArg);
+            const QString pid = QStringLiteral("editor:") + absPath;
+            if (!openFileInViewport(absPath, zone == dock::DropZone::Right)) {
+                return {};
+            }
+            const QString sid = surfaceIdForPanel(pid);
+            return sid.isEmpty() ? pid : sid;
+        }
+        // Stage untitled buffer + Ring 0 surface_open BEFORE mutating BSP tree.
+        const uint64_t seq = ++untitledSeq_;
+        const QString title = QStringLiteral("untitled-%1").arg(seq);
+        const QString panelId = QStringLiteral("editor:untitled:%1").arg(seq);
+        auto* page = new EditorTabPage();
+        auto* cv = new MmapCodeView();
+        cv->loadUntitled(title);
+        page->attachCodeView(cv);
+        cv->setCompletionPopup(completionPopup_);
+        cv->setQuickFixPopup(quickFixPopup_);
+
+        QString surfaceId;
+        if (client_.isConnected()) {
+            const auto so = client_.surfaceOpen(
+                QStringLiteral("EditorTab"),
+                windowId_,
+                title,
+                workspaceRoot_,
+                {},
+                0,
+                {},
+                {},
+                true);
+            if (!so.ok) {
+                delete cv;
+                delete page;
+                showBanner(QStringLiteral("Atomic surface open rolled back: ") + so.error, true);
+                return {};
+            }
+            surfaceId = so.surfaceId;
+        }
+
+        connect(cv, &MmapCodeView::dirtyChanged, this, [this, panelId, cv](bool dirty) {
+            dockHost_->updatePanelBadge(panelId, dirty ? QStringLiteral("•") : QString());
+            if (cv == codeView()) syncUiToActivePanel();
+        });
+        connect(cv, &MmapCodeView::saveRequested, this, [this]() { (void)saveCurrentFile(); });
+
+        dock::DockTabGroup* dst = targetGroup ? targetGroup : dockHost_->activeEditorGroup();
+        dock::DockTabGroup* inserted = dockHost_->insertPanelTransactional(
+            dst,
+            zone,
+            dock::DockPanel{
+                panelId,
+                title,
+                icons::makeIcon(icons::IconId::FileCode, 13, QColor(0x94, 0xa3, 0xb8)),
+                {},
+                true,
+                dock::DockRole::Editor,
+                title,
+                page,
+            },
+            true);
+        if (!inserted) {
+            delete page;
+            if (!surfaceId.isEmpty() && client_.isConnected()) {
+                (void)client_.surfaceClose(surfaceId, true);
+            }
+            return {};
+        }
+
+        if (!surfaceId.isEmpty() && client_.isConnected()) {
+            (void)client_.surfaceCommit(surfaceId);
+        }
+        ManagedSurface ms;
+        ms.surfaceId = surfaceId;
+        ms.panelId = panelId;
+        ms.kind = kind;
+        ms.widget = page;
+        managedSurfaces_[panelId] = ms;
+        if (!surfaceId.isEmpty()) surfaceIdToPanelId_[surfaceId] = panelId;
+
+        ensureWelcomePanelSync();
+        (void)dockHost_->focusPanel(panelId);
+        syncUiToActivePanel();
+        return surfaceId.isEmpty() ? panelId : surfaceId;
+    }
+
+    if (kind == QStringLiteral("TerminalPanel")) {
+        // Stage independent PTY TerminalDiagnosticsController + eventfd push wake-up BEFORE BSP insert.
+        const uint64_t seq = ++extraTermSeq_;
+        const QString title = targetArg.isEmpty()
+                                  ? QStringLiteral("Terminal %1").arg(seq + 1)
+                                  : targetArg;
+        const QString panelId = QStringLiteral("panel.terminal.%1").arg(seq);
+
+        auto* ctrl = new TerminalDiagnosticsController(client_, this);
+        ctrl->setWorkingDir(workspaceRoot_);
+        const auto sh = ctrl->startInteractiveShell(true);
+        if (!sh.ok) {
+            delete ctrl;
+            showBanner(QStringLiteral("Atomic terminal open rolled back: ") + sh.error, true);
+            return {};
+        }
+
+        QString surfaceId;
+        if (client_.isConnected()) {
+            const auto so = client_.surfaceOpen(
+                QStringLiteral("TerminalPanel"),
+                windowId_,
+                title,
+                workspaceRoot_,
+                {},
+                sh.jobId,
+                {},
+                {},
+                true);
+            if (!so.ok) {
+                ctrl->forceKillAndDetach();
+                delete ctrl;
+                showBanner(QStringLiteral("Atomic terminal registry open rolled back: ") + so.error, true);
+                return {};
+            }
+            surfaceId = so.surfaceId;
+            ctrl->setSurfaceId(surfaceId);
+        }
+
+        connect(ctrl, &TerminalDiagnosticsController::jobStarted, this, [this, panelId](uint64_t newJobId) {
+            auto it = managedSurfaces_.find(panelId);
+            if (it != managedSurfaces_.end()) {
+                it->second.jobId = newJobId;
+                if (!it->second.surfaceId.isEmpty() && client_.isConnected()) {
+                    (void)client_.surfaceBindResource(it->second.surfaceId, {}, {}, {}, newJobId);
+                }
+            }
+        });
+        connect(ctrl, &TerminalDiagnosticsController::statusNotification, this, [this](const QString& msg, bool err) {
+            showBanner(msg, err);
+        });
+
+        dock::DockTabGroup* dst = targetGroup
+                                      ? targetGroup
+                                      : dockHost_->findGroupForPanel(QStringLiteral("panel.terminal"));
+        if (!dst) dst = dockHost_->activeGroup();
+        dock::DockTabGroup* inserted = dockHost_->insertPanelTransactional(
+            dst,
+            zone,
+            dock::DockPanel{
+                panelId,
+                title,
+                icons::makeIcon(icons::IconId::TerminalPrompt, 13, QColor(0x38, 0xbd, 0xf8)),
+                {},
+                true,
+                dock::DockRole::Tool,
+                title + QStringLiteral(" (Independent PTY + eventfd push wake)"),
+                ctrl->terminalWidget(),
+            },
+            true);
+        if (!inserted) {
+            ctrl->forceKillAndDetach();
+            if (!surfaceId.isEmpty() && client_.isConnected()) {
+                (void)client_.surfaceKill(surfaceId);
+            }
+            delete ctrl;
+            return {};
+        }
+
+        if (!surfaceId.isEmpty() && client_.isConnected()) {
+            (void)client_.surfaceCommit(surfaceId);
+        }
+        ManagedSurface ms;
+        ms.surfaceId = surfaceId;
+        ms.panelId = panelId;
+        ms.kind = kind;
+        ms.jobId = sh.jobId;
+        ms.widget = ctrl->terminalWidget();
+        ms.extraTerminal = ctrl;
+        managedSurfaces_[panelId] = ms;
+        if (!surfaceId.isEmpty()) surfaceIdToPanelId_[surfaceId] = panelId;
+
+        (void)dockHost_->focusPanel(panelId);
+        return surfaceId.isEmpty() ? panelId : surfaceId;
+    }
+
+    if (kind == QStringLiteral("CiCdPanel")) {
+        if (auto* grp = dockHost_->findGroupForPanel(QStringLiteral("panel.cicd"))) {
+            grp->setVisible(true);
+            (void)dockHost_->focusPanel(QStringLiteral("panel.cicd"));
+            if (cicdPanel_) cicdPanel_->refreshAll();
+            return QStringLiteral("panel.cicd");
+        }
+    }
+    return {};
+}
+
+bool WrightMainWindow::closeSurfaceAtomic(const QString& panelOrSurfaceId, bool forceDiscard) {
+    if (panelOrSurfaceId.isEmpty()) return false;
+    QString panelId = panelOrSurfaceId;
+    if (auto it = surfaceIdToPanelId_.find(panelOrSurfaceId); it != surfaceIdToPanelId_.end()) {
+        panelId = it->second;
+    }
+    if (panelId == QStringLiteral("panel.welcome")) {
+        return false;
+    }
+
+    // Dirty editor guard BEFORE mutating any BSP or kernel state
+    if (!forceDiscard && panelId.startsWith(QStringLiteral("editor:"))) {
+        if (auto* page = editorPageForPanel(panelId)) {
+            if (auto* cv = page->codeView(); cv && cv->isDirty()) {
+                const auto reply = QMessageBox::question(
+                    this,
+                    QStringLiteral("Unsaved Changes"),
+                    QStringLiteral("Discard unsaved changes in %1?").arg(QFileInfo(cv->currentPath()).fileName()),
+                    QMessageBox::Discard | QMessageBox::Cancel,
+                    QMessageBox::Cancel);
+                if (reply != QMessageBox::Discard) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Bump async generations so any in-flight QThread RPC reply discards cleanly
+    ++activeDiagnosticsReqGen_;
+    ++completionReqGen_;
+    if (auto* page = editorPageForPanel(panelId)) {
+        if (auto* cv = page->codeView()) {
+            cv->bumpAsyncGeneration();
+            cv->disconnect(this);
+        }
+    }
+
+    QString surfaceId;
+    QPointer<TerminalDiagnosticsController> extraTerm;
+    if (auto it = managedSurfaces_.find(panelId); it != managedSurfaces_.end()) {
+        it->second.asyncGen++;
+        surfaceId = it->second.surfaceId;
+        extraTerm = it->second.extraTerminal;
+        if (!surfaceId.isEmpty()) surfaceIdToPanelId_.erase(surfaceId);
+        managedSurfaces_.erase(it);
+    }
+
+    if (extraTerm) {
+        extraTerm->detachJobWakeNotifier();
+    } else if (panelId == QStringLiteral("panel.terminal") && ptyCtrl_) {
+        ptyCtrl_->detachJobWakeNotifier();
+    }
+
+    if (!surfaceId.isEmpty() && client_.isConnected()) {
+        (void)client_.surfaceClose(surfaceId, false);
+    } else if (extraTerm) {
+        (void)extraTerm->cancelActiveJob(false);
+    }
+
+    const bool ownsWidget = panelId.startsWith(QStringLiteral("editor:")) ||
+                            panelId.startsWith(QStringLiteral("panel.terminal."));
+    const bool removed = dockHost_->removePanelAndPrune(panelId, ownsWidget);
+    if (extraTerm) {
+        delete extraTerm.data();
+    }
     ensureWelcomePanelSync();
     syncUiToActivePanel();
-    return ok;
+    return removed || !surfaceId.isEmpty();
+}
+
+bool WrightMainWindow::killSurfaceAtomic(const QString& panelOrSurfaceId) {
+    if (panelOrSurfaceId.isEmpty()) return false;
+    QString panelId = panelOrSurfaceId;
+    if (auto it = surfaceIdToPanelId_.find(panelOrSurfaceId); it != surfaceIdToPanelId_.end()) {
+        panelId = it->second;
+    }
+
+    // Zero dialogs, zero waits: bump tokens immediately and detach local FDs/notifiers.
+    ++activeDiagnosticsReqGen_;
+    ++completionReqGen_;
+    if (auto* page = editorPageForPanel(panelId)) {
+        if (auto* cv = page->codeView()) {
+            cv->bumpAsyncGeneration();
+            cv->disconnect(this);
+        }
+    }
+
+    QString surfaceId;
+    QPointer<TerminalDiagnosticsController> extraTerm;
+    if (auto it = managedSurfaces_.find(panelId); it != managedSurfaces_.end()) {
+        it->second.asyncGen++;
+        surfaceId = it->second.surfaceId;
+        extraTerm = it->second.extraTerminal;
+        if (!surfaceId.isEmpty()) surfaceIdToPanelId_.erase(surfaceId);
+        managedSurfaces_.erase(it);
+    }
+
+    if (extraTerm) {
+        extraTerm->detachJobWakeNotifier();
+    } else if (panelId == QStringLiteral("panel.terminal") && ptyCtrl_) {
+        ptyCtrl_->detachJobWakeNotifier();
+    }
+
+    uint64_t reapedCount = 0;
+    if (!surfaceId.isEmpty() && client_.isConnected()) {
+        const auto kr = client_.surfaceKill(surfaceId);
+        reapedCount = kr.reapedJobs + kr.reapedDebug + kr.reapedSessions;
+        if (extraTerm) {
+            extraTerm->forceKillAndDetach();
+        }
+    } else if (extraTerm) {
+        if (extraTerm->activeJobId() > 0) reapedCount = 1;
+        extraTerm->forceKillAndDetach();
+    } else if (panelId == QStringLiteral("panel.terminal") && ptyCtrl_) {
+        if (ptyCtrl_->activeJobId() > 0) reapedCount = 1;
+        ptyCtrl_->forceKillAndDetach();
+    } else if (panelId == QStringLiteral("panel.cicd") && cicdPanel_) {
+        (void)cicdPanel_->forceKillActiveRun();
+        reapedCount = 1;
+    }
+
+    const bool ownsWidget = panelId.startsWith(QStringLiteral("editor:")) ||
+                            panelId.startsWith(QStringLiteral("panel.terminal."));
+    if (ownsWidget) {
+        (void)dockHost_->removePanelAndPrune(panelId, true);
+        if (extraTerm) {
+            delete extraTerm.data();
+        }
+    }
+    ensureWelcomePanelSync();
+    syncUiToActivePanel();
+    const QString displayId = surfaceId.isEmpty() ? panelId : surfaceId;
+    showBanner(
+        QStringLiteral("Force-killed surface %1 (reaped %2 process(es))").arg(displayId).arg(reapedCount),
+        false);
+    return true;
+}
+
+void WrightMainWindow::closeAllOwnedSurfaces(bool forceKill) {
+    std::vector<QString> pids;
+    pids.reserve(managedSurfaces_.size());
+    for (const auto& [pid, ms] : managedSurfaces_) {
+        (void)ms;
+        pids.push_back(pid);
+    }
+    for (const QString& pid : pids) {
+        if (forceKill) {
+            (void)killSurfaceAtomic(pid);
+        } else {
+            (void)closeSurfaceAtomic(pid, true);
+        }
+    }
+}
+
+WrightMainWindow* WrightMainWindow::openWindowAtomic(const QString& wsRoot) {
+    const QString targetWs = wsRoot.isEmpty() ? workspaceRoot_ : wsRoot;
+    auto* sec = new WrightMainWindow(socketPath_, targetWs, true, nullptr);
+    // Secondary window connects ONLY to the existing daemon (daemonSpawnByUi_ remains strictly false!).
+    if (!sec->ensureKernelConnected(false)) {
+        delete sec;
+        showBanner(QStringLiteral("Atomic secondary window open rolled back: daemon unavailable"), true);
+        return nullptr;
+    }
+    if (client_.isConnected()) {
+        const auto so = client_.surfaceOpen(
+            QStringLiteral("AuxWindow"),
+            sec->windowId(),
+            QStringLiteral("Wright RDE — Secondary Window"),
+            targetWs);
+        if (so.ok) {
+            sec->auxWindowSurfaceId_ = so.surfaceId;
+        }
+    }
+    secondaryWindows_.push_back(QPointer<WrightMainWindow>(sec));
+    sec->show();
+    return sec;
+}
+
+bool WrightMainWindow::closeWindowAtomic(WrightMainWindow* secWin, bool forceKill) {
+    if (!secWin) return false;
+    secWin->closeAllOwnedSurfaces(forceKill);
+    if (!secWin->auxWindowSurfaceId_.isEmpty() && client_.isConnected()) {
+        if (forceKill) {
+            (void)client_.surfaceKill(secWin->auxWindowSurfaceId_);
+        } else {
+            (void)client_.surfaceClose(secWin->auxWindowSurfaceId_, false);
+        }
+        secWin->auxWindowSurfaceId_.clear();
+    }
+    secondaryWindows_.erase(
+        std::remove_if(
+            secondaryWindows_.begin(),
+            secondaryWindows_.end(),
+            [secWin](const QPointer<WrightMainWindow>& p) { return !p || p.data() == secWin; }),
+        secondaryWindows_.end());
+    secWin->hide();
+    secWin->close();
+    delete secWin;
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    return true;
+}
+
+void WrightMainWindow::handleCrudPathRenamed(const QString& oldAbsPath, const QString& newAbsPath) {
+    const QString oldPanelId = QStringLiteral("editor:") + oldAbsPath;
+    const QString newPanelId = QStringLiteral("editor:") + newAbsPath;
+    if (auto* page = editorPageForPanel(oldPanelId)) {
+        if (auto* cv = page->codeView()) {
+            cv->updateFilePath(newAbsPath);
+            if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
+                const QString rel = QDir(workspaceRoot_).relativeFilePath(newAbsPath);
+                const auto rd = client_.crudRead(workspaceRoot_, rel);
+                if (rd.ok) cv->setLastEtag(rd.etag);
+            }
+        }
+        const QString newTitle = QFileInfo(newAbsPath).fileName();
+        (void)dockHost_->renamePanelId(oldPanelId, newPanelId, newTitle, newAbsPath);
+        auto it = managedSurfaces_.find(oldPanelId);
+        if (it != managedSurfaces_.end()) {
+            ManagedSurface ms = it->second;
+            managedSurfaces_.erase(it);
+            ms.panelId = newPanelId;
+            ms.filePath = newAbsPath;
+            managedSurfaces_[newPanelId] = ms;
+            if (!ms.surfaceId.isEmpty()) {
+                surfaceIdToPanelId_[ms.surfaceId] = newPanelId;
+                if (client_.isConnected()) {
+                    (void)client_.surfaceBindResource(
+                        ms.surfaceId,
+                        newTitle,
+                        newAbsPath,
+                        QStringLiteral("file://") + newAbsPath);
+                }
+            }
+        }
+        syncUiToActivePanel();
+    }
+}
+
+void WrightMainWindow::handleCrudPathDeleted(const QString& absPath, const QString& tombstoneId) {
+    const QString panelId = QStringLiteral("editor:") + absPath;
+    if (dockHost_->findGroupForPanel(panelId)) {
+        (void)closeSurfaceAtomic(panelId, true);
+    }
+    showBannerWithUndo(
+        QStringLiteral("Moved %1 to Sovereign Trash (%2)").arg(QFileInfo(absPath).fileName(), tombstoneId),
+        tombstoneId);
 }
 
 void WrightMainWindow::ensureWelcomePanelSync() {
+    if (stoppingOwnedDaemon_ || !welcomeSurface_ || !dockHost_) {
+        return;
+    }
     const auto ids = openEditorPanelIds();
     const bool hasWelcome = (dockHost_->findGroupForPanel(QStringLiteral("panel.welcome")) != nullptr);
     if (ids.empty()) {
@@ -2915,6 +3565,9 @@ void WrightMainWindow::ensureWelcomePanelSync() {
 }
 
 void WrightMainWindow::syncUiToActivePanel() {
+    if (stoppingOwnedDaemon_ || !dockHost_) {
+        return;
+    }
     if (openEditorPanelIds().empty()) {
         astPanel_->clearView();
         semanticPanel_->setActiveBuffer({}, {}, {});
@@ -2923,8 +3576,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright RDE v2.1.0")
-                : QStringLiteral("Wright RDE v2.1.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright RDE v2.2.0")
+                : QStringLiteral("Wright RDE v2.2.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -2952,7 +3605,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
         pipelinePanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright RDE v2.1.0 (Kernel v%1) — %2%3%4")
+        setWindowTitle(QStringLiteral("Wright RDE v2.2.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -2995,7 +3648,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
     setWindowTitle(
-        QStringLiteral("Wright RDE v2.1.0 (Kernel v%1) — %2%3%4")
+        QStringLiteral("Wright RDE v2.2.0 (Kernel v%1) — %2%3%4")
             .arg(kernelVersion_,
                  absPath,
                  cv->isDirty() ? QStringLiteral(" •") : QString(),
@@ -3116,6 +3769,7 @@ void WrightMainWindow::scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitSt
 void WrightMainWindow::showBanner(const QString& text, bool isError) {
     if (!bannerFrame_ || !bannerLabel_) return;
     bannerLabel_->setText(text);
+    if (bannerUndoBtn_) bannerUndoBtn_->setVisible(false);
     bannerFrame_->setStyleSheet(
         isError
             ? QStringLiteral("QFrame { background: #2C0B10; border-bottom: 1px solid #EF4444; } QLabel { color: #FECACA; background: transparent; font-weight: 500; }")
@@ -3123,7 +3777,18 @@ void WrightMainWindow::showBanner(const QString& text, bool isError) {
     bannerFrame_->setVisible(true);
 }
 
+void WrightMainWindow::showBannerWithUndo(const QString& text, const QString& tombstoneId) {
+    if (!bannerFrame_ || !bannerLabel_) return;
+    lastDeletedTombstoneId_ = tombstoneId;
+    bannerLabel_->setText(text);
+    if (bannerUndoBtn_) bannerUndoBtn_->setVisible(!tombstoneId.isEmpty());
+    bannerFrame_->setStyleSheet(
+        QStringLiteral("QFrame { background: #0A1B16; border-bottom: 1px solid #22C55E; } QLabel { color: #A7F3D0; background: transparent; font-weight: 500; }"));
+    bannerFrame_->setVisible(true);
+}
+
 void WrightMainWindow::hideBanner() {
+    if (bannerUndoBtn_) bannerUndoBtn_->setVisible(false);
     if (bannerFrame_) {
         bannerFrame_->setVisible(false);
     }
@@ -3178,7 +3843,7 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright RDE v2.1.0 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright RDE v2.2.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
         refreshLspStatus();
@@ -3354,6 +4019,10 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     gitPanel_->setWorkspaceRoot(workspaceRoot_);
     searchPanel_->setWorkspaceRoot(workspaceRoot_);
     ptyCtrl_->setWorkingDir(workspaceRoot_);
+    if (cicdPanel_) {
+        cicdPanel_->setSocketPath(socketPath_);
+        cicdPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
     if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
         (void)client_.setWorkspaceRootOnKernel(workspaceRoot_);
         (void)ptyCtrl_->startInteractiveShell(false);
@@ -3558,6 +4227,34 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
             setWorkspaceRoot(parentDir);
         }
     }
+    // Track BLAKE3 OCC ETag via crud_read and bind Ring 0 surface_open ownership.
+    if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
+        const QString rel = QDir(workspaceRoot_).relativeFilePath(absPath);
+        if (!rel.startsWith(QStringLiteral("../")) && !QDir::isAbsolutePath(rel)) {
+            const auto rd = client_.crudRead(workspaceRoot_, rel, 0, 1);
+            if (rd.ok && !rd.etag.isEmpty()) {
+                cv->setLastEtag(rd.etag);
+            }
+        }
+    }
+    if (client_.isConnected()) {
+        const auto so = client_.surfaceOpen(
+            QStringLiteral("EditorTab"),
+            windowId_,
+            QFileInfo(absPath).fileName(),
+            workspaceRoot_,
+            absPath);
+        if (so.ok) {
+            ManagedSurface ms;
+            ms.surfaceId = so.surfaceId;
+            ms.panelId = panelId;
+            ms.kind = QStringLiteral("EditorTab");
+            ms.filePath = absPath;
+            ms.widget = page;
+            managedSurfaces_[panelId] = ms;
+            surfaceIdToPanelId_[so.surfaceId] = panelId;
+        }
+    }
     astPanel_->populateSpans({}, buf.spans);
     if (cv->isTruncatedReadOnly()) {
         showBanner(
@@ -3652,19 +4349,56 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
     }
 
     const QString relPath = QDir(workspaceRoot_).relativeFilePath(absPath);
-    const auto tx = client_.applyVerifiedTransaction(
-        workspaceRoot_,
-        {ipc::TransactionFileWrite{relPath, currentText}},
-        commitMessage,
-        true);
-    if (!tx.ok || !tx.applied) {
-        if (!tx.violations.empty()) {
-            patchPanel_->reportViolations(tx.status, tx.violations);
-        } else {
-            patchPanel_->reportViolations(tx.status, {ipc::PremiseViolation{tx.status, tx.error}});
+    QString snapOpHash;
+    uint64_t filesWritten = 1;
+    const bool useCrudOcc = !cv->isUntitled() && !cv->lastEtag().isEmpty() &&
+                            !relPath.startsWith(QStringLiteral("../")) && !QDir::isAbsolutePath(relPath) &&
+                            QFileInfo::exists(absPath);
+    if (useCrudOcc) {
+        const auto upd = client_.crudUpdate(workspaceRoot_, relPath, currentText, cv->lastEtag(), true);
+        if (!upd.ok) {
+            if (upd.code == QStringLiteral("CONFLICT_ETAG_MISMATCH")) {
+                const QString msg = QStringLiteral("Save blocked: CONFLICT_ETAG_MISMATCH (%1 modified externally; reload before overwriting)")
+                                        .arg(relPath);
+                showBanner(msg, true);
+                patchPanel_->reportStatus(msg);
+                statusBar()->showMessage(msg, 5000);
+                return false;
+            }
+            if (!upd.violations.empty()) {
+                patchPanel_->reportViolations(upd.code, upd.violations);
+            } else {
+                patchPanel_->reportViolations(upd.code, {ipc::PremiseViolation{upd.code, upd.error}});
+            }
+            statusBar()->showMessage(QStringLiteral("Save blocked: ") + upd.code, 5000);
+            return false;
         }
-        statusBar()->showMessage(QStringLiteral("Transaction blocked: ") + tx.status, 5000);
-        return false;
+        cv->setLastEtag(upd.etag);
+        if (QFileInfo::exists(workspaceRoot_ + QStringLiteral("/.wright/oplog.db"))) {
+            const auto sn = client_.vcsSnapshot(workspaceRoot_, commitMessage);
+            if (sn.ok) snapOpHash = sn.opHash;
+        }
+    } else {
+        const auto tx = client_.applyVerifiedTransaction(
+            workspaceRoot_,
+            {ipc::TransactionFileWrite{relPath, currentText}},
+            commitMessage,
+            true);
+        if (!tx.ok || !tx.applied) {
+            if (!tx.violations.empty()) {
+                patchPanel_->reportViolations(tx.status, tx.violations);
+            } else {
+                patchPanel_->reportViolations(tx.status, {ipc::PremiseViolation{tx.status, tx.error}});
+            }
+            statusBar()->showMessage(QStringLiteral("Transaction blocked: ") + tx.status, 5000);
+            return false;
+        }
+        filesWritten = tx.filesWritten;
+        snapOpHash = tx.snapshotOpHash;
+        if (!relPath.startsWith(QStringLiteral("../")) && !QDir::isAbsolutePath(relPath)) {
+            const auto rd = client_.crudRead(workspaceRoot_, relPath, 0, 1);
+            if (rd.ok && !rd.etag.isEmpty()) cv->setLastEtag(rd.etag);
+        }
     }
 
     cv->markClean(currentText);
@@ -3680,8 +4414,8 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
     }
     patchPanel_->reportStatus(
         QStringLiteral("VERIFIED SAVE APPLIED (files=%1, snapshot=%2)")
-            .arg(tx.filesWritten)
-            .arg(tx.snapshotOpHash.isEmpty() ? QStringLiteral("none") : tx.snapshotOpHash.left(12)));
+            .arg(filesWritten)
+            .arg(snapOpHash.isEmpty() ? QStringLiteral("none") : snapOpHash.left(12)));
     syncUiToActivePanel();
     return true;
 }
@@ -4036,7 +4770,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright RDE v2.1.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright RDE v2.2.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -4088,7 +4822,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright RDE v2.1.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
+        QStringLiteral("Wright RDE v2.2.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -4112,8 +4846,28 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
     if (actionId == QStringLiteral("rde") || actionId == QStringLiteral("panel.rde") || actionId == QStringLiteral("toggle_rde")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.rde"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.rde"));
-        if (activityRail_) activityRail_->setLeftVisible(true);
+        if (activityRail_) activityRail_->setRightVisible(true);
         if (rdeSessionsPanel_) rdeSessionsPanel_->refresh();
+    } else if (actionId == QStringLiteral("cicd") || actionId == QStringLiteral("panel.cicd") || actionId == QStringLiteral("toggle_cicd")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.cicd"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.cicd"));
+        if (activityRail_) {
+            activityRail_->setRightVisible(true);
+            activityRail_->setActiveLeftIndex(5);
+        }
+        if (cicdPanel_) cicdPanel_->refreshAll();
+    } else if (actionId == QStringLiteral("new_tab")) {
+        (void)openSurfaceAtomic(QStringLiteral("EditorTab"));
+    } else if (actionId == QStringLiteral("new_terminal")) {
+        (void)openSurfaceAtomic(QStringLiteral("TerminalPanel"));
+    } else if (actionId == QStringLiteral("new_window")) {
+        (void)openWindowAtomic(workspaceRoot_);
+    } else if (actionId == QStringLiteral("force_kill_surface")) {
+        if (auto* g = dockHost_->activeGroup()) {
+            if (const auto* ap = g->activePanel()) {
+                (void)killSurfaceAtomic(ap->id);
+            }
+        }
     } else if (actionId == QStringLiteral("save_verified")) {
         (void)saveCurrentFile();
     } else if (actionId == QStringLiteral("index_workspace")) {
@@ -4221,12 +4975,30 @@ void WrightMainWindow::applyKeymapShortcuts() {
     if (dbgOverAct_) dbgOverAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("debug_step_over")));
     if (dbgIntoAct_) dbgIntoAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("debug_step_into")));
     if (blameAct_) blameAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("toggle_blame")));
-    if (keymapsAct_) keymapsAct_->setShortcut(keymapMgr_.keySequence(QStringLiteral("open_keymaps")));
+    if (keymapsAct_) {
+        const QString kmBind = keymapMgr_.binding(QStringLiteral("open_keymaps"));
+        keymapsAct_->setShortcut(
+            kmBind == QStringLiteral("Ctrl+Alt+K")
+                ? QKeySequence(QStringLiteral("Ctrl+K, Ctrl+S"))
+                : QKeySequence(kmBind));
+    }
+    if (newTabAct_) newTabAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+N")));
+    if (closeTabAct_) closeTabAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
+    if (newTerminalAct_) newTerminalAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
+    if (closePanelAct_) closePanelAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+W")));
+    if (newWindowAct_) newWindowAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+N")));
+    if (forceKillSurfaceAct_) forceKillSurfaceAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+K")));
+    if (focusCicdAct_) focusCicdAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+B")));
 }
 
 CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
     std::vector<CommandPaletteDialog::ActionEntry> actions = {
         {QStringLiteral("save_verified"), QStringLiteral("Save Verified (Double-Lock)"), QStringLiteral("Ctrl+S")},
+        {QStringLiteral("new_tab"), QStringLiteral("Surface: Atomic New Editor Tab"), QStringLiteral("Ctrl+N")},
+        {QStringLiteral("new_terminal"), QStringLiteral("Surface: Atomic New Terminal (PTY + eventfd)"), QStringLiteral("Ctrl+Shift+T")},
+        {QStringLiteral("new_window"), QStringLiteral("Window: Open Detached Secondary Window"), QStringLiteral("Ctrl+Shift+N")},
+        {QStringLiteral("force_kill_surface"), QStringLiteral("Surface: Force Kill Active Surface & Process"), QStringLiteral("Ctrl+Alt+K")},
+        {QStringLiteral("panel.cicd"), QStringLiteral("CI/CD: Focus Sovereign Air-Gapped CI/CD Engine"), QStringLiteral("Ctrl+Shift+B")},
         {QStringLiteral("index_workspace"), QStringLiteral("Index Workspace Graph"), QStringLiteral("")},
         {QStringLiteral("inspect_nhop"), QStringLiteral("Inspect N-Hop FFI Neighborhood"), QStringLiteral("")},
         {QStringLiteral("ecc_scrub"), QStringLiteral("Run ECC RS(4,2) Integrity Scrub"), QStringLiteral("")},
@@ -4334,7 +5106,7 @@ struct M16Sandbox {
 
 void writeSandboxFile(const std::filesystem::path& p, const std::string& content) {
     const std::string s = p.string();
-    if (s.rfind("/tmp/wright-m16-", 0) != 0) {
+    if (s.rfind("/tmp/wright-m16-", 0) != 0 && s.rfind("/tmp/wright-m22-", 0) != 0) {
         std::abort();
     }
     std::filesystem::create_directories(p.parent_path());
@@ -4573,7 +5345,7 @@ int runRealRepoFalsification(const QString& socketPath) {
 
     // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v2.0.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -5345,8 +6117,8 @@ int runDailyDriverM185Gate(const QString& socketPath) {
     }
 
     // 1. Version parity check: exact v2.0.0 on UI + Kernel
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)"))) {
         std::cerr << "FAIL F13.5: version skew title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -5400,7 +6172,17 @@ int runDailyDriverM185Gate(const QString& socketPath) {
     const QString termTxt = win.ptyPanel()->consoleText();
     if (!termTxt.contains(QStringLiteral("subdir")) ||
         termTxt.contains(QStringLiteral("job or tool not found: cd"))) {
-        std::cerr << "FAIL F13.5: persistent shell cd/pwd failed: " << termTxt.toStdString() << "\n";
+        const uint64_t jid = win.ptyPanel()->activeJobId();
+        const auto directRd = (jid > 0) ? win.kernelClient().jobRead(jid, 0, 4096) : wright::ipc::JobReadResult{};
+        std::cerr << "FAIL F13.5: persistent shell cd/pwd failed: job=" << jid
+                  << " shellActive=" << win.ptyPanel()->isShellActive()
+                  << " hasWake=" << win.ptyPanel()->hasEventWake()
+                  << " polling=" << win.ptyPanel()->isPolling()
+                  << " status=[" << win.ptyPanel()->statusText().toStdString() << "]"
+                  << " directOk=" << directRd.ok << " directState=" << directRd.state.toStdString()
+                  << " directBytes=" << directRd.rawData.size()
+                  << " directData=[" << QString::fromUtf8(directRd.rawData).left(200).toStdString() << "]"
+                  << " termTxt=[" << termTxt.toStdString() << "]\n";
         return 1;
     }
 
@@ -5882,8 +6664,8 @@ int runFlagshipV200Gate(const QString& sockPath) {
         std::cerr << "FAIL F15: connectKernel failed\n";
         return 1;
     }
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)"))) {
         std::cerr << "FAIL F15: v2.0.0 version parity failed: title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -6119,10 +6901,10 @@ int runFlagshipV200Gate(const QString& sockPath) {
     // F16: M21 RdeMuxRbacAndShells
     {
         // version parity
-        if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)")) ||
-            !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)")) ||
-            win.kernelVersion() != QStringLiteral("2.1.0")) {
-            std::cerr << "FAIL F16: version parity Wright RDE v2.1.0 (Kernel v2.1.0) not met\n"; return 1;
+        if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
+            !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
+            win.kernelVersion() != QStringLiteral("2.2.0")) {
+            std::cerr << "FAIL F16: version parity Wright RDE v2.2.0 (Kernel v2.2.0) not met\n"; return 1;
         }
         if (!win.rdePanel()) { std::cerr << "FAIL F16: RdeSessionsPanel missing\n"; return 1; }
         (void)win.dockHost()->focusPanel(QStringLiteral("panel.rde"));
@@ -6175,7 +6957,7 @@ int runFlagshipV200Gate(const QString& sockPath) {
         const QPixmap shot = win.grab();
         if (!shot.save(capPath)) { std::cerr << "FAIL F16: failed saving " << capPath.toStdString() << "\n"; return 1; }
         std::cout << "VISUAL_CAPTURE_M21: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height() << ", " << QFileInfo(capPath).size() << " bytes)\n";
-        std::cout << "PASS F16: M21 RdeMuxRbacAndShells (K=16 SHM + RdeTier RBAC POLICY_BLOCKED + BLAKE3 audit + agnostic shells + Wright RDE v2.1.0) OK\n";
+        std::cout << "PASS F16: M21 RdeMuxRbacAndShells (K=16 SHM + RdeTier RBAC POLICY_BLOCKED + BLAKE3 audit + agnostic shells + Wright RDE v2.2.0) OK\n";
     }
 
     // H3: UI Stall Watchdog, >4 MiB Read-Only Data-Loss Guard & Interactive Shell Preservation
@@ -6271,6 +7053,24 @@ int runFlagshipV200Gate(const QString& sockPath) {
             std::cerr << "FAIL H3: setWorkspaceRoot killed active interactive shell #" << liveShellId << "\n";
             return 1;
         }
+        if (!win.ptyPanel()->hasEventWake() || win.ptyPanel()->isPolling()) {
+            std::cerr << "FAIL H3: expected QSocketNotifier eventfd wake active with zero polling timer (wake="
+                      << win.ptyPanel()->hasEventWake() << ", polling=" << win.ptyPanel()->isPolling() << ")\n";
+            return 1;
+        }
+        // Prove delayed output > 550ms (past old 320ms cutoff) renders automatically with zero extra Enter/input.
+        win.ptyPanel()->dispatchShellText(QStringLiteral("sleep 0.55 && echo PUSH_WAKE_550MS_OK\n"));
+        const QRegularExpression kDelayedWakeRe(QStringLiteral(R"((?:^|\n)PUSH_WAKE_550MS_OK(?:\r|\n|$))"));
+        const auto wakeDl = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!kDelayedWakeRe.match(win.ptyPanel()->consoleText()).hasMatch() &&
+               std::chrono::steady_clock::now() < wakeDl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        if (!kDelayedWakeRe.match(win.ptyPanel()->consoleText()).hasMatch() || win.ptyPanel()->isPolling()) {
+            std::cerr << "FAIL H3: delayed >550ms PTY output did not auto-render via eventfd push wake\n";
+            return 1;
+        }
         if (win.maxMainThreadStallMs() > 32ULL || win.stallCount() > 0) {
             std::cerr << "FAIL H3: UI main-thread stall exceeded 32ms during async workspace scan (max="
                       << win.maxMainThreadStallMs() << " ms, count=" << win.stallCount() << ")\n";
@@ -6279,7 +7079,7 @@ int runFlagshipV200Gate(const QString& sockPath) {
         (void)win.ptyPanel()->cancelActiveJob(true);
         std::cout << "PASS H3: StallWatchdog(max=" << win.maxMainThreadStallMs()
                   << "ms <= 32ms) + >4MiB ReadOnlyLock(0 bytes written) + LiveShellPreserved(#"
-                  << liveShellId << ") OK\n";
+                  << liveShellId << ") + EventfdPush550ms(zero-poll) OK\n";
     }
 
     // H5: Autonomous SIGKILL Daemon Recovery + Stale Artifact Sweep
@@ -6339,8 +7139,368 @@ int runFlagshipV200Gate(const QString& sockPath) {
         }
         h5Win.stopOwnedDaemon();
         std::cout << "PASS H5: SIGKILL Daemon Recovery (pid1=" << pid1 << " -> pid2=" << pid2
-                  << ", ping=2.1.0 OK) + Clean Owned-Daemon Shutdown OK\n";
+                  << ", ping=2.2.0 OK) + Clean Owned-Daemon Shutdown OK\n";
     }
+    return 0;
+}
+
+int runM22AtomicCrudCiCdGate(const QString& socketPath) {
+    using namespace wright::ui;
+    using namespace wright::dock;
+
+    struct M22UiBox {
+        std::filesystem::path root;
+        M22UiBox() {
+            root = std::filesystem::path("/tmp") /
+                   ("wright-m22-ui-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(root / "src");
+            std::filesystem::create_directories(root / ".wright");
+        }
+        ~M22UiBox() {
+            const std::string s = root.string();
+            if (s.rfind("/tmp/wright-m22-", 0) == 0) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+        M22UiBox(const M22UiBox&) = delete;
+        M22UiBox& operator=(const M22UiBox&) = delete;
+        [[nodiscard]] QString qpath(const char* rel = nullptr) const {
+            return rel ? QString::fromStdString((root / rel).string())
+                       : QString::fromStdString(root.string());
+        }
+    } box;
+
+    WrightMainWindow win(socketPath, box.qpath());
+    win.resize(1440, 900);
+    win.show();
+    if (!win.ensureKernelConnected(false)) {
+        std::cerr << "FAIL F17: could not connect to test daemon at " << socketPath.toStdString() << "\n";
+        return 1;
+    }
+    QCoreApplication::processEvents();
+
+    // 1. Version Parity Check
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
+        win.kernelVersion() != QStringLiteral("2.2.0")) {
+        std::cerr << "FAIL F17: version parity mismatch title=" << win.windowTitle().toStdString()
+                  << " status=" << win.statusBarText().toStdString() << "\n";
+        return 1;
+    }
+
+    // Verify every DockTabGroup has a visible [+] button
+    for (DockTabGroup* g : win.dockHost()->allGroups()) {
+        if (!g->newTabBtn()) {
+            std::cerr << "FAIL F17: DockTabGroup missing [+] new-tab button\n";
+            return 1;
+        }
+    }
+
+    // 2. Atomic Surface Open / Close / Force-Kill & Multi-Window Proof
+    const QString untitledSurf = win.openSurfaceAtomic(QStringLiteral("EditorTab"));
+    if (untitledSurf.isEmpty() || win.tabCount() < 1) {
+        std::cerr << "FAIL F17: openSurfaceAtomic(EditorTab) failed\n";
+        return 1;
+    }
+    if (!win.closeSurfaceAtomic(untitledSurf, true) || win.tabCount() != 0) {
+        std::cerr << "FAIL F17: closeSurfaceAtomic(EditorTab) failed (tabCount=" << win.tabCount() << ")\n";
+        return 1;
+    }
+
+    // Open a second independent terminal surface in a right split, launch sleep 30, then Force Kill!
+    DockTabGroup* termGrp = win.dockHost()->findGroupForPanel(QStringLiteral("panel.terminal"));
+    const QString extraTermSurf = win.openSurfaceAtomic(
+        QStringLiteral("TerminalPanel"),
+        QStringLiteral("Term-F17"),
+        termGrp,
+        DropZone::Right);
+    if (extraTermSurf.isEmpty()) {
+        std::cerr << "FAIL F17: openSurfaceAtomic(TerminalPanel) failed\n";
+        return 1;
+    }
+    const QString extraTermPanelId = win.panelIdForSurface(extraTermSurf);
+    auto* extraTerm = win.terminalForPanel(extraTermPanelId);
+    if (!extraTerm || !extraTerm->isShellActive() || !extraTerm->hasEventWake()) {
+        std::cerr << "FAIL F17: second terminal surface missing live PTY or eventfd wake\n";
+        return 1;
+    }
+    const uint64_t termJobId = extraTerm->activeJobId();
+    int64_t termPid = -1;
+    for (const auto& j : win.kernelClient().jobList().jobs) {
+        if (j.jobId == termJobId) {
+            termPid = j.pid;
+            break;
+        }
+    }
+    if (termPid <= 1) {
+        std::cerr << "FAIL F17: could not resolve PID for terminal job #" << termJobId << "\n";
+        return 1;
+    }
+    extraTerm->dispatchShellText(QStringLiteral("sleep 30 &\n"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    QCoreApplication::processEvents();
+
+    if (!win.killSurfaceAtomic(extraTermSurf)) {
+        std::cerr << "FAIL F17: killSurfaceAtomic failed\n";
+        return 1;
+    }
+    QCoreApplication::processEvents();
+    if (::kill(static_cast<pid_t>(termPid), 0) == 0 || errno != ESRCH) {
+        std::cerr << "FAIL F17: killed terminal PID " << termPid << " still alive (orphan!)\n";
+        return 1;
+    }
+    if (::kill(-static_cast<pid_t>(termPid), 0) == 0 || errno != ESRCH) {
+        std::cerr << "FAIL F17: killed terminal PGID -" << termPid << " still has orphan members\n";
+        return 1;
+    }
+    if (win.dockHost()->countEmptyGroups() != 0 || win.dockHost()->countBrokenSplitters() != 0) {
+        std::cerr << "FAIL F17: BSP tree left ghost empty groups (" << win.dockHost()->countEmptyGroups()
+                  << ") or broken splitters (" << win.dockHost()->countBrokenSplitters() << ")\n";
+        return 1;
+    }
+
+    // Open & atomically close detached secondary window without disturbing primary daemon
+    WrightMainWindow* secWin = win.openWindowAtomic(box.qpath());
+    if (!secWin || !secWin->isSecondaryWindow() || !secWin->kernelClient().isConnected() ||
+        win.secondaryWindowCount() != 1) {
+        std::cerr << "FAIL F17: openWindowAtomic failed\n";
+        return 1;
+    }
+    const QString secTab = secWin->openSurfaceAtomic(QStringLiteral("EditorTab"));
+    if (secTab.isEmpty()) {
+        std::cerr << "FAIL F17: secondary window openSurfaceAtomic failed\n";
+        return 1;
+    }
+    if (!win.closeWindowAtomic(secWin, false) || win.secondaryWindowCount() != 0) {
+        std::cerr << "FAIL F17: closeWindowAtomic failed\n";
+        return 1;
+    }
+    const auto pingAfterSec = win.kernelClient().ping();
+    if (!pingAfterSec.ok || pingAfterSec.version != QStringLiteral("2.2.0")) {
+        std::cerr << "FAIL F17: closing secondary window disrupted primary daemon!\n";
+        return 1;
+    }
+
+    // 3. Full-Scale Explorer CRUD, OCC Conflict & Sovereign Trash Restore Proof
+    const auto dirRes = win.workspacePanel()->createEntry(QStringLiteral("src/m22"), true);
+    if (!dirRes.ok) {
+        std::cerr << "FAIL F17: crud_create(dir) failed: " << dirRes.error.toStdString() << "\n";
+        return 1;
+    }
+    const QString quadSource = QStringLiteral(
+        "pub fn manifold_norm(x: f128) -> f128 {\n"
+        "    x * x\n"
+        "}\n");
+    const auto fileRes = win.workspacePanel()->createEntry(QStringLiteral("src/m22/kernel.rs"), false, quadSource);
+    if (!fileRes.ok || fileRes.etag.size() != 64) {
+        std::cerr << "FAIL F17: crud_create(file) failed: " << fileRes.error.toStdString() << "\n";
+        return 1;
+    }
+    const QString origAbs = box.qpath("src/m22/kernel.rs");
+    if (!win.openFileInViewport(origAbs, false) || !win.codeView() || win.codeView()->lastEtag().isEmpty()) {
+        std::cerr << "FAIL F17: openFileInViewport did not track OCC etag\n";
+        return 1;
+    }
+
+    // Simulate external modification -> OCC stale-etag save MUST fail with CONFLICT_ETAG_MISMATCH
+    const QString externalDisk = QStringLiteral(
+        "pub fn manifold_norm(x: f128) -> f128 {\n"
+        "    x * x + 42.0\n"
+        "}\n");
+    writeSandboxFile(box.root / "src" / "m22" / "kernel.rs", externalDisk.toStdString());
+    win.codeView()->setPlainText(QStringLiteral("pub fn manifold_norm(x: f128) -> f128 {\n    x * x + 99.0\n}\n"));
+    if (win.saveCurrentFile(QStringLiteral("must conflict")) ||
+        !win.bannerText().contains(QStringLiteral("CONFLICT_ETAG_MISMATCH")) ||
+        readSandboxFile(box.root / "src" / "m22" / "kernel.rs") != externalDisk.toStdString()) {
+        std::cerr << "FAIL F17: OCC stale-etag conflict did not block clobber\n";
+        return 1;
+    }
+    // Reload clean buffer from disk
+    {
+        wright::ipc::OpenBufferResult tmpBuf;
+        (void)win.codeView()->loadBuffer(origAbs, win.kernelClient(), tmpBuf);
+        const auto rdFresh = win.kernelClient().crudRead(box.qpath(), QStringLiteral("src/m22/kernel.rs"), 0, 1);
+        if (rdFresh.ok) win.codeView()->setLastEtag(rdFresh.etag);
+    }
+
+    // Rename file via Explorer CRUD -> open tab path & title MUST update cleanly!
+    const auto renRes = win.workspacePanel()->renameEntry(
+        QStringLiteral("src/m22/kernel.rs"),
+        QStringLiteral("src/m22/kernel_renamed.rs"));
+    const QString renamedAbs = box.qpath("src/m22/kernel_renamed.rs");
+    if (!renRes.ok || !win.codeView() || win.codeView()->currentPath() != renamedAbs) {
+        std::cerr << "FAIL F17: crud_rename did not sync live open editor tab path\n";
+        return 1;
+    }
+
+    // Delete file to Sovereign Trash -> open tab closes atomically & tombstone created
+    const auto preDelRead = win.kernelClient().crudRead(box.qpath(), QStringLiteral("src/m22/kernel_renamed.rs"));
+    const auto delRes = win.workspacePanel()->deleteEntry(QStringLiteral("src/m22/kernel_renamed.rs"));
+    if (!delRes.ok || delRes.tombstoneId.isEmpty() || win.tabCount() != 0 ||
+        !QFileInfo::exists(box.qpath() + QStringLiteral("/.wright/trash/") + delRes.tombstoneId + QStringLiteral("/manifest.json"))) {
+        std::cerr << "FAIL F17: crud_delete did not close tab atomically or write Sovereign Trash tombstone\n";
+        return 1;
+    }
+
+    // Restore from Sovereign Trash -> byte-exact BLAKE3 parity!
+    const auto rstRes = win.workspacePanel()->restoreTombstone(delRes.tombstoneId);
+    if (!rstRes.ok || rstRes.blake3Hash != preDelRead.blake3Hash ||
+        readSandboxFile(box.root / "src" / "m22" / "kernel_renamed.rs") != externalDisk.toStdString()) {
+        std::cerr << "FAIL F17: crud_restore BLAKE3 parity mismatch\n";
+        return 1;
+    }
+
+    // Secret denylist (.env) MUST be hard-blocked with POLICY_BLOCKED
+    const auto envBlocked = win.kernelClient().crudCreate(
+        box.qpath(), QStringLiteral(".env"), QStringLiteral("file"), QStringLiteral("TOKEN=secret"));
+    if (envBlocked.ok || envBlocked.code != QStringLiteral("POLICY_BLOCKED")) {
+        std::cerr << "FAIL F17: .env crud_create was not POLICY_BLOCKED\n";
+        return 1;
+    }
+
+    // 4. Full-Scale CiCdPanel DAG, Provenance, Rollback & Premise-Poison Gate Proof
+    writeSandboxFile(
+        box.root / ".wright" / "ci.json",
+        "{\n"
+        "  \"name\": \"wright-m22-sovereign-ci\",\n"
+        "  \"version\": \"2.2.0\",\n"
+        "  \"stages\": [\n"
+        "    { \"id\": \"premise\", \"name\": \"Verify Premise\", \"phase\": \"VERIFY_PREMISE\", \"depends_on\": [] },\n"
+        "    { \"id\": \"build\",   \"name\": \"Build Artifact\", \"phase\": \"BUILD\", \"depends_on\": [\"premise\"], \"command\": \"/bin/sh\", \"args\": [\"-c\", \"mkdir -p dist && cat src/release_ver.txt > dist/payload.txt && echo BUILD_M22_OK\"], \"artifacts\": [\"dist/payload.txt\"] },\n"
+        "    { \"id\": \"test\",    \"name\": \"Run Tests\",      \"phase\": \"TEST\",  \"depends_on\": [\"build\"], \"command\": \"/bin/sh\", \"args\": [\"-c\", \"test -s dist/payload.txt && echo TESTS_M22_PASS\"] },\n"
+        "    { \"id\": \"pkg\",     \"name\": \"Package BLAKE3\", \"phase\": \"PACKAGE\", \"depends_on\": [\"test\"], \"artifacts\": [\"dist/payload.txt\"] },\n"
+        "    { \"id\": \"deploy\",  \"name\": \"Deploy Local\",   \"phase\": \"DEPLOY_LOCAL\", \"depends_on\": [\"pkg\"] }\n"
+        "  ]\n"
+        "}\n");
+
+    auto* cicd = win.cicdPanel();
+    if (!cicd) {
+        std::cerr << "FAIL F17: CiCdPanel missing\n";
+        return 1;
+    }
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.cicd"));
+    if (!cicd->loadSpec()) {
+        std::cerr << "FAIL F17: CiCdPanel::loadSpec failed\n";
+        return 1;
+    }
+
+    // Run CI+CD v1
+    writeSandboxFile(box.root / "src" / "release_ver.txt", "WRIGHT_CD_V1\n");
+    if (!cicd->startRun(true) || !cicd->waitForRunFinished(15000)) {
+        std::cerr << "FAIL F17: CI+CD v1 did not finish\n";
+        return 1;
+    }
+    const auto runV1 = cicd->lastRunStatus();
+    if (runV1.status != QStringLiteral("PASSED") || !runV1.premisePassed || runV1.releaseId.isEmpty() ||
+        !QFileInfo::exists(runV1.provenancePath)) {
+        std::cerr << "FAIL F17: CI+CD v1 failed (status=" << runV1.status.toStdString()
+                  << " premise=" << runV1.premisePassed
+                  << " release=" << runV1.releaseId.toStdString()
+                  << " err=" << runV1.error.toStdString() << ")\n";
+        for (const auto& st : runV1.stages) {
+            std::cerr << "  stage=" << st.stageId.toStdString() << " phase=" << st.phase.toStdString()
+                      << " status=" << st.status.toStdString() << " err=" << st.error.toStdString()
+                      << " log=" << st.log.trimmed().toStdString() << "\n";
+        }
+        return 1;
+    }
+
+    // Run CI+CD v2
+    writeSandboxFile(box.root / "src" / "release_ver.txt", "WRIGHT_CD_V2\n");
+    if (!cicd->startRun(true) || !cicd->waitForRunFinished(15000)) {
+        std::cerr << "FAIL F17: CI+CD v2 did not finish\n";
+        return 1;
+    }
+    const auto runV2 = cicd->lastRunStatus();
+    if (runV2.status != QStringLiteral("PASSED") || runV2.releaseId.isEmpty() || runV2.releaseId == runV1.releaseId) {
+        std::cerr << "FAIL F17: CI+CD v2 failed\n";
+        return 1;
+    }
+
+    // Select v1 in Releases table and click [Rollback to Selected]
+    cicd->refreshReleases();
+    int v1Row = -1;
+    for (int r = 0; r < cicd->releasesTable()->rowCount(); ++r) {
+        if (auto* it = cicd->releasesTable()->item(r, 0); it && it->data(Qt::UserRole).toString() == runV1.releaseId) {
+            v1Row = r;
+            break;
+        }
+    }
+    if (v1Row < 0) {
+        std::cerr << "FAIL F17: release v1 not found in CiCdPanel releasesTable\n";
+        return 1;
+    }
+    cicd->releasesTable()->selectRow(v1Row);
+    cicd->rollbackButton()->click();
+    QCoreApplication::processEvents();
+    const std::filesystem::path curRelLink = box.root / ".wright" / "releases" / "current";
+    if (std::filesystem::read_symlink(curRelLink).string() != runV1.releaseId.toStdString() ||
+        readSandboxFile(curRelLink / "dist" / "payload.txt") != "WRIGHT_CD_V1\n") {
+        std::cerr << "FAIL F17: UI [Rollback to Selected] did not swap .wright/releases/current to v1\n";
+        return 1;
+    }
+
+    // Poison src/m22/kernel_renamed.rs with f128 -> f64 downgrade -> DEPLOY_LOCAL MUST be blocked!
+    writeSandboxFile(
+        box.root / "src" / "m22" / "kernel_renamed.rs",
+        "pub fn manifold_norm(x: f64) -> f64 {\n    x * x\n}\n");
+    if (!cicd->startRun(true) || !cicd->waitForRunFinished(15000)) {
+        std::cerr << "FAIL F17: poisoned CI+CD run did not finish\n";
+        return 1;
+    }
+    const auto poisonedRun = cicd->lastRunStatus();
+    if (poisonedRun.status != QStringLiteral("FAILED") || poisonedRun.premisePassed ||
+        !poisonedRun.releaseId.isEmpty() ||
+        std::filesystem::read_symlink(curRelLink).string() != runV1.releaseId.toStdString()) {
+        std::cerr << "FAIL F17: poisoned f128->f64 edit was not blocked from DEPLOY_LOCAL!\n";
+        return 1;
+    }
+
+    // Restore clean file + run clean pass so screenshot shows crisp green DAG, open tabs with [+]/[x], and Explorer CRUD strip
+    writeSandboxFile(box.root / "src" / "m22" / "kernel_renamed.rs", externalDisk.toStdString());
+    if (!cicd->startRun(true) || !cicd->waitForRunFinished(15000)) {
+        std::cerr << "FAIL F17: final clean CI+CD run failed\n";
+        return 1;
+    }
+    (void)win.openFileInViewport(renamedAbs, false);
+    const QString auxTab = win.openSurfaceAtomic(QStringLiteral("EditorTab"));
+    (void)win.workspacePanel()->refreshWorkspace();
+    if (win.workspacePanel()->treeView()) {
+        win.workspacePanel()->treeView()->expandAll();
+    }
+    (void)win.dockHost()->focusPanel(QStringLiteral("editor:") + renamedAbs);
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.explorer"));
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.cicd"));
+    win.hideBanner();
+    win.statusBar()->clearMessage();
+    win.resize(1440, 900);
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    QCoreApplication::processEvents();
+
+    const QString capPath = QStringLiteral("/mnt/kira1/build/wright-sde/m22_atomic_crud_cicd.png");
+    const QPixmap shot = win.grab();
+    if (shot.width() != 1440 || shot.height() != 900 || !shot.save(capPath)) {
+        std::cerr << "FAIL F17: visual capture failed (" << shot.width() << "x" << shot.height() << ")\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M22: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height()
+              << ", " << QFileInfo(capPath).size() << " bytes)\n";
+
+    // Clean close of temporary tabs before returning so zero surfaces/jobs linger into idle check
+    (void)win.closeSurfaceAtomic(auxTab, true);
+    win.closeAllOwnedSurfaces(true);
+    if (win.ptyPanel()) {
+        (void)win.ptyPanel()->cancelActiveJob(true);
+    }
+    cicd->detachStageWakeNotifier();
+    if (cicd->hasActiveWakeNotifier()) {
+        std::cerr << "FAIL F17: CiCdPanel leaked active wake notifier at rest\n";
+        return 1;
+    }
+
+    std::cout << "PASS F17: M22 AtomicSurfacesCrudAndCiCd (Atomic Open/Close/ForceKill 0-orphan + DetachedWindow + Explorer CRUD/OCC/TrashRestore + CiCdPanel DAG/Provenance/Rollback/PremiseBlock + Wright RDE v2.2.0) OK\n";
     return 0;
 }
 
@@ -6359,7 +7519,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("2.1.0")) {
+    if (win.kernelVersion() != QStringLiteral("2.2.0")) {
         std::cerr << "FAIL: expected kernel version 2.0.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
@@ -6382,7 +7542,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.1.0 (Kernel v2.1.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }
@@ -6655,7 +7815,13 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         ptyOut.contains(QStringLiteral("\x1b[32m")) ||
         ptyOut.contains(QStringLiteral("x1b[32m")) ||
         win.ptyPanel()->isPolling()) {
-        std::cerr << "FAIL F8: interactive PTY check failed\n";
+        std::cerr << "FAIL F8: interactive PTY check failed (ready="
+                  << kReadyLineRe.match(ptyOut).hasMatch()
+                  << " echo=" << kEchoLineRe.match(ptyOut).hasMatch()
+                  << " wake=" << win.ptyPanel()->hasEventWake()
+                  << " polling=" << win.ptyPanel()->isPolling()
+                  << " jobRunning=" << win.ptyPanel()->isJobRunning()
+                  << " tail=" << ptyOut.right(240).toStdString() << ")\n";
         return 1;
     }
 
@@ -6808,35 +7974,47 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     // F11: Real-Repo Structural Parity & Visual Frame Captures against /home/kira0/wright-sde (READ-ONLY)
     // Release SHM lease cleanly from sandbox window first so F11 attaches via SHM directly!
     cli.disconnectFromKernel();
+    auto reclaimWindowBuffers = []() {
+        for (int pass = 0; pass < 3; ++pass) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        }
+        QPixmapCache::clear();
+#ifdef __GLIBC__
+        ::malloc_trim(0);
+#endif
+    };
     if (runRealRepoFalsification(win.socketPath()) != 0) {
         return 1;
     }
+    reclaimWindowBuffers();
     if (runUniversalSurfacesGate(win.socketPath()) != 0) {
         return 1;
     }
+    reclaimWindowBuffers();
     if (runPipelineStudioM18Gate(win.socketPath()) != 0) {
         return 1;
     }
+    reclaimWindowBuffers();
     if (runDailyDriverM185Gate(win.socketPath()) != 0) {
         return 1;
     }
+    reclaimWindowBuffers();
     if (runCodeIntelligenceM19Gate(win.socketPath()) != 0) {
         return 1;
     }
+    reclaimWindowBuffers();
     if (runFlagshipV200Gate(win.socketPath()) != 0) {
         return 1;
     }
-
-    // Flush deferred Wayland buffer deletions & return freed arenas to OS before VmRSS gate
-    for (int flushPass = 0; flushPass < 2; ++flushPass) {
-        QCoreApplication::processEvents();
-        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-        QCoreApplication::processEvents();
+    reclaimWindowBuffers();
+    if (runM22AtomicCrudCiCdGate(win.socketPath()) != 0) {
+        return 1;
     }
-    QPixmapCache::clear();
-#ifdef __GLIBC__
-    ::malloc_trim(0);
-#endif
+
+    // Flush deferred Wayland buffer releases & return freed arenas to OS before VmRSS gate
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    reclaimWindowBuffers();
 
     const double uiRss = readVmRssMiB(QStringLiteral("/proc/self/status"));
     std::cout << "wright-ui VmRSS: " << uiRss << " MiB\n";

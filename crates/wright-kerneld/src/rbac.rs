@@ -178,16 +178,20 @@ fn read_urandom32() -> Result<[u8; 32], RbacError> {
 /// Map an RPC method to its minimum required `RdeTier`.
 pub fn required_tier(method: &str) -> RdeTier {
     match method {
-        // Tier 3: state-mutating approvals + commits
+        // Tier 3: state-mutating approvals + commits + sovereign workspace mutations + CD rollback
         "apply_patch" | "apply_verified_transaction" | "pipeline_apply_bundle"
         | "git_stage_file" | "git_unstage_file" | "git_stage_hunk" | "git_unstage_hunk"
-        | "git_discard_file" | "git_commit_verified" | "git_checkout_branch" | "rde_session_revoke" => RdeTier::Tier3Commit,
-        // Tier 2: bounded execution
+        | "git_discard_file" | "git_commit_verified" | "git_checkout_branch" | "rde_session_revoke"
+        | "crud_create" | "crud_update" | "crud_rename" | "crud_delete" | "crud_restore"
+        | "cicd_rollback" => RdeTier::Tier3Commit,
+        // Tier 2: bounded execution + surface lifecycle + CI execution
         "job_spawn" | "shell_spawn" | "pipeline_start" | "pipeline_step" | "debug_launch" | "debug_command"
-        | "job_write" | "job_resize" | "job_cancel" | "job_interrupt" => RdeTier::Tier2Execute,
+        | "job_write" | "job_resize" | "job_cancel" | "job_interrupt"
+        | "surface_open" | "surface_commit" | "surface_bind_resource" | "surface_close" | "surface_kill"
+        | "cicd_run_start" | "cicd_cancel" | "cicd_kill" => RdeTier::Tier2Execute,
         // Tier 1: propose into quarantine only
         "workspace_replace_quarantine" | "agent_propose" | "validate_premise" | "validate_premise_ast" => RdeTier::Tier1Propose,
-        // Tier 0: everything else (reads, ping, RDE reads, shell list, etc.)
+        // Tier 0: reads, ping, RDE reads, shell list, surface_list, crud_read, crud_list_trash, cicd_load_spec/status/list
         _ => RdeTier::Tier0Observe,
     }
 }
@@ -495,6 +499,81 @@ impl RbacBroker {
         drop(sessions);
         self.record(&sid, &actor, role, tier, method, AuditDecision::Allow, "");
         Ok(tier)
+    }
+
+    /// Resolve caller identity `(session_id, actor_id, role, tier)` for audit and ownership checks.
+    pub fn resolve_actor(&self, session_token: Option<&str>) -> (String, String, ActorRole, RdeTier) {
+        let Some(token) = session_token.filter(|t| !t.is_empty()) else {
+            return (
+                "local-primary".to_string(),
+                "local-operator".to_string(),
+                ActorRole::HumanOperator,
+                RdeTier::Tier3Commit,
+            );
+        };
+        let sid = {
+            let idx = self.lock_or_recover(&self.token_index);
+            idx.get(token).cloned()
+        };
+        let Some(sid) = sid else {
+            return (
+                String::new(),
+                "unknown".to_string(),
+                ActorRole::ReadOnlyObserver,
+                RdeTier::Tier0Observe,
+            );
+        };
+        let sessions = self.lock_or_recover(&self.sessions);
+        if let Some(s) = sessions.get(&sid)
+            && !s.revoked
+        {
+            return (sid, s.actor_id.clone(), s.role, s.tier);
+        }
+        (
+            sid,
+            "unknown".to_string(),
+            ActorRole::ReadOnlyObserver,
+            RdeTier::Tier0Observe,
+        )
+    }
+
+    /// Dynamic minimum-tier gate for parameterized RPCs (e.g. `cicd_run_start(deploy=true)` or cross-actor `surface_kill`).
+    pub fn enforce_min_tier(
+        &self,
+        session_token: Option<&str>,
+        method: &str,
+        required: RdeTier,
+        reason: &str,
+    ) -> Result<RdeTier, PolicyBlocked> {
+        let (sid, actor, role, tier) = self.resolve_actor(session_token);
+        if !tier.at_least(required) {
+            let detail = format!(
+                "actor '{actor}' ({}) denied '{method}' ({reason}; requires {})",
+                tier.as_str(),
+                required.as_str()
+            );
+            self.record(&sid, &actor, role, tier, method, AuditDecision::PolicyBlocked, &detail);
+            return Err(PolicyBlocked {
+                actor_id: actor,
+                tier,
+                method: method.to_string(),
+                required_tier: required,
+                detail,
+            });
+        }
+        Ok(tier)
+    }
+
+    /// Record a domain policy block (secret denylist, confinement escape, etc.) in the BLAKE3 audit chain.
+    pub fn record_policy_blocked(&self, session_token: Option<&str>, method: &str, detail: &str) {
+        let (sid, actor, role, tier) = self.resolve_actor(session_token);
+        self.record(&sid, &actor, role, tier, method, AuditDecision::PolicyBlocked, detail);
+    }
+
+    /// Record a verified domain action receipt in the BLAKE3 audit chain.
+    pub fn record_audit_event(&self, session_token: Option<&str>, method: &str, detail: &str) {
+        let (sid, actor, role, tier) = self.resolve_actor(session_token);
+        self.record(&sid, &actor, role, tier, method, AuditDecision::Allow, detail);
     }
 
     pub fn audit_log(&self, limit: usize) -> Vec<AuditEvent> {

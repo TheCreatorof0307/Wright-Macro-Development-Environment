@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -20,10 +21,13 @@
 #include <linux/futex.h>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <thread>
 #include <vector>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -967,7 +971,7 @@ struct WrightKernelClient::AsyncWorkerState {
                         m->emplace_back(MsgValue::fromStr("request_id"), MsgValue(task.requestId));
                     }
                     resp = workerClient.callUdsRpc(req, remTimeout, err, task.cancelFlag.get());
-                    if (!resp && !workerClient.isConnected()) {
+                    if (!resp) {
                         workerClient.disconnectFromKernel();
                         connectedSock.clear();
                     }
@@ -1320,6 +1324,19 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
     auto remainingMs = [&deadline]() -> int {
         return remainingMsCeil(deadline);
     };
+    // RAII framing guard: if we abort/cancel/timeout/fail after writing bytes onto the UDS stream,
+    // immediately abort the socket so unread server response bytes can never desynchronize a later RPC.
+    struct StreamFramingGuard {
+        QLocalSocket& sock;
+        bool armed{true};
+        ~StreamFramingGuard() {
+            if (armed) {
+                sock.abort();
+            }
+        }
+        void disarm() { armed = false; }
+    } streamGuard{socket_};
+
     if (socket_.write(*framed) != framed->size()) {
         errOut = QStringLiteral("socket write failed: ") + socket_.errorString();
         return std::nullopt;
@@ -1417,6 +1434,7 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
         errOut = QStringLiteral("invalid MessagePack response frame");
         return std::nullopt;
     }
+    streamGuard.disarm();
     if (const auto* m = std::get_if<MsgMap>(&decoded->data)) {
         lastKernelNs_ = asUint(mapFind(*m, QStringLiteral("kernel_ns")));
     }
@@ -2364,6 +2382,183 @@ bool WrightKernelClient::jobInterrupt(uint64_t jobId, int timeoutMs) {
     }
     const auto* m = std::get_if<MsgMap>(&resp->data);
     return m && asBool(mapFind(*m, QStringLiteral("ok")));
+}
+
+int WrightKernelClient::subscribeJobWake(uint64_t jobId, int timeoutMs) {
+    if (socketPath_.isEmpty() || jobId == 0) {
+        return -1;
+    }
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("job_subscribe_wake")},
+        {MsgValue::fromStr("job_id"), MsgValue(jobId)},
+    };
+    if (!sessionToken_.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("session_token"), MsgValue(sessionToken_));
+    }
+    const auto frameOpt = encodeFrame(MsgValue(std::move(reqMap)));
+    if (!frameOpt.has_value() || frameOpt->isEmpty()) {
+        return -1;
+    }
+    const QByteArray& frame = *frameOpt;
+
+    const QByteArray sockPathUtf8 = socketPath_.toUtf8();
+    sockaddr_un addr{};
+    if (sockPathUtf8.isEmpty() || static_cast<std::size_t>(sockPathUtf8.size()) >= sizeof(addr.sun_path)) {
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sockPathUtf8.constData(), static_cast<std::size_t>(sockPathUtf8.size()));
+
+    const int rawFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (rawFd < 0) {
+        return -1;
+    }
+    struct FdGuard {
+        int fd{-1};
+        ~FdGuard() {
+            if (fd >= 0) ::close(fd);
+        }
+    } sockGuard{rawFd};
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(100, timeoutMs));
+    auto remainingMs = [&]() -> int {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return 0;
+        return static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    };
+
+    if (::connect(rawFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        if (errno != EINPROGRESS) {
+            return -1;
+        }
+        pollfd pfd{};
+        pfd.fd = rawFd;
+        pfd.events = POLLOUT;
+        const int prc = ::poll(&pfd, 1, remainingMs());
+        if (prc <= 0) return -1;
+        int soErr = 0;
+        socklen_t soLen = sizeof(soErr);
+        if (::getsockopt(rawFd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0) {
+            return -1;
+        }
+    }
+
+    qsizetype sent = 0;
+    while (sent < frame.size()) {
+        const ssize_t n = ::send(
+            rawFd,
+            frame.constData() + sent,
+            static_cast<std::size_t>(frame.size() - sent),
+            MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<qsizetype>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const int rem = remainingMs();
+            if (rem <= 0) return -1;
+            pollfd pfd{};
+            pfd.fd = rawFd;
+            pfd.events = POLLOUT;
+            if (::poll(&pfd, 1, rem) <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+
+    QByteArray rx;
+    rx.reserve(256);
+    int wakeFd = -1;
+    uint32_t expectedTotal = 0;
+    uint8_t buf[512];
+    alignas(cmsghdr) uint8_t cbuf[64];
+
+    for (;;) {
+        const int rem = remainingMs();
+        if (rem <= 0) {
+            if (wakeFd >= 0) ::close(wakeFd);
+            return -1;
+        }
+        pollfd pfd{};
+        pfd.fd = rawFd;
+        pfd.events = POLLIN;
+        const int prc = ::poll(&pfd, 1, rem);
+        if (prc < 0 && errno == EINTR) continue;
+        if (prc <= 0) {
+            if (wakeFd >= 0) ::close(wakeFd);
+            return -1;
+        }
+
+        iovec iov{};
+        iov.iov_base = buf;
+        iov.iov_len = sizeof(buf);
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+
+        const ssize_t n = ::recvmsg(rawFd, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (wakeFd >= 0) ::close(wakeFd);
+            return -1;
+        }
+        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                const std::size_t dataLen =
+                    (cmsg->cmsg_len >= CMSG_LEN(0)) ? (cmsg->cmsg_len - CMSG_LEN(0)) : 0u;
+                const std::size_t fdCount = dataLen / sizeof(int);
+                const auto* fdPtr = reinterpret_cast<const unsigned char*>(CMSG_DATA(cmsg));
+                for (std::size_t i = 0; i < fdCount; ++i) {
+                    int recFd = -1;
+                    std::memcpy(&recFd, fdPtr + i * sizeof(int), sizeof(int));
+                    if (wakeFd < 0 && recFd >= 0) {
+                        wakeFd = recFd;
+                    } else if (recFd >= 0) {
+                        ::close(recFd);
+                    }
+                }
+            }
+        }
+        if (n == 0) {
+            break;
+        }
+        rx.append(reinterpret_cast<const char*>(buf), static_cast<qsizetype>(n));
+        if (expectedTotal == 0 && rx.size() >= 4) {
+            const uint32_t bodyLen = readU32BE(reinterpret_cast<const uint8_t*>(rx.constData()));
+            if (bodyLen > kMaxFrameBytes) {
+                if (wakeFd >= 0) ::close(wakeFd);
+                return -1;
+            }
+            expectedTotal = 4u + bodyLen;
+        }
+        if (expectedTotal > 0 && static_cast<uint32_t>(rx.size()) >= expectedTotal) {
+            break;
+        }
+    }
+
+    if (expectedTotal == 0 || static_cast<uint32_t>(rx.size()) < expectedTotal || wakeFd < 0) {
+        if (wakeFd >= 0) ::close(wakeFd);
+        return -1;
+    }
+    const auto decoded = decodeFrame(rx.left(static_cast<qsizetype>(expectedTotal)));
+    if (!decoded.has_value()) {
+        ::close(wakeFd);
+        return -1;
+    }
+    const auto* m = std::get_if<MsgMap>(&decoded->data);
+    if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) {
+        ::close(wakeFd);
+        return -1;
+    }
+    const int flags = ::fcntl(wakeFd, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+        (void)::fcntl(wakeFd, F_SETFL, flags | O_NONBLOCK);
+    }
+    return wakeFd;
 }
 
 JobDiagnosticsResult WrightKernelClient::jobDiagnostics(uint64_t jobId, int timeoutMs) {
@@ -3919,6 +4114,776 @@ WorkspaceReplaceResult WrightKernelClient::workspaceReplaceQuarantine(
         });
 }
 
+// ============================================================================
+// M22 v2.2.0 Binary MessagePack Codecs (Surfaces, CRUD, CI/CD)
+// ============================================================================
+
+namespace {
+
+WrightKernelClient::SurfaceRecordInfo parseSurfaceRecord(const MsgMap& m) {
+    WrightKernelClient::SurfaceRecordInfo s;
+    s.surfaceId = asQString(mapFind(m, QStringLiteral("surface_id")));
+    s.kind = asQString(mapFind(m, QStringLiteral("kind")));
+    s.windowId = asQString(mapFind(m, QStringLiteral("window_id")));
+    s.title = asQString(mapFind(m, QStringLiteral("title")));
+    s.ownerActor = asQString(mapFind(m, QStringLiteral("owner_actor")));
+    s.workspaceRoot = asQString(mapFind(m, QStringLiteral("workspace_root")));
+    s.filePath = asQString(mapFind(m, QStringLiteral("file_path")));
+    s.lspUri = asQString(mapFind(m, QStringLiteral("lsp_uri")));
+    s.jobId = asUint(mapFind(m, QStringLiteral("job_id")));
+    s.debugSessionId = asQString(mapFind(m, QStringLiteral("debug_session_id")));
+    s.rdeSessionId = asQString(mapFind(m, QStringLiteral("rde_session_id")));
+    s.state = asQString(mapFind(m, QStringLiteral("state")));
+    s.openedEpochMs = asUint(mapFind(m, QStringLiteral("opened_epoch_ms")));
+    return s;
+}
+
+QStringList parseStringList(const MsgValue* v) {
+    QStringList out;
+    if (!v) return out;
+    if (const auto* arr = std::get_if<MsgArray>(&v->data)) {
+        for (const auto& it : *arr) {
+            out.push_back(asQString(&it));
+        }
+    }
+    return out;
+}
+
+std::vector<PremiseViolation> parsePremiseViolationsM22(const MsgMap& m) {
+    std::vector<PremiseViolation> out;
+    if (const auto* vv = mapFind(m, QStringLiteral("violations"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&vv->data)) {
+            for (const auto& item : *arr) {
+                if (const auto* vm = std::get_if<MsgMap>(&item.data)) {
+                    out.push_back(PremiseViolation{
+                        asQString(mapFind(*vm, QStringLiteral("kind"))),
+                        asQString(mapFind(*vm, QStringLiteral("detail"))),
+                    });
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void fillCiRunStatus(const MsgMap& m, WrightKernelClient::CiRunStatusResult& res) {
+    res.code = asQString(mapFind(m, QStringLiteral("code")));
+    res.runId = asQString(mapFind(m, QStringLiteral("run_id")));
+    res.workspaceRoot = asQString(mapFind(m, QStringLiteral("workspace_root")));
+    res.specName = asQString(mapFind(m, QStringLiteral("spec_name")));
+    res.specSource = asQString(mapFind(m, QStringLiteral("spec_source")));
+    res.dagHash = asQString(mapFind(m, QStringLiteral("dag_hash")));
+    res.gitHead = asQString(mapFind(m, QStringLiteral("git_head")));
+    res.actorId = asQString(mapFind(m, QStringLiteral("actor_id")));
+    res.deployEnabled = asBool(mapFind(m, QStringLiteral("deploy_enabled")));
+    res.status = asQString(mapFind(m, QStringLiteral("status")));
+    res.premisePassed = asBool(mapFind(m, QStringLiteral("premise_passed")));
+    res.bundleHash = asQString(mapFind(m, QStringLiteral("bundle_hash")));
+    res.provenancePath = asQString(mapFind(m, QStringLiteral("provenance_path")));
+    res.releaseId = asQString(mapFind(m, QStringLiteral("release_id")));
+    res.thermalCap = asUint(mapFind(m, QStringLiteral("thermal_cap")), 2);
+    res.thermalTempC = asQString(mapFind(m, QStringLiteral("thermal_temp_c")));
+    res.startedEpochMs = asUint(mapFind(m, QStringLiteral("started_epoch_ms")));
+    res.completedEpochMs = asUint(mapFind(m, QStringLiteral("completed_epoch_ms")));
+    if (const auto* sv = mapFind(m, QStringLiteral("stages"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&sv->data)) {
+            for (const auto& item : *arr) {
+                const auto* sm = std::get_if<MsgMap>(&item.data);
+                if (!sm) continue;
+                WrightKernelClient::CiStageResultInfo st;
+                st.stageId = asQString(mapFind(*sm, QStringLiteral("stage_id")));
+                st.name = asQString(mapFind(*sm, QStringLiteral("name")));
+                st.phase = asQString(mapFind(*sm, QStringLiteral("phase")));
+                st.dependsOn = parseStringList(mapFind(*sm, QStringLiteral("depends_on")));
+                st.status = asQString(mapFind(*sm, QStringLiteral("status")));
+                st.jobId = asUint(mapFind(*sm, QStringLiteral("job_id")));
+                if (const auto* ev = mapFind(*sm, QStringLiteral("exit_code"))) {
+                    if (!std::holds_alternative<std::nullptr_t>(ev->data)) {
+                        st.exitCode = asInt(ev, 0);
+                    }
+                }
+                st.durationMs = asUint(mapFind(*sm, QStringLiteral("duration_ms")));
+                st.log = asQString(mapFind(*sm, QStringLiteral("log")));
+                st.error = asQString(mapFind(*sm, QStringLiteral("error")));
+                res.stages.push_back(std::move(st));
+            }
+        }
+    }
+    if (const auto* av = mapFind(m, QStringLiteral("artifacts"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&av->data)) {
+            for (const auto& item : *arr) {
+                const auto* am = std::get_if<MsgMap>(&item.data);
+                if (!am) continue;
+                res.artifacts.push_back(WrightKernelClient::CiArtifactInfo{
+                    asQString(mapFind(*am, QStringLiteral("rel_path"))),
+                    asQString(mapFind(*am, QStringLiteral("blake3_hash"))),
+                    asUint(mapFind(*am, QStringLiteral("byte_len"))),
+                });
+            }
+        }
+    }
+}
+
+}  // namespace
+
+WrightKernelClient::SurfaceOpenResult WrightKernelClient::surfaceOpen(
+    const QString& kind,
+    const QString& windowId,
+    const QString& title,
+    const QString& workspaceRoot,
+    const QString& filePath,
+    uint64_t jobId,
+    const QString& debugSessionId,
+    const QString& rdeSessionId,
+    bool staging,
+    int timeoutMs) {
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("surface_open")},
+        {MsgValue::fromStr("kind"), MsgValue(kind)},
+        {MsgValue::fromStr("window_id"), MsgValue(windowId)},
+        {MsgValue::fromStr("title"), MsgValue(title)},
+        {MsgValue::fromStr("staging"), MsgValue(staging)},
+    };
+    if (!workspaceRoot.isEmpty()) req.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
+    if (!filePath.isEmpty()) req.emplace_back(MsgValue::fromStr("file_path"), MsgValue(filePath));
+    if (jobId > 0) req.emplace_back(MsgValue::fromStr("job_id"), MsgValue(jobId));
+    if (!debugSessionId.isEmpty()) req.emplace_back(MsgValue::fromStr("debug_session_id"), MsgValue(debugSessionId));
+    if (!rdeSessionId.isEmpty()) req.emplace_back(MsgValue::fromStr("rde_session_id"), MsgValue(rdeSessionId));
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    return parseRpcResponse<SurfaceOpenResult>(resp, err, "surface_open", [](const MsgMap& m, SurfaceOpenResult& res) {
+        res.surfaceId = asQString(mapFind(m, QStringLiteral("surface_id")));
+        if (const auto* sv = mapFind(m, QStringLiteral("surface"))) {
+            if (const auto* sm = std::get_if<MsgMap>(&sv->data)) {
+                res.surface = parseSurfaceRecord(*sm);
+            }
+        }
+    });
+}
+
+WrightKernelClient::SurfaceOpenResult WrightKernelClient::surfaceCommit(const QString& surfaceId, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("surface_commit")},
+        {MsgValue::fromStr("surface_id"), MsgValue(surfaceId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<SurfaceOpenResult>(resp, err, "surface_commit", [](const MsgMap& m, SurfaceOpenResult& res) {
+        res.surfaceId = asQString(mapFind(m, QStringLiteral("surface_id")));
+        if (const auto* sv = mapFind(m, QStringLiteral("surface"))) {
+            if (const auto* sm = std::get_if<MsgMap>(&sv->data)) {
+                res.surface = parseSurfaceRecord(*sm);
+            }
+        }
+    });
+}
+
+WrightKernelClient::SurfaceOpenResult WrightKernelClient::surfaceBindResource(
+    const QString& surfaceId,
+    const QString& title,
+    const QString& filePath,
+    const QString& lspUri,
+    std::optional<uint64_t> jobId,
+    const QString& debugSessionId,
+    const QString& rdeSessionId,
+    int timeoutMs) {
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("surface_bind_resource")},
+        {MsgValue::fromStr("surface_id"), MsgValue(surfaceId)},
+    };
+    if (!title.isEmpty()) req.emplace_back(MsgValue::fromStr("title"), MsgValue(title));
+    if (!filePath.isEmpty()) req.emplace_back(MsgValue::fromStr("file_path"), MsgValue(filePath));
+    if (!lspUri.isEmpty()) req.emplace_back(MsgValue::fromStr("lsp_uri"), MsgValue(lspUri));
+    if (jobId.has_value()) req.emplace_back(MsgValue::fromStr("job_id"), MsgValue(*jobId));
+    if (!debugSessionId.isEmpty()) req.emplace_back(MsgValue::fromStr("debug_session_id"), MsgValue(debugSessionId));
+    if (!rdeSessionId.isEmpty()) req.emplace_back(MsgValue::fromStr("rde_session_id"), MsgValue(rdeSessionId));
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    return parseRpcResponse<SurfaceOpenResult>(
+        resp, err, "surface_bind_resource", [](const MsgMap& m, SurfaceOpenResult& res) {
+            if (const auto* sv = mapFind(m, QStringLiteral("surface"))) {
+                if (const auto* sm = std::get_if<MsgMap>(&sv->data)) {
+                    res.surface = parseSurfaceRecord(*sm);
+                    res.surfaceId = res.surface.surfaceId;
+                }
+            }
+        });
+}
+
+WrightKernelClient::SurfaceCloseResult WrightKernelClient::surfaceClose(
+    const QString& surfaceId,
+    bool force,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("surface_close")},
+        {MsgValue::fromStr("surface_id"), MsgValue(surfaceId)},
+        {MsgValue::fromStr("force"), MsgValue(force)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<SurfaceCloseResult>(resp, err, "surface_close", [](const MsgMap& m, SurfaceCloseResult& res) {
+        res.surfaceId = asQString(mapFind(m, QStringLiteral("surface_id")));
+        res.state = asQString(mapFind(m, QStringLiteral("state")));
+        res.reapedJobs = asUint(mapFind(m, QStringLiteral("reaped_jobs")));
+        res.reapedDebug = asUint(mapFind(m, QStringLiteral("reaped_debug")));
+        res.reapedSessions = asUint(mapFind(m, QStringLiteral("reaped_sessions")));
+        res.lspClosed = asBool(mapFind(m, QStringLiteral("lsp_closed")));
+    });
+}
+
+WrightKernelClient::SurfaceCloseResult WrightKernelClient::surfaceKill(const QString& surfaceId, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("surface_kill")},
+        {MsgValue::fromStr("surface_id"), MsgValue(surfaceId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<SurfaceCloseResult>(resp, err, "surface_kill", [](const MsgMap& m, SurfaceCloseResult& res) {
+        res.surfaceId = asQString(mapFind(m, QStringLiteral("surface_id")));
+        res.state = asQString(mapFind(m, QStringLiteral("state")));
+        res.reapedJobs = asUint(mapFind(m, QStringLiteral("reaped_jobs")));
+        res.reapedDebug = asUint(mapFind(m, QStringLiteral("reaped_debug")));
+        res.reapedSessions = asUint(mapFind(m, QStringLiteral("reaped_sessions")));
+        res.lspClosed = asBool(mapFind(m, QStringLiteral("lsp_closed")));
+    });
+}
+
+WrightKernelClient::SurfaceListResult WrightKernelClient::surfaceList(bool includeClosed, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("surface_list")},
+        {MsgValue::fromStr("include_closed"), MsgValue(includeClosed)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<SurfaceListResult>(resp, err, "surface_list", [](const MsgMap& m, SurfaceListResult& res) {
+        if (const auto* sv = mapFind(m, QStringLiteral("surfaces"))) {
+            if (const auto* arr = std::get_if<MsgArray>(&sv->data)) {
+                for (const auto& item : *arr) {
+                    if (const auto* sm = std::get_if<MsgMap>(&item.data)) {
+                        res.surfaces.push_back(parseSurfaceRecord(*sm));
+                    }
+                }
+            }
+        }
+    });
+}
+
+WrightKernelClient::CrudCreateResult WrightKernelClient::crudCreate(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    const QString& kind,
+    const QString& content,
+    bool overwrite,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("crud_create")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        {MsgValue::fromStr("kind"), MsgValue(kind)},
+        {MsgValue::fromStr("content"), MsgValue(content)},
+        {MsgValue::fromStr("overwrite"), MsgValue(overwrite)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    CrudCreateResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("crud_create failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed crud_create response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.violations = parsePremiseViolationsM22(*m);
+    if (res.ok) {
+        res.relPath = asQString(mapFind(*m, QStringLiteral("rel_path")));
+        res.absPath = asQString(mapFind(*m, QStringLiteral("abs_path")));
+        res.kind = asQString(mapFind(*m, QStringLiteral("kind")));
+        res.blake3Hash = asQString(mapFind(*m, QStringLiteral("blake3_hash")));
+        res.etag = asQString(mapFind(*m, QStringLiteral("etag")));
+        res.byteLen = asUint(mapFind(*m, QStringLiteral("byte_len")));
+    }
+    return res;
+}
+
+WrightKernelClient::CrudReadResult WrightKernelClient::crudRead(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    uint64_t offset,
+    uint32_t maxBytes,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("crud_read")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        {MsgValue::fromStr("offset"), MsgValue(offset)},
+        {MsgValue::fromStr("max_bytes"), MsgValue(static_cast<uint64_t>(maxBytes))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    CrudReadResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("crud_read failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed crud_read response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (res.ok) {
+        res.relPath = asQString(mapFind(*m, QStringLiteral("rel_path")));
+        res.content = asQString(mapFind(*m, QStringLiteral("content")));
+        res.byteLen = asUint(mapFind(*m, QStringLiteral("byte_len")));
+        res.fullByteLen = asUint(mapFind(*m, QStringLiteral("full_byte_len")));
+        res.blake3Hash = asQString(mapFind(*m, QStringLiteral("blake3_hash")));
+        res.etag = asQString(mapFind(*m, QStringLiteral("etag")));
+        res.mtimeNs = asInt(mapFind(*m, QStringLiteral("mtime_ns")));
+        res.truncatedReadOnly = asBool(mapFind(*m, QStringLiteral("truncated_read_only")));
+    }
+    return res;
+}
+
+WrightKernelClient::CrudUpdateResult WrightKernelClient::crudUpdate(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    const QString& content,
+    const QString& expectedEtag,
+    bool runPremise,
+    int timeoutMs) {
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("crud_update")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        {MsgValue::fromStr("content"), MsgValue(content)},
+        {MsgValue::fromStr("run_premise"), MsgValue(runPremise)},
+    };
+    if (!expectedEtag.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("expected_etag"), MsgValue(expectedEtag));
+    }
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    CrudUpdateResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("crud_update failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed crud_update response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.currentEtag = asQString(mapFind(*m, QStringLiteral("current_etag")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.violations = parsePremiseViolationsM22(*m);
+    if (res.ok) {
+        res.relPath = asQString(mapFind(*m, QStringLiteral("rel_path")));
+        res.blake3Hash = asQString(mapFind(*m, QStringLiteral("blake3_hash")));
+        res.etag = asQString(mapFind(*m, QStringLiteral("etag")));
+        res.byteLen = asUint(mapFind(*m, QStringLiteral("byte_len")));
+    }
+    return res;
+}
+
+WrightKernelClient::CrudRenameResult WrightKernelClient::crudRename(
+    const QString& workspaceRoot,
+    const QString& fromRel,
+    const QString& toRel,
+    bool overwrite,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("crud_rename")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("from_rel"), MsgValue(fromRel)},
+        {MsgValue::fromStr("to_rel"), MsgValue(toRel)},
+        {MsgValue::fromStr("overwrite"), MsgValue(overwrite)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    CrudRenameResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("crud_rename failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed crud_rename response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (res.ok) {
+        res.fromRel = asQString(mapFind(*m, QStringLiteral("from_rel")));
+        res.toRel = asQString(mapFind(*m, QStringLiteral("to_rel")));
+    }
+    return res;
+}
+
+WrightKernelClient::CrudDeleteResult WrightKernelClient::crudDelete(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    bool recursive,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("crud_delete")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        {MsgValue::fromStr("recursive"), MsgValue(recursive)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    CrudDeleteResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("crud_delete failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed crud_delete response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (res.ok) {
+        res.tombstoneId = asQString(mapFind(*m, QStringLiteral("tombstone_id")));
+        res.originalRelPath = asQString(mapFind(*m, QStringLiteral("original_rel_path")));
+        res.kind = asQString(mapFind(*m, QStringLiteral("kind")));
+        res.blake3Hash = asQString(mapFind(*m, QStringLiteral("blake3_hash")));
+        res.byteLen = asUint(mapFind(*m, QStringLiteral("byte_len")));
+        res.deletedEpochMs = asUint(mapFind(*m, QStringLiteral("deleted_epoch_ms")));
+    }
+    return res;
+}
+
+WrightKernelClient::CrudRestoreResult WrightKernelClient::crudRestore(
+    const QString& workspaceRoot,
+    const QString& tombstoneId,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("crud_restore")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("tombstone_id"), MsgValue(tombstoneId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    CrudRestoreResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("crud_restore failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed crud_restore response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (res.ok) {
+        res.tombstoneId = asQString(mapFind(*m, QStringLiteral("tombstone_id")));
+        res.restoredRelPath = asQString(mapFind(*m, QStringLiteral("restored_rel_path")));
+        res.kind = asQString(mapFind(*m, QStringLiteral("kind")));
+        res.blake3Hash = asQString(mapFind(*m, QStringLiteral("blake3_hash")));
+    }
+    return res;
+}
+
+WrightKernelClient::CrudListTrashResult WrightKernelClient::crudListTrash(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("crud_list_trash")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<CrudListTrashResult>(
+        resp, err, "crud_list_trash", [](const MsgMap& m, CrudListTrashResult& res) {
+            if (const auto* ev = mapFind(m, QStringLiteral("entries"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&ev->data)) {
+                    for (const auto& item : *arr) {
+                        const auto* em = std::get_if<MsgMap>(&item.data);
+                        if (!em) continue;
+                        res.entries.push_back(TrashEntryInfo{
+                            asQString(mapFind(*em, QStringLiteral("tombstone_id"))),
+                            asQString(mapFind(*em, QStringLiteral("original_rel_path"))),
+                            asQString(mapFind(*em, QStringLiteral("kind"))),
+                            asQString(mapFind(*em, QStringLiteral("blake3_hash"))),
+                            asUint(mapFind(*em, QStringLiteral("byte_len"))),
+                            asUint(mapFind(*em, QStringLiteral("deleted_epoch_ms"))),
+                            asQString(mapFind(*em, QStringLiteral("actor_id"))),
+                        });
+                    }
+                }
+            }
+        });
+}
+
+WrightKernelClient::CiSpecResult WrightKernelClient::cicdLoadSpec(
+    const QString& workspaceRoot,
+    const QString& specRel,
+    int timeoutMs) {
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_load_spec")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    if (!specRel.isEmpty()) req.emplace_back(MsgValue::fromStr("spec_rel"), MsgValue(specRel));
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    CiSpecResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("cicd_load_spec failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed cicd_load_spec response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (res.ok) {
+        res.name = asQString(mapFind(*m, QStringLiteral("name")));
+        res.version = asQString(mapFind(*m, QStringLiteral("version")));
+        res.defaultDeployDir = asQString(mapFind(*m, QStringLiteral("default_deploy_dir")));
+        res.specSource = asQString(mapFind(*m, QStringLiteral("spec_source")));
+        res.dagHash = asQString(mapFind(*m, QStringLiteral("dag_hash")));
+        res.topoOrder = parseStringList(mapFind(*m, QStringLiteral("topo_order")));
+        if (const auto* sv = mapFind(*m, QStringLiteral("stages"))) {
+            if (const auto* arr = std::get_if<MsgArray>(&sv->data)) {
+                for (const auto& item : *arr) {
+                    const auto* sm = std::get_if<MsgMap>(&item.data);
+                    if (!sm) continue;
+                    res.stages.push_back(CiStageSpecInfo{
+                        asQString(mapFind(*sm, QStringLiteral("id"))),
+                        asQString(mapFind(*sm, QStringLiteral("name"))),
+                        asQString(mapFind(*sm, QStringLiteral("phase"))),
+                        parseStringList(mapFind(*sm, QStringLiteral("depends_on"))),
+                        asQString(mapFind(*sm, QStringLiteral("command"))),
+                        parseStringList(mapFind(*sm, QStringLiteral("args"))),
+                        asUint(mapFind(*sm, QStringLiteral("timeout_secs")), 120),
+                        asBool(mapFind(*sm, QStringLiteral("allow_network"))),
+                        parseStringList(mapFind(*sm, QStringLiteral("artifacts"))),
+                    });
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::CiRunStatusResult WrightKernelClient::cicdRunStart(
+    const QString& workspaceRoot,
+    const QString& specRel,
+    bool deploy,
+    int timeoutMs) {
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_run_start")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("deploy"), MsgValue(deploy)},
+    };
+    if (!specRel.isEmpty()) req.emplace_back(MsgValue::fromStr("spec_rel"), MsgValue(specRel));
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    CiRunStatusResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("cicd_run_start failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed cicd_run_start response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (res.ok) {
+        fillCiRunStatus(*m, res);
+    }
+    return res;
+}
+
+WrightKernelClient::CiRunStatusResult WrightKernelClient::cicdRunStatus(
+    const QString& runId,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_run_status")},
+        {MsgValue::fromStr("run_id"), MsgValue(runId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    CiRunStatusResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("cicd_run_status failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed cicd_run_status response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (res.ok) {
+        fillCiRunStatus(*m, res);
+    }
+    return res;
+}
+
+WrightKernelClient::CiListRunsResult WrightKernelClient::cicdListRuns(
+    const QString& workspaceRoot,
+    uint32_t limit,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_list_runs")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("limit"), MsgValue(static_cast<uint64_t>(limit))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<CiListRunsResult>(resp, err, "cicd_list_runs", [](const MsgMap& m, CiListRunsResult& res) {
+        if (const auto* rv = mapFind(m, QStringLiteral("runs"))) {
+            if (const auto* arr = std::get_if<MsgArray>(&rv->data)) {
+                for (const auto& item : *arr) {
+                    const auto* rm = std::get_if<MsgMap>(&item.data);
+                    if (!rm) continue;
+                    res.runs.push_back(CiRunSummaryInfo{
+                        asQString(mapFind(*rm, QStringLiteral("run_id"))),
+                        asQString(mapFind(*rm, QStringLiteral("workspace_root"))),
+                        asQString(mapFind(*rm, QStringLiteral("spec_name"))),
+                        asQString(mapFind(*rm, QStringLiteral("status"))),
+                        asBool(mapFind(*rm, QStringLiteral("premise_passed"))),
+                        asQString(mapFind(*rm, QStringLiteral("git_head"))),
+                        asUint(mapFind(*rm, QStringLiteral("artifacts_count"))),
+                        asQString(mapFind(*rm, QStringLiteral("bundle_hash"))),
+                        asQString(mapFind(*rm, QStringLiteral("release_id"))),
+                        asUint(mapFind(*rm, QStringLiteral("started_epoch_ms"))),
+                        asUint(mapFind(*rm, QStringLiteral("completed_epoch_ms"))),
+                    });
+                }
+            }
+        }
+    });
+}
+
+WrightKernelClient::CiListReleasesResult WrightKernelClient::cicdListReleases(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_list_releases")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<CiListReleasesResult>(
+        resp, err, "cicd_list_releases", [](const MsgMap& m, CiListReleasesResult& res) {
+            if (const auto* rv = mapFind(m, QStringLiteral("releases"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&rv->data)) {
+                    for (const auto& item : *arr) {
+                        const auto* rm = std::get_if<MsgMap>(&item.data);
+                        if (!rm) continue;
+                        res.releases.push_back(CiReleaseInfo{
+                            asQString(mapFind(*rm, QStringLiteral("release_id"))),
+                            asQString(mapFind(*rm, QStringLiteral("workspace_root"))),
+                            asQString(mapFind(*rm, QStringLiteral("run_id"))),
+                            asQString(mapFind(*rm, QStringLiteral("status"))),
+                            asQString(mapFind(*rm, QStringLiteral("bundle_hash"))),
+                            asQString(mapFind(*rm, QStringLiteral("provenance_path"))),
+                            asUint(mapFind(*rm, QStringLiteral("artifacts_count"))),
+                            asQString(mapFind(*rm, QStringLiteral("actor_id"))),
+                            asUint(mapFind(*rm, QStringLiteral("created_epoch_ms"))),
+                        });
+                    }
+                }
+            }
+        });
+}
+
+WrightKernelClient::CiCancelResult WrightKernelClient::cicdCancel(const QString& runId, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_cancel")},
+        {MsgValue::fromStr("run_id"), MsgValue(runId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<CiCancelResult>(resp, err, "cicd_cancel", [](const MsgMap& m, CiCancelResult& res) {
+        res.runId = asQString(mapFind(m, QStringLiteral("run_id")));
+        res.status = asQString(mapFind(m, QStringLiteral("status")));
+        res.killedJobs = asUint(mapFind(m, QStringLiteral("killed_jobs")));
+    });
+}
+
+WrightKernelClient::CiCancelResult WrightKernelClient::cicdKill(const QString& runId, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_kill")},
+        {MsgValue::fromStr("run_id"), MsgValue(runId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<CiCancelResult>(resp, err, "cicd_kill", [](const MsgMap& m, CiCancelResult& res) {
+        res.runId = asQString(mapFind(m, QStringLiteral("run_id")));
+        res.status = asQString(mapFind(m, QStringLiteral("status")));
+        res.killedJobs = asUint(mapFind(m, QStringLiteral("killed_jobs")));
+    });
+}
+
+WrightKernelClient::CiRollbackResult WrightKernelClient::cicdRollback(
+    const QString& workspaceRoot,
+    const QString& releaseId,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_rollback")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("release_id"), MsgValue(releaseId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    CiRollbackResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("cicd_rollback failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed cicd_rollback response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (res.ok) {
+        res.releaseId = asQString(mapFind(*m, QStringLiteral("release_id")));
+        res.currentTarget = asQString(mapFind(*m, QStringLiteral("current_target")));
+        res.bundleHash = asQString(mapFind(*m, QStringLiteral("bundle_hash")));
+        res.verifiedArtifacts = asUint(mapFind(*m, QStringLiteral("verified_artifacts")));
+    }
+    return res;
+}
+
 }  // namespace wright::ipc
 
 #ifdef WRIGHT_IPC_TEST_MAIN
@@ -4961,7 +5926,10 @@ int main(int argc, char** argv) {
         std::cout << "SHM_ATTACHED: " << (client.isShmAttached() ? "YES" : "NO") << "\n";
 
         const PingResult p = client.ping();
-        if (!p.ok || p.status != QStringLiteral("ok") || p.indexedTools <= 100) return 1;
+        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("2.2.0") || p.indexedTools <= 100) {
+            std::cerr << "FAIL: ping version mismatch or low tools (version=" << p.version.toStdString() << ")\n";
+            return 1;
+        }
         std::cout << "PASS: ping -> version=" << p.version.toStdString()
                   << " indexed_tools=" << p.indexedTools
                   << " canon_dirs=" << p.canonicalPathDirs

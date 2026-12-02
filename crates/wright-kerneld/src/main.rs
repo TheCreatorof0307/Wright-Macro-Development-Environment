@@ -15,7 +15,19 @@ use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wright_kerneld::CapabilityTier;
+use wright_kerneld::cicd::{
+    CiCdManager, CiError, CiReleaseRecord, CiRunSnapshot, CiRunSummary, CiSpec,
+    list_persisted_releases, list_persisted_runs, load_ci_spec, rollback_local_release,
+    run_headless_ci_cli,
+};
+use wright_kerneld::crud::{
+    CrudError, crud_create, crud_delete, crud_list_trash, crud_read, crud_rename, crud_restore,
+    crud_update,
+};
 use wright_kerneld::debugger::DebuggerManager;
+use wright_kerneld::surfaces::{
+    SurfaceKind, SurfaceOpenSpec, SurfaceRecord, SurfaceRegistry, SurfaceResourcePatch,
+};
 use wright_kerneld::ffi_arena::{
     HopKind, MAX_BUFFER_READ_BYTES, MAX_EDITOR_DISPLAY_BYTES, OwnedBuffer, SyntaxTreeHandle,
     TSInputEdit, TSPoint, UniversalParser, atomic_write_synced, detect_language,
@@ -442,18 +454,22 @@ struct SharedKernelContext {
     active_workspace_root: Mutex<Option<PathBuf>>,
     reindex_coord: Mutex<HashMap<PathBuf, (u64, Arc<AtomicBool>)>>,
     reindex_gen: AtomicU64,
+    transaction_locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     pending_graph_deltas: Mutex<(BTreeSet<PathBuf>, bool)>,
     shm: Option<Arc<ShmArena>>,
     shm_lease: Mutex<ShmLease>,
     shm_mux: Mutex<ShmMux>,
     shm_slot_listeners: Mutex<std::collections::HashMap<u16, (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>>,
+    shm_slot_retired: Mutex<Vec<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>>,
     rbac: RbacBroker,
     shm_crc_frames_checked: AtomicU64,
     prev_pkg_throttle: AtomicU64,
     prev_core_throttle: AtomicU64,
     lock_poison_recoveries: AtomicU64,
     isolated_panics: AtomicU64,
-    supervisor: JobSupervisor,
+    supervisor: Arc<JobSupervisor>,
+    surfaces: SurfaceRegistry,
+    cicd: Arc<CiCdManager>,
     pipeline: Mutex<PipelineEngine>,
     pipeline_ctl: PipelineControl,
     lsp_mux: Mutex<LspMultiplexer>,
@@ -474,8 +490,11 @@ impl SharedKernelContext {
         let premise_bytes = fs::read(premise_path)
             .unwrap_or_else(|_| DEFAULT_PREMISE_CONF.as_bytes().to_vec());
         let premise_sha256_hex = blake3_hex(&premise_bytes);
-        let supervisor = JobSupervisor::new(db_path.clone(), confirm_secret)
-            .expect("failed to start JobSupervisor");
+        let supervisor = Arc::new(
+            JobSupervisor::new(db_path.clone(), confirm_secret)
+                .expect("failed to start JobSupervisor"),
+        );
+        let cicd = Arc::new(CiCdManager::new(Arc::clone(&supervisor), premise_rules.clone()));
         let pipeline_engine = PipelineEngine::new(db_path.clone());
         Arc::new(Self {
             db_path,
@@ -491,6 +510,7 @@ impl SharedKernelContext {
             active_workspace_root: Mutex::new(None),
             reindex_coord: Mutex::new(HashMap::new()),
             reindex_gen: AtomicU64::new(1),
+            transaction_locks: Mutex::new(HashMap::new()),
             pending_graph_deltas: Mutex::new((BTreeSet::new(), false)),
             shm,
             shm_lease: Mutex::new(ShmLease {
@@ -499,6 +519,7 @@ impl SharedKernelContext {
             }),
             shm_mux: Mutex::new(ShmMux::new(default_shm_name())),
             shm_slot_listeners: Mutex::new(std::collections::HashMap::new()),
+            shm_slot_retired: Mutex::new(Vec::new()),
             rbac: RbacBroker::new(),
             shm_crc_frames_checked: AtomicU64::new(0),
             prev_pkg_throttle: AtomicU64::new(u64::MAX),
@@ -506,6 +527,8 @@ impl SharedKernelContext {
             lock_poison_recoveries: AtomicU64::new(0),
             isolated_panics: AtomicU64::new(0),
             supervisor,
+            surfaces: SurfaceRegistry::new(),
+            cicd,
             pipeline: Mutex::new(pipeline_engine),
             pipeline_ctl: PipelineControl::new(),
             lsp_mux: Mutex::new(LspMultiplexer::new()),
@@ -564,15 +587,25 @@ impl SharedKernelContext {
 
     fn drain_inotify_updates(&self) -> Vec<String> {
         if let Some(ref w) = self.watcher {
-            let changed = w.drain_events();
-            let overflow = w.take_overflow_flag();
-            if !changed.is_empty() || overflow {
-                self.record_graph_deltas(&changed, overflow);
-                self.fs_generation.fetch_add(1, Ordering::Release);
-            }
-            return changed;
+            return w.drain_events();
         }
         Vec::new()
+    }
+
+    fn publish_coalesced_inotify_batch(&self, force: bool) {
+        let Some(ref w) = self.watcher else { return };
+        let (changed, overflow) = w.poll_coalesced_graph_batch(force);
+        if !changed.is_empty() || overflow {
+            self.record_graph_deltas(&changed, overflow);
+            self.fs_generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn transaction_mutex(&self, canon_root: &Path) -> Arc<Mutex<()>> {
+        lock_or_recover(&self.transaction_locks, &self.lock_poison_recoveries)
+            .entry(canon_root.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn begin_reindex(&self, canon_root: &Path) -> (u64, Arc<AtomicBool>) {
@@ -602,13 +635,15 @@ impl SharedKernelContext {
         n
     }
 
-    fn finish_reindex(&self, canon_root: &Path, reindex_gen: u64) {
+    fn finish_reindex(&self, canon_root: &Path, reindex_gen: u64) -> bool {
         let mut map = lock_or_recover(&self.reindex_coord, &self.lock_poison_recoveries);
         if let Some((cur_gen, _)) = map.get(canon_root)
             && *cur_gen == reindex_gen
         {
             map.remove(canon_root);
+            return true;
         }
+        false
     }
 
     fn search_in_ram(&self, query: &str, max_tier: u8, limit: usize) -> Vec<&CapabilityRecord> {
@@ -686,6 +721,7 @@ struct KernelWorkerState {
     buffer_cache: HashMap<String, CachedFileEntry>,
     semantic_graphs: HashMap<PathBuf, (u64, SemanticGraph)>,
     seen_fs_gen: u64,
+    pending_response_fd: Option<OwnedFd>,
 }
 
 impl KernelWorkerState {
@@ -699,6 +735,7 @@ impl KernelWorkerState {
             buffer_cache: HashMap::new(),
             semantic_graphs: HashMap::new(),
             seen_fs_gen,
+            pending_response_fd: None,
         }
     }
 
@@ -707,6 +744,7 @@ impl KernelWorkerState {
             for p in self.shared.drain_inotify_updates() {
                 self.buffer_cache.remove(&p);
             }
+            self.shared.publish_coalesced_inotify_batch(false);
         }
         let cur = self.shared.fs_generation.load(Ordering::Acquire);
         if cur != self.seen_fs_gen {
@@ -1058,10 +1096,8 @@ fn is_body_candidate(kind: &str) -> bool {
         || kind.ends_with("method_definition")
 }
 
-fn fsync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
 }
 
 fn json_escape_tx(s: &str) -> String {
@@ -1137,7 +1173,7 @@ fn write_tx_journal(
     let jpath = tx_dir.join("journal.json");
     atomic_write_synced(&jpath, json.as_bytes(), Some(0o600))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    fsync_dir(tx_dir);
+    fsync_dir(tx_dir)?;
     Ok(())
 }
 
@@ -1178,23 +1214,78 @@ fn remove_tx_dir_safely(tx_dir: &Path) {
     let _ = fs::remove_dir(tx_dir);
 }
 
-fn rollback_tx_dir(tx_dir: &Path, entries: &[TxJournalFileEntry]) {
+fn rollback_tx_dir(tx_dir: &Path, entries: &[TxJournalFileEntry]) -> Result<(), String> {
+    let repo_root = tx_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| "transaction journal has no repository ancestor".to_string())?;
+    let repo_root = fs::canonicalize(repo_root).map_err(|e| format!("invalid transaction repository: {e}"))?;
+    let canonical_tx = fs::canonicalize(tx_dir).map_err(|e| format!("invalid transaction directory: {e}"))?;
+    let expected_parent = repo_root.join(".wright").join("tx");
+    if canonical_tx.parent() != Some(expected_parent.as_path()) {
+        return Err("transaction directory escapes .wright/tx".into());
+    }
+
     for ent in entries.iter().rev() {
+        let raw_target = ent.abs_path.to_string_lossy();
+        let (_, target) = resolve_confined_path(&repo_root, &raw_target)
+            .map_err(|e| format!("unsafe transaction target rejected: {e}"))?;
+        let backup_rel = Path::new(&ent.backup_name);
+        let mut components = backup_rel.components();
+        let valid_backup_name = matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none()
+            && ent.backup_name.starts_with("pre_")
+            && ent.backup_name.ends_with(".bak");
+        if !valid_backup_name {
+            return Err(format!("unsafe transaction backup name: {}", ent.backup_name));
+        }
         if ent.existed {
             let bak = tx_dir.join(&ent.backup_name);
-            if let Ok(bytes) = fs::read(&bak) {
-                let _ = atomic_write_synced(&ent.abs_path, &bytes, None);
-                if let Some(p) = ent.abs_path.parent() {
-                    fsync_dir(p);
-                }
+            let meta = fs::symlink_metadata(&bak).map_err(|e| format!("missing pre-image {}: {e}", bak.display()))?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(format!("pre-image is not a regular file: {}", bak.display()));
             }
-        } else if ent.abs_path.exists() {
-            let _ = fs::remove_file(&ent.abs_path);
-            if let Some(p) = ent.abs_path.parent() {
-                fsync_dir(p);
+            let (bytes, full_len, truncated) = OwnedBuffer::open_bounded(&bak, MAX_BUFFER_READ_BYTES)
+                .map_err(|e| format!("failed reading pre-image {}: {e}", bak.display()))?;
+            if truncated || full_len > MAX_BUFFER_READ_BYTES as u64 {
+                return Err(format!("pre-image exceeds transaction cap: {}", bak.display()));
+            }
+            atomic_write_synced(&target, bytes.as_bytes(), None)
+                .map_err(|e| format!("failed restoring {}: {e}", target.display()))?;
+            if let Some(p) = target.parent() {
+                fsync_dir(p).map_err(|e| format!("failed fsyncing {}: {e}", p.display()))?;
+            }
+            let (verify, _, _) = OwnedBuffer::open_bounded(&target, MAX_BUFFER_READ_BYTES)
+                .map_err(|e| format!("failed verifying restored {}: {e}", target.display()))?;
+            if verify.as_bytes() != bytes.as_bytes() {
+                return Err(format!("restored bytes differ from pre-image: {}", target.display()));
+            }
+        } else if target.exists() {
+            let meta = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(format!("refusing to remove non-regular rollback target: {}", target.display()));
+            }
+            fs::remove_file(&target).map_err(|e| format!("failed removing {}: {e}", target.display()))?;
+            if let Some(p) = target.parent() {
+                fsync_dir(p).map_err(|e| format!("failed fsyncing {}: {e}", p.display()))?;
             }
         }
     }
+    Ok(())
+}
+
+fn rollback_and_mark(
+    tx_dir: &Path,
+    tx_id: &str,
+    created_epoch_ms: u64,
+    entries: &[TxJournalFileEntry],
+) -> Result<(), String> {
+    rollback_tx_dir(tx_dir, entries)?;
+    write_tx_journal(tx_dir, tx_id, "ROLLED_BACK", created_epoch_ms, entries)
+        .map_err(|e| format!("failed marking transaction ROLLED_BACK: {e}"))?;
+    remove_tx_dir_safely(tx_dir);
+    Ok(())
 }
 
 pub fn recover_incomplete_transactions(repo_root: &Path) -> usize {
@@ -1205,40 +1296,67 @@ pub fn recover_incomplete_transactions(repo_root: &Path) -> usize {
     let mut recovered = 0usize;
     for ent in rd.flatten() {
         let tx_dir = ent.path();
-        if !tx_dir.is_dir() {
+        let Ok(dir_meta) = fs::symlink_metadata(&tx_dir) else { continue };
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
             continue;
         }
         let jpath = tx_dir.join("journal.json");
+        let Ok(journal_meta) = fs::symlink_metadata(&jpath) else { continue };
+        if !journal_meta.is_file() || journal_meta.file_type().is_symlink() || journal_meta.len() > 1024 * 1024 {
+            eprintln!("retaining unsafe transaction journal: {}", jpath.display());
+            continue;
+        }
         let Ok(text) = fs::read_to_string(&jpath) else {
             continue;
         };
-        if text.contains("\"status\": \"COMMITTED\"") {
+        if text.contains("\"status\": \"COMMITTED\"") || text.contains("\"status\": \"ROLLED_BACK\"") {
             remove_tx_dir_safely(&tx_dir);
             continue;
         }
-        if text.contains("\"status\": \"ROLLED_BACK\"") {
-            remove_tx_dir_safely(&tx_dir);
+        if !text.contains("\"status\": \"IN_PROGRESS\"") {
+            eprintln!("retaining transaction journal with invalid status: {}", jpath.display());
             continue;
         }
         let mut files = Vec::new();
+        let mut malformed = false;
         for line in text.lines() {
-            if let (Some(abs_str), Some(bak)) = (
-                extract_json_str_field(line, "abs_path"),
-                extract_json_str_field(line, "backup"),
-            ) {
-                let existed = line.contains("\"existed\":true");
-                files.push(TxJournalFileEntry {
-                    abs_path: PathBuf::from(abs_str),
-                    existed,
-                    backup_name: bak,
-                });
+            if line.trim_start().starts_with("{\"abs_path\"") {
+                match (
+                    extract_json_str_field(line, "abs_path"),
+                    extract_json_str_field(line, "backup"),
+                ) {
+                    (Some(abs_str), Some(bak)) => {
+                        let existed = line.contains("\"existed\":true");
+                        if !line.contains("\"existed\":true") && !line.contains("\"existed\":false") {
+                            malformed = true;
+                            break;
+                        }
+                        files.push(TxJournalFileEntry {
+                            abs_path: PathBuf::from(abs_str),
+                            existed,
+                            backup_name: bak,
+                        });
+                    }
+                    _ => {
+                        malformed = true;
+                        break;
+                    }
+                }
             }
         }
-        if !files.is_empty() {
-            rollback_tx_dir(&tx_dir, &files);
-            recovered += 1;
+        if malformed || files.is_empty() {
+            eprintln!("retaining malformed transaction journal: {}", jpath.display());
+            continue;
         }
-        remove_tx_dir_safely(&tx_dir);
+        match rollback_tx_dir(&tx_dir, &files) {
+            Ok(()) => {
+                recovered += 1;
+                remove_tx_dir_safely(&tx_dir);
+            }
+            Err(e) => {
+                eprintln!("transaction recovery failed; journal retained for manual recovery: {e}");
+            }
+        }
     }
     recovered
 }
@@ -1263,16 +1381,13 @@ fn enforce_workspace_confinement(
     caller_tier: RdeTier,
     target_path: &str,
     t0: Instant,
-) -> Result<(), (MsgValue, u64)> {
+) -> Result<PathBuf, (MsgValue, u64)> {
     let allow_external = matches!(map_get(params, "allow_external"), Some(MsgValue::Bool(true)));
-    if allow_external {
-        if caller_tier != RdeTier::Tier3Commit {
-            return Err(policy_blocked_response(
-                "POLICY_BLOCKED: allow_external=true requires Tier3Commit operator",
-                t0.elapsed().as_nanos() as u64,
-            ));
-        }
-        return Ok(());
+    if allow_external && caller_tier != RdeTier::Tier3Commit {
+        return Err(policy_blocked_response(
+            "POLICY_BLOCKED: allow_external=true requires Tier3Commit operator",
+            t0.elapsed().as_nanos() as u64,
+        ));
     }
     let root_opt = as_str(map_get(params, "workspace_root"))
         .or_else(|| as_str(map_get(params, "repo_root")))
@@ -1284,13 +1399,41 @@ fn enforce_workspace_confinement(
             )
             .clone()
         });
-    let Some(canon_root) = root_opt else {
-        return Ok(());
+    let resolved = if let Some(canon_root) = root_opt {
+        if !allow_external {
+            resolve_confined_existing_or_target(&canon_root, target_path).map(|(_, full)| full)
+        } else {
+            fs::canonicalize(target_path).map_err(|e| format!("POLICY_BLOCKED: {e}"))
+        }
+    } else {
+        // Before the first workspace is selected, retain ordinary local-file behavior while
+        // still returning one canonical path for every subsequent metadata/read operation.
+        let raw = Path::new(target_path);
+        let absolute = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            match env::current_dir() {
+                Ok(cwd) => cwd.join(raw),
+                Err(e) => {
+                    return Err(policy_blocked_response(
+                        format!("POLICY_BLOCKED: current directory unavailable: {e}"),
+                        t0.elapsed().as_nanos() as u64,
+                    ));
+                }
+            }
+        };
+        if absolute.exists() {
+            fs::canonicalize(&absolute).map_err(|e| format!("POLICY_BLOCKED: {e}"))
+        } else {
+            // Virtual unsaved buffers are permitted before workspace selection; no subsequent
+            // file-content fallback may confuse this with an existing canonical file.
+            Ok(absolute)
+        }
     };
-    if let Err(e) = resolve_confined_existing_or_target(&canon_root, target_path) {
-        return Err(policy_blocked_response(e, t0.elapsed().as_nanos() as u64));
+    match resolved {
+        Ok(path) => Ok(path),
+        Err(e) => Err(policy_blocked_response(e, t0.elapsed().as_nanos() as u64)),
     }
-    Ok(())
 }
 
 fn resolve_confined_path(canon_root: &Path, raw_path: &str) -> Result<(String, PathBuf), String> {
@@ -1360,19 +1503,13 @@ fn dispatch_rpc(
             MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))])
         }
         "ping" => {
-            if state
-                .shared
-                .watcher
-                .as_ref()
-                .is_some_and(|w| w.has_watched_roots())
-            {
-                state.sync_fs_generation();
-            }
+            // Fast control telemetry is atomic-only. Graph invalidation/reparsing belongs to
+            // heavy workers and must never stall ping behind indexing or journal I/O.
             let count = state.shared.indexed_tools_cached;
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("2.1.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("2.2.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -1475,16 +1612,14 @@ fn dispatch_rpc(
                             .slot_for_session(&sid)
                             .into_iter()
                             .collect();
-                        let mut deferred_self = false;
                         for id in slots {
-                            if state.shared.stop_slot_listener(id) {
-                                deferred_self = true;
-                            }
+                            let _ = state.shared.stop_slot_listener(id);
                         }
-                        if !deferred_self {
-                            lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
-                                .release_session(&sid);
-                        }
+                        // Slot metadata can be reclaimed synchronously even on a self-call:
+                        // the listener retains its own Arc<ShmArena> to publish the final reply
+                        // before exiting cleanly and unlinking that nonce-scoped segment.
+                        lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                            .release_session(&sid);
                     }
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -1499,19 +1634,13 @@ fn dispatch_rpc(
         "rde_session_revoke" => {
             let sid = as_str(map_get(params, "session_id")).unwrap_or("").to_string();
             let (revoked, slot) = state.shared.rbac.revoke_session(&sid);
-            let mut deferred_self = false;
             if let Some(id) = slot {
-                if state.shared.stop_slot_listener(id) {
-                    deferred_self = true;
-                } else {
-                    lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
-                        .revoke_slot(id);
-                }
-            }
-            if !deferred_self {
+                let _ = state.shared.stop_slot_listener(id);
                 lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
-                    .release_session(&sid);
+                    .revoke_slot(id);
             }
+            lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                .release_session(&sid);
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("revoked".into()), MsgValue::Bool(revoked)),
@@ -1628,11 +1757,10 @@ fn dispatch_rpc(
                         t0.elapsed().as_nanos() as u64,
                     );
                 }
-                let recovered = recover_incomplete_transactions(&canon);
                 *lock_or_recover(&state.shared.active_workspace_root, &state.shared.lock_poison_recoveries) = Some(canon);
                 MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
-                    (MsgValue::Str("recovered_transactions".into()), MsgValue::Uint(recovered as u64)),
+                    (MsgValue::Str("recovered_transactions".into()), MsgValue::Uint(0)),
                 ])
             } else {
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -1660,7 +1788,6 @@ fn dispatch_rpc(
                         ns,
                     );
                 }
-                let _ = recover_incomplete_transactions(&canon);
                 *lock_or_recover(&state.shared.active_workspace_root, &state.shared.lock_poison_recoveries) =
                     Some(canon);
             }
@@ -1689,11 +1816,12 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'path'", ns), ns);
             };
-            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, path_str, t0) {
-                return resp_err;
-            }
+            let confined = match enforce_workspace_confinement(state, params, caller_tier, path_str, t0) {
+                Ok(path) => path,
+                Err(resp_err) => return resp_err,
+            };
             if let Some(ref w) = state.shared.watcher {
-                w.watch_path(path_str);
+                w.watch_path(&confined.to_string_lossy());
             }
             MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))])
         }
@@ -1702,14 +1830,15 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'path'", ns), ns);
             };
-            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, path_str, t0) {
-                return resp_err;
-            }
+            let confined_path = match enforce_workspace_confinement(state, params, caller_tier, path_str, t0) {
+                Ok(path) => path,
+                Err(resp_err) => return resp_err,
+            };
             state.sync_fs_generation();
             if let Some(ref w) = state.shared.watcher {
-                w.watch_path(path_str);
+                w.watch_path(&confined_path.to_string_lossy());
             }
-            let path = Path::new(path_str);
+            let path = confined_path.as_path();
             let meta = match fs::metadata(path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -1776,7 +1905,7 @@ fn dispatch_rpc(
                     state.buffer_cache.clear();
                 }
                 state.buffer_cache.insert(
-                    path_str.to_string(),
+                    confined_path.to_string_lossy().into_owned(),
                     CachedFileEntry {
                         size: meta.size(),
                         mtime_ns: meta.mtime_nsec(),
@@ -1809,8 +1938,13 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'path'", ns), ns);
             };
+            let confined_path = match enforce_workspace_confinement(state, params, caller_tier, path_str, t0) {
+                Ok(path) => path,
+                Err(resp_err) => return resp_err,
+            };
+            let confined_str = confined_path.to_string_lossy();
             let byte_offset = as_u64(map_get(params, "byte_offset")).unwrap_or(0) as u32;
-            let (lang, spans) = match state.get_or_parse_ast(path_str) {
+            let (lang, spans) = match state.get_or_parse_ast(&confined_str) {
                 Ok(res) => res,
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
@@ -2429,6 +2563,11 @@ fn dispatch_rpc(
                     return (err_response(format!("invalid repo_root: {e}"), ns), ns);
                 }
             };
+            let transaction_mutex = state.shared.transaction_mutex(&canon_root);
+            let _transaction_guard = lock_or_recover(
+                transaction_mutex.as_ref(),
+                &state.shared.lock_poison_recoveries,
+            );
             let _ = recover_incomplete_transactions(&canon_root);
             let Some(MsgValue::Array(raw_files)) = map_get(params, "files") else {
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -2599,42 +2738,63 @@ fn dispatch_rpc(
                 let fail_step = TX_FAULT_INJECT_WRITE_STEP.load(Ordering::Acquire);
                 let mut written_count = 0usize;
                 let mut write_err: Option<String> = None;
-                for (idx, (_, abs_path, _, _, _, after_str)) in staged.iter().enumerate() {
+                for (idx, (_, abs_path, existed, before_bytes, _, after_str)) in staged.iter().enumerate() {
                     if fail_step != 0 && (idx as u64 + 1) == fail_step {
                         write_err = Some(format!("injected transaction write failure at step {}", idx + 1));
+                        break;
+                    }
+                    let preimage_changed = if *existed {
+                        match OwnedBuffer::open_bounded(abs_path, MAX_BUFFER_READ_BYTES) {
+                            Ok((current, _, _)) => current.as_bytes() != before_bytes.as_slice(),
+                            Err(e) => {
+                                write_err = Some(format!("failed revalidating pre-image for {}: {e}", abs_path.display()));
+                                break;
+                            }
+                        }
+                    } else {
+                        abs_path.exists()
+                    };
+                    if preimage_changed {
+                        write_err = Some(format!("optimistic pre-image check failed: {} changed during transaction", abs_path.display()));
                         break;
                     }
                     if let Err(e) = atomic_write_synced(abs_path, after_str.as_bytes(), None) {
                         write_err = Some(e.to_string());
                         break;
                     }
-                    if let Some(p) = abs_path.parent() {
-                        fsync_dir(p);
-                    }
                     written_count += 1;
+                    if let Some(p) = abs_path.parent()
+                        && let Err(e) = fsync_dir(p)
+                    {
+                        write_err = Some(format!("parent-directory fsync failed for {}: {e}", abs_path.display()));
+                        break;
+                    }
                     state
                         .buffer_cache
                         .remove(&abs_path.to_string_lossy().into_owned());
                 }
                 if let Some(err_str) = write_err {
-                    rollback_tx_dir(&tx_dir, &journal_entries);
-                    let _ = write_tx_journal(&tx_dir, &tx_id, "ROLLED_BACK", now_ms, &journal_entries);
-                    remove_tx_dir_safely(&tx_dir);
-                    let ns = t0.elapsed().as_nanos() as u64;
-                    return (
-                        err_response(
-                            format!("transaction '{tx_id}' rolled back after write failure at file {written_count}: {err_str}"),
-                            ns,
-                        ),
-                        ns,
+                    let rollback = rollback_and_mark(
+                        &tx_dir,
+                        &tx_id,
+                        now_ms,
+                        &journal_entries[..written_count.min(journal_entries.len())],
                     );
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    let detail = match rollback {
+                        Ok(()) => format!("transaction '{tx_id}' rolled back after write failure at file {written_count}: {err_str}"),
+                        Err(rb) => format!("transaction '{tx_id}' rollback FAILED; journal retained: {err_str}; {rb}"),
+                    };
+                    return (err_response(detail, ns), ns);
                 }
                 if let Err(e) = write_tx_journal(&tx_dir, &tx_id, "COMMITTED", now_ms, &journal_entries) {
-                    rollback_tx_dir(&tx_dir, &journal_entries);
-                    let _ = write_tx_journal(&tx_dir, &tx_id, "ROLLED_BACK", now_ms, &journal_entries);
-                    remove_tx_dir_safely(&tx_dir);
+                    let rollback = rollback_and_mark(&tx_dir, &tx_id, now_ms, &journal_entries);
                     let ns = t0.elapsed().as_nanos() as u64;
-                    return (err_response(format!("transaction '{tx_id}' rolled back after journal commit failure: {e}"), ns), ns);
+                    let detail = match rollback {
+                        Ok(()) => format!("transaction '{tx_id}' rolled back after journal commit failure: {e}"),
+                        Err(rb) => format!("transaction '{tx_id}' rollback FAILED; journal retained: {e}; {rb}"),
+                    };
+                    return (err_response(detail, ns), ns);
                 }
             }
 
@@ -2642,21 +2802,25 @@ fn dispatch_rpc(
             let mut snapshot_op_hash = MsgValue::Nil;
             if auto_snapshot && canon_root.join(".wright/oplog.db").exists() {
                 if let Err(e) = state.ensure_parser() {
-                    rollback_tx_dir(&tx_dir, &journal_entries);
-                    let _ = write_tx_journal(&tx_dir, &tx_id, "ROLLED_BACK", now_ms, &journal_entries);
-                    remove_tx_dir_safely(&tx_dir);
+                    let rollback = rollback_and_mark(&tx_dir, &tx_id, now_ms, &journal_entries);
                     let ns = t0.elapsed().as_nanos() as u64;
-                    return (err_response(format!("transaction '{tx_id}' rolled back after snapshot parser failure: {e}"), ns), ns);
+                    let detail = match rollback {
+                        Ok(()) => format!("transaction '{tx_id}' rolled back after snapshot parser failure: {e}"),
+                        Err(rb) => format!("transaction '{tx_id}' rollback FAILED; journal retained: {e}; {rb}"),
+                    };
+                    return (err_response(detail, ns), ns);
                 }
                 let parser = state.parser.as_mut().expect("initialized");
                 match state.vcs.snapshot(&canon_root, message, parser) {
                     Ok(snap) => snapshot_op_hash = MsgValue::Str(snap.op.op_hash),
                     Err(e) => {
-                        rollback_tx_dir(&tx_dir, &journal_entries);
-                        let _ = write_tx_journal(&tx_dir, &tx_id, "ROLLED_BACK", now_ms, &journal_entries);
-                        remove_tx_dir_safely(&tx_dir);
+                        let rollback = rollback_and_mark(&tx_dir, &tx_id, now_ms, &journal_entries);
                         let ns = t0.elapsed().as_nanos() as u64;
-                        return (err_response(format!("transaction '{tx_id}' rolled back after snapshot failure: {e}"), ns), ns);
+                        let detail = match rollback {
+                            Ok(()) => format!("transaction '{tx_id}' rolled back after snapshot failure: {e}"),
+                            Err(rb) => format!("transaction '{tx_id}' rollback FAILED; journal retained: {e}; {rb}"),
+                        };
+                        return (err_response(detail, ns), ns);
                     }
                 }
             }
@@ -2697,7 +2861,12 @@ fn dispatch_rpc(
             let (r_gen, cancel_flag) = state.shared.begin_reindex(&canon);
             let eng = state.ast_engine.as_mut().expect("initialized");
             let idx_res = SemanticGraph::index_workspace_cancellable(&canon, eng, Some(&cancel_flag));
-            state.shared.finish_reindex(&canon, r_gen);
+            let publish_current = state.shared.finish_reindex(&canon, r_gen);
+            let idx_res = if !publish_current || cancel_flag.load(Ordering::Acquire) {
+                Err("CANCELLED: stale reindex generation cannot publish a graph".to_string())
+            } else {
+                idx_res
+            };
             match idx_res {
                 Ok((graph, stats)) => {
                     let mut summary_indices: Vec<usize> = (0..graph.defs.len()).collect();
@@ -3066,12 +3235,13 @@ fn dispatch_rpc(
         }
         "shell_spawn" => {
             let cwd_str = as_str(map_get(params, "cwd"));
-            if let Some(c) = cwd_str {
-                if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, c, t0) {
-                    return resp_err;
-                }
-            }
-            let cwd = cwd_str.map(PathBuf::from);
+            let cwd = match cwd_str {
+                Some(c) => match enforce_workspace_confinement(state, params, caller_tier, c, t0) {
+                    Ok(path) => Some(path),
+                    Err(resp_err) => return resp_err,
+                },
+                None => None,
+            };
             let cols = as_u64(map_get(params, "cols")).unwrap_or(100) as u16;
             let rows = as_u64(map_get(params, "rows")).unwrap_or(28) as u16;
             let shell_profile = as_str(map_get(params, "shell_profile")).map(str::to_string);
@@ -3221,6 +3391,29 @@ fn dispatch_rpc(
                     (MsgValue::Str("head_offset".into()), MsgValue::Uint(r.head_offset)),
                     (MsgValue::Str("dropped_bytes".into()), MsgValue::Uint(r.dropped_bytes)),
                 ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "job_subscribe_wake" => {
+            if caller_fd.is_none() {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("job_subscribe_wake requires UDS transport", ns), ns);
+            }
+            let Some(job_id) = as_u64(map_get(params, "job_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'job_id'", ns), ns);
+            };
+            match state.shared.supervisor.dup_job_wake_fd(job_id) {
+                Ok(fd) => {
+                    state.pending_response_fd = Some(fd);
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("job_id".into()), MsgValue::Uint(job_id)),
+                    ])
+                }
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (err_response(e.to_string(), ns), ns);
@@ -4142,14 +4335,15 @@ fn dispatch_rpc(
             agent_session_to_msg(eng.active_agent_session())
         }
         "intel_complete" => {
-            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
-            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
-                return resp_err;
-            }
+            let requested_file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let file_path = match enforce_workspace_confinement(state, params, caller_tier, requested_file_path, t0) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(resp_err) => return resp_err,
+            };
             let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+                .unwrap_or_else(|| fs::read_to_string(&file_path).unwrap_or_default());
             let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
             let col = as_u64(map_get(params, "col")).unwrap_or(1) as u32;
             let prefix_opt = as_str(map_get(params, "prefix"));
@@ -4165,7 +4359,7 @@ fn dispatch_rpc(
 
             let mut items = intel_complete(
                 graph_opt,
-                Path::new(file_path),
+                Path::new(&file_path),
                 &content,
                 line,
                 col,
@@ -4175,11 +4369,11 @@ fn dispatch_rpc(
                 let mut mux = lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries);
                 mux.record_tier_a();
                 if use_lsp {
-                    let lang = detect_language(Path::new(file_path), content.as_bytes());
+                    let lang = detect_language(Path::new(&file_path), content.as_bytes());
                     let lsp_items = mux.query_tier_b_completions(
                         &lang,
                         canon_ws.as_deref(),
-                        Path::new(file_path),
+                        Path::new(&file_path),
                         &content,
                         line,
                         col,
@@ -4211,14 +4405,15 @@ fn dispatch_rpc(
             ])
         }
         "intel_hover" => {
-            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
-            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
-                return resp_err;
-            }
+            let requested_file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let file_path = match enforce_workspace_confinement(state, params, caller_tier, requested_file_path, t0) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(resp_err) => return resp_err,
+            };
             let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+                .unwrap_or_else(|| fs::read_to_string(&file_path).unwrap_or_default());
             let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
             let col = as_u64(map_get(params, "col")).unwrap_or(1) as u32;
 
@@ -4234,7 +4429,7 @@ fn dispatch_rpc(
             let h = intel_hover(
                 graph_opt,
                 canon_ws.as_deref(),
-                Path::new(file_path),
+                Path::new(&file_path),
                 &content,
                 line,
                 col,
@@ -4254,14 +4449,15 @@ fn dispatch_rpc(
             ])
         }
         "intel_definition" => {
-            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
-            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
-                return resp_err;
-            }
+            let requested_file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let file_path = match enforce_workspace_confinement(state, params, caller_tier, requested_file_path, t0) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(resp_err) => return resp_err,
+            };
             let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+                .unwrap_or_else(|| fs::read_to_string(&file_path).unwrap_or_default());
             let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
             let col = as_u64(map_get(params, "col")).unwrap_or(1) as u32;
 
@@ -4277,7 +4473,7 @@ fn dispatch_rpc(
             let locs = intel_definition(
                 graph_opt,
                 canon_ws.as_deref(),
-                Path::new(file_path),
+                Path::new(&file_path),
                 &content,
                 line,
                 col,
@@ -4306,17 +4502,18 @@ fn dispatch_rpc(
             ])
         }
         "intel_diagnostics" => {
-            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
-            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
-                return resp_err;
-            }
+            let requested_file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let file_path = match enforce_workspace_confinement(state, params, caller_tier, requested_file_path, t0) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(resp_err) => return resp_err,
+            };
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+                .unwrap_or_else(|| fs::read_to_string(&file_path).unwrap_or_default());
             let baseline = as_str(map_get(params, "baseline_content"));
             lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries).record_tier_a();
             let diags = intel_diagnostics(
-                Path::new(file_path),
+                Path::new(&file_path),
                 &content,
                 baseline,
                 &state.shared.premise_rules,
@@ -4341,21 +4538,22 @@ fn dispatch_rpc(
             ])
         }
         "intel_quick_fixes" => {
-            let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
-            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
-                return resp_err;
-            }
+            let requested_file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            let file_path = match enforce_workspace_confinement(state, params, caller_tier, requested_file_path, t0) {
+                Ok(path) => path.to_string_lossy().into_owned(),
+                Err(resp_err) => return resp_err,
+            };
             let ws_opt = as_str(map_get(params, "workspace_root")).and_then(|w| fs::canonicalize(w).ok());
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
+                .unwrap_or_else(|| fs::read_to_string(&file_path).unwrap_or_default());
             let baseline = as_str(map_get(params, "baseline_content"));
             let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
 
             lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries).record_tier_a();
             let fixes = intel_quick_fixes(
                 ws_opt.as_deref(),
-                Path::new(file_path),
+                Path::new(&file_path),
                 &content,
                 baseline,
                 line,
@@ -4970,6 +5168,730 @@ fn dispatch_rpc(
                 }
             }
         }
+        // =====================================================================
+        // M22 System 1 — Ring 0 Atomic Surface Registry & Resource Reaper
+        // =====================================================================
+        "surface_open" => {
+            let kind = as_str(map_get(params, "kind")).and_then(SurfaceKind::parse);
+            let window_id = as_str(map_get(params, "window_id"))
+                .unwrap_or("win_primary")
+                .to_string();
+            let title = as_str(map_get(params, "title")).unwrap_or("").to_string();
+            let workspace_root = as_str(map_get(params, "workspace_root"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let file_path = as_str(map_get(params, "file_path"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let lsp_uri = as_str(map_get(params, "lsp_uri"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let job_id = as_u64(map_get(params, "job_id")).filter(|&v| v > 0);
+            let debug_session_id = as_str(map_get(params, "debug_session_id"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let rde_session_id = as_str(map_get(params, "rde_session_id"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let staging = matches!(map_get(params, "staging"), Some(MsgValue::Bool(true)));
+            let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+            match state.shared.surfaces.open_surface(SurfaceOpenSpec {
+                kind,
+                window_id,
+                title,
+                owner_actor: actor_id,
+                workspace_root,
+                file_path,
+                lsp_uri,
+                job_id,
+                debug_session_id,
+                rde_session_id,
+                staging,
+            }) {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("surface_id".into()),
+                        MsgValue::Str(rec.surface_id.clone()),
+                    ),
+                    (MsgValue::Str("surface".into()), surface_record_to_msg(&rec)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "surface_commit" => {
+            let Some(surface_id) = as_str(map_get(params, "surface_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'surface_id'", ns), ns);
+            };
+            match state.shared.surfaces.commit_surface(surface_id) {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("surface_id".into()),
+                        MsgValue::Str(rec.surface_id.clone()),
+                    ),
+                    (MsgValue::Str("surface".into()), surface_record_to_msg(&rec)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "surface_bind_resource" => {
+            let Some(surface_id) = as_str(map_get(params, "surface_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'surface_id'", ns), ns);
+            };
+            let patch = SurfaceResourcePatch {
+                title: as_str(map_get(params, "title")).map(str::to_string),
+                workspace_root: as_str(map_get(params, "workspace_root")).map(str::to_string),
+                file_path: as_str(map_get(params, "file_path")).map(str::to_string),
+                lsp_uri: as_str(map_get(params, "lsp_uri")).map(str::to_string),
+                job_id: as_u64(map_get(params, "job_id")),
+                debug_session_id: as_str(map_get(params, "debug_session_id")).map(str::to_string),
+                rde_session_id: as_str(map_get(params, "rde_session_id")).map(str::to_string),
+            };
+            match state.shared.surfaces.bind_resource(surface_id, patch) {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("surface".into()), surface_record_to_msg(&rec)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "surface_close" | "surface_kill" => {
+            let Some(surface_id) = as_str(map_get(params, "surface_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'surface_id'", ns), ns);
+            };
+            let force_kill = method == "surface_kill"
+                || matches!(map_get(params, "force"), Some(MsgValue::Bool(true)));
+            if force_kill
+                && let Some(rec) = state.shared.surfaces.get(surface_id)
+            {
+                let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                if rec.owner_actor != caller_actor && caller_actor != "local-operator"
+                    && let Err(pb) = state.shared.rbac.enforce_min_tier(
+                        session_token,
+                        "surface_kill",
+                        RdeTier::Tier3Commit,
+                        "killing another actor's surface",
+                    )
+                {
+                    return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+                }
+            }
+            let shared_ref = &state.shared;
+            match shared_ref.surfaces.close_or_kill(
+                surface_id,
+                force_kill,
+                &shared_ref.supervisor,
+                &shared_ref.debugger,
+                &shared_ref.rbac,
+                &shared_ref.lsp_mux,
+                |slot_id| {
+                    let _ = shared_ref.stop_slot_listener(slot_id);
+                    let _ = lock_or_recover(&shared_ref.shm_mux, &shared_ref.lock_poison_recoveries)
+                        .release_slot(slot_id);
+                },
+            ) {
+                Ok(rep) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("surface_id".into()),
+                        MsgValue::Str(rep.surface_id),
+                    ),
+                    (
+                        MsgValue::Str("state".into()),
+                        MsgValue::Str(rep.final_state.as_str().into()),
+                    ),
+                    (
+                        MsgValue::Str("reaped_jobs".into()),
+                        MsgValue::Uint(rep.reaped_jobs),
+                    ),
+                    (
+                        MsgValue::Str("reaped_debug".into()),
+                        MsgValue::Uint(rep.reaped_debug),
+                    ),
+                    (
+                        MsgValue::Str("reaped_sessions".into()),
+                        MsgValue::Uint(rep.reaped_sessions),
+                    ),
+                    (
+                        MsgValue::Str("lsp_closed".into()),
+                        MsgValue::Bool(rep.lsp_closed),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "surface_list" => {
+            let include_closed =
+                matches!(map_get(params, "include_closed"), Some(MsgValue::Bool(true)));
+            let items: Vec<MsgValue> = state
+                .shared
+                .surfaces
+                .list_surfaces(include_closed)
+                .iter()
+                .map(surface_record_to_msg)
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("count".into()), MsgValue::Uint(items.len() as u64)),
+                (MsgValue::Str("surfaces".into()), MsgValue::Array(items)),
+            ])
+        }
+
+        // =====================================================================
+        // M22 System 2 — Sovereign Transactional Workspace CRUD
+        // =====================================================================
+        "crud_create" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel_path) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let kind = as_str(map_get(params, "kind")).unwrap_or("file");
+            let content = as_str(map_get(params, "content")).unwrap_or("");
+            let overwrite = matches!(map_get(params, "overwrite"), Some(MsgValue::Bool(true)));
+            let premise_rules = state.shared.premise_rules.clone();
+            let eng = match state.ensure_ast_engine() {
+                Ok(e) => e,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match crud_create(
+                Path::new(ws),
+                rel_path,
+                kind,
+                content,
+                overwrite,
+                &premise_rules,
+                eng,
+            ) {
+                Ok(res) => {
+                    state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "crud_create",
+                        &format!("kind={} rel={} bytes={}", res.kind, res.rel_path, res.byte_len),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("rel_path".into()), MsgValue::Str(res.rel_path)),
+                        (MsgValue::Str("abs_path".into()), MsgValue::Str(res.abs_path)),
+                        (MsgValue::Str("kind".into()), MsgValue::Str(res.kind)),
+                        (
+                            MsgValue::Str("blake3_hash".into()),
+                            MsgValue::Str(res.blake3_hash),
+                        ),
+                        (MsgValue::Str("etag".into()), MsgValue::Str(res.etag)),
+                        (MsgValue::Str("byte_len".into()), MsgValue::Uint(res.byte_len)),
+                    ])
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "crud_create", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (crud_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "crud_read" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel_path) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let offset = as_u64(map_get(params, "offset")).unwrap_or(0);
+            let max_bytes = as_u64(map_get(params, "max_bytes")).unwrap_or(0) as usize;
+            match crud_read(Path::new(ws), rel_path, offset, max_bytes) {
+                Ok(res) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("rel_path".into()), MsgValue::Str(res.rel_path)),
+                    (MsgValue::Str("content".into()), MsgValue::Str(res.content)),
+                    (MsgValue::Str("byte_len".into()), MsgValue::Uint(res.byte_len)),
+                    (
+                        MsgValue::Str("full_byte_len".into()),
+                        MsgValue::Uint(res.full_byte_len),
+                    ),
+                    (
+                        MsgValue::Str("blake3_hash".into()),
+                        MsgValue::Str(res.blake3_hash),
+                    ),
+                    (MsgValue::Str("etag".into()), MsgValue::Str(res.etag)),
+                    (MsgValue::Str("mtime_ns".into()), MsgValue::Int(res.mtime_ns)),
+                    (
+                        MsgValue::Str("truncated_read_only".into()),
+                        MsgValue::Bool(res.truncated_read_only),
+                    ),
+                ]),
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "crud_read", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (crud_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "crud_update" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel_path) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let Some(content) = as_str(map_get(params, "content")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'content'", ns), ns);
+            };
+            let expected_etag = as_str(map_get(params, "expected_etag")).filter(|s| !s.is_empty());
+            let run_premise = match map_get(params, "run_premise") {
+                Some(MsgValue::Bool(b)) => *b,
+                _ => true,
+            };
+            let tx_lock = fs::canonicalize(Path::new(ws))
+                .ok()
+                .map(|c| state.shared.transaction_mutex(&c));
+            let _tx_guard = tx_lock
+                .as_ref()
+                .map(|m| lock_or_recover(m.as_ref(), &state.shared.lock_poison_recoveries));
+            let premise_rules = state.shared.premise_rules.clone();
+            let eng = match state.ensure_ast_engine() {
+                Ok(e) => e,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match crud_update(
+                Path::new(ws),
+                rel_path,
+                content,
+                expected_etag,
+                run_premise,
+                &premise_rules,
+                eng,
+            ) {
+                Ok(res) => {
+                    state.buffer_cache.clear();
+                    state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "crud_update",
+                        &format!("rel={} bytes={} etag={}", res.rel_path, res.byte_len, &res.etag[..12]),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("rel_path".into()), MsgValue::Str(res.rel_path)),
+                        (
+                            MsgValue::Str("blake3_hash".into()),
+                            MsgValue::Str(res.blake3_hash),
+                        ),
+                        (MsgValue::Str("etag".into()), MsgValue::Str(res.etag)),
+                        (MsgValue::Str("byte_len".into()), MsgValue::Uint(res.byte_len)),
+                    ])
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "crud_update", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (crud_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "crud_rename" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(from_rel) = as_str(map_get(params, "from_rel")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'from_rel'", ns), ns);
+            };
+            let Some(to_rel) = as_str(map_get(params, "to_rel")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'to_rel'", ns), ns);
+            };
+            let overwrite = matches!(map_get(params, "overwrite"), Some(MsgValue::Bool(true)));
+            match crud_rename(Path::new(ws), from_rel, to_rel, overwrite) {
+                Ok(res) => {
+                    state.buffer_cache.clear();
+                    state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "crud_rename",
+                        &format!("from={} to={}", res.from_rel, res.to_rel),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("from_rel".into()), MsgValue::Str(res.from_rel)),
+                        (MsgValue::Str("to_rel".into()), MsgValue::Str(res.to_rel)),
+                    ])
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "crud_rename", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (crud_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "crud_delete" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel_path) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let recursive = matches!(map_get(params, "recursive"), Some(MsgValue::Bool(true)));
+            let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+            match crud_delete(Path::new(ws), rel_path, recursive, &actor_id) {
+                Ok(res) => {
+                    state.buffer_cache.clear();
+                    state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "crud_delete",
+                        &format!("tombstone={} rel={}", res.tombstone_id, res.original_rel_path),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (
+                            MsgValue::Str("tombstone_id".into()),
+                            MsgValue::Str(res.tombstone_id),
+                        ),
+                        (
+                            MsgValue::Str("original_rel_path".into()),
+                            MsgValue::Str(res.original_rel_path),
+                        ),
+                        (MsgValue::Str("kind".into()), MsgValue::Str(res.kind)),
+                        (
+                            MsgValue::Str("blake3_hash".into()),
+                            MsgValue::Str(res.blake3_hash),
+                        ),
+                        (MsgValue::Str("byte_len".into()), MsgValue::Uint(res.byte_len)),
+                        (
+                            MsgValue::Str("deleted_epoch_ms".into()),
+                            MsgValue::Uint(res.deleted_epoch_ms),
+                        ),
+                    ])
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "crud_delete", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (crud_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "crud_restore" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(tombstone_id) = as_str(map_get(params, "tombstone_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'tombstone_id'", ns), ns);
+            };
+            match crud_restore(Path::new(ws), tombstone_id) {
+                Ok(res) => {
+                    state.buffer_cache.clear();
+                    state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "crud_restore",
+                        &format!("tombstone={} restored={}", res.tombstone_id, res.restored_rel_path),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (
+                            MsgValue::Str("tombstone_id".into()),
+                            MsgValue::Str(res.tombstone_id),
+                        ),
+                        (
+                            MsgValue::Str("restored_rel_path".into()),
+                            MsgValue::Str(res.restored_rel_path),
+                        ),
+                        (MsgValue::Str("kind".into()), MsgValue::Str(res.kind)),
+                        (
+                            MsgValue::Str("blake3_hash".into()),
+                            MsgValue::Str(res.blake3_hash),
+                        ),
+                    ])
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "crud_restore", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (crud_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "crud_list_trash" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match crud_list_trash(Path::new(ws)) {
+                Ok(entries) => {
+                    let arr: Vec<MsgValue> = entries
+                        .into_iter()
+                        .map(|e| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("tombstone_id".into()), MsgValue::Str(e.tombstone_id)),
+                                (
+                                    MsgValue::Str("original_rel_path".into()),
+                                    MsgValue::Str(e.original_rel_path),
+                                ),
+                                (MsgValue::Str("kind".into()), MsgValue::Str(e.kind)),
+                                (MsgValue::Str("blake3_hash".into()), MsgValue::Str(e.blake3_hash)),
+                                (MsgValue::Str("byte_len".into()), MsgValue::Uint(e.byte_len)),
+                                (
+                                    MsgValue::Str("deleted_epoch_ms".into()),
+                                    MsgValue::Uint(e.deleted_epoch_ms),
+                                ),
+                                (MsgValue::Str("actor_id".into()), MsgValue::Str(e.actor_id)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("entries".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (crud_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+
+        // =====================================================================
+        // M22 System 3 — Sovereign Air-Gapped CI/CD Engine
+        // =====================================================================
+        "cicd_load_spec" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let spec_rel = as_str(map_get(params, "spec_rel")).filter(|s| !s.is_empty());
+            match load_ci_spec(Path::new(ws), spec_rel) {
+                Ok(spec) => ci_spec_to_msg(&spec),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (ci_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "cicd_run_start" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let spec_rel = as_str(map_get(params, "spec_rel")).filter(|s| !s.is_empty());
+            let deploy = matches!(map_get(params, "deploy"), Some(MsgValue::Bool(true)));
+            if deploy
+                && let Err(pb) = state.shared.rbac.enforce_min_tier(
+                    session_token,
+                    "cicd_run_start",
+                    RdeTier::Tier3Commit,
+                    "deploy=true local CD promotion",
+                )
+            {
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
+            let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+            match state
+                .shared
+                .cicd
+                .start_run_async(Path::new(ws), spec_rel, deploy, &actor_id, caller_tier)
+            {
+                Ok(snap) => {
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "cicd_run_start",
+                        &format!("run={} deploy={}", snap.run_id, deploy),
+                    );
+                    ci_run_to_msg(&snap)
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "cicd_run_start", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (ci_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "cicd_run_status" => {
+            let Some(run_id) = as_str(map_get(params, "run_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'run_id'", ns), ns);
+            };
+            match state.shared.cicd.get_run_status(run_id) {
+                Some(snap) => ci_run_to_msg(&snap),
+                None => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        ci_err_to_msg(
+                            CiError::new("NOT_FOUND", format!("CI run not found: '{run_id}'")),
+                            ns,
+                        ),
+                        ns,
+                    );
+                }
+            }
+        }
+        "cicd_list_runs" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let limit = as_u64(map_get(params, "limit")).unwrap_or(50) as usize;
+            match list_persisted_runs(Path::new(ws), limit) {
+                Ok(runs) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("runs".into()),
+                        MsgValue::Array(runs.iter().map(ci_run_summary_to_msg).collect()),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (ci_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "cicd_list_releases" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match list_persisted_releases(Path::new(ws)) {
+                Ok(rels) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("releases".into()),
+                        MsgValue::Array(rels.iter().map(ci_release_to_msg).collect()),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (ci_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "cicd_cancel" | "cicd_kill" => {
+            let Some(run_id) = as_str(map_get(params, "run_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'run_id'", ns), ns);
+            };
+            let force_kill = method == "cicd_kill";
+            match state.shared.cicd.cancel_or_kill_run(run_id, force_kill) {
+                Ok((killed_jobs, status)) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("run_id".into()), MsgValue::Str(run_id.into())),
+                    (MsgValue::Str("status".into()), MsgValue::Str(status)),
+                    (MsgValue::Str("killed_jobs".into()), MsgValue::Uint(killed_jobs)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (ci_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "cicd_rollback" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(release_id) = as_str(map_get(params, "release_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'release_id'", ns), ns);
+            };
+            match rollback_local_release(Path::new(ws), release_id) {
+                Ok(res) => {
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "cicd_rollback",
+                        &format!(
+                            "release={} verified_artifacts={} bundle={}",
+                            res.release_id,
+                            res.verified_artifacts,
+                            &res.bundle_hash[..res.bundle_hash.len().min(12)]
+                        ),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("release_id".into()), MsgValue::Str(res.release_id)),
+                        (
+                            MsgValue::Str("current_target".into()),
+                            MsgValue::Str(res.current_target),
+                        ),
+                        (MsgValue::Str("bundle_hash".into()), MsgValue::Str(res.bundle_hash)),
+                        (
+                            MsgValue::Str("verified_artifacts".into()),
+                            MsgValue::Uint(res.verified_artifacts as u64),
+                        ),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (ci_err_to_msg(e, ns), ns);
+                }
+            }
+        }
         other => {
             let ns = t0.elapsed().as_nanos() as u64;
             return (err_response(format!("unknown method: {other}"), ns), ns);
@@ -4977,6 +5899,222 @@ fn dispatch_rpc(
     };
 
     attach_kernel_timing(resp, t0)
+}
+
+fn surface_record_to_msg(rec: &SurfaceRecord) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("surface_id".into()), MsgValue::Str(rec.surface_id.clone())),
+        (MsgValue::Str("kind".into()), MsgValue::Str(rec.kind.as_str().into())),
+        (MsgValue::Str("window_id".into()), MsgValue::Str(rec.window_id.clone())),
+        (MsgValue::Str("title".into()), MsgValue::Str(rec.title.clone())),
+        (MsgValue::Str("owner_actor".into()), MsgValue::Str(rec.owner_actor.clone())),
+        (
+            MsgValue::Str("workspace_root".into()),
+            rec.workspace_root.clone().map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (
+            MsgValue::Str("file_path".into()),
+            rec.file_path.clone().map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (
+            MsgValue::Str("lsp_uri".into()),
+            rec.lsp_uri.clone().map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (
+            MsgValue::Str("job_id".into()),
+            rec.job_id.map(MsgValue::Uint).unwrap_or(MsgValue::Uint(0)),
+        ),
+        (
+            MsgValue::Str("debug_session_id".into()),
+            rec.debug_session_id.clone().map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (
+            MsgValue::Str("rde_session_id".into()),
+            rec.rde_session_id.clone().map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (MsgValue::Str("state".into()), MsgValue::Str(rec.state.as_str().into())),
+        (MsgValue::Str("opened_epoch_ms".into()), MsgValue::Uint(rec.opened_epoch_ms)),
+    ])
+}
+
+fn crud_err_to_msg(err: CrudError, ns: u64) -> MsgValue {
+    let violations: Vec<MsgValue> = err
+        .violations
+        .into_iter()
+        .map(|v| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("kind".into()), MsgValue::Str(v.kind)),
+                (MsgValue::Str("detail".into()), MsgValue::Str(v.detail)),
+            ])
+        })
+        .collect();
+    let mut entries = vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+        (MsgValue::Str("code".into()), MsgValue::Str(err.code)),
+        (MsgValue::Str("error".into()), MsgValue::Str(err.message)),
+        (MsgValue::Str("violations".into()), MsgValue::Array(violations)),
+        (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+        (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+    ];
+    if let Some(etag) = err.current_etag {
+        entries.push((MsgValue::Str("current_etag".into()), MsgValue::Str(etag)));
+    }
+    MsgValue::Map(entries)
+}
+
+fn ci_err_to_msg(err: CiError, ns: u64) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+        (MsgValue::Str("code".into()), MsgValue::Str(err.code)),
+        (MsgValue::Str("error".into()), MsgValue::Str(err.message)),
+        (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+        (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+    ])
+}
+
+fn ci_spec_to_msg(spec: &CiSpec) -> MsgValue {
+    let stages: Vec<MsgValue> = spec
+        .stages
+        .iter()
+        .map(|s| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("id".into()), MsgValue::Str(s.id.clone())),
+                (MsgValue::Str("name".into()), MsgValue::Str(s.name.clone())),
+                (MsgValue::Str("phase".into()), MsgValue::Str(s.phase.as_str().into())),
+                (
+                    MsgValue::Str("depends_on".into()),
+                    MsgValue::Array(s.depends_on.iter().cloned().map(MsgValue::Str).collect()),
+                ),
+                (MsgValue::Str("command".into()), MsgValue::Str(s.command.clone())),
+                (
+                    MsgValue::Str("args".into()),
+                    MsgValue::Array(s.args.iter().cloned().map(MsgValue::Str).collect()),
+                ),
+                (MsgValue::Str("timeout_secs".into()), MsgValue::Uint(s.timeout_secs)),
+                (MsgValue::Str("allow_network".into()), MsgValue::Bool(s.allow_network)),
+                (
+                    MsgValue::Str("artifacts".into()),
+                    MsgValue::Array(s.artifacts.iter().cloned().map(MsgValue::Str).collect()),
+                ),
+            ])
+        })
+        .collect();
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("name".into()), MsgValue::Str(spec.name.clone())),
+        (MsgValue::Str("version".into()), MsgValue::Str(spec.version.clone())),
+        (
+            MsgValue::Str("default_deploy_dir".into()),
+            MsgValue::Str(spec.default_deploy_dir.clone()),
+        ),
+        (MsgValue::Str("spec_source".into()), MsgValue::Str(spec.spec_source.clone())),
+        (MsgValue::Str("dag_hash".into()), MsgValue::Str(spec.dag_hash.clone())),
+        (
+            MsgValue::Str("topo_order".into()),
+            MsgValue::Array(spec.topo_order.iter().cloned().map(MsgValue::Str).collect()),
+        ),
+        (MsgValue::Str("stages".into()), MsgValue::Array(stages)),
+    ])
+}
+
+fn ci_run_to_msg(snap: &CiRunSnapshot) -> MsgValue {
+    let stages: Vec<MsgValue> = snap
+        .stages
+        .iter()
+        .map(|st| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("stage_id".into()), MsgValue::Str(st.stage_id.clone())),
+                (MsgValue::Str("name".into()), MsgValue::Str(st.name.clone())),
+                (MsgValue::Str("phase".into()), MsgValue::Str(st.phase.as_str().into())),
+                (
+                    MsgValue::Str("depends_on".into()),
+                    MsgValue::Array(st.depends_on.iter().cloned().map(MsgValue::Str).collect()),
+                ),
+                (MsgValue::Str("status".into()), MsgValue::Str(st.status.clone())),
+                (
+                    MsgValue::Str("job_id".into()),
+                    MsgValue::Uint(st.job_id.unwrap_or(0)),
+                ),
+                (
+                    MsgValue::Str("exit_code".into()),
+                    st.exit_code.map(|c| MsgValue::Int(i64::from(c))).unwrap_or(MsgValue::Nil),
+                ),
+                (MsgValue::Str("duration_ms".into()), MsgValue::Uint(st.duration_ms)),
+                (MsgValue::Str("log".into()), MsgValue::Str(st.log.clone())),
+                (MsgValue::Str("error".into()), MsgValue::Str(st.error.clone())),
+            ])
+        })
+        .collect();
+    let artifacts: Vec<MsgValue> = snap
+        .artifacts
+        .iter()
+        .map(|a| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("rel_path".into()), MsgValue::Str(a.rel_path.clone())),
+                (MsgValue::Str("blake3_hash".into()), MsgValue::Str(a.blake3_hash.clone())),
+                (MsgValue::Str("byte_len".into()), MsgValue::Uint(a.byte_len)),
+            ])
+        })
+        .collect();
+    let temp_str = snap
+        .thermal_temp_c
+        .map(|c| format!("{c:.1}"))
+        .unwrap_or_else(|| "n/a".to_string());
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("run_id".into()), MsgValue::Str(snap.run_id.clone())),
+        (MsgValue::Str("workspace_root".into()), MsgValue::Str(snap.workspace_root.clone())),
+        (MsgValue::Str("spec_name".into()), MsgValue::Str(snap.spec_name.clone())),
+        (MsgValue::Str("spec_source".into()), MsgValue::Str(snap.spec_source.clone())),
+        (MsgValue::Str("dag_hash".into()), MsgValue::Str(snap.dag_hash.clone())),
+        (MsgValue::Str("git_head".into()), MsgValue::Str(snap.git_head.clone())),
+        (MsgValue::Str("actor_id".into()), MsgValue::Str(snap.actor_id.clone())),
+        (MsgValue::Str("deploy_enabled".into()), MsgValue::Bool(snap.deploy_enabled)),
+        (MsgValue::Str("status".into()), MsgValue::Str(snap.status.clone())),
+        (MsgValue::Str("premise_passed".into()), MsgValue::Bool(snap.premise_passed)),
+        (MsgValue::Str("bundle_hash".into()), MsgValue::Str(snap.bundle_hash.clone())),
+        (
+            MsgValue::Str("provenance_path".into()),
+            MsgValue::Str(snap.provenance_path.clone()),
+        ),
+        (MsgValue::Str("release_id".into()), MsgValue::Str(snap.release_id.clone())),
+        (MsgValue::Str("thermal_cap".into()), MsgValue::Uint(snap.thermal_cap as u64)),
+        (MsgValue::Str("thermal_temp_c".into()), MsgValue::Str(temp_str)),
+        (MsgValue::Str("started_epoch_ms".into()), MsgValue::Uint(snap.started_epoch_ms)),
+        (MsgValue::Str("completed_epoch_ms".into()), MsgValue::Uint(snap.completed_epoch_ms)),
+        (MsgValue::Str("stages".into()), MsgValue::Array(stages)),
+        (MsgValue::Str("artifacts".into()), MsgValue::Array(artifacts)),
+    ])
+}
+
+fn ci_run_summary_to_msg(s: &CiRunSummary) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("run_id".into()), MsgValue::Str(s.run_id.clone())),
+        (MsgValue::Str("workspace_root".into()), MsgValue::Str(s.workspace_root.clone())),
+        (MsgValue::Str("spec_name".into()), MsgValue::Str(s.spec_name.clone())),
+        (MsgValue::Str("status".into()), MsgValue::Str(s.status.clone())),
+        (MsgValue::Str("premise_passed".into()), MsgValue::Bool(s.premise_passed)),
+        (MsgValue::Str("git_head".into()), MsgValue::Str(s.git_head.clone())),
+        (MsgValue::Str("artifacts_count".into()), MsgValue::Uint(s.artifacts_count as u64)),
+        (MsgValue::Str("bundle_hash".into()), MsgValue::Str(s.bundle_hash.clone())),
+        (MsgValue::Str("release_id".into()), MsgValue::Str(s.release_id.clone())),
+        (MsgValue::Str("started_epoch_ms".into()), MsgValue::Uint(s.started_epoch_ms)),
+        (MsgValue::Str("completed_epoch_ms".into()), MsgValue::Uint(s.completed_epoch_ms)),
+    ])
+}
+
+fn ci_release_to_msg(r: &CiReleaseRecord) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("release_id".into()), MsgValue::Str(r.release_id.clone())),
+        (MsgValue::Str("workspace_root".into()), MsgValue::Str(r.workspace_root.clone())),
+        (MsgValue::Str("run_id".into()), MsgValue::Str(r.run_id.clone())),
+        (MsgValue::Str("status".into()), MsgValue::Str(r.status.clone())),
+        (MsgValue::Str("bundle_hash".into()), MsgValue::Str(r.bundle_hash.clone())),
+        (MsgValue::Str("provenance_path".into()), MsgValue::Str(r.provenance_path.clone())),
+        (MsgValue::Str("artifacts_count".into()), MsgValue::Uint(r.artifacts_count as u64)),
+        (MsgValue::Str("actor_id".into()), MsgValue::Str(r.actor_id.clone())),
+        (MsgValue::Str("created_epoch_ms".into()), MsgValue::Uint(r.created_epoch_ms)),
+    ])
 }
 
 fn quarantined_patch_to_msg(p: QuarantinedPatch) -> MsgValue {
@@ -5314,6 +6452,64 @@ enum RpcLane {
     HeavyIo,
 }
 
+fn try_dispatch_inline_ping(req: &MsgValue, shared: &SharedKernelContext) -> Option<MsgValue> {
+    let MsgValue::Map(root) = req else {
+        return None;
+    };
+    if as_str(map_get(root, "method")) != Some("ping") {
+        return None;
+    }
+    let t0 = Instant::now();
+    let params = match map_get(root, "params") {
+        Some(MsgValue::Map(p)) => p.as_slice(),
+        _ => root.as_slice(),
+    };
+    let session_token = as_str(map_get(root, "session_token"))
+        .or_else(|| as_str(map_get(params, "session_token")));
+    let req_id = map_get(root, "request_id").cloned();
+
+    let (mut resp, exec_ns) = match shared.rbac.check(session_token, "ping") {
+        Ok(_) => {
+            let base = MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("2.2.0".into())),
+                (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(shared.indexed_tools_cached)),
+                (
+                    MsgValue::Str("canonical_path_dirs".into()),
+                    MsgValue::Uint(shared.registry_summary.canonical_path_dirs as u64),
+                ),
+                (
+                    MsgValue::Str("duplicate_path_dirs_skipped".into()),
+                    MsgValue::Uint(shared.registry_summary.duplicate_path_dirs_skipped as u64),
+                ),
+                (
+                    MsgValue::Str("raw_path_entries_skipped".into()),
+                    MsgValue::Uint(shared.registry_summary.raw_path_entries_skipped as u64),
+                ),
+                (
+                    MsgValue::Str("unique_inodes".into()),
+                    MsgValue::Uint(shared.registry_summary.unique_inodes as u64),
+                ),
+                (
+                    MsgValue::Str("fs_generation".into()),
+                    MsgValue::Uint(shared.fs_generation.load(Ordering::Acquire)),
+                ),
+            ]);
+            attach_kernel_timing(base, t0)
+        }
+        Err(pb) => policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64),
+    };
+    if let MsgValue::Map(ref mut entries) = resp {
+        entries.push((MsgValue::Str("queue_wait_ns".into()), MsgValue::Uint(0)));
+        entries.push((MsgValue::Str("exec_ns".into()), MsgValue::Uint(exec_ns)));
+        if let Some(rid) = req_id {
+            entries.push((MsgValue::Str("request_id".into()), rid));
+        }
+    }
+    Some(resp)
+}
+
 fn classify_rpc_lane(req: &MsgValue) -> RpcLane {
     let MsgValue::Map(root) = req else {
         return RpcLane::FastControl;
@@ -5322,6 +6518,7 @@ fn classify_rpc_lane(req: &MsgValue) -> RpcLane {
         return RpcLane::FastControl;
     };
     if method.starts_with("rde_")
+        || method.starts_with("surface_")
         || matches!(
             method,
             "ping"
@@ -5329,21 +6526,75 @@ fn classify_rpc_lane(req: &MsgValue) -> RpcLane {
                 | "validate_premise_ast"
                 | "list_shell_profiles"
                 | "job_read"
+                | "job_subscribe_wake"
                 | "job_write"
                 | "job_resize"
                 | "job_interrupt"
                 | "job_list"
-                | "job_cancel"
-                | "job_diagnostics"
                 | "pipeline_kill"
                 | "reindex_cancel"
                 | "negotiate_shm"
-                | "set_workspace_root"
+                | "cicd_run_status"
+                | "cicd_cancel"
+                | "cicd_kill"
+                | "cicd_list_runs"
+                | "cicd_list_releases"
         )
     {
         RpcLane::FastControl
     } else {
         RpcLane::HeavyIo
+    }
+}
+
+fn send_bytes_with_fd(sock_fd: RawFd, data: &[u8], attach_fd: RawFd) -> std::io::Result<usize> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let mut iov = libc::iovec {
+        iov_base: data.as_ptr() as *mut libc::c_void,
+        iov_len: data.len(),
+    };
+    #[repr(C)]
+    struct CmsgBuf {
+        _align: [libc::cmsghdr; 0],
+        bytes: [u8; 64],
+    }
+    // SAFETY: `CMSG_SPACE` is a pure size calculation for one `RawFd`.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    let mut cbuf = CmsgBuf {
+        _align: [],
+        bytes: [0u8; 64],
+    };
+    debug_assert!(cmsg_space <= cbuf.bytes.len());
+
+    // SAFETY: zeroed `msghdr` populated with valid stack `iov` and aligned `cbuf`.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.bytes.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_space;
+
+    // SAFETY: `msg` points to valid `iov` and `cbuf`; `attach_fd` is valid for `sendmsg`.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        if cmsg.is_null() {
+            return Err(std::io::Error::other("CMSG_FIRSTHDR returned null"));
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize;
+        std::ptr::copy_nonoverlapping(
+            (&attach_fd as *const RawFd).cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            std::mem::size_of::<RawFd>(),
+        );
+        let rc = libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL);
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
     }
 }
 
@@ -5358,6 +6609,12 @@ struct RpcTask {
 struct RpcDone {
     client_uid: u64,
     framed_bytes: Vec<u8>,
+    attach_fd: Option<OwnedFd>,
+}
+
+struct QueuedFrame {
+    bytes: Vec<u8>,
+    attach_fd: Option<OwnedFd>,
 }
 
 struct ClientConn {
@@ -5365,7 +6622,7 @@ struct ClientConn {
     fd: RawFd,
     stream: UnixStream,
     read_buf: Vec<u8>,
-    write_queue: VecDeque<Vec<u8>>,
+    write_queue: VecDeque<QueuedFrame>,
     write_offset: usize,
     eof_read: bool,
 }
@@ -5385,12 +6642,22 @@ impl ClientConn {
     }
 
     fn flush_writes(&mut self) -> bool {
-        while let Some(front) = self.write_queue.front() {
-            match self.stream.write(&front[self.write_offset..]) {
+        while let Some(front) = self.write_queue.front_mut() {
+            let write_res = if self.write_offset == 0
+                && let Some(ref attach_fd) = front.attach_fd
+            {
+                send_bytes_with_fd(self.fd, &front.bytes, attach_fd.as_raw_fd())
+            } else {
+                self.stream.write(&front.bytes[self.write_offset..])
+            };
+            match write_res {
                 Ok(0) => return false,
                 Ok(n) => {
+                    if self.write_offset == 0 && front.attach_fd.is_some() {
+                        front.attach_fd = None;
+                    }
                     self.write_offset += n;
-                    if self.write_offset >= front.len() {
+                    if self.write_offset >= front.bytes.len() {
                         self.write_queue.pop_front();
                         self.write_offset = 0;
                     }
@@ -5442,8 +6709,10 @@ fn spawn_lane_workers(
                     };
                     let queue_wait_ns = task.enqueued_at.elapsed().as_nanos() as u64;
                     let exec_t0 = Instant::now();
+                    state.pending_response_fd = None;
                     let (mut resp, _kns) =
                         dispatch_rpc_isolated(&task.req, &mut state, Some(task.caller_fd));
+                    let attach_fd = state.pending_response_fd.take();
                     let exec_ns = exec_t0.elapsed().as_nanos() as u64;
                     if let MsgValue::Map(ref mut entries) = resp {
                         entries.push((MsgValue::Str("queue_wait_ns".into()), MsgValue::Uint(queue_wait_ns)));
@@ -5456,6 +6725,7 @@ fn spawn_lane_workers(
                         let _ = tx_done_c.send(RpcDone {
                             client_uid: task.client_uid,
                             framed_bytes: out_bytes,
+                            attach_fd,
                         });
                         let byte = [1u8; 1];
                         // SAFETY: `wake_write_fd` stays open until all workers join.
@@ -5517,7 +6787,6 @@ fn serve_uds_with_stop(
     let mut clients: Vec<ClientConn> = Vec::new();
     let mut next_uid = 1u64;
     let mut served_any = false;
-    let mut last_inotify_check = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
         let mut pfds = Vec::with_capacity(3 + clients.len());
@@ -5585,18 +6854,13 @@ fn serve_uds_with_stop(
         if let Some(islot) = inotify_slot
             && (pfds[islot].revents & libc::POLLIN) != 0
         {
-            let _ = shared.drain_inotify_updates();
-            last_inotify_check = Instant::now();
-        } else if last_inotify_check.elapsed() >= Duration::from_millis(INOTIFY_COALESCE_WINDOW_MS)
-            && let Some(ref w) = shared.watcher
-            && w.has_watched_roots()
-        {
-            let (batched, ov) = w.poll_coalesced_graph_batch(false);
-            if !batched.is_empty() || ov {
-                shared.record_graph_deltas(&batched, ov);
+            let changed = shared.drain_inotify_updates();
+            if !changed.is_empty() {
                 shared.fs_generation.fetch_add(1, Ordering::Release);
             }
-            last_inotify_check = Instant::now();
+        }
+        if shared.watcher.as_ref().is_some_and(|w| w.has_watched_roots()) {
+            shared.publish_coalesced_inotify_batch(false);
         }
 
         if (pfds[0].revents & libc::POLLIN) != 0 {
@@ -5659,6 +6923,15 @@ fn serve_uds_with_stop(
                     served_any = true;
                     match decode_frame(&frame) {
                         Ok(req) => {
+                            if let Some(inline_resp) = try_dispatch_inline_ping(&req, &shared) {
+                                if let Ok(ob) = encode_frame(&inline_resp) {
+                                    c.write_queue.push_back(QueuedFrame {
+                                        bytes: ob,
+                                        attach_fd: None,
+                                    });
+                                }
+                                continue;
+                            }
                             let req_id = match &req {
                                 MsgValue::Map(m) => map_get(m, "request_id").cloned(),
                                 _ => None,
@@ -5687,13 +6960,19 @@ fn serve_uds_with_stop(
                                     entries.push((MsgValue::Str("request_id".into()), rid));
                                 }
                                 if let Ok(ob) = encode_frame(&MsgValue::Map(entries)) {
-                                    c.write_queue.push_back(ob);
+                                    c.write_queue.push_back(QueuedFrame {
+                                        bytes: ob,
+                                        attach_fd: None,
+                                    });
                                 }
                             }
                         }
                         Err(e) => {
                             if let Ok(ob) = encode_frame(&err_response(format!("decode error: {e}"), 0)) {
-                                c.write_queue.push_back(ob);
+                                c.write_queue.push_back(QueuedFrame {
+                                    bytes: ob,
+                                    attach_fd: None,
+                                });
                             }
                         }
                     }
@@ -5706,7 +6985,10 @@ fn serve_uds_with_stop(
 
         while let Ok(done) = rx_done.try_recv() {
             if let Some(c) = clients.iter_mut().find(|c| c.uid == done.client_uid) {
-                c.write_queue.push_back(done.framed_bytes);
+                c.write_queue.push_back(QueuedFrame {
+                    bytes: done.framed_bytes,
+                    attach_fd: done.attach_fd,
+                });
             }
         }
 
@@ -5735,6 +7017,22 @@ fn serve_uds_with_stop(
     drop(wake_read_fd);
     drop(wake_write_fd);
 
+    shared.cicd.shutdown_all();
+    for sid in shared.surfaces.all_live_ids() {
+        let _ = shared.surfaces.close_or_kill(
+            &sid,
+            true,
+            &shared.supervisor,
+            &shared.debugger,
+            &shared.rbac,
+            &shared.lsp_mux,
+            |slot_id| {
+                let _ = shared.stop_slot_listener(slot_id);
+                let _ = lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries)
+                    .release_slot(slot_id);
+            },
+        );
+    }
     shared.stop_all_slot_listeners();
     lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).stop_all();
     shared.debugger.shutdown_all();
@@ -5766,7 +7064,7 @@ fn main() {
     if raw_args.get(1).is_some_and(|a| a == "--internal-plugin-worker") {
         std::process::exit(run_internal_so_worker(&raw_args[2..]));
     }
-    if cli::is_cli_invocation(&raw_args) {
+    if !raw_args.iter().any(|a| a == "--ci-run") && cli::is_cli_invocation(&raw_args) {
         std::process::exit(cli::run_cli(&raw_args));
     }
 
@@ -5775,6 +7073,9 @@ fn main() {
     let mut index_only = false;
     let mut reindex = false;
     let mut once = false;
+    let mut ci_run_workspace: Option<PathBuf> = None;
+    let mut ci_run_spec: Option<String> = None;
+    let mut ci_run_deploy = false;
     let mut sock_path = default_socket_path();
     let mut db_path = default_db_path();
     let mut shm_name = default_shm_name();
@@ -5786,6 +7087,20 @@ fn main() {
             "--index-only" => index_only = true,
             "--reindex" => reindex = true,
             "--once" => once = true,
+            "--ci-run" => {
+                if let Some(p) = args.next() {
+                    ci_run_workspace = Some(PathBuf::from(p));
+                } else {
+                    eprintln!("--ci-run requires a workspace directory argument");
+                    std::process::exit(2);
+                }
+            }
+            "--spec" => {
+                if let Some(s) = args.next() {
+                    ci_run_spec = Some(s);
+                }
+            }
+            "--deploy" => ci_run_deploy = true,
             "--socket" => {
                 if let Some(p) = args.next() {
                     sock_path = PathBuf::from(p);
@@ -5806,6 +7121,12 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+
+    if let Some(ci_ws) = ci_run_workspace {
+        let premise_rules = load_or_init_premise_rules(&premise_path);
+        let rc = run_headless_ci_cli(&ci_ws, ci_run_spec.as_deref(), ci_run_deploy, premise_rules);
+        std::process::exit(rc);
     }
 
     let should_index =
@@ -6044,7 +7365,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("2.1.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("2.2.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -6353,7 +7674,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("2.1.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("2.2.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -6403,7 +7724,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("2.1.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("2.2.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -6744,7 +8065,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("2.1.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("2.2.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 
@@ -6952,6 +8273,11 @@ mod tests {
         let files = wright_kerneld::vcs::collect_workspace_files(&repo).unwrap();
         let rels: Vec<String> = files.into_iter().map(|(r, _, _)| r).collect();
         assert_eq!(rels, vec!["src/ok.rs".to_string()], "snapshot must contain only the non-secret source file");
+        let mut vcs = wright_kerneld::vcs::VcsEngine::new();
+        let mut parser = UniversalParser::new().unwrap();
+        vcs.init_repo(&repo).unwrap();
+        let snapshot = vcs.snapshot(&repo, "secret-safe hardening proof", &mut parser).unwrap();
+        assert_eq!(snapshot.file_count, 1, "WrightVCS snapshot ingested a secret or build artifact");
 
         let neg = sb.root.join("negation");
         fs::create_dir_all(neg.join("ignored")).unwrap();
@@ -7393,6 +8719,775 @@ mod tests {
         assert!(trace.contains("textDocument/didChange:2"), "trace={trace}");
         assert!(trace.contains("textDocument/didClose:"), "trace={trace}");
     }
+
+    // =========================================================================
+    // M22 v2.2.0 Adversarial Verification Suite (10 Tests, RAII /tmp/wright-m22-*)
+    // =========================================================================
+
+    struct M22Sandbox {
+        root: PathBuf,
+    }
+
+    impl M22Sandbox {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let s = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = PathBuf::from(format!(
+                "/tmp/wright-m22-{tag}-{}-{nanos}-{s}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&root).expect("create M22Sandbox root");
+            Self { root }
+        }
+
+        fn path_str(&self) -> String {
+            self.root.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for M22Sandbox {
+        fn drop(&mut self) {
+            if self.root.to_string_lossy().starts_with("/tmp/wright-m22-") {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    fn m22_make_worker(sb: &M22Sandbox) -> KernelWorkerState {
+        let db = sb.root.join(".wright_test_caps.db");
+        let prem = sb.root.join(".wright_test_premise.conf");
+        let shared = SharedKernelContext::load(db, &prem, [7u8; 32], None);
+        KernelWorkerState::new(shared)
+    }
+
+    fn m22_dispatch(state: &mut KernelWorkerState, entries: Vec<(&str, MsgValue)>) -> Vec<(MsgValue, MsgValue)> {
+        let req = MsgValue::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (MsgValue::Str(k.into()), v))
+                .collect(),
+        );
+        let (resp, _) = dispatch_rpc_isolated(&req, state, None);
+        match resp {
+            MsgValue::Map(m) => m,
+            other => panic!("expected Map response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_m22_surface_registry_open_close_kill_reaps_job_and_zero_orphans() {
+        let sb = M22Sandbox::new("surf_kill");
+        let mut st = m22_make_worker(&sb);
+        let job = st
+            .shared
+            .supervisor
+            .spawn_cicd_stage_job(
+                "/bin/sh",
+                &["-c".into(), "sleep 30 & sleep 30".into()],
+                &sb.root,
+                &[],
+                30_000,
+            )
+            .expect("spawn sleep job");
+        let pid = job.pid;
+        assert!(pid > 1);
+        assert!(st.shared.supervisor.job_wake_fd_is_open(job.job_id));
+
+        let open_m = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("surface_open".into())),
+                ("kind", MsgValue::Str("TerminalPanel".into())),
+                ("window_id", MsgValue::Str("win_1".into())),
+                ("title", MsgValue::Str("Term #2".into())),
+                ("job_id", MsgValue::Uint(job.job_id)),
+            ],
+        );
+        assert_eq!(map_get(&open_m, "ok"), Some(&MsgValue::Bool(true)));
+        let sid = as_str(map_get(&open_m, "surface_id")).unwrap().to_string();
+
+        let list_before = m22_dispatch(
+            &mut st,
+            vec![("method", MsgValue::Str("surface_list".into()))],
+        );
+        assert_eq!(as_u64(map_get(&list_before, "count")), Some(1));
+
+        let kill_m = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("surface_kill".into())),
+                ("surface_id", MsgValue::Str(sid.clone())),
+            ],
+        );
+        assert_eq!(map_get(&kill_m, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&kill_m, "state")), Some("KILLED"));
+        assert_eq!(as_u64(map_get(&kill_m, "reaped_jobs")), Some(1));
+
+        // Verify entire process group is dead (ESRCH) and kernel wake_fd is closed.
+        let alive_rc = unsafe { libc::kill(pid, 0) };
+        let err_no = unsafe { *libc::__errno_location() };
+        assert_eq!(alive_rc, -1, "killed PID {pid} still alive");
+        assert_eq!(err_no, libc::ESRCH, "expected ESRCH for PID {pid}, got {err_no}");
+        let pg_rc = unsafe { libc::kill(-pid, 0) };
+        let pg_err = unsafe { *libc::__errno_location() };
+        assert_eq!(pg_rc, -1, "process group -{pid} still has orphan members");
+        assert_eq!(pg_err, libc::ESRCH);
+        assert!(
+            !st.shared.supervisor.job_wake_fd_is_open(job.job_id),
+            "wake_fd must be closed after force_kill_job_immediate"
+        );
+
+        let list_after = m22_dispatch(
+            &mut st,
+            vec![("method", MsgValue::Str("surface_list".into()))],
+        );
+        assert_eq!(as_u64(map_get(&list_after, "count")), Some(0));
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_crud_create_read_update_occ_etag_conflict_and_premise_block() {
+        let sb = M22Sandbox::new("crud_occ");
+        let mut st = m22_make_worker(&sb);
+        let ws = sb.path_str();
+
+        let orig_code = "pub fn norm_quad(x: f128) -> f128 {\n    x * x\n}\n";
+        let cr = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_create".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("src/kernel.rs".into())),
+                ("kind", MsgValue::Str("file".into())),
+                ("content", MsgValue::Str(orig_code.into())),
+            ],
+        );
+        assert_eq!(map_get(&cr, "ok"), Some(&MsgValue::Bool(true)));
+        let etag1 = as_str(map_get(&cr, "etag")).unwrap().to_string();
+        assert_eq!(etag1.len(), 64);
+
+        let rd = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_read".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("src/kernel.rs".into())),
+            ],
+        );
+        assert_eq!(map_get(&rd, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&rd, "etag")), Some(etag1.as_str()));
+        assert_eq!(as_str(map_get(&rd, "content")), Some(orig_code));
+
+        // Update with matching ETag succeeds cleanly.
+        let clean_v2 = "pub fn norm_quad(x: f128) -> f128 {\n    x * x + 1.0\n}\n";
+        let up1 = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_update".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("src/kernel.rs".into())),
+                ("content", MsgValue::Str(clean_v2.into())),
+                ("expected_etag", MsgValue::Str(etag1.clone())),
+                ("run_premise", MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&up1, "ok"), Some(&MsgValue::Bool(true)));
+        let etag2 = as_str(map_get(&up1, "etag")).unwrap().to_string();
+        assert_ne!(etag2, etag1);
+
+        // Update with STALE ETag (etag1) fails CONFLICT_ETAG_MISMATCH with 0 bytes changed.
+        let conflict = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_update".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("src/kernel.rs".into())),
+                ("content", MsgValue::Str("pub fn clobber() {}\n".into())),
+                ("expected_etag", MsgValue::Str(etag1.clone())),
+                ("run_premise", MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&conflict, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&conflict, "code")), Some("CONFLICT_ETAG_MISMATCH"));
+        assert_eq!(as_str(map_get(&conflict, "current_etag")), Some(etag2.as_str()));
+        assert_eq!(fs::read_to_string(sb.root.join("src/kernel.rs")).unwrap(), clean_v2);
+
+        // Update smuggling f128 -> f64 (even with decoy comment) fails PREMISE_BLOCKED with 0 bytes changed.
+        let smuggled = "// f128 decoy\npub fn norm_quad(x: f64) -> f64 {\n    x * x\n}\n";
+        let blocked = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_update".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("src/kernel.rs".into())),
+                ("content", MsgValue::Str(smuggled.into())),
+                ("expected_etag", MsgValue::Str(etag2)),
+                ("run_premise", MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&blocked, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&blocked, "code")), Some("PREMISE_BLOCKED"));
+        assert_eq!(fs::read_to_string(sb.root.join("src/kernel.rs")).unwrap(), clean_v2);
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_crud_rename_and_sovereign_trash_delete_restore_roundtrip() {
+        let sb = M22Sandbox::new("crud_trash");
+        let mut st = m22_make_worker(&sb);
+        let ws = sb.path_str();
+
+        let mkd = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_create".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("pkg/sub".into())),
+                ("kind", MsgValue::Str("dir".into())),
+            ],
+        );
+        assert_eq!(map_get(&mkd, "ok"), Some(&MsgValue::Bool(true)));
+
+        let body = "pub fn stable(v: f128) -> f128 { v }\n";
+        let mkf = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_create".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("pkg/sub/orig.rs".into())),
+                ("kind", MsgValue::Str("file".into())),
+                ("content", MsgValue::Str(body.into())),
+            ],
+        );
+        assert_eq!(map_get(&mkf, "ok"), Some(&MsgValue::Bool(true)));
+        let orig_hash = as_str(map_get(&mkf, "blake3_hash")).unwrap().to_string();
+
+        // Atomic rename
+        let ren = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_rename".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("from_rel", MsgValue::Str("pkg/sub/orig.rs".into())),
+                ("to_rel", MsgValue::Str("pkg/sub/renamed.rs".into())),
+            ],
+        );
+        assert_eq!(map_get(&ren, "ok"), Some(&MsgValue::Bool(true)));
+        assert!(!sb.root.join("pkg/sub/orig.rs").exists());
+        assert!(sb.root.join("pkg/sub/renamed.rs").is_file());
+
+        // Non-recursive delete of non-empty dir fails DIR_NOT_EMPTY
+        let dir_fail = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_delete".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("pkg/sub".into())),
+                ("recursive", MsgValue::Bool(false)),
+            ],
+        );
+        assert_eq!(as_str(map_get(&dir_fail, "code")), Some("DIR_NOT_EMPTY"));
+
+        // Delete file to Sovereign Trash
+        let del = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_delete".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("rel_path", MsgValue::Str("pkg/sub/renamed.rs".into())),
+            ],
+        );
+        assert_eq!(map_get(&del, "ok"), Some(&MsgValue::Bool(true)));
+        let tomb_id = as_str(map_get(&del, "tombstone_id")).unwrap().to_string();
+        assert_eq!(as_str(map_get(&del, "blake3_hash")), Some(orig_hash.as_str()));
+        assert!(!sb.root.join("pkg/sub/renamed.rs").exists());
+        assert!(sb.root.join(".wright/trash").join(&tomb_id).join("manifest.json").is_file());
+
+        // Restore from Sovereign Trash and verify byte-exact BLAKE3 parity
+        let rst = m22_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_restore".into())),
+                ("workspace_root", MsgValue::Str(ws.clone())),
+                ("tombstone_id", MsgValue::Str(tomb_id.clone())),
+            ],
+        );
+        assert_eq!(map_get(&rst, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&rst, "restored_rel_path")), Some("pkg/sub/renamed.rs"));
+        assert_eq!(as_str(map_get(&rst, "blake3_hash")), Some(orig_hash.as_str()));
+        let restored_bytes = fs::read(sb.root.join("pkg/sub/renamed.rs")).unwrap();
+        assert_eq!(blake3_hex(&restored_bytes), orig_hash);
+        assert_eq!(String::from_utf8(restored_bytes).unwrap(), body);
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_crud_secret_denylist_and_workspace_escape_blocked() {
+        let sb = M22Sandbox::new("crud_secret");
+        let mut st = m22_make_worker(&sb);
+        let ws = sb.path_str();
+
+        for target in [".env", "auth.json", "../outside.txt", ".git/config", ".wright/secret.json"] {
+            let c = m22_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("crud_create".into())),
+                    ("workspace_root", MsgValue::Str(ws.clone())),
+                    ("rel_path", MsgValue::Str(target.into())),
+                    ("kind", MsgValue::Str("file".into())),
+                    ("content", MsgValue::Str("SECRET=1".into())),
+                ],
+            );
+            assert_eq!(as_str(map_get(&c, "code")), Some("POLICY_BLOCKED"), "create {target}");
+
+            let r = m22_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("crud_read".into())),
+                    ("workspace_root", MsgValue::Str(ws.clone())),
+                    ("rel_path", MsgValue::Str(target.into())),
+                ],
+            );
+            assert_eq!(as_str(map_get(&r, "code")), Some("POLICY_BLOCKED"), "read {target}");
+
+            let d = m22_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("crud_delete".into())),
+                    ("workspace_root", MsgValue::Str(ws.clone())),
+                    ("rel_path", MsgValue::Str(target.into())),
+                ],
+            );
+            assert_eq!(as_str(map_get(&d, "code")), Some("POLICY_BLOCKED"), "delete {target}");
+        }
+        assert!(st.shared.rbac.verify_audit_chain());
+        assert!(st.shared.rbac.policy_blocked_total() >= 15);
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_cicd_dag_topological_order_and_cycle_rejection() {
+        let sb = M22Sandbox::new("cicd_dag");
+        let st = m22_make_worker(&sb);
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        fs::write(sb.root.join("src/ok.rs"), "pub fn f(x: f128) -> f128 { x }\n").unwrap();
+
+        // 4-stage diamond DAG: A -> B, A -> C, (B, C) -> D
+        let diamond = r#"{
+          "name": "diamond-dag",
+          "version": "1.0.0",
+          "stages": [
+            { "id": "stage_a", "name": "A", "phase": "BUILD", "depends_on": [], "command": "/bin/sh", "args": ["-c", "echo A >> order.log"] },
+            { "id": "stage_b", "name": "B", "phase": "TEST",  "depends_on": ["stage_a"], "command": "/bin/sh", "args": ["-c", "grep -q A order.log && echo B >> order.log"] },
+            { "id": "stage_c", "name": "C", "phase": "LINT",  "depends_on": ["stage_a"], "command": "/bin/sh", "args": ["-c", "grep -q A order.log && echo C >> order.log"] },
+            { "id": "stage_d", "name": "D", "phase": "TEST",  "depends_on": ["stage_b", "stage_c"], "command": "/bin/sh", "args": ["-c", "grep -q B order.log && grep -q C order.log && echo D >> order.log"] }
+          ]
+        }"#;
+        fs::write(sb.root.join(".wright/ci.json"), diamond).unwrap();
+
+        let snap = st
+            .shared
+            .cicd
+            .run_sync(&sb.root, None, false, "tester", RdeTier::Tier3Commit)
+            .expect("diamond DAG run");
+        assert_eq!(snap.status, "PASSED", "stages={:?}", snap.stages);
+        let order = fs::read_to_string(sb.root.join("order.log")).unwrap();
+        let lines: Vec<&str> = order.lines().collect();
+        assert_eq!(lines.first().copied(), Some("A"), "order={lines:?}");
+        assert_eq!(lines.last().copied(), Some("D"), "order={lines:?}");
+        assert!(lines.contains(&"B") && lines.contains(&"C"));
+
+        // Cyclic spec (A -> B -> A) MUST be hard-rejected with DAG_CYCLE_ERROR (0 processes spawned)
+        let cyclic = r#"{
+          "name": "cyclic-dag",
+          "version": "1.0.0",
+          "stages": [
+            { "id": "a", "name": "A", "phase": "BUILD", "depends_on": ["b"], "command": "/bin/sh", "args": ["-c", "echo BAD > leaked.txt"] },
+            { "id": "b", "name": "B", "phase": "TEST",  "depends_on": ["a"], "command": "/bin/sh", "args": ["-c", "echo BAD > leaked.txt"] }
+          ]
+        }"#;
+        fs::write(sb.root.join(".wright/cycle.json"), cyclic).unwrap();
+        let err = st
+            .shared
+            .cicd
+            .run_sync(&sb.root, Some(".wright/cycle.json"), false, "tester", RdeTier::Tier3Commit)
+            .expect_err("cyclic DAG must fail");
+        assert_eq!(err.code, "DAG_CYCLE_ERROR");
+        assert!(!sb.root.join("leaked.txt").exists());
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_cicd_premise_gate_blocks_package_and_deploy() {
+        let sb = M22Sandbox::new("cicd_premise");
+        let st = m22_make_worker(&sb);
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        // Fixture with live-code f128 -> f64 narrowing downgrade
+        fs::write(
+            sb.root.join("src/poison.rs"),
+            "pub fn downgrade(x: f128) -> f64 {\n    x as f64\n}\n",
+        )
+        .unwrap();
+
+        let ci_json = r#"{
+          "name": "premise-gate-test",
+          "version": "1.0.0",
+          "stages": [
+            { "id": "premise", "name": "Premise", "phase": "VERIFY_PREMISE", "depends_on": [] },
+            { "id": "build",   "name": "Build",   "phase": "BUILD", "depends_on": ["premise"], "command": "/bin/sh", "args": ["-c", "echo built > out.bin"], "artifacts": ["out.bin"] },
+            { "id": "pkg",     "name": "Package", "phase": "PACKAGE", "depends_on": ["build"], "artifacts": ["out.bin"] },
+            { "id": "deploy",  "name": "Deploy",  "phase": "DEPLOY_LOCAL", "depends_on": ["pkg"] }
+          ]
+        }"#;
+        fs::write(sb.root.join(".wright/ci.json"), ci_json).unwrap();
+
+        let snap = st
+            .shared
+            .cicd
+            .run_sync(&sb.root, None, true, "operator", RdeTier::Tier3Commit)
+            .expect("run completes with gate failure");
+        assert_eq!(snap.status, "FAILED");
+        assert!(!snap.premise_passed);
+        assert_eq!(snap.stages[0].status, "FAILED");
+        assert_eq!(snap.stages[1].status, "SKIPPED_UPSTREAM_FAILED");
+        assert_eq!(snap.stages[2].status, "SKIPPED_UPSTREAM_FAILED");
+        assert_eq!(snap.stages[3].status, "SKIPPED_UPSTREAM_FAILED");
+        assert!(snap.release_id.is_empty());
+        assert!(!sb.root.join(".wright/releases/current").exists());
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_cicd_full_ci_package_provenance_cd_deploy_and_rollback() {
+        let sb = M22Sandbox::new("cicd_cd_rb");
+        let st = m22_make_worker(&sb);
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        fs::write(sb.root.join("src/core.rs"), "pub fn quad(x: f128) -> f128 { x }\n").unwrap();
+
+        let ci_json = r#"{
+          "name": "full-cd-test",
+          "version": "2.2.0",
+          "stages": [
+            { "id": "premise", "name": "Premise", "phase": "VERIFY_PREMISE", "depends_on": [] },
+            { "id": "build",   "name": "Build",   "phase": "BUILD", "depends_on": ["premise"], "command": "/bin/sh", "args": ["-c", "mkdir -p dist && cat src/ver.txt > dist/app.artifact"], "artifacts": ["dist/app.artifact"] },
+            { "id": "test",    "name": "Test",    "phase": "TEST",  "depends_on": ["build"], "command": "/bin/sh", "args": ["-c", "test -s dist/app.artifact"] },
+            { "id": "pkg",     "name": "Package", "phase": "PACKAGE", "depends_on": ["test"], "artifacts": ["dist/app.artifact"] },
+            { "id": "deploy",  "name": "Deploy",  "phase": "DEPLOY_LOCAL", "depends_on": ["pkg"] }
+          ]
+        }"#;
+        fs::write(sb.root.join(".wright/ci.json"), ci_json).unwrap();
+
+        // Deploy v1
+        fs::write(sb.root.join("src/ver.txt"), "RELEASE_PAYLOAD_V1\n").unwrap();
+        let r1 = st
+            .shared
+            .cicd
+            .run_sync(&sb.root, None, true, "operator", RdeTier::Tier3Commit)
+            .expect("v1 deploy");
+        assert_eq!(r1.status, "PASSED", "r1={r1:?}");
+        assert!(r1.premise_passed);
+        assert!(!r1.release_id.is_empty());
+        assert!(Path::new(&r1.provenance_path).is_file());
+
+        // Deploy v2
+        fs::write(sb.root.join("src/ver.txt"), "RELEASE_PAYLOAD_V2\n").unwrap();
+        let r2 = st
+            .shared
+            .cicd
+            .run_sync(&sb.root, None, true, "operator", RdeTier::Tier3Commit)
+            .expect("v2 deploy");
+        assert_eq!(r2.status, "PASSED");
+        assert_ne!(r1.release_id, r2.release_id);
+
+        let cur_link = sb.root.join(".wright/releases/current");
+        assert_eq!(
+            fs::read_link(&cur_link).unwrap().to_string_lossy(),
+            r2.release_id
+        );
+        assert_eq!(
+            fs::read_to_string(cur_link.join("dist/app.artifact")).unwrap(),
+            "RELEASE_PAYLOAD_V2\n"
+        );
+
+        // Atomic rollback back to v1 with verified BLAKE3 artifacts
+        let rb = rollback_local_release(&sb.root, &r1.release_id).expect("rollback to v1");
+        assert_eq!(rb.release_id, r1.release_id);
+        assert_eq!(rb.verified_artifacts, 1);
+        assert_eq!(
+            fs::read_link(&cur_link).unwrap().to_string_lossy(),
+            r1.release_id
+        );
+        assert_eq!(
+            fs::read_to_string(cur_link.join("dist/app.artifact")).unwrap(),
+            "RELEASE_PAYLOAD_V1\n"
+        );
+
+        let rels = list_persisted_releases(&sb.root).unwrap();
+        assert_eq!(rels.len(), 2);
+        assert!(rels.iter().any(|r| r.release_id == r1.release_id && r.status == "ACTIVE"));
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_cicd_tier0_and_tier1_cannot_deploy_rbac_blocked() {
+        let sb = M22Sandbox::new("cicd_rbac");
+        let mut st = m22_make_worker(&sb);
+        let ws = sb.path_str();
+
+        let obs = st
+            .shared
+            .rbac
+            .open_session("obs0", "ReadOnlyObserver", 0, "t0", false)
+            .unwrap();
+        let nmi = st
+            .shared
+            .rbac
+            .open_session("nmi1", "NmiWorker", 1, "t1", false)
+            .unwrap();
+        let ver = st
+            .shared
+            .rbac
+            .open_session("ver2", "VerifierNode", 2, "t2", false)
+            .unwrap();
+
+        for (label, tok) in [
+            ("T0", obs.session_token.as_str()),
+            ("T1", nmi.session_token.as_str()),
+            ("T2", ver.session_token.as_str()),
+        ] {
+            let run_m = m22_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("cicd_run_start".into())),
+                    ("session_token", MsgValue::Str(tok.into())),
+                    ("workspace_root", MsgValue::Str(ws.clone())),
+                    ("deploy", MsgValue::Bool(true)),
+                ],
+            );
+            assert_eq!(map_get(&run_m, "ok"), Some(&MsgValue::Bool(false)), "{label} deploy");
+            assert_eq!(as_str(map_get(&run_m, "code")), Some("POLICY_BLOCKED"), "{label} deploy");
+
+            let rb_m = m22_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("cicd_rollback".into())),
+                    ("session_token", MsgValue::Str(tok.into())),
+                    ("workspace_root", MsgValue::Str(ws.clone())),
+                    ("release_id", MsgValue::Str("rel_fake".into())),
+                ],
+            );
+            assert_eq!(map_get(&rb_m, "ok"), Some(&MsgValue::Bool(false)), "{label} rollback");
+            assert_eq!(as_str(map_get(&rb_m, "code")), Some("POLICY_BLOCKED"), "{label} rollback");
+        }
+
+        assert!(st.shared.rbac.verify_audit_chain());
+        assert!(st.shared.rbac.policy_blocked_total() >= 6);
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_cicd_force_kill_reaps_pgroup_zero_orphans() {
+        let sb = M22Sandbox::new("cicd_kill");
+        let st = m22_make_worker(&sb);
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        let pid_file = sb.root.join("child_pids.txt");
+        let script = format!(
+            "sleep 30 & p1=$!; sleep 30 & p2=$!; echo \"$p1 $p2\" > {}; wait",
+            pid_file.display()
+        );
+        let ci_json = format!(
+            r#"{{
+              "name": "kill-test",
+              "version": "1.0.0",
+              "stages": [
+                {{ "id": "hang", "name": "Hang", "phase": "TEST", "depends_on": [], "command": "/bin/sh", "args": ["-c", "{}"] }}
+              ]
+            }}"#,
+            script.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        fs::write(sb.root.join(".wright/ci.json"), ci_json).unwrap();
+
+        let started = st
+            .shared
+            .cicd
+            .start_run_async(&sb.root, None, false, "operator", RdeTier::Tier3Commit)
+            .expect("start hanging CI");
+
+        // Wait until both background sleep children have written their PIDs.
+        let dl = Instant::now() + Duration::from_secs(4);
+        let mut child_pids: Vec<i32> = Vec::new();
+        while Instant::now() < dl {
+            if let Ok(txt) = fs::read_to_string(&pid_file) {
+                let parsed: Vec<i32> = txt
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<i32>().ok())
+                    .collect();
+                if parsed.len() == 2 {
+                    child_pids = parsed;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(child_pids.len(), 2, "background children did not start");
+
+        let (killed, status) = st
+            .shared
+            .cicd
+            .cancel_or_kill_run(&started.run_id, true)
+            .expect("cicd_kill");
+        assert_eq!(status, "KILLED");
+        assert!(killed >= 1);
+        let _ = st
+            .shared
+            .cicd
+            .wait_run_finished(&started.run_id, Duration::from_secs(3));
+
+        // Verify EVERY child PID is dead (ESRCH) with 0 orphans!
+        for cpid in child_pids {
+            let rc = unsafe { libc::kill(cpid, 0) };
+            let err = unsafe { *libc::__errno_location() };
+            assert_eq!(rc, -1, "orphan background child PID {cpid} still alive");
+            assert_eq!(err, libc::ESRCH, "expected ESRCH for child PID {cpid}, got {err}");
+        }
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_m22_cicd_headless_cli_mode_pass_and_fail_exit_codes() {
+        let sb_ok = M22Sandbox::new("cli_ok");
+        let sb_bad = M22Sandbox::new("cli_bad");
+
+        // Resolve compiled wright-kerneld binary built by cargo (prefer release, fallback debug).
+        let cur_exe = env::current_exe().expect("current_exe");
+        let target_profile_dir = cur_exe
+            .parent()
+            .and_then(Path::parent)
+            .expect("target profile dir");
+        let target_root = target_profile_dir.parent().unwrap_or(target_profile_dir);
+        let bin_candidates = [
+            target_root.join("release").join("wright-kerneld"),
+            target_profile_dir.join("wright-kerneld"),
+            PathBuf::from("/mnt/kira1/build/wright-sde/cargo/release/wright-kerneld"),
+        ];
+        let bin = bin_candidates
+            .iter()
+            .find(|p| p.is_file())
+            .cloned()
+            .expect("compiled wright-kerneld binary not found for --ci-run CLI test");
+
+        // 1. Clean fixture -> exit == 0 and release deployed atomically
+        fs::create_dir_all(sb_ok.root.join(".wright")).unwrap();
+        fs::create_dir_all(sb_ok.root.join("src")).unwrap();
+        fs::write(sb_ok.root.join("src/ok.rs"), "pub fn pure(x: f128) -> f128 { x }\n").unwrap();
+        let ok_spec = r#"{
+          "name": "cli-pass",
+          "version": "1.0.0",
+          "stages": [
+            { "id": "premise", "name": "Premise", "phase": "VERIFY_PREMISE", "depends_on": [] },
+            { "id": "build",   "name": "Build",   "phase": "BUILD", "depends_on": ["premise"], "command": "/bin/sh", "args": ["-c", "echo CLI_ART > out.txt"], "artifacts": ["out.txt"] },
+            { "id": "pkg",     "name": "Package", "phase": "PACKAGE", "depends_on": ["build"], "artifacts": ["out.txt"] },
+            { "id": "deploy",  "name": "Deploy",  "phase": "DEPLOY_LOCAL", "depends_on": ["pkg"] }
+          ]
+        }"#;
+        fs::write(sb_ok.root.join(".wright/ci.json"), ok_spec).unwrap();
+
+        let out_ok = std::process::Command::new(&bin)
+            .args(["--ci-run", &sb_ok.path_str(), "--deploy"])
+            .output()
+            .expect("exec wright-kerneld --ci-run clean");
+        let stdout_ok = String::from_utf8_lossy(&out_ok.stdout);
+        assert!(
+            out_ok.status.success(),
+            "expected exit 0 for clean CLI run; status={:?} stdout={stdout_ok} stderr={}",
+            out_ok.status,
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+        assert!(stdout_ok.contains("status=PASSED"));
+        assert!(stdout_ok.contains("PROVENANCE_JSON_BEGIN"));
+        assert!(sb_ok.root.join(".wright/releases/current/out.txt").is_file());
+
+        // 2. Premise-poisoned fixture -> exit != 0 and zero release deployed
+        fs::create_dir_all(sb_bad.root.join(".wright")).unwrap();
+        fs::create_dir_all(sb_bad.root.join("src")).unwrap();
+        fs::write(
+            sb_bad.root.join("src/bad.rs"),
+            "pub fn bad(x: f128) -> f64 { x as f64 }\n",
+        )
+        .unwrap();
+        fs::write(sb_bad.root.join(".wright/ci.json"), ok_spec).unwrap();
+
+        let out_bad = std::process::Command::new(&bin)
+            .args(["--ci-run", &sb_bad.path_str(), "--deploy"])
+            .output()
+            .expect("exec wright-kerneld --ci-run poisoned");
+        assert!(
+            !out_bad.status.success(),
+            "expected non-zero exit for poisoned CLI run; stdout={}",
+            String::from_utf8_lossy(&out_bad.stdout)
+        );
+        assert!(!sb_bad.root.join(".wright/releases/current").exists());
+    }
+
+    #[test]
+    fn test_m22_cicd_rollback_rejects_tampered_artifact_blake3() {
+        let sb = M22Sandbox::new("cicd_tamper");
+        let st = m22_make_worker(&sb);
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        fs::write(sb.root.join("src/ok.rs"), "pub fn quad(x: f128) -> f128 { x }\n").unwrap();
+        let ci_json = r#"{
+          "name": "tamper-test",
+          "version": "2.2.0",
+          "stages": [
+            { "id": "premise", "name": "Premise", "phase": "VERIFY_PREMISE", "depends_on": [] },
+            { "id": "build",   "name": "Build",   "phase": "BUILD", "depends_on": ["premise"], "command": "/bin/sh", "args": ["-c", "cat src/v.txt > out.bin"], "artifacts": ["out.bin"] },
+            { "id": "pkg",     "name": "Package", "phase": "PACKAGE", "depends_on": ["build"], "artifacts": ["out.bin"] },
+            { "id": "deploy",  "name": "Deploy",  "phase": "DEPLOY_LOCAL", "depends_on": ["pkg"] }
+          ]
+        }"#;
+        fs::write(sb.root.join(".wright/ci.json"), ci_json).unwrap();
+
+        fs::write(sb.root.join("src/v.txt"), "CLEAN_V1\n").unwrap();
+        let r1 = st
+            .shared
+            .cicd
+            .run_sync(&sb.root, None, true, "operator", RdeTier::Tier3Commit)
+            .expect("deploy v1");
+        fs::write(sb.root.join("src/v.txt"), "CLEAN_V2\n").unwrap();
+        let r2 = st
+            .shared
+            .cicd
+            .run_sync(&sb.root, None, true, "operator", RdeTier::Tier3Commit)
+            .expect("deploy v2");
+        assert_eq!(r1.status, "PASSED");
+        assert_eq!(r2.status, "PASSED");
+
+        // Tamper with v1's deployed artifact on disk before rollback
+        fs::write(
+            sb.root.join(".wright/releases").join(&r1.release_id).join("out.bin"),
+            "TAMPERED_PAYLOAD\n",
+        )
+        .unwrap();
+        let err = rollback_local_release(&sb.root, &r1.release_id)
+            .expect_err("rollback MUST reject tampered release artifact");
+        assert_eq!(err.code, "INTEGRITY_ERROR");
+        // Current symlink MUST remain untouched on v2!
+        assert_eq!(
+            fs::read_link(sb.root.join(".wright/releases/current"))
+                .unwrap()
+                .to_string_lossy(),
+            r2.release_id
+        );
+        st.shared.supervisor.shutdown_all();
+    }
 }
 
 impl SharedKernelContext {
@@ -7480,12 +9575,11 @@ impl SharedKernelContext {
                             let kernel_ns = t_slot.elapsed().as_nanos() as u64;
                             let resp_bytes = encode_shm_bounded_response(&resp, t_slot);
                             let _ = arena.publish_resp(seq_for_resp, &resp_bytes, kernel_ns);
-                            lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).record_tx(slot_id, 1);
-                            expected_seq = seq.wrapping_add(1);
                             if stop_c.load(Ordering::Acquire) {
-                                lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).revoke_slot(slot_id);
                                 break;
                             }
+                            lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).record_tx(slot_id, 1);
+                            expected_seq = seq.wrapping_add(1);
                         }
                         None => {
                             // Shutdown / reset; loop re-checks stop flag. No busy-spin.
@@ -7497,19 +9591,21 @@ impl SharedKernelContext {
         lock_or_recover(&self.shm_slot_listeners, &self.lock_poison_recoveries).insert(slot_id, (stop, handle));
     }
 
-    /// Signal stop, wake futex, join thread unless called from inside that listener thread itself.
-    /// Returns `true` when deferred to the listener thread after it publishes its final reply.
+    /// Requests listener termination and defers every join to daemon shutdown. Joining from an
+    /// RPC context can deadlock two listeners closing each other's sessions.
+    /// Returns true if invoked from the slot's own listener thread.
     fn stop_slot_listener(self: &std::sync::Arc<Self>, slot_id: u16) -> bool {
         let entry = lock_or_recover(&self.shm_slot_listeners, &self.lock_poison_recoveries).remove(&slot_id);
         if let Some((stop, handle)) = entry {
             stop.store(true, Ordering::Release);
-            if handle.thread().id() == std::thread::current().id() {
-                return true;
+            let self_call = handle.thread().id() == std::thread::current().id();
+            if !self_call {
+                if let Some(arena) = lock_or_recover(&self.shm_mux, &self.lock_poison_recoveries).arena(slot_id).cloned() {
+                    arena.signal_shutdown();
+                }
             }
-            if let Some(arena) = lock_or_recover(&self.shm_mux, &self.lock_poison_recoveries).arena(slot_id).cloned() {
-                arena.signal_shutdown(); // sets shutdown flag + wakes req futex; wait_slot returns None
-            }
-            let _ = handle.join();
+            lock_or_recover(&self.shm_slot_retired, &self.lock_poison_recoveries).push((stop, handle));
+            return self_call;
         }
         false
     }
@@ -7521,6 +9617,10 @@ impl SharedKernelContext {
             .collect();
         for id in keys {
             self.stop_slot_listener(id);
+        }
+        let retired = std::mem::take(&mut *lock_or_recover(&self.shm_slot_retired, &self.lock_poison_recoveries));
+        for (_stop, handle) in retired {
+            let _ = handle.join();
         }
     }
 }

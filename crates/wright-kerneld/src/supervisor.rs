@@ -4,11 +4,11 @@ use rusqlite::{Connection, OpenFlags, params};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int};
 use std::fs;
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -207,6 +207,7 @@ struct JobRecord {
     use_pty: bool,
     master_or_stdout_fd: RawFd,
     stdin_fd: RawFd,
+    wake_fd: RawFd,
     tool: String,
     args: Vec<String>,
     tier: CapabilityTier,
@@ -220,6 +221,20 @@ struct JobRecord {
 }
 
 impl JobRecord {
+    fn signal_wake(&self) {
+        if self.wake_fd >= 0 {
+            let val: u64 = 1;
+            // SAFETY: `self.wake_fd` is a valid non-blocking eventfd owned by `JobRecord`.
+            unsafe {
+                let _ = libc::write(
+                    self.wake_fd,
+                    (&val as *const u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+        }
+    }
+
     fn close_fds(&mut self) {
         if self.master_or_stdout_fd >= 0 {
             // SAFETY: owned parent descriptor, closed once on EOF/reap.
@@ -230,6 +245,17 @@ impl JobRecord {
             // SAFETY: owned pipe write descriptor, closed once.
             unsafe { libc::close(self.stdin_fd) };
             self.stdin_fd = -1;
+        }
+    }
+}
+
+impl Drop for JobRecord {
+    fn drop(&mut self) {
+        self.close_fds();
+        if self.wake_fd >= 0 {
+            // SAFETY: `self.wake_fd` is owned exclusively by this `JobRecord`.
+            unsafe { libc::close(self.wake_fd) };
+            self.wake_fd = -1;
         }
     }
 }
@@ -282,11 +308,54 @@ struct SupervisorInner {
     notify_fd: RawFd,
     shutdown: AtomicBool,
     next_job_id: AtomicU64,
+    starting_jobs: AtomicUsize,
+    lock_poison_recoveries: AtomicU64,
+}
+
+struct SpawnReservation {
+    inner: Arc<SupervisorInner>,
+}
+
+impl Drop for SpawnReservation {
+    fn drop(&mut self) {
+        self.inner.starting_jobs.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl SupervisorInner {
+    fn lock_jobs(&self) -> MutexGuard<'_, HashMap<u64, JobRecord>> {
+        self.jobs.lock().unwrap_or_else(|e| {
+            self.lock_poison_recoveries.fetch_add(1, Ordering::Relaxed);
+            eprintln!("wright-kerneld supervisor: recovered poisoned jobs lock");
+            e.into_inner()
+        })
+    }
+
+    fn lock_completed_order(&self) -> MutexGuard<'_, VecDeque<u64>> {
+        self.completed_order.lock().unwrap_or_else(|e| {
+            self.lock_poison_recoveries.fetch_add(1, Ordering::Relaxed);
+            eprintln!("wright-kerneld supervisor: recovered poisoned completion-order lock");
+            e.into_inner()
+        })
+    }
+
+    fn reserve_job(self: &Arc<Self>) -> Result<SpawnReservation, SupervisorError> {
+        let guard = self.lock_jobs();
+        let active = guard.values().filter(|job| job.state == JobState::Running).count();
+        let starting = self.starting_jobs.load(Ordering::Acquire);
+        if active + starting >= MAX_CONCURRENT_JOBS {
+            return Err(SupervisorError::JobLimitReached);
+        }
+        self.starting_jobs.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        Ok(SpawnReservation { inner: self.clone() })
+    }
 }
 
 impl Drop for SupervisorInner {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.jobs.lock() {
+        {
+            let mut guard = self.lock_jobs();
             for (_, j) in guard.iter_mut() {
                 j.close_fds();
             }
@@ -319,6 +388,8 @@ impl JobSupervisor {
             notify_fd,
             shutdown: AtomicBool::new(false),
             next_job_id: AtomicU64::new(1),
+            starting_jobs: AtomicUsize::new(0),
+            lock_poison_recoveries: AtomicU64::new(0),
         });
         let bg = Arc::clone(&inner);
         let worker = thread::spawn(move || supervisor_loop(bg));
@@ -326,6 +397,10 @@ impl JobSupervisor {
             inner,
             worker: Some(worker),
         })
+    }
+
+    pub fn lock_poison_recoveries(&self) -> u64 {
+        self.inner.lock_poison_recoveries.load(Ordering::Acquire)
     }
 
     fn wake(&self) {
@@ -352,13 +427,7 @@ impl JobSupervisor {
         confirm_token: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> Result<JobSpawnInfo, SupervisorError> {
-        {
-            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            let active = guard.values().filter(|j| j.state == JobState::Running).count();
-            if active >= MAX_CONCURRENT_JOBS {
-                return Err(SupervisorError::JobLimitReached);
-            }
-        }
+        let _reservation = self.inner.reserve_job()?;
 
         let (base_name, canon_path, tier) = resolve_capability_checked(
             &self.inner.db_path,
@@ -408,6 +477,12 @@ impl JobSupervisor {
         let mut out_fd: c_int = -1;
         let mut in_fd: c_int = -1;
 
+        // SAFETY: Creates non-blocking close-on-exec eventfd for push PTY/job wakeup.
+        let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if wake_fd < 0 {
+            return Err(SupervisorError::Syscall(-unsafe { *libc::__errno_location() }));
+        }
+
         // SAFETY: All strings, pointer arrays, and out pointers remain alive and NUL-terminated across call.
         let rc = unsafe {
             wright_spawn_job(
@@ -424,6 +499,8 @@ impl JobSupervisor {
             )
         };
         if rc != 0 || pid <= 1 || out_fd < 0 {
+            // SAFETY: `wake_fd` is valid and owned here.
+            unsafe { libc::close(wake_fd) };
             return Err(SupervisorError::Syscall(rc));
         }
 
@@ -433,7 +510,7 @@ impl JobSupervisor {
             .map(|ms| Instant::now() + Duration::from_millis(ms));
 
         {
-            let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock_jobs();
             guard.insert(
                 job_id,
                 JobRecord {
@@ -442,6 +519,7 @@ impl JobSupervisor {
                     use_pty,
                     master_or_stdout_fd: out_fd,
                     stdin_fd: in_fd,
+                    wake_fd,
                     tool: base_name.clone(),
                     args: args.to_vec(),
                     tier,
@@ -489,13 +567,7 @@ impl JobSupervisor {
         rows: u16,
         shell_profile: Option<&str>,
     ) -> Result<JobSpawnInfo, SupervisorError> {
-        {
-            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            let active = guard.values().filter(|j| j.state == JobState::Running).count();
-            if active >= MAX_CONCURRENT_JOBS {
-                return Err(SupervisorError::JobLimitReached);
-            }
-        }
+        let _reservation = self.inner.reserve_job()?;
 
         let (base_name, canon_shell) = match shell_profile {
             None => resolve_interactive_shell()?,
@@ -534,6 +606,12 @@ impl JobSupervisor {
         let mut out_fd: c_int = -1;
         let mut in_fd: c_int = -1;
 
+        // SAFETY: Creates non-blocking close-on-exec eventfd for push PTY/job wakeup.
+        let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if wake_fd < 0 {
+            return Err(SupervisorError::Syscall(-unsafe { *libc::__errno_location() }));
+        }
+
         // SAFETY: All C strings remain alive and NUL-terminated across `wright_spawn_job`.
         let rc = unsafe {
             wright_spawn_job(
@@ -550,12 +628,14 @@ impl JobSupervisor {
             )
         };
         if rc != 0 || pid <= 1 || out_fd < 0 {
+            // SAFETY: `wake_fd` is valid and owned here.
+            unsafe { libc::close(wake_fd) };
             return Err(SupervisorError::Syscall(rc));
         }
 
         let job_id = self.inner.next_job_id.fetch_add(1, Ordering::Relaxed);
         {
-            let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock_jobs();
             guard.insert(
                 job_id,
                 JobRecord {
@@ -564,6 +644,7 @@ impl JobSupervisor {
                     use_pty: true,
                     master_or_stdout_fd: out_fd,
                     stdin_fd: in_fd,
+                    wake_fd,
                     tool: base_name.clone(),
                     args: vec!["-i".into()],
                     tier: CapabilityTier::Tier0Read,
@@ -593,7 +674,7 @@ impl JobSupervisor {
     /// preserving the persistent interactive shell itself).
     pub fn interrupt_job(&self, job_id: u64) -> Result<(), SupervisorError> {
         let (use_pty, pid) = {
-            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.inner.lock_jobs();
             let job = guard
                 .get(&job_id)
                 .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -618,7 +699,7 @@ impl JobSupervisor {
         max_bytes: usize,
     ) -> Result<JobReadInfo, SupervisorError> {
         let capped_bytes = max_bytes.clamp(1, MAX_JOB_READ_BYTES);
-        let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.lock_jobs();
         let job = guard
             .get(&job_id)
             .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -645,7 +726,7 @@ impl JobSupervisor {
             )));
         }
         let write_fd = {
-            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.inner.lock_jobs();
             let job = guard
                 .get(&job_id)
                 .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -691,7 +772,7 @@ impl JobSupervisor {
 
     pub fn resize_pty(&self, job_id: u64, cols: u16, rows: u16) -> Result<(), SupervisorError> {
         let (fd, pid) = {
-            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.inner.lock_jobs();
             let job = guard
                 .get(&job_id)
                 .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -713,7 +794,7 @@ impl JobSupervisor {
 
     pub fn cancel_job(&self, job_id: u64, force: bool) -> Result<(bool, Option<i32>), SupervisorError> {
         let pid = {
-            let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock_jobs();
             let job = guard
                 .get_mut(&job_id)
                 .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -762,7 +843,7 @@ impl JobSupervisor {
         }
 
         {
-            let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.inner.lock_jobs();
             if let Some(job) = guard.get_mut(&job_id) {
                 drain_fd_nonblocking(job);
                 job.close_fds();
@@ -771,7 +852,8 @@ impl JobSupervisor {
                     job.state = JobState::Cancelled;
                     job.exit_code = reaped_code.or(Some(128 + libc::SIGKILL));
                     job.signal = reaped_sig.or(Some(first_sig));
-                    record_completed(&self.inner.completed_order, &mut guard, job_id);
+                    job.signal_wake();
+                    record_completed(&self.inner, &mut guard, job_id);
                 }
             }
         }
@@ -779,8 +861,262 @@ impl JobSupervisor {
         Ok((exited, reaped_code))
     }
 
+    /// Deterministic immediate force-kill (M22 System 1 & System 3):
+    /// Sends `SIGKILL` unconditionally to the entire process group `-pgid`, reaps all children
+    /// until `kill(-pgid, 0) == ESRCH`, signals `wake_fd` so subscribed `QSocketNotifier`s wake
+    /// immediately, and closes the kernel-side `wake_fd` and stdio/PTY descriptors deterministically.
+    pub fn force_kill_job_immediate(&self, job_id: u64) -> Result<(bool, Option<i32>), SupervisorError> {
+        let pid = {
+            let mut guard = self.inner.lock_jobs();
+            let job = guard
+                .get_mut(&job_id)
+                .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
+            if job.state != JobState::Running {
+                job.close_fds();
+                if job.wake_fd >= 0 {
+                    job.signal_wake();
+                    // SAFETY: owned eventfd descriptor, closed deterministically once.
+                    unsafe { libc::close(job.wake_fd) };
+                    job.wake_fd = -1;
+                }
+                return Ok((true, job.exit_code));
+            }
+            job.cancel_requested = true;
+            job.pid
+        };
+
+        // Unconditional SIGKILL across the entire isolated process group `-pgid`.
+        // SAFETY: `pid > 1` enforced on spawn and checked inside `wright_kill_pgroup`.
+        unsafe { wright_kill_pgroup(pid, libc::SIGKILL) };
+
+        let mut reaped_code: Option<i32> = None;
+        let mut reaped_sig: Option<i32> = None;
+        let mut exited = false;
+
+        for iter in 0..200 {
+            if !exited {
+                let (done, code, sig) = poll_reap_pid(pid);
+                if done {
+                    exited = true;
+                    reaped_code = Some(code);
+                    reaped_sig = if sig > 0 { Some(sig) } else { Some(libc::SIGKILL) };
+                }
+            }
+            // Check whether ANY member of the process group is still alive; re-SIGKILL if needed.
+            // SAFETY: signal 0 probes process group existence without sending a signal.
+            let pg_alive = unsafe { libc::kill(-pid, 0) == 0 || *libc::__errno_location() != libc::ESRCH };
+            if exited && !pg_alive {
+                break;
+            }
+            if pg_alive && iter % 10 == 5 {
+                // SAFETY: ensure stubborn grandchildren in `-pgid` receive SIGKILL immediately.
+                unsafe { wright_kill_pgroup(pid, libc::SIGKILL) };
+            }
+            thread::sleep(Duration::from_micros(250));
+        }
+
+        {
+            let mut guard = self.inner.lock_jobs();
+            if let Some(job) = guard.get_mut(&job_id) {
+                drain_fd_nonblocking(job);
+                job.close_fds();
+                job.ring.flush_pending_diag();
+                job.state = JobState::Cancelled;
+                job.exit_code = reaped_code.or(Some(128 + libc::SIGKILL));
+                job.signal = reaped_sig.or(Some(libc::SIGKILL));
+                job.signal_wake();
+                if job.wake_fd >= 0 {
+                    // SAFETY: owned eventfd descriptor; clients hold their own dup'd fd which
+                    // already received the final wake counter increment above.
+                    unsafe { libc::close(job.wake_fd) };
+                    job.wake_fd = -1;
+                }
+                record_completed(&self.inner, &mut guard, job_id);
+            }
+        }
+        self.wake();
+        Ok((exited, reaped_code))
+    }
+
+    /// Returns the OS PID/PGID of a tracked job (for zero-orphan verification).
+    pub fn job_pid(&self, job_id: u64) -> Option<i32> {
+        let guard = self.inner.lock_jobs();
+        guard.get(&job_id).map(|j| j.pid)
+    }
+
+    /// Returns whether the kernel-side `wake_fd` for `job_id` is still open.
+    pub fn job_wake_fd_is_open(&self, job_id: u64) -> bool {
+        let guard = self.inner.lock_jobs();
+        guard.get(&job_id).is_some_and(|j| j.wake_fd >= 0)
+    }
+
+    /// Spawns a bounded, air-gapped CI/CD stage process inside an isolated `setpgid(0, 0)`
+    /// process group with offline environment variables (`NO_PROXY=*`, `CARGO_NET_OFFLINE=true`,
+    /// etc.), hard deadline enforcement, and `eventfd` push wake-up for live log streaming.
+    pub fn spawn_cicd_stage_job(
+        &self,
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+        extra_env: &[(&str, &str)],
+        timeout_ms: u64,
+    ) -> Result<JobSpawnInfo, SupervisorError> {
+        let _reservation = self.inner.reserve_job()?;
+        if command.is_empty() || command.contains('\0') {
+            return Err(SupervisorError::InvalidArg("empty or invalid CI command".into()));
+        }
+        if !cwd.is_dir() {
+            return Err(SupervisorError::InvalidArg(format!(
+                "CI stage cwd is not a directory: {}",
+                cwd.display()
+            )));
+        }
+
+        let canon_path = resolve_cicd_executable(command)?;
+        let base_name = canon_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(command)
+            .to_string();
+        let sha256 = sha256_file_hex(&canon_path).unwrap_or_default();
+
+        let exec_c = CString::new(canon_path.to_string_lossy().as_bytes())
+            .map_err(|_| SupervisorError::InvalidArg("NUL byte in exec path".into()))?;
+        let mut argv_strs = Vec::with_capacity(args.len() + 1);
+        argv_strs.push(exec_c.clone());
+        for a in args {
+            argv_strs.push(
+                CString::new(a.as_bytes())
+                    .map_err(|_| SupervisorError::InvalidArg("NUL byte in arg".into()))?,
+            );
+        }
+        let mut argv_ptrs: Vec<*const c_char> = argv_strs.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let mut env_map: HashMap<String, String> = HashMap::new();
+        for c in build_safe_envp_for_mode(false) {
+            if let Ok(s) = c.into_string()
+                && let Some((k, v)) = s.split_once('=')
+            {
+                env_map.insert(k.to_string(), v.to_string());
+            }
+        }
+        // Mandatory air-gapped CI/CD environment defaults.
+        env_map.insert("NO_PROXY".into(), "*".into());
+        env_map.insert("no_proxy".into(), "*".into());
+        env_map.insert("HTTP_PROXY".into(), String::new());
+        env_map.insert("HTTPS_PROXY".into(), String::new());
+        env_map.insert("ALL_PROXY".into(), String::new());
+        env_map.insert("CARGO_NET_OFFLINE".into(), "true".into());
+        env_map.insert("WRIGHT_CI_OFFLINE".into(), "1".into());
+        for (k, v) in extra_env {
+            env_map.insert((*k).to_string(), (*v).to_string());
+        }
+        let mut env_strs: Vec<CString> = Vec::with_capacity(env_map.len());
+        for (k, v) in env_map {
+            if let Ok(cs) = CString::new(format!("{k}={v}")) {
+                env_strs.push(cs);
+            }
+        }
+        let mut env_ptrs: Vec<*const c_char> = env_strs.iter().map(|s| s.as_ptr()).collect();
+        env_ptrs.push(std::ptr::null());
+
+        let cwd_c = CString::new(cwd.to_string_lossy().as_bytes())
+            .map_err(|_| SupervisorError::InvalidArg("NUL byte in cwd".into()))?;
+
+        let mut pid: c_int = -1;
+        let mut out_fd: c_int = -1;
+        let mut in_fd: c_int = -1;
+
+        // SAFETY: Creates non-blocking close-on-exec eventfd for push CI/CD log streaming.
+        let wake_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if wake_fd < 0 {
+            return Err(SupervisorError::Syscall(-unsafe { *libc::__errno_location() }));
+        }
+
+        // SAFETY: All C strings remain alive and NUL-terminated across `wright_spawn_job`.
+        let rc = unsafe {
+            wright_spawn_job(
+                exec_c.as_ptr(),
+                argv_ptrs.as_ptr(),
+                env_ptrs.as_ptr(),
+                cwd_c.as_ptr(),
+                0,
+                120,
+                32,
+                &mut pid,
+                &mut out_fd,
+                &mut in_fd,
+            )
+        };
+        if rc != 0 || pid <= 1 || out_fd < 0 {
+            // SAFETY: `wake_fd` is valid and owned here.
+            unsafe { libc::close(wake_fd) };
+            return Err(SupervisorError::Syscall(rc));
+        }
+
+        let job_id = self.inner.next_job_id.fetch_add(1, Ordering::Relaxed);
+        let deadline = Some(Instant::now() + Duration::from_millis(timeout_ms.clamp(1_000, 300_000)));
+        {
+            let mut guard = self.inner.lock_jobs();
+            guard.insert(
+                job_id,
+                JobRecord {
+                    job_id,
+                    pid,
+                    use_pty: false,
+                    master_or_stdout_fd: out_fd,
+                    stdin_fd: in_fd,
+                    wake_fd,
+                    tool: base_name.clone(),
+                    args: args.to_vec(),
+                    tier: CapabilityTier::Tier1Build,
+                    sha256: sha256.clone(),
+                    state: JobState::Running,
+                    exit_code: None,
+                    signal: None,
+                    deadline,
+                    cancel_requested: false,
+                    ring: OutputRing::default(),
+                },
+            );
+        }
+        self.wake();
+
+        Ok(JobSpawnInfo {
+            job_id,
+            pid,
+            tool: base_name,
+            tier: CapabilityTier::Tier1Build,
+            sha256,
+            use_pty: false,
+        })
+    }
+
+    /// Duplicates the job's non-blocking close-on-exec `eventfd` so a UI client can
+    /// receive zero-CPU push wake-ups whenever PTY/stdout bytes arrive or the job exits.
+    pub fn dup_job_wake_fd(&self, job_id: u64) -> Result<OwnedFd, SupervisorError> {
+        let guard = self.inner.lock_jobs();
+        let job = guard
+            .get(&job_id)
+            .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
+        if job.wake_fd < 0 {
+            return Err(SupervisorError::InvalidArg("job wake_fd unavailable".into()));
+        }
+        // SAFETY: `job.wake_fd` is valid while `guard` holds the map lock.
+        let dup_fd = unsafe { libc::fcntl(job.wake_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(SupervisorError::Syscall(-unsafe { *libc::__errno_location() }));
+        }
+        if job.ring.total_bytes > 0 || job.state != JobState::Running {
+            job.signal_wake();
+        }
+        // SAFETY: `dup_fd` is a newly created owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) })
+    }
+
     pub fn diagnostics(&self, job_id: u64) -> Result<Vec<Diagnostic>, SupervisorError> {
-        let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock_jobs();
         let job = guard
             .get_mut(&job_id)
             .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -791,7 +1127,7 @@ impl JobSupervisor {
     }
 
     pub fn list_jobs(&self) -> Vec<JobSummary> {
-        let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.lock_jobs();
         let mut out: Vec<JobSummary> = guard
             .values()
             .map(|j| JobSummary {
@@ -816,7 +1152,7 @@ impl JobSupervisor {
 
     pub fn shutdown_all(&self) {
         let running_ids: Vec<u64> = {
-            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.inner.lock_jobs();
             guard
                 .values()
                 .filter(|j| j.state == JobState::Running)
@@ -854,7 +1190,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
         let now = Instant::now();
 
         {
-            let guard = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = inner.lock_jobs();
             for j in guard.values() {
                 if j.state != JobState::Running {
                     continue;
@@ -905,7 +1241,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
         // Handle readable/closed job outputs and check exits/timeouts cleanly.
         let mut timed_out_jobs: Vec<(u64, i32)> = Vec::new();
         {
-            let mut guard = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = inner.lock_jobs();
             let now2 = Instant::now();
             let active_ids: Vec<u64> = guard
                 .values()
@@ -958,7 +1294,8 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                     job.state = st;
                     job.exit_code = Some(code);
                     job.signal = sig_opt;
-                    record_completed(&inner.completed_order, &mut guard, jid);
+                    job.signal_wake();
+                    record_completed(&inner, &mut guard, jid);
                 }
             }
         }
@@ -977,7 +1314,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            let mut guard = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = inner.lock_jobs();
             if let Some(job) = guard.get_mut(&jid) {
                 drain_fd_nonblocking(job);
                 job.close_fds();
@@ -985,18 +1322,19 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                 job.state = JobState::TimedOut;
                 job.exit_code = Some(reaped_code);
                 job.signal = reaped_sig;
-                record_completed(&inner.completed_order, &mut guard, jid);
+                job.signal_wake();
+                record_completed(&inner, &mut guard, jid);
             }
         }
     }
 }
 
 fn record_completed(
-    completed_order: &Mutex<VecDeque<u64>>,
+    inner: &SupervisorInner,
     jobs: &mut HashMap<u64, JobRecord>,
     job_id: u64,
 ) {
-    let mut order = completed_order.lock().unwrap_or_else(|e| e.into_inner());
+    let mut order = inner.lock_completed_order();
     if !order.contains(&job_id) {
         order.push_back(job_id);
     }
@@ -1016,6 +1354,7 @@ fn drain_fd_nonblocking(job: &mut JobRecord) -> bool {
     }
     let mut tmp = [0u8; 8192];
     let mut saw_eof = false;
+    let mut read_any = false;
     loop {
         // SAFETY: `job.master_or_stdout_fd` is non-blocking and valid; `tmp` is writable.
         let n = unsafe {
@@ -1027,6 +1366,7 @@ fn drain_fd_nonblocking(job: &mut JobRecord) -> bool {
         };
         if n > 0 {
             job.ring.append(&tmp[..n as usize]);
+            read_any = true;
         } else if n == 0 {
             saw_eof = true;
             break;
@@ -1042,6 +1382,9 @@ fn drain_fd_nonblocking(job: &mut JobRecord) -> bool {
             saw_eof = true;
             break;
         }
+    }
+    if read_any {
+        job.signal_wake();
     }
     saw_eof
 }
@@ -1059,6 +1402,64 @@ fn poll_reap_pid(pid: i32) -> (bool, i32, i32) {
         return (false, 0, 0);
     }
     (exited != 0, code, sig)
+}
+
+fn resolve_cicd_executable(command: &str) -> Result<PathBuf, SupervisorError> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(SupervisorError::InvalidArg("empty CI/CD command".into()));
+    }
+    let check_exec = |p: &Path| -> Result<PathBuf, SupervisorError> {
+        let canon = fs::canonicalize(p)
+            .map_err(|_| SupervisorError::NotFound(format!("executable not found: {trimmed}")))?;
+        let meta = fs::metadata(&canon)
+            .map_err(|_| SupervisorError::NotFound(format!("executable unreadable: {trimmed}")))?;
+        if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+            return Err(SupervisorError::InvalidArg(format!(
+                "CI/CD command is not an executable file: {}",
+                canon.display()
+            )));
+        }
+        let base = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "curl" | "wget" | "ssh" | "scp" | "sftp" | "nc" | "netcat" | "ncat" | "socat" | "telnet"
+        ) {
+            return Err(SupervisorError::PolicyDenied(format!(
+                "AIRGAP_BLOCKED: network tool '{base}' is prohibited in air-gapped CI/CD stages"
+            )));
+        }
+        Ok(canon)
+    };
+
+    if trimmed.contains('/') {
+        let p = Path::new(trimmed);
+        if !p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(SupervisorError::InvalidArg(format!(
+                "CI/CD command path must be absolute without '..': {trimmed}"
+            )));
+        }
+        return check_exec(p);
+    }
+
+    let path_env = std::env::var("PATH")
+        .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
+    for dir in path_env.split(':').filter(|d| !d.is_empty()) {
+        let cand = Path::new(dir).join(trimmed);
+        if cand.exists() {
+            return check_exec(&cand);
+        }
+    }
+    Err(SupervisorError::NotFound(format!(
+        "CI/CD command not found in PATH: {trimmed}"
+    )))
 }
 
 fn resolve_capability_checked(
@@ -2093,5 +2494,52 @@ mod tests {
 
         sup.write_job(sh.job_id, b"exit 0\n").ok();
         sup.shutdown_all();
+    }
+
+    #[test]
+    fn test_m21_pty_eventfd_delayed_wake_past_320ms() {
+        use std::os::fd::AsRawFd;
+        let sb = M9Sandbox::new("pty_evfd_wake");
+        let sup = setup_sup(&sb);
+        let sh = sup.spawn_shell(Some(&sb.0), 80, 24).expect("spawn shell");
+        let wake_fd = sup.dup_job_wake_fd(sh.job_id).expect("dup wake_fd");
+
+        sup.write_job(sh.job_id, b"sleep 0.45 && echo WAKE_AFTER_450MS_OK\n")
+            .expect("write delayed cmd");
+
+        let mut offset = 0u64;
+        let mut acc = String::new();
+        let mut wakes = 0u32;
+        let dl = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < dl {
+            let mut pfd = libc::pollfd {
+                fd: wake_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rem_ms = dl.saturating_duration_since(Instant::now()).as_millis().min(2000) as i32;
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+            assert!(rc > 0, "eventfd poll timed out before delayed PTY output arrived; acc={acc:?}");
+            let mut val: u64 = 0;
+            unsafe {
+                let _ = libc::read(
+                    wake_fd.as_raw_fd(),
+                    (&mut val as *mut u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+            wakes += 1;
+            let rd = sup.read_job(sh.job_id, offset, 32768).expect("read pty");
+            offset = rd.next_offset;
+            acc.push_str(&String::from_utf8_lossy(&rd.data));
+            if acc.split(['\r', '\n']).any(|l| l.trim() == "WAKE_AFTER_450MS_OK") {
+                break;
+            }
+        }
+        assert!(
+            acc.split(['\r', '\n']).any(|l| l.trim() == "WAKE_AFTER_450MS_OK"),
+            "delayed PTY output missing after 450ms pause (wakes={wakes}): {acc:?}"
+        );
+        let _ = sup.cancel_job(sh.job_id, true);
     }
 }

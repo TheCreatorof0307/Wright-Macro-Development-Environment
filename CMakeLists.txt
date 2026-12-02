@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(wright_sde VERSION 2.1.0 LANGUAGES C CXX)
+project(wright_sde VERSION 2.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,6 +55,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_rde_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cicd_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cicd_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
     )
     target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror)

@@ -1186,6 +1186,7 @@ public:
         int timeoutMs = 10000,
         const QString& shellProfile = {});
     [[nodiscard]] bool jobInterrupt(uint64_t jobId, int timeoutMs = 5000);
+    [[nodiscard]] int subscribeJobWake(uint64_t jobId, int timeoutMs = 2000);
     [[nodiscard]] JobDiagnosticsResult jobDiagnostics(uint64_t jobId, int timeoutMs = 5000);
     [[nodiscard]] JobListResult jobList(int timeoutMs = 5000);
 
@@ -1408,6 +1409,349 @@ public:
         bool caseSensitive = false,
         const QStringList& selectedFiles = {},
         int timeoutMs = 20000);
+
+    // ---- M22 v2.2.0 System 1: Ring 0 Atomic Surface Registry ----
+    struct SurfaceRecordInfo {
+        QString surfaceId;
+        QString kind;
+        QString windowId;
+        QString title;
+        QString ownerActor;
+        QString workspaceRoot;
+        QString filePath;
+        QString lspUri;
+        uint64_t jobId{0};
+        QString debugSessionId;
+        QString rdeSessionId;
+        QString state;
+        uint64_t openedEpochMs{0};
+    };
+    struct SurfaceOpenResult {
+        bool ok{false};
+        QString surfaceId;
+        SurfaceRecordInfo surface;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct SurfaceCloseResult {
+        bool ok{false};
+        QString surfaceId;
+        QString state;
+        uint64_t reapedJobs{0};
+        uint64_t reapedDebug{0};
+        uint64_t reapedSessions{0};
+        bool lspClosed{false};
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct SurfaceListResult {
+        bool ok{false};
+        std::vector<SurfaceRecordInfo> surfaces;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+
+    [[nodiscard]] SurfaceOpenResult surfaceOpen(
+        const QString& kind,
+        const QString& windowId,
+        const QString& title,
+        const QString& workspaceRoot = {},
+        const QString& filePath = {},
+        uint64_t jobId = 0,
+        const QString& debugSessionId = {},
+        const QString& rdeSessionId = {},
+        bool staging = false,
+        int timeoutMs = 5000);
+    [[nodiscard]] SurfaceOpenResult surfaceCommit(const QString& surfaceId, int timeoutMs = 5000);
+    [[nodiscard]] SurfaceOpenResult surfaceBindResource(
+        const QString& surfaceId,
+        const QString& title = {},
+        const QString& filePath = {},
+        const QString& lspUri = {},
+        std::optional<uint64_t> jobId = std::nullopt,
+        const QString& debugSessionId = {},
+        const QString& rdeSessionId = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] SurfaceCloseResult surfaceClose(const QString& surfaceId, bool force = false, int timeoutMs = 5000);
+    [[nodiscard]] SurfaceCloseResult surfaceKill(const QString& surfaceId, int timeoutMs = 5000);
+    [[nodiscard]] SurfaceListResult surfaceList(bool includeClosed = false, int timeoutMs = 5000);
+
+    // ---- M22 v2.2.0 System 2: Sovereign Transactional Workspace CRUD ----
+    struct CrudCreateResult {
+        bool ok{false};
+        QString code;
+        QString relPath;
+        QString absPath;
+        QString kind;
+        QString blake3Hash;
+        QString etag;
+        uint64_t byteLen{0};
+        std::vector<PremiseViolation> violations;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CrudReadResult {
+        bool ok{false};
+        QString code;
+        QString relPath;
+        QString content;
+        uint64_t byteLen{0};
+        uint64_t fullByteLen{0};
+        QString blake3Hash;
+        QString etag;
+        int64_t mtimeNs{0};
+        bool truncatedReadOnly{false};
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CrudUpdateResult {
+        bool ok{false};
+        QString code;
+        QString relPath;
+        QString blake3Hash;
+        QString etag;
+        QString currentEtag;
+        uint64_t byteLen{0};
+        std::vector<PremiseViolation> violations;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CrudRenameResult {
+        bool ok{false};
+        QString code;
+        QString fromRel;
+        QString toRel;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CrudDeleteResult {
+        bool ok{false};
+        QString code;
+        QString tombstoneId;
+        QString originalRelPath;
+        QString kind;
+        QString blake3Hash;
+        uint64_t byteLen{0};
+        uint64_t deletedEpochMs{0};
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CrudRestoreResult {
+        bool ok{false};
+        QString code;
+        QString tombstoneId;
+        QString restoredRelPath;
+        QString kind;
+        QString blake3Hash;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct TrashEntryInfo {
+        QString tombstoneId;
+        QString originalRelPath;
+        QString kind;
+        QString blake3Hash;
+        uint64_t byteLen{0};
+        uint64_t deletedEpochMs{0};
+        QString actorId;
+    };
+    struct CrudListTrashResult {
+        bool ok{false};
+        QString code;
+        std::vector<TrashEntryInfo> entries;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+
+    [[nodiscard]] CrudCreateResult crudCreate(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        const QString& kind = QStringLiteral("file"),
+        const QString& content = {},
+        bool overwrite = false,
+        int timeoutMs = 10000);
+    [[nodiscard]] CrudReadResult crudRead(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        uint64_t offset = 0,
+        uint32_t maxBytes = 0,
+        int timeoutMs = 8000);
+    [[nodiscard]] CrudUpdateResult crudUpdate(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        const QString& content,
+        const QString& expectedEtag = {},
+        bool runPremise = true,
+        int timeoutMs = 15000);
+    [[nodiscard]] CrudRenameResult crudRename(
+        const QString& workspaceRoot,
+        const QString& fromRel,
+        const QString& toRel,
+        bool overwrite = false,
+        int timeoutMs = 10000);
+    [[nodiscard]] CrudDeleteResult crudDelete(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        bool recursive = false,
+        int timeoutMs = 10000);
+    [[nodiscard]] CrudRestoreResult crudRestore(
+        const QString& workspaceRoot,
+        const QString& tombstoneId,
+        int timeoutMs = 10000);
+    [[nodiscard]] CrudListTrashResult crudListTrash(
+        const QString& workspaceRoot,
+        int timeoutMs = 8000);
+
+    // ---- M22 v2.2.0 System 3: Air-Gapped CI/CD DAG & Local CD Engine ----
+    struct CiStageSpecInfo {
+        QString id;
+        QString name;
+        QString phase;
+        QStringList dependsOn;
+        QString command;
+        QStringList args;
+        uint64_t timeoutSecs{120};
+        bool allowNetwork{false};
+        QStringList artifacts;
+    };
+    struct CiSpecResult {
+        bool ok{false};
+        QString code;
+        QString name;
+        QString version;
+        QString defaultDeployDir;
+        QString specSource;
+        QString dagHash;
+        QStringList topoOrder;
+        std::vector<CiStageSpecInfo> stages;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CiStageResultInfo {
+        QString stageId;
+        QString name;
+        QString phase;
+        QStringList dependsOn;
+        QString status;
+        uint64_t jobId{0};
+        std::optional<int64_t> exitCode;
+        uint64_t durationMs{0};
+        QString log;
+        QString error;
+    };
+    struct CiArtifactInfo {
+        QString relPath;
+        QString blake3Hash;
+        uint64_t byteLen{0};
+    };
+    struct CiRunStatusResult {
+        bool ok{false};
+        QString code;
+        QString runId;
+        QString workspaceRoot;
+        QString specName;
+        QString specSource;
+        QString dagHash;
+        QString gitHead;
+        QString actorId;
+        bool deployEnabled{false};
+        QString status;
+        bool premisePassed{false};
+        QString bundleHash;
+        QString provenancePath;
+        QString releaseId;
+        uint64_t thermalCap{2};
+        QString thermalTempC;
+        uint64_t startedEpochMs{0};
+        uint64_t completedEpochMs{0};
+        std::vector<CiStageResultInfo> stages;
+        std::vector<CiArtifactInfo> artifacts;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CiRunSummaryInfo {
+        QString runId;
+        QString workspaceRoot;
+        QString specName;
+        QString status;
+        bool premisePassed{false};
+        QString gitHead;
+        uint64_t artifactsCount{0};
+        QString bundleHash;
+        QString releaseId;
+        uint64_t startedEpochMs{0};
+        uint64_t completedEpochMs{0};
+    };
+    struct CiListRunsResult {
+        bool ok{false};
+        QString code;
+        std::vector<CiRunSummaryInfo> runs;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CiReleaseInfo {
+        QString releaseId;
+        QString workspaceRoot;
+        QString runId;
+        QString status;
+        QString bundleHash;
+        QString provenancePath;
+        uint64_t artifactsCount{0};
+        QString actorId;
+        uint64_t createdEpochMs{0};
+    };
+    struct CiListReleasesResult {
+        bool ok{false};
+        QString code;
+        std::vector<CiReleaseInfo> releases;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CiCancelResult {
+        bool ok{false};
+        QString code;
+        QString runId;
+        QString status;
+        uint64_t killedJobs{0};
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct CiRollbackResult {
+        bool ok{false};
+        QString code;
+        QString releaseId;
+        QString currentTarget;
+        QString bundleHash;
+        uint64_t verifiedArtifacts{0};
+        QString error;
+        uint64_t kernelUs{0};
+    };
+
+    [[nodiscard]] CiSpecResult cicdLoadSpec(
+        const QString& workspaceRoot,
+        const QString& specRel = {},
+        int timeoutMs = 8000);
+    [[nodiscard]] CiRunStatusResult cicdRunStart(
+        const QString& workspaceRoot,
+        const QString& specRel = {},
+        bool deploy = false,
+        int timeoutMs = 15000);
+    [[nodiscard]] CiRunStatusResult cicdRunStatus(
+        const QString& runId,
+        int timeoutMs = 5000);
+    [[nodiscard]] CiListRunsResult cicdListRuns(
+        const QString& workspaceRoot,
+        uint32_t limit = 50,
+        int timeoutMs = 8000);
+    [[nodiscard]] CiListReleasesResult cicdListReleases(
+        const QString& workspaceRoot,
+        int timeoutMs = 8000);
+    [[nodiscard]] CiCancelResult cicdCancel(const QString& runId, int timeoutMs = 8000);
+    [[nodiscard]] CiCancelResult cicdKill(const QString& runId, int timeoutMs = 8000);
+    [[nodiscard]] CiRollbackResult cicdRollback(
+        const QString& workspaceRoot,
+        const QString& releaseId,
+        int timeoutMs = 15000);
 
 private:
     std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);

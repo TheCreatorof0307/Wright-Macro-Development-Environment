@@ -175,10 +175,16 @@ pub fn parse_jsonrpc_id(msg: &str) -> Option<i64> {
                             while i < b.len() && b[i].is_ascii_digit() {
                                 i += 1;
                             }
-                            if let Ok(s) = std::str::from_utf8(&b[num_start..i])
-                                && let Ok(v) = s.parse::<i64>()
-                            {
-                                return Some(v);
+                            let mut delimiter = i;
+                            while delimiter < b.len() && b[delimiter].is_ascii_whitespace() {
+                                delimiter += 1;
+                            }
+                            if delimiter < b.len() && matches!(b[delimiter], b',' | b'}') {
+                                if let Ok(s) = std::str::from_utf8(&b[num_start..i])
+                                    && let Ok(v) = s.parse::<i64>()
+                                {
+                                    return Some(v);
+                                }
                             }
                         }
                         return None;
@@ -213,33 +219,29 @@ struct ManagedLspChild {
 }
 
 impl ManagedLspChild {
-    fn emit_did_close_all(&mut self) {
+    fn emit_did_close_all(&mut self) -> Result<(), String> {
         let uris: Vec<String> = self.doc_versions.keys().cloned().collect();
         for uri in uris {
-            let close_msg = format!(
-                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
-                json_escape(&uri)
-            );
-            let _ = self.send_json_rpc(&close_msg);
+            self.close_document(&uri)?;
         }
-        self.doc_versions.clear();
+        Ok(())
     }
 
     fn sync_document(&mut self, uri: &str, content: &str) -> Result<i32, String> {
         let escaped_text = json_escape(content);
-        if let Some(ver) = self.doc_versions.get_mut(uri) {
-            *ver += 1;
-            let v = *ver;
+        if let Some(cur_ver) = self.doc_versions.get(uri).copied() {
+            let next_version = cur_ver.saturating_add(1);
             let did_change = format!(
-                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\",\"version\":{v}}},\"contentChanges\":[{{\"text\":\"{escaped_text}\"}}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\",\"version\":{next_version}}},\"contentChanges\":[{{\"text\":\"{escaped_text}\"}}]}}}}",
                 json_escape(uri)
             );
             self.send_json_rpc(&did_change)?;
-            return Ok(v);
+            self.doc_versions.insert(uri.to_string(), next_version);
+            return Ok(next_version);
         }
         if self.doc_versions.len() >= 128 {
             if let Some(evict_uri) = self.doc_versions.keys().next().cloned() {
-                self.close_document(&evict_uri);
+                self.close_document(&evict_uri)?;
             }
         }
         let did_open = format!(
@@ -252,20 +254,22 @@ impl ManagedLspChild {
         Ok(1)
     }
 
-    fn close_document(&mut self, uri: &str) {
-        if self.doc_versions.remove(uri).is_some() {
+    fn close_document(&mut self, uri: &str) -> Result<(), String> {
+        if self.doc_versions.contains_key(uri) {
             let msg = format!(
                 "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
                 json_escape(uri)
             );
-            let _ = self.send_json_rpc(&msg);
+            self.send_json_rpc(&msg)?;
+            self.doc_versions.remove(uri);
         }
+        Ok(())
     }
 
     fn shutdown(&mut self) {
         if self.initialized {
             if !self.doc_versions.is_empty() {
-                self.emit_did_close_all();
+                let _ = self.emit_did_close_all();
             }
             let _ = self.send_json_rpc("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}");
             let grace = Instant::now() + Duration::from_millis(25);
@@ -503,7 +507,7 @@ impl LspMultiplexer {
     pub fn close_document_all(&mut self, file_path: &Path) {
         let uri = format!("file://{}", file_path.to_string_lossy());
         for child in self.active.values_mut() {
-            child.close_document(&uri);
+            let _ = child.close_document(&uri);
         }
     }
 

@@ -1,3 +1,5 @@
+pub mod cicd;
+pub mod crud;
 pub mod debugger;
 pub mod ffi_arena;
 pub mod git_workbench;
@@ -10,6 +12,7 @@ pub mod semantic;
 pub mod shm_mux;
 pub mod shm_simd;
 pub mod supervisor;
+pub mod surfaces;
 pub mod synthesis;
 pub mod vcs;
 pub mod workspace_scan;
