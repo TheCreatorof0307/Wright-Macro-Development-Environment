@@ -6,6 +6,7 @@
 #include <QString>
 #include <QWidget>
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <vector>
@@ -100,6 +101,7 @@ private:
     [[nodiscard]] bool isCellSelected(int absRow, int col) const;
 
     QFont font_;
+    std::array<QFont, 8> fontVariants_;
     double cellW_{8.0};
     double cellH_{16.0};
     double ascent_{12.0};

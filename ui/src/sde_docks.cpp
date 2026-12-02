@@ -19,6 +19,7 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMetaObject>
+#include <QSignalBlocker>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QVBoxLayout>
@@ -226,9 +227,17 @@ WorkspacePanel::WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent)
     refreshBtn_->setToolTip(QStringLiteral("Re-Index Workspace Graph"));
     refreshBtn_->setFixedSize(26, 26);
 
+    cancelIndexBtn_ = new QPushButton(this);
+    cancelIndexBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
+    cancelIndexBtn_->setIcon(icons::makeIcon(icons::IconId::CloseX, 13));
+    cancelIndexBtn_->setToolTip(QStringLiteral("Cancel Active Index / Scan"));
+    cancelIndexBtn_->setFixedSize(26, 26);
+    cancelIndexBtn_->setEnabled(false);
+
     ctrlRow->addWidget(filterEdit_, 1);
     ctrlRow->addWidget(openBtn_);
     ctrlRow->addWidget(refreshBtn_);
+    ctrlRow->addWidget(cancelIndexBtn_);
 
     treeModel_->setHorizontalHeaderLabels({QStringLiteral("Name"), QStringLiteral("Kind")});
     proxyModel_->setSourceModel(treeModel_);
@@ -257,7 +266,13 @@ WorkspacePanel::WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent)
         emit openFolderRequested();
     });
     connect(refreshBtn_, &QPushButton::clicked, this, [this]() {
-        (void)refreshWorkspace();
+        populateDirectoryTreeAsync();
+        if (client_.isConnected()) {
+            startAsyncGraphIndex(client_.connectedSocketPath());
+        }
+    });
+    connect(cancelIndexBtn_, &QPushButton::clicked, this, [this]() {
+        cancelActiveIndex();
     });
     connect(treeView_, &QTreeView::clicked, this, [this](const QModelIndex& proxyIdx) {
         if (!proxyIdx.isValid()) return;
@@ -380,7 +395,11 @@ void WorkspacePanel::setWorkspaceRoot(const QString& root) {
 
 void WorkspacePanel::setWorkspaceRootAsync(const QString& root, const QString& socketPath) {
     ++indexGen_;
+    if (indexCancelFlag_) {
+        indexCancelFlag_->store(true, std::memory_order_release);
+    }
     indexing_ = false;
+    if (cancelIndexBtn_) cancelIndexBtn_->setEnabled(false);
     if (root.trimmed().isEmpty()) {
         setWorkspaceRoot(root);
         return;
@@ -393,10 +412,34 @@ void WorkspacePanel::setWorkspaceRootAsync(const QString& root, const QString& s
     workspaceRoot_ = abs;
     rootLabel_->setText(QFileInfo(workspaceRoot_).fileName());
     rootLabel_->setToolTip(workspaceRoot_);
-    populateDirectoryTree();
-    applyFilter(filterEdit_->text());
+    populateDirectoryTreeAsync();
     if (client_.isConnected() && !socketPath.isEmpty()) {
         startAsyncGraphIndex(socketPath);
+    }
+}
+
+void WorkspacePanel::cancelActiveIndex() {
+    ++indexGen_;
+    if (indexCancelFlag_) {
+        indexCancelFlag_->store(true, std::memory_order_release);
+    }
+    ++scanGen_;
+    if (scanCancel_) {
+        scanCancel_->store(true, std::memory_order_release);
+    }
+    indexing_ = false;
+    if (cancelIndexBtn_) {
+        cancelIndexBtn_->setEnabled(false);
+    }
+    statsLabel_->setText(QStringLiteral("Graph: Cancelled"));
+    if (client_.isConnected()) {
+        ipc::MsgMap req{
+            {ipc::MsgValue::fromStr("method"), ipc::MsgValue::fromStr("reindex_cancel")},
+        };
+        if (!workspaceRoot_.isEmpty()) {
+            req.emplace_back(ipc::MsgValue::fromStr("workspace_root"), ipc::MsgValue(workspaceRoot_));
+        }
+        (void)client_.enqueueAsyncRpc(ipc::MsgValue(std::move(req)), 2000, nullptr, this, nullptr);
     }
 }
 
@@ -404,48 +447,59 @@ void WorkspacePanel::startAsyncGraphIndex(const QString& socketPath) {
     if (workspaceRoot_.isEmpty() || !client_.isConnected() || socketPath.isEmpty()) {
         return;
     }
+    if (indexCancelFlag_) {
+        indexCancelFlag_->store(true, std::memory_order_release);
+    }
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    indexCancelFlag_ = cancelFlag;
     const uint64_t expectedGen = ++indexGen_;
     const QString targetRoot = workspaceRoot_;
     indexing_ = true;
+    if (cancelIndexBtn_) {
+        cancelIndexBtn_->setEnabled(true);
+    }
     statsLabel_->setText(QStringLiteral("Indexing %1...").arg(QFileInfo(targetRoot).fileName()));
-    QPointer<WorkspacePanel> self(this);
 
-    std::thread([self, expectedGen, targetRoot, socketPath]() {
-        ipc::WrightKernelClient bgClient;
-        ipc::IndexWorkspaceGraphResult idx;
-        if (!bgClient.connectToKernel(socketPath, 1500)) {
-            idx.error = bgClient.lastError();
-        } else {
-            (void)bgClient.watchWorkspace(targetRoot, 10000);
-            idx = bgClient.indexWorkspaceGraph(targetRoot, 60000);
-            bgClient.disconnectFromKernel();
-        }
-        if (QCoreApplication::instance()) {
-            QMetaObject::invokeMethod(
-                QCoreApplication::instance(),
-                [self, expectedGen, idx]() {
-                    if (!self || self->indexGen_.load() != expectedGen) {
-                        return;
-                    }
-                    self->indexing_ = false;
-                    self->lastGraph_ = idx;
-                    if (idx.ok) {
-                        self->statsLabel_->setText(
-                            QStringLiteral("Graph: %1f · %2 syms · %3 refs · %4 FFI (%5 ms)")
-                                .arg(idx.filesIndexed)
-                                .arg(idx.symbols)
-                                .arg(idx.refEdges)
-                                .arg(idx.ffiEdges)
-                                .arg(static_cast<double>(idx.indexUs) / 1000.0, 0, 'f', 1));
-                        emit self->graphIndexed(idx);
-                    } else {
-                        self->statsLabel_->setText(QStringLiteral("Graph Blocked: ") + idx.error);
-                        emit self->statusNotification(QStringLiteral("Workspace graph index notice: ") + idx.error, true);
-                    }
-                },
-                Qt::QueuedConnection);
-        }
-    }).detach();
+    ipc::MsgMap watchReq{
+        {ipc::MsgValue::fromStr("method"), ipc::MsgValue::fromStr("watch_workspace")},
+        {ipc::MsgValue::fromStr("workspace_root"), ipc::MsgValue(targetRoot)},
+    };
+    (void)client_.enqueueAsyncRpc(ipc::MsgValue(std::move(watchReq)), 8000, cancelFlag, this, nullptr);
+
+    ipc::MsgMap idxReq{
+        {ipc::MsgValue::fromStr("method"), ipc::MsgValue::fromStr("index_workspace_graph")},
+        {ipc::MsgValue::fromStr("workspace_root"), ipc::MsgValue(targetRoot)},
+    };
+    (void)client_.enqueueAsyncRpc(
+        ipc::MsgValue(std::move(idxReq)),
+        45000,
+        cancelFlag,
+        this,
+        [this, expectedGen, cancelFlag](std::optional<ipc::MsgValue> respOpt, QString err) {
+            if (indexGen_.load() != expectedGen || cancelFlag->load(std::memory_order_acquire)) {
+                return;
+            }
+            indexing_ = false;
+            if (cancelIndexBtn_) {
+                cancelIndexBtn_->setEnabled(false);
+            }
+            const ipc::IndexWorkspaceGraphResult idx =
+                ipc::WrightKernelClient::parseIndexWorkspaceResponse(respOpt, err);
+            lastGraph_ = idx;
+            if (idx.ok) {
+                statsLabel_->setText(
+                    QStringLiteral("Graph: %1f · %2 syms · %3 refs · %4 FFI (%5 ms)")
+                        .arg(idx.filesIndexed)
+                        .arg(idx.symbols)
+                        .arg(idx.refEdges)
+                        .arg(idx.ffiEdges)
+                        .arg(static_cast<double>(idx.indexUs) / 1000.0, 0, 'f', 1));
+                emit graphIndexed(idx);
+            } else {
+                statsLabel_->setText(QStringLiteral("Graph Blocked: ") + idx.error);
+                emit statusNotification(QStringLiteral("Workspace graph index notice: ") + idx.error, true);
+            }
+        });
 }
 
 ipc::IndexWorkspaceGraphResult WorkspacePanel::refreshWorkspace() {
@@ -522,80 +576,192 @@ void WorkspacePanel::setGitBadges(const std::vector<ipc::GitFileStatusItem>& fil
     updateItem(treeModel_->invisibleRootItem());
 }
 
-void WorkspacePanel::populateDirectoryTree() {
-    treeModel_->removeRows(0, treeModel_->rowCount());
-    allFiles_.clear();
-    if (workspaceRoot_.isEmpty()) {
-        return;
-    }
-    const QDir rootDir(workspaceRoot_);
-    if (!rootDir.exists()) {
-        return;
-    }
+namespace {
 
+std::pair<std::vector<std::tuple<QString, QString, QString, QString, int, bool, int>>,
+          std::vector<std::pair<QString, QString>>>
+collectDirEntriesRaw(const QString& root, const std::shared_ptr<std::atomic<bool>>& cancel) {
+    using RawEntry = std::tuple<QString, QString, QString, QString, int, bool, int>;
+    std::vector<RawEntry> outEntries;
+    std::vector<std::pair<QString, QString>> outFiles;
+    const QDir rootDir(root);
+    if (root.isEmpty() || !rootDir.exists()) {
+        return {std::move(outEntries), std::move(outFiles)};
+    }
     constexpr std::size_t kMaxListedFiles = 3000u;
-    std::map<QString, QStandardItem*> dirItems;
-    dirItems.emplace(QString(), treeModel_->invisibleRootItem());
-
-    auto buildDirSubtree = [&](auto& self, const QString& dirAbs, const QString& relPrefix, QStandardItem* parentItem) -> void {
-        if (allFiles_.size() >= kMaxListedFiles) return;
+    constexpr int kMaxScanDepth = 32;
+    auto walk = [&](auto& self, const QString& dirAbs, const QString& relPrefix, int parentIdx, int depth) -> void {
+        if (depth > kMaxScanDepth || outFiles.size() >= kMaxListedFiles) return;
+        if (cancel && cancel->load(std::memory_order_acquire)) return;
         const QDir d(dirAbs);
         const QFileInfoList entries = d.entryInfoList(
             QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
             QDir::DirsFirst | QDir::Name);
         for (const QFileInfo& fi : entries) {
+            if (cancel && cancel->load(std::memory_order_acquire)) return;
             if (fi.isSymLink()) continue;
             const QString name = fi.fileName();
             const QString rel = relPrefix.isEmpty() ? name : (relPrefix + QLatin1Char('/') + name);
             if (fi.isDir()) {
                 if (isIgnoredDirName(name)) continue;
-                auto* dirNameItem = new QStandardItem(icons::makeIcon(icons::IconId::Folder, 14, QColor(0x94, 0xa3, 0xb8)), name);
-                auto* dirMetaItem = new QStandardItem(QString());
-                dirNameItem->setData(fi.absoluteFilePath(), kRoleAbsPath);
-                dirNameItem->setData(rel, kRoleRelPath);
-                dirNameItem->setData(true, kRoleIsDir);
-                dirNameItem->setToolTip(rel + QLatin1Char('/'));
-                dirMetaItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
-                dirMetaItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-                parentItem->appendRow({dirNameItem, dirMetaItem});
-                self(self, fi.absoluteFilePath(), rel, dirNameItem);
-                dirMetaItem->setText(QStringLiteral("%1").arg(dirNameItem->rowCount()));
-            } else if (fi.isFile() && !isIgnoredFileName(name)) {
-                allFiles_.emplace_back(rel, fi.absoluteFilePath());
-                auto* fileItem = new QStandardItem(icons::iconForFilePath(name), name);
-                const QString ext = fi.suffix().isEmpty() ? QStringLiteral("file") : fi.suffix();
-                const auto badgeIt = gitBadges_.find(rel);
-                auto* extItem = new QStandardItem(
-                    badgeIt != gitBadges_.end()
-                        ? QStringLiteral("%1 %2").arg(badgeIt->second, ext)
-                        : ext);
-                fileItem->setData(fi.absoluteFilePath(), kRoleAbsPath);
-                fileItem->setData(rel, kRoleRelPath);
-                fileItem->setData(false, kRoleIsDir);
-                fileItem->setToolTip(rel);
-                if (badgeIt != gitBadges_.end()) {
-                    const QColor c = badgeIt->second == QStringLiteral("M")
-                                         ? QColor(0xFB, 0xBF, 0x24)
-                                         : (badgeIt->second == QStringLiteral("A") ? QColor(0x34, 0xD3, 0x99)
-                                                                                   : QColor(0x38, 0xBD, 0xF8));
-                    fileItem->setForeground(QBrush(c));
-                    extItem->setForeground(QBrush(c));
-                } else {
-                    extItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
+                const int myIdx = static_cast<int>(outEntries.size());
+                outEntries.emplace_back(name, rel, fi.absoluteFilePath(), QString(), parentIdx, true, 0);
+                self(self, fi.absoluteFilePath(), rel, myIdx, depth + 1);
+                int directChildren = 0;
+                for (std::size_t k = static_cast<std::size_t>(myIdx) + 1; k < outEntries.size(); ++k) {
+                    if (std::get<4>(outEntries[k]) == myIdx) ++directChildren;
                 }
-                extItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-                parentItem->appendRow({fileItem, extItem});
-                if (allFiles_.size() >= kMaxListedFiles) break;
+                std::get<6>(outEntries[static_cast<std::size_t>(myIdx)]) = directChildren;
+            } else if (fi.isFile() && !isIgnoredFileName(name)) {
+                outFiles.emplace_back(rel, fi.absoluteFilePath());
+                const QString ext = fi.suffix().isEmpty() ? QStringLiteral("file") : fi.suffix();
+                outEntries.emplace_back(name, rel, fi.absoluteFilePath(), ext, parentIdx, false, 0);
+                if (outFiles.size() >= kMaxListedFiles) break;
             }
         }
     };
-
-    buildDirSubtree(buildDirSubtree, workspaceRoot_, QString(), treeModel_->invisibleRootItem());
-    std::sort(allFiles_.begin(), allFiles_.end(), [](const auto& a, const auto& b) {
+    walk(walk, root, QString(), -1, 0);
+    std::sort(outFiles.begin(), outFiles.end(), [](const auto& a, const auto& b) {
         return a.first < b.first;
     });
+    return {std::move(outEntries), std::move(outFiles)};
+}
+
+}  // namespace
+
+void WorkspacePanel::applyScannedEntries(
+    uint64_t expectedGen,
+    const QString& scannedRoot,
+    const std::vector<ScannedEntry>& entries,
+    const std::vector<std::pair<QString, QString>>& files) {
+    if (expectedGen != scanGen_.load(std::memory_order_acquire) || scannedRoot != workspaceRoot_) {
+        return;
+    }
+    const QSignalBlocker modelBlock(treeModel_);
+    treeView_->setUpdatesEnabled(false);
+    proxyModel_->setDynamicSortFilter(false);
+    treeModel_->removeRows(0, treeModel_->rowCount());
+    allFiles_ = files;
+
+    std::vector<QStandardItem*> itemRefs(entries.size(), nullptr);
+    QStandardItem* rootItem = treeModel_->invisibleRootItem();
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const ScannedEntry& e = entries[i];
+        QStandardItem* parentItem =
+            (e.parentIndex >= 0 && static_cast<std::size_t>(e.parentIndex) < itemRefs.size() &&
+             itemRefs[static_cast<std::size_t>(e.parentIndex)] != nullptr)
+                ? itemRefs[static_cast<std::size_t>(e.parentIndex)]
+                : rootItem;
+        if (e.isDir) {
+            auto* dirNameItem = new QStandardItem(icons::makeIcon(icons::IconId::Folder, 14, QColor(0x94, 0xa3, 0xb8)), e.name);
+            auto* dirMetaItem = new QStandardItem(QStringLiteral("%1").arg(e.childCount));
+            dirNameItem->setData(e.absPath, kRoleAbsPath);
+            dirNameItem->setData(e.relPath, kRoleRelPath);
+            dirNameItem->setData(true, kRoleIsDir);
+            dirNameItem->setToolTip(e.relPath + QLatin1Char('/'));
+            dirMetaItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
+            dirMetaItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            parentItem->appendRow({dirNameItem, dirMetaItem});
+            itemRefs[i] = dirNameItem;
+        } else {
+            auto* fileItem = new QStandardItem(icons::iconForFilePath(e.name), e.name);
+            const auto badgeIt = gitBadges_.find(e.relPath);
+            auto* extItem = new QStandardItem(
+                badgeIt != gitBadges_.end()
+                    ? QStringLiteral("%1 %2").arg(badgeIt->second, e.ext)
+                    : e.ext);
+            fileItem->setData(e.absPath, kRoleAbsPath);
+            fileItem->setData(e.relPath, kRoleRelPath);
+            fileItem->setData(false, kRoleIsDir);
+            fileItem->setToolTip(e.relPath);
+            if (badgeIt != gitBadges_.end()) {
+                const QColor c = badgeIt->second == QStringLiteral("M")
+                                     ? QColor(0xFB, 0xBF, 0x24)
+                                     : (badgeIt->second == QStringLiteral("A") ? QColor(0x34, 0xD3, 0x99)
+                                                                               : QColor(0x38, 0xBD, 0xF8));
+                fileItem->setForeground(QBrush(c));
+                extItem->setForeground(QBrush(c));
+            } else {
+                extItem->setForeground(QBrush(QColor(0x64, 0x74, 0x8b)));
+            }
+            extItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            parentItem->appendRow({fileItem, extItem});
+        }
+    }
+
+    proxyModel_->setDynamicSortFilter(true);
     proxyModel_->sort(0, Qt::AscendingOrder);
     lockColumnGeometry();
+    treeView_->setUpdatesEnabled(true);
+    applyFilter(filterEdit_->text());
+}
+
+void WorkspacePanel::populateDirectoryTree() {
+    if (scanCancel_) {
+        scanCancel_->store(true, std::memory_order_release);
+    }
+    const uint64_t expectedGen = ++scanGen_;
+    if (workspaceRoot_.isEmpty()) {
+        applyScannedEntries(expectedGen, workspaceRoot_, {}, {});
+        return;
+    }
+    auto [raw, files] = collectDirEntriesRaw(workspaceRoot_, nullptr);
+    std::vector<ScannedEntry> converted;
+    converted.reserve(raw.size());
+    for (auto& r : raw) {
+        converted.push_back(ScannedEntry{
+            std::move(std::get<0>(r)),
+            std::move(std::get<1>(r)),
+            std::move(std::get<2>(r)),
+            std::move(std::get<3>(r)),
+            std::get<4>(r),
+            std::get<5>(r),
+            std::get<6>(r),
+        });
+    }
+    applyScannedEntries(expectedGen, workspaceRoot_, converted, files);
+}
+
+void WorkspacePanel::populateDirectoryTreeAsync() {
+    if (scanCancel_) {
+        scanCancel_->store(true, std::memory_order_release);
+    }
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    scanCancel_ = cancel;
+    const uint64_t expectedGen = ++scanGen_;
+    const QString targetRoot = workspaceRoot_;
+    if (targetRoot.isEmpty()) {
+        applyScannedEntries(expectedGen, targetRoot, {}, {});
+        return;
+    }
+    std::thread([this, expectedGen, targetRoot, cancel]() {
+        auto [raw, files] = collectDirEntriesRaw(targetRoot, cancel);
+        if (cancel->load(std::memory_order_acquire)) {
+            return;
+        }
+        std::vector<ScannedEntry> converted;
+        converted.reserve(raw.size());
+        for (auto& r : raw) {
+            converted.push_back(ScannedEntry{
+                std::move(std::get<0>(r)),
+                std::move(std::get<1>(r)),
+                std::move(std::get<2>(r)),
+                std::move(std::get<3>(r)),
+                std::get<4>(r),
+                std::get<5>(r),
+                std::get<6>(r),
+            });
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, expectedGen, targetRoot, converted = std::move(converted), files = std::move(files), cancel]() {
+                if (cancel->load(std::memory_order_acquire)) {
+                    return;
+                }
+                applyScannedEntries(expectedGen, targetRoot, converted, files);
+            },
+            Qt::QueuedConnection);
+    }).detach();
 }
 
 void WorkspacePanel::promptNewFile(const QString& parentDirAbs) {
@@ -2150,11 +2316,10 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
         const QString prof = shellProfileCombo_->itemData(idx).toString();
         shellProfile_ = (prof == QStringLiteral("default")) ? QString() : prof;
         // switching restarts the PTY cleanly in the chosen shell; TIOCSWINSZ preserved.
-        if (jobRunning_ && activeJobId_ > 0) { (void)cancelActiveJob(true); }
-        (void)startInteractiveShell();
+        (void)startInteractiveShell(true);
     });
     connect(interruptBtn_, &QPushButton::clicked, this, [this]() { (void)sendInterrupt(); });
-    connect(restartShellBtn_, &QPushButton::clicked, this, [this]() { (void)startInteractiveShell(); });
+    connect(restartShellBtn_, &QPushButton::clicked, this, [this]() { (void)startInteractiveShell(true); });
     connect(cancelBtn_, &QPushButton::clicked, this, [this]() { (void)cancelActiveJob(false); });
     connect(checkWsBtn_, &QPushButton::clicked, this, [this]() { emit checkWorkspaceRequested(); });
     connect(clearBtn_, &QPushButton::clicked, this, [this]() {
@@ -2212,7 +2377,15 @@ std::pair<uint16_t, uint16_t> TerminalDiagnosticsController::computeViewportGrid
     return {100, 24};
 }
 
-ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell() {
+ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell(bool forceRestart) {
+    if (!forceRestart && shellMode_ && jobRunning_ && activeJobId_ > 0) {
+        ipc::JobSpawnResult reused;
+        reused.ok = true;
+        reused.jobId = activeJobId_;
+        reused.tool = shellProfile_;
+        reused.usePty = true;
+        return reused;
+    }
     // populate shell profile selector once on connect (no polling timer)
     if (shellProfileCombo_ && shellProfileCombo_->count() <= 1 && client_.isConnected()) {
         const QList<wright::ipc::WrightKernelClient::ShellProfile> profs = client_.listShellProfiles();
@@ -2235,6 +2408,7 @@ ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell() {
         (void)cancelActiveJob(true);
     }
     streamOffset_ = 0;
+    lastDroppedBytes_ = 0;
     idleDrainTicks_ = 0;
     auto [autoCols, autoRows] = computeViewportGrid();
     const auto sp = client_.shellSpawn(defaultCwd_, autoCols, autoRows, 10000, shellProfile_);
@@ -2394,51 +2568,128 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
         stopPolling();
         return;
     }
-    const auto rd = client_.jobRead(activeJobId_, streamOffset_, 65536);
-    if (!rd.ok) {
-        stopPolling();
-        jobRunning_ = false;
-        shellMode_ = false;
-        interruptBtn_->setEnabled(false);
-        cancelBtn_->setEnabled(false);
-        jobStatusLabel_->setText(QStringLiteral("Read Error: ") + rd.error);
+    if (pollInFlight_) {
         return;
     }
-    streamOffset_ = rd.nextOffset;
-    if (!rd.rawData.isEmpty()) {
-        idleDrainTicks_ = 0;
-        appendRawPtyBytes(rd.rawData);
-        if (shellMode_) {
-            const auto dRes = client_.jobDiagnostics(activeJobId_);
-            if (dRes.ok && dRes.diagnostics.size() > lastDiagnostics_.size()) {
-                populateDiagnostics(dRes.diagnostics);
+    pollInFlight_ = true;
+    const uint64_t expectedJobId = activeJobId_;
+    ipc::MsgMap req{
+        {ipc::MsgValue::fromStr("method"), ipc::MsgValue::fromStr("job_read")},
+        {ipc::MsgValue::fromStr("job_id"), ipc::MsgValue(expectedJobId)},
+        {ipc::MsgValue::fromStr("since_offset"), ipc::MsgValue(streamOffset_)},
+        {ipc::MsgValue::fromStr("max_bytes"), ipc::MsgValue(static_cast<uint64_t>(65536))},
+    };
+    (void)client_.enqueueAsyncRpc(
+        ipc::MsgValue(std::move(req)),
+        5000,
+        nullptr,
+        this,
+        [this, expectedJobId](std::optional<ipc::MsgValue> respOpt, QString err) {
+            pollInFlight_ = false;
+            if (!jobRunning_ || activeJobId_ != expectedJobId) {
+                return;
             }
-        }
-    } else if (shellMode_ && !rd.exited) {
-        ++idleDrainTicks_;
-        if (idleDrainTicks_ >= 8) {
-            // Pause polling once live shell output settles -> 0.0% idle CPU while shell stays alive.
-            stopPolling();
-        }
-    }
+            auto findField = [](const ipc::MsgMap& m, const char* key) -> const ipc::MsgValue* {
+                const QString qk = QString::fromUtf8(key);
+                for (const auto& [k, v] : m) {
+                    if (const auto* ks = std::get_if<QString>(&k.data); ks && *ks == qk) {
+                        return &v;
+                    }
+                }
+                return nullptr;
+            };
+            ipc::JobReadResult rd;
+            if (!respOpt.has_value()) {
+                rd.error = err;
+            } else if (const auto* m = std::get_if<ipc::MsgMap>(&respOpt->data)) {
+                if (const auto* ov = findField(*m, "ok")) {
+                    if (const auto* b = std::get_if<bool>(&ov->data)) rd.ok = *b;
+                }
+                if (const auto* ev = findField(*m, "error")) {
+                    if (const auto* s = std::get_if<QString>(&ev->data)) rd.error = *s;
+                }
+                if (const auto* stv = findField(*m, "state")) {
+                    if (const auto* s = std::get_if<QString>(&stv->data)) rd.state = *s;
+                }
+                rd.running = (rd.state == QStringLiteral("running"));
+                rd.exited = !rd.state.isEmpty() && !rd.running;
+                if (const auto* ecv = findField(*m, "exit_code")) {
+                    if (const auto* iv = std::get_if<int64_t>(&ecv->data)) rd.exitCode = *iv;
+                    else if (const auto* uv = std::get_if<uint64_t>(&ecv->data)) rd.exitCode = static_cast<int64_t>(*uv);
+                }
+                if (const auto* dv = findField(*m, "data")) {
+                    if (const auto* s = std::get_if<QString>(&dv->data)) rd.chunk = *s;
+                }
+                if (const auto* rv = findField(*m, "raw_data")) {
+                    if (const auto* ba = std::get_if<QByteArray>(&rv->data)) rd.rawData = *ba;
+                }
+                if (rd.rawData.isEmpty() && !rd.chunk.isEmpty()) {
+                    rd.rawData = rd.chunk.toUtf8();
+                }
+                if (const auto* nv = findField(*m, "next_offset")) {
+                    if (const auto* uv = std::get_if<uint64_t>(&nv->data)) rd.nextOffset = *uv;
+                }
+                if (const auto* drp = findField(*m, "dropped_bytes")) {
+                    if (const auto* uv = std::get_if<uint64_t>(&drp->data)) rd.droppedBytes = *uv;
+                }
+            }
+            if (!rd.ok) {
+                stopPolling();
+                jobRunning_ = false;
+                shellMode_ = false;
+                interruptBtn_->setEnabled(false);
+                cancelBtn_->setEnabled(false);
+                jobStatusLabel_->setText(QStringLiteral("Read Error: ") + rd.error);
+                return;
+            }
+            streamOffset_ = rd.nextOffset;
+            if (rd.droppedBytes > lastDroppedBytes_) {
+                lastDroppedBytes_ = rd.droppedBytes;
+                jobStatusLabel_->setText(
+                    QStringLiteral("Shell #%1 (output truncated: +%2 KiB dropped)")
+                        .arg(expectedJobId)
+                        .arg(std::max<uint64_t>(1, rd.droppedBytes / 1024)));
+            }
+            if (!rd.rawData.isEmpty()) {
+                idleDrainTicks_ = 0;
+                appendRawPtyBytes(rd.rawData);
+            } else if (shellMode_ && !rd.exited) {
+                ++idleDrainTicks_;
+                if (idleDrainTicks_ >= 8) {
+                    // Pause polling once live shell output settles -> 0.0% idle CPU while shell stays alive.
+                    stopPolling();
+                }
+            }
 
-    if (rd.exited) {
-        // Invariant I3: immediately stop QTimer when job completes -> 0.0% idle CPU.
-        stopPolling();
-        jobRunning_ = false;
-        shellMode_ = false;
-        interruptBtn_->setEnabled(false);
-        cancelBtn_->setEnabled(false);
-        const auto dRes = client_.jobDiagnostics(activeJobId_);
-        if (dRes.ok) {
-            populateDiagnostics(dRes.diagnostics);
-        }
-        jobStatusLabel_->setText(
-            QStringLiteral("Finished #%1 (exit %2) · diags=%3")
-                .arg(activeJobId_)
-                .arg(rd.exitCode.has_value() ? QString::number(*rd.exitCode) : QStringLiteral("sig"))
-                .arg(lastDiagnostics_.size()));
-        emit jobFinished(activeJobId_, rd.exitCode);
+            if (rd.exited) {
+                stopPolling();
+                if (!shellMode_) {
+                    const auto dRes = client_.jobDiagnostics(expectedJobId);
+                    if (dRes.ok) {
+                        populateDiagnostics(dRes.diagnostics);
+                    }
+                }
+                jobRunning_ = false;
+                shellMode_ = false;
+                interruptBtn_->setEnabled(false);
+                cancelBtn_->setEnabled(false);
+                jobStatusLabel_->setText(
+                    QStringLiteral("Finished #%1 (exit %2) · diags=%3")
+                        .arg(expectedJobId)
+                        .arg(rd.exitCode.has_value() ? QString::number(*rd.exitCode) : QStringLiteral("sig"))
+                        .arg(lastDiagnostics_.size()));
+                emit jobFinished(expectedJobId, rd.exitCode);
+            }
+        });
+}
+
+void TerminalDiagnosticsController::refreshDiagnosticsOnce() {
+    if (activeJobId_ == 0 || !client_.isConnected()) {
+        return;
+    }
+    const auto dRes = client_.jobDiagnostics(activeJobId_);
+    if (dRes.ok) {
+        populateDiagnostics(dRes.diagnostics);
     }
 }
 

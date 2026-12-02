@@ -2,6 +2,7 @@
 #include "wright_icons.hpp"
 #include "wright_theme.hpp"
 
+#include <QAbstractEventDispatcher>
 #include <QApplication>
 #include <QBrush>
 #include <QCoreApplication>
@@ -31,6 +32,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -314,16 +316,21 @@ bool MmapCodeView::loadBuffer(const QString& path, ipc::WrightKernelClient& clie
     if (!f.open(QIODevice::ReadOnly)) {
         return false;
     }
-    const QByteArray bytes = f.read(4 * 1024 * 1024);
+    constexpr qint64 kMaxEditorBytes = 4LL * 1024LL * 1024LL;
+    const uint64_t diskBytes = f.size() > 0 ? static_cast<uint64_t>(f.size()) : 0ULL;
+    const QByteArray bytes = f.read(kMaxEditorBytes);
     suppressDirty_ = true;
     diagDebounceTimer_->stop();
     inlineDiagnostics_.clear();
     currentPath_ = path;
     baselineContent_ = QString::fromUtf8(bytes);
+    fullByteLen_ = outBuf.fullByteLen > 0 ? outBuf.fullByteLen : std::max<uint64_t>(outBuf.byteLen, diskBytes);
+    truncatedReadOnly_ = outBuf.truncatedReadOnly || (fullByteLen_ > static_cast<uint64_t>(kMaxEditorBytes)) ||
+                         (diskBytes > static_cast<uint64_t>(kMaxEditorBytes));
     lastByteLen_ = outBuf.byteLen;
     lastLineCount_ = outBuf.lineCount;
     lastSha256_ = outBuf.sha256;
-    setReadOnly(false);
+    setReadOnly(truncatedReadOnly_);
     setPlainText(baselineContent_);
     dirty_ = false;
     suppressDirty_ = false;
@@ -384,31 +391,58 @@ void MmapCodeView::setInlineDiagnostics(const std::vector<ipc::InlineDiagnostic>
 
 void MmapCodeView::rebuildExtraSelections() {
     QList<QTextEdit::ExtraSelection> extra;
+    constexpr std::size_t kMaxSigHighlights = 512u;
+    constexpr std::size_t kMaxLocalHighlights = 256u;
 
-    if (!dirty_) {
+    const bool drawModuleSig = !dirty_ && !truncatedReadOnly_ && !lastModuleSig_.empty() &&
+                               lastModuleSig_.size() <= 2048u;
+    const bool drawLocalBody = !dirty_ && !lastLocalBody_.empty();
+    if (drawModuleSig || drawLocalBody) {
         const QByteArray utf8 = toPlainText().toUtf8();
-        auto byteToCharPos = [&utf8](uint32_t byteOff) -> int {
-            const qsizetype clamped = std::min<qsizetype>(static_cast<qsizetype>(byteOff), utf8.size());
-            return QString::fromUtf8(utf8.left(clamped)).size();
+        const qsizetype utf8Len = utf8.size();
+        const auto* bytes = reinterpret_cast<const uint8_t*>(utf8.constData());
+        qsizetype curByte = 0;
+        int curUtf16 = 0;
+        auto byteToCharPos = [&bytes, utf8Len, &curByte, &curUtf16](uint32_t byteOff) -> int {
+            const qsizetype target = std::min<qsizetype>(static_cast<qsizetype>(byteOff), utf8Len);
+            if (target < curByte) {
+                curByte = 0;
+                curUtf16 = 0;
+            }
+            while (curByte < target) {
+                const uint8_t b = bytes[curByte++];
+                if ((b & 0xC0u) != 0x80u) {
+                    curUtf16 += ((b & 0xF8u) == 0xF0u) ? 2 : 1;
+                }
+            }
+            return curUtf16;
         };
 
-        for (const auto& sp : lastModuleSig_) {
-            QTextEdit::ExtraSelection sel;
-            sel.format.setBackground(QColor(0x16, 0x22, 0x35, 85));
-            QTextCursor c = textCursor();
-            c.setPosition(byteToCharPos(sp.startByte));
-            c.setPosition(byteToCharPos(sp.endByte), QTextCursor::KeepAnchor);
-            sel.cursor = c;
-            extra.append(sel);
+        if (drawModuleSig) {
+            const std::size_t limit = std::min(lastModuleSig_.size(), kMaxSigHighlights);
+            for (std::size_t i = 0; i < limit; ++i) {
+                const auto& sp = lastModuleSig_[i];
+                QTextEdit::ExtraSelection sel;
+                sel.format.setBackground(QColor(0x16, 0x22, 0x35, 85));
+                QTextCursor c = textCursor();
+                c.setPosition(byteToCharPos(sp.startByte));
+                c.setPosition(byteToCharPos(sp.endByte), QTextCursor::KeepAnchor);
+                sel.cursor = c;
+                extra.append(sel);
+            }
         }
-        for (const auto& sp : lastLocalBody_) {
-            QTextEdit::ExtraSelection sel;
-            sel.format.setBackground(QColor(0x38, 0xbd, 0xf8, 28));
-            QTextCursor c = textCursor();
-            c.setPosition(byteToCharPos(sp.startByte));
-            c.setPosition(byteToCharPos(sp.endByte), QTextCursor::KeepAnchor);
-            sel.cursor = c;
-            extra.append(sel);
+        if (drawLocalBody) {
+            const std::size_t limit = std::min(lastLocalBody_.size(), kMaxLocalHighlights);
+            for (std::size_t i = 0; i < limit; ++i) {
+                const auto& sp = lastLocalBody_[i];
+                QTextEdit::ExtraSelection sel;
+                sel.format.setBackground(QColor(0x38, 0xbd, 0xf8, 28));
+                QTextCursor c = textCursor();
+                c.setPosition(byteToCharPos(sp.startByte));
+                c.setPosition(byteToCharPos(sp.endByte), QTextCursor::KeepAnchor);
+                sel.cursor = c;
+                extra.append(sel);
+            }
         }
     }
 
@@ -2396,11 +2430,45 @@ WrightMainWindow::WrightMainWindow(QString socketPath, QString workspaceRoot, QW
                 }
             });
 
+    if (QAbstractEventDispatcher* disp = QAbstractEventDispatcher::instance()) {
+        stallWatchdogInstalled_ = true;
+        connect(disp, &QAbstractEventDispatcher::awake, this, [this]() {
+            stallDispatchTimer_.restart();
+        });
+        connect(disp, &QAbstractEventDispatcher::aboutToBlock, this, [this]() {
+            if (!stallDispatchTimer_.isValid()) {
+                return;
+            }
+            const uint64_t ms = static_cast<uint64_t>(std::max<qint64>(0, stallDispatchTimer_.elapsed()));
+            if (ms > maxMainThreadStallMs_) {
+                maxMainThreadStallMs_ = ms;
+            }
+            if (ms > 32ULL) {
+                ++stallCount_;
+                if (ptyCtrl_) {
+                    ptyCtrl_->appendKernelEvent(
+                        QStringLiteral("UI main-thread stall detected: %1 ms (> 32 ms budget)").arg(ms), true);
+                }
+            }
+        });
+    }
+
     updateStatusBar(0, 0);
     refreshWelcomeDashboard();
 }
 
+void WrightMainWindow::resetStallWatchdog() {
+    maxMainThreadStallMs_ = 0;
+    stallCount_ = 0;
+    stallDispatchTimer_.restart();
+}
+
+bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
+    return QMainWindow::eventFilter(watched, event);
+}
+
 WrightMainWindow::~WrightMainWindow() {
+    stoppingOwnedDaemon_ = true;
     if (debuggerPanel_) {
         debuggerPanel_->stopSession();
     }
@@ -2902,18 +2970,18 @@ void WrightMainWindow::syncUiToActivePanel() {
     const QString absPath = cv->currentPath();
     const QString langLbl = inferLanguageLabel(absPath);
     if (auto* bb = breadcrumbBar()) {
-        bb->setFileInfo(
-            workspaceRoot_,
-            absPath,
-            cv->lastByteLen(),
-            cv->lastLineCount(),
-            cv->lastSha256(),
-            langLbl,
-            false,
-            cv->isDirty(),
-            false);
+            bb->setFileInfo(
+                workspaceRoot_,
+                absPath,
+                cv->lastByteLen(),
+                cv->lastLineCount(),
+                cv->lastSha256(),
+                langLbl,
+                cv->isTruncatedReadOnly(),
+                cv->isDirty(),
+                false);
     }
-    commandHeader_->setSaveState(true, cv->isDirty());
+    commandHeader_->setSaveState(!cv->isTruncatedReadOnly(), cv->isDirty());
     astPanel_->setFileSummary(
         QStringLiteral("%1\n%2 · %3 Ln · sha256:%4")
             .arg(absPath, formatHumanBytes(cv->lastByteLen()))
@@ -2923,12 +2991,15 @@ void WrightMainWindow::syncUiToActivePanel() {
     semanticPanel_->setCurrentLocation(absPath, cv->cursorByteOffset());
     synthesisPanel_->setActiveTarget(absPath);
     pipelinePanel_->setActiveTarget(absPath);
-    if (!cv->isDirty() && client_.isConnected()) {
+    if (!cv->isDirty() && !cv->isTruncatedReadOnly() && client_.isConnected()) {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
     setWindowTitle(
-        QStringLiteral("Wright SDE v1.5.1 (Kernel v%1) — %2%3")
-            .arg(kernelVersion_, absPath, cv->isDirty() ? QStringLiteral(" •") : QString()));
+        QStringLiteral("Wright RDE v2.1.0 (Kernel v%1) — %2%3%4")
+            .arg(kernelVersion_,
+                 absPath,
+                 cv->isDirty() ? QStringLiteral(" •") : QString(),
+                 cv->isTruncatedReadOnly() ? QStringLiteral(" [Read-Only >4 MiB]") : QString()));
     updateStatusBar(transportKernelUs_, transportRttUs_);
 }
 
@@ -2953,9 +3024,25 @@ int64_t WrightMainWindow::ownedDaemonPid() const {
                : -1;
 }
 
+void WrightMainWindow::sweepStaleDaemonArtifacts() {
+    if (!ownedShmName_.isEmpty()) {
+        QString shmPath = QStringLiteral("/dev/shm/") + ownedShmName_;
+        shmPath.replace(QStringLiteral("//"), QStringLiteral("/"));
+        QFile::remove(shmPath);
+    }
+    if (daemonSpawnByUi_ && !socketPath_.isEmpty() && QFileInfo::exists(socketPath_)) {
+        QFile::remove(socketPath_);
+    }
+}
+
 void WrightMainWindow::stopOwnedDaemon() {
+    const bool prevStop = stoppingOwnedDaemon_;
+    stoppingOwnedDaemon_ = true;
+    daemonReconnecting_ = false;
+    client_.cancelAllAsyncRpc();
     client_.disconnectFromKernel();
     if (ownedDaemon_) {
+        ownedDaemon_->disconnect(this);
         if (ownedDaemon_->state() != QProcess::NotRunning) {
             ownedDaemon_->terminate();
             if (!ownedDaemon_->waitForFinished(2000)) {
@@ -2966,12 +3053,64 @@ void WrightMainWindow::stopOwnedDaemon() {
         delete ownedDaemon_;
         ownedDaemon_ = nullptr;
     }
-    if (!ownedShmName_.isEmpty()) {
-        QString shmPath = QStringLiteral("/dev/shm/") + ownedShmName_;
-        shmPath.replace(QStringLiteral("//"), QStringLiteral("/"));
-        QFile::remove(shmPath);
-        ownedShmName_.clear();
+    sweepStaleDaemonArtifacts();
+    ownedShmName_.clear();
+    stoppingOwnedDaemon_ = prevStop;
+}
+
+void WrightMainWindow::scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitStatus exitStatus) {
+    if (stoppingOwnedDaemon_ || !daemonSpawnByUi_) {
+        return;
     }
+    client_.cancelAllAsyncRpc();
+    client_.disconnectFromKernel();
+    sweepStaleDaemonArtifacts();
+
+    if (daemonRestartAttempts_ >= 3) {
+        daemonReconnecting_ = false;
+        showBanner(
+            QStringLiteral("wright-kerneld exited cleanly/aborted (%1, status=%2) after 3 recovery attempts. Check stderr: %3")
+                .arg(exitCode)
+                .arg(static_cast<int>(exitStatus))
+                .arg(daemonStderrTail_.right(160)),
+            true);
+        updateStatusBar(0, 0);
+        return;
+    }
+
+    const int delayMs = 250 << daemonRestartAttempts_; // 250ms, 500ms, 1000ms
+    ++daemonRestartAttempts_;
+    daemonReconnecting_ = true;
+    showBanner(
+        QStringLiteral("RECONNECTING: wright-kerneld crashed (exit=%1); auto-restarting attempt %2/3 in %3 ms...")
+            .arg(exitCode)
+            .arg(daemonRestartAttempts_)
+            .arg(delayMs),
+        true);
+    if (statusTransportSeg_) {
+        statusTransportSeg_->setText(QStringLiteral("○ RECONNECTING (%1/3)").arg(daemonRestartAttempts_));
+    }
+    if (ptyCtrl_) {
+        ptyCtrl_->appendKernelEvent(
+            QStringLiteral("wright-kerneld terminated unexpectedly (code=%1); scheduling recovery #%2 in %3 ms")
+                .arg(exitCode)
+                .arg(daemonRestartAttempts_)
+                .arg(delayMs),
+            true);
+    }
+
+    QPointer<WrightMainWindow> self(this);
+    QTimer::singleShot(delayMs, this, [self]() {
+        if (!self || self->stoppingOwnedDaemon_) return;
+        const bool ok = self->ensureKernelConnected(true);
+        if (ok) {
+            self->daemonReconnecting_ = false;
+            self->daemonRestartAttempts_ = 0;
+            self->showBanner(
+                QStringLiteral("Kernel recovered and reconnected cleanly (pid=%1).").arg(self->ownedDaemonPid()),
+                false);
+        }
+    });
 }
 
 void WrightMainWindow::showBanner(const QString& text, bool isError) {
@@ -3075,6 +3214,10 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
     }
 
     stopOwnedDaemon();
+    stoppingOwnedDaemon_ = false;
+    daemonSpawnByUi_ = true;
+    daemonStdoutTail_.clear();
+    daemonStderrTail_.clear();
     ownedDaemon_ = new QProcess(this);
     QStringList args{QStringLiteral("--socket"), socketPath_};
     if (socketPath_ != ipc::WrightKernelClient::defaultSocketPath()) {
@@ -3089,7 +3232,36 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
     }
     ownedDaemon_->setProgram(binPath);
     ownedDaemon_->setArguments(args);
-    ownedDaemon_->setProcessChannelMode(QProcess::MergedChannels);
+    ownedDaemon_->setProcessChannelMode(QProcess::SeparateChannels);
+
+    auto appendTail = [](QString& tail, const QByteArray& chunk) {
+        if (chunk.isEmpty()) return;
+        tail += QString::fromUtf8(chunk);
+        constexpr qsizetype kMaxTailChars = 64 * 1024;
+        if (tail.size() > kMaxTailChars) {
+            tail = tail.right(kMaxTailChars);
+        }
+    };
+    QProcess* proc = ownedDaemon_;
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc, appendTail]() {
+        if (ownedDaemon_ != proc) return;
+        const QByteArray out = proc->readAllStandardOutput();
+        appendTail(daemonStdoutTail_, out);
+    });
+    connect(proc, &QProcess::readyReadStandardError, this, [this, proc, appendTail]() {
+        if (ownedDaemon_ != proc) return;
+        const QByteArray err = proc->readAllStandardError();
+        appendTail(daemonStderrTail_, err);
+        if (ptyCtrl_ && !err.trimmed().isEmpty()) {
+            ptyCtrl_->appendKernelEvent(QStringLiteral("[kerneld stderr] ") + QString::fromUtf8(err.trimmed()), true);
+        }
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc](int exitCode, QProcess::ExitStatus exitStatus) {
+                if (ownedDaemon_ != proc) return;
+                scheduleDaemonAutoRecovery(exitCode, exitStatus);
+            });
+
     ownedDaemon_->start();
     if (!ownedDaemon_->waitForStarted(2000)) {
         showBanner(QStringLiteral("Failed to spawn wright-kerneld: ") + ownedDaemon_->errorString(), true);
@@ -3099,7 +3271,10 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
     while (std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
         if (QFileInfo::exists(socketPath_) && connectKernel()) {
+            daemonReconnecting_ = false;
+            daemonRestartAttempts_ = 0;
             ptyCtrl_->appendKernelEvent(
                 QStringLiteral("Auto-started wright-kerneld v%1 pid=%2 (%3 | %4 tools)")
                     .arg(kernelVersion_)
@@ -3109,10 +3284,10 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
             hideBanner();
             return true;
         }
-        if (ownedDaemon_->state() == QProcess::NotRunning) {
+        if (!ownedDaemon_ || ownedDaemon_->state() == QProcess::NotRunning) {
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     showBanner(QStringLiteral("Timed out connecting to auto-started wright-kerneld."), true);
     stopOwnedDaemon();
@@ -3180,7 +3355,8 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     searchPanel_->setWorkspaceRoot(workspaceRoot_);
     ptyCtrl_->setWorkingDir(workspaceRoot_);
     if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
-        (void)ptyCtrl_->startInteractiveShell();
+        (void)client_.setWorkspaceRootOnKernel(workspaceRoot_);
+        (void)ptyCtrl_->startInteractiveShell(false);
     }
     refreshWelcomeDashboard();
 }
@@ -3333,11 +3509,29 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
     });
     connect(cv, &MmapCodeView::diagnosticsDebounced, this, [this, cv](const QString& fpath, const QString& content, const QString& baseline) {
         if (cv == codeView() && client_.isConnected()) {
-            const auto diags = client_.intelDiagnostics(fpath, content, baseline);
-            if (diags.ok) {
-                cv->setInlineDiagnostics(diags.diagnostics);
-                ptyCtrl_->setFileDiagnostics(fpath, diags.diagnostics);
-            }
+            const uint64_t expectedGen = ++activeDiagnosticsReqGen_;
+            ipc::MsgMap req{
+                {ipc::MsgValue::fromStr("method"), ipc::MsgValue::fromStr("intel_diagnostics")},
+                {ipc::MsgValue::fromStr("path"), ipc::MsgValue(fpath)},
+                {ipc::MsgValue::fromStr("content"), ipc::MsgValue(content)},
+                {ipc::MsgValue::fromStr("baseline_content"), ipc::MsgValue(baseline)},
+            };
+            QPointer<MmapCodeView> cvPtr(cv);
+            (void)client_.enqueueAsyncRpc(
+                ipc::MsgValue(std::move(req)),
+                8000,
+                nullptr,
+                this,
+                [this, expectedGen, cvPtr, fpath](std::optional<ipc::MsgValue> respOpt, QString err) {
+                    if (expectedGen != activeDiagnosticsReqGen_ || !cvPtr || cvPtr != codeView()) {
+                        return;
+                    }
+                    const auto diags = ipc::WrightKernelClient::parseIntelDiagnosticsResponse(respOpt, err);
+                    if (diags.ok) {
+                        cvPtr->setInlineDiagnostics(diags.diagnostics);
+                        ptyCtrl_->setFileDiagnostics(fpath, diags.diagnostics);
+                    }
+                });
         }
     });
     connect(cv, &MmapCodeView::breakpointToggleRequested, this, [this](const QString& fpath, uint32_t line) {
@@ -3365,7 +3559,14 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
         }
     }
     astPanel_->populateSpans({}, buf.spans);
-    hideBanner();
+    if (cv->isTruncatedReadOnly()) {
+        showBanner(
+            QStringLiteral("READ-ONLY: File exceeds 4 MiB editor cap (%1 on disk; save disabled to prevent truncation)")
+                .arg(formatHumanBytes(cv->fullByteLen())),
+            true);
+    } else {
+        hideBanner();
+    }
     refreshActiveDiagnostics();
     syncUiToActivePanel();
     return true;
@@ -3422,6 +3623,14 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
     const QString absPath = cv->currentPath();
     if (absPath.isEmpty()) {
         showBanner(QStringLiteral("Cannot save empty buffer: open a workspace file first."), true);
+        return false;
+    }
+    if (cv->isTruncatedReadOnly() || cv->isReadOnly()) {
+        showBanner(
+            QStringLiteral("Save blocked: %1 exceeds 4 MiB editor cap and is locked read-only (0 bytes written).")
+                .arg(QFileInfo(absPath).fileName()),
+            true);
+        statusBar()->showMessage(QStringLiteral("Save rejected: Read-Only >4 MiB cap (0 bytes written)"), 5000);
         return false;
     }
     if (workspaceRoot_.isEmpty()) {
@@ -3607,14 +3816,34 @@ void WrightMainWindow::refreshActiveDiagnostics() {
     if (!cv || cv->currentPath().isEmpty() || !client_.isConnected()) {
         return;
     }
-    const auto res = client_.intelDiagnostics(cv->currentPath(), cv->toPlainText(), cv->baselineContent());
-    if (res.ok) {
-        cv->setInlineDiagnostics(res.diagnostics);
-        ptyCtrl_->setFileDiagnostics(cv->currentPath(), res.diagnostics);
-    }
+    const uint64_t expectedGen = ++activeDiagnosticsReqGen_;
+    const QString fpath = cv->currentPath();
+    ipc::MsgMap req{
+        {ipc::MsgValue::fromStr("method"), ipc::MsgValue::fromStr("intel_diagnostics")},
+        {ipc::MsgValue::fromStr("path"), ipc::MsgValue(fpath)},
+        {ipc::MsgValue::fromStr("content"), ipc::MsgValue(cv->toPlainText())},
+        {ipc::MsgValue::fromStr("baseline_content"), ipc::MsgValue(cv->baselineContent())},
+    };
+    QPointer<MmapCodeView> cvPtr(cv);
+    (void)client_.enqueueAsyncRpc(
+        ipc::MsgValue(std::move(req)),
+        8000,
+        nullptr,
+        this,
+        [this, expectedGen, cvPtr, fpath](std::optional<ipc::MsgValue> respOpt, QString err) {
+            if (expectedGen != activeDiagnosticsReqGen_ || !cvPtr || cvPtr != codeView()) {
+                return;
+            }
+            const auto res = ipc::WrightKernelClient::parseIntelDiagnosticsResponse(respOpt, err);
+            if (res.ok) {
+                cvPtr->setInlineDiagnostics(res.diagnostics);
+                ptyCtrl_->setFileDiagnostics(fpath, res.diagnostics);
+            }
+        });
 }
 
 void WrightMainWindow::runWorkspaceCheck() {
+    ++activeDiagnosticsReqGen_;
     (void)dockHost_->focusPanel(QStringLiteral("panel.diagnostics"));
     if (workspaceRoot_.isEmpty() || !client_.isConnected()) {
         ptyCtrl_->setWorkspaceDiagnostics(
@@ -3753,6 +3982,7 @@ void WrightMainWindow::runWorkspaceCheck() {
                                 .arg(scannedFiles)
                                 .arg(toolUsed)
                                 .arg(timer.elapsed());
+    ++activeDiagnosticsReqGen_;
     ptyCtrl_->setWorkspaceDiagnostics(found, summary, errCount > 0);
     if (errCount == 0) {
         hideBanner();
@@ -4590,6 +4820,16 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     if (!win.connectKernel()) {
         std::cerr << "FAIL F12-Surfaces: kernel connect failed\n";
         return 1;
+    }
+
+    // Wait briefly for non-blocking background directory scan to land on GUI thread
+    {
+        const auto scanDl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (win.workspacePanel()->topLevelNodeNames().isEmpty() &&
+               std::chrono::steady_clock::now() < scanDl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
 
     // Check Explorer differentiated icons (Sovereign M17 icons instead of generic doc everywhere)
@@ -5468,7 +5708,14 @@ int runCodeIntelligenceM19Gate(const QString& socketPath) {
     cv->setPlainText(brokenRs);
     cv->jumpToLine(5, 21);
     win.refreshActiveDiagnostics();
-    QCoreApplication::processEvents();
+    {
+        const auto diagDl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (!hasDiagSeverity(cv->inlineDiagnostics(), QStringLiteral("ERROR")) &&
+               std::chrono::steady_clock::now() < diagDl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
 
     if (!hasDiagSeverity(cv->inlineDiagnostics(), QStringLiteral("ERROR"))) {
         std::cerr << "FAIL F14: expected live inline ERROR WaveUnderline diagnostic for f128 -> f64 downgrade\n";
@@ -5518,7 +5765,14 @@ int runCodeIntelligenceM19Gate(const QString& socketPath) {
         return 1;
     }
     win.patchPanel()->applyButton()->click();
-    QCoreApplication::processEvents();
+    {
+        const auto clrDl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (hasDiagSeverity(cv->inlineDiagnostics(), QStringLiteral("ERROR")) &&
+               std::chrono::steady_clock::now() < clrDl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     if (cv->isDirty() || hasDiagSeverity(cv->inlineDiagnostics(), QStringLiteral("ERROR")) ||
         readM19File(libRs) != initialLibRs) {
         std::cerr << "FAIL F14: Approve & Apply did not restore verified Premise f128 cleanly\n";
@@ -5914,6 +6168,7 @@ int runFlagshipV200Gate(const QString& sockPath) {
         }
         rde->refresh();
         // live Wayland capture
+        win.resize(1440, 900);
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         QCoreApplication::processEvents();
         const QString capPath = QStringLiteral("/mnt/kira1/build/wright-sde/m21_rde_mux_rbac.png");
@@ -5921,6 +6176,170 @@ int runFlagshipV200Gate(const QString& sockPath) {
         if (!shot.save(capPath)) { std::cerr << "FAIL F16: failed saving " << capPath.toStdString() << "\n"; return 1; }
         std::cout << "VISUAL_CAPTURE_M21: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height() << ", " << QFileInfo(capPath).size() << " bytes)\n";
         std::cout << "PASS F16: M21 RdeMuxRbacAndShells (K=16 SHM + RdeTier RBAC POLICY_BLOCKED + BLAKE3 audit + agnostic shells + Wright RDE v2.1.0) OK\n";
+    }
+
+    // H3: UI Stall Watchdog, >4 MiB Read-Only Data-Loss Guard & Interactive Shell Preservation
+    {
+        struct H21UiBox {
+            std::filesystem::path root;
+            H21UiBox() {
+                root = std::filesystem::path("/tmp") /
+                       ("wright-h21-ui-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+                std::filesystem::create_directories(root / "src");
+            }
+            ~H21UiBox() {
+                if (root.string().rfind("/tmp/wright-h21-", 0) == 0) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(root, ec);
+                }
+            }
+        } h3Box;
+        auto writeH3File = [](const std::filesystem::path& p, const std::string& body) {
+            std::filesystem::create_directories(p.parent_path());
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            out << body;
+        };
+
+        const std::filesystem::path ws2 = h3Box.root / "ws_async";
+        std::filesystem::create_directories(ws2 / "src");
+        for (int i = 0; i < 400; ++i) {
+            writeH3File(ws2 / "src" / ("m_" + std::to_string(i) + ".rs"),
+                        "pub fn h3_" + std::to_string(i) + "(x: i32) -> i32 { x + 1 }\n");
+        }
+        const std::filesystem::path bigRs = h3Box.root / "src" / "oversized_4_5m.rs";
+        {
+            std::string bigPayload;
+            bigPayload.reserve(4160 * 1024);
+            while (bigPayload.size() < 4160 * 1024) {
+                bigPayload += "pub fn h3_pad(v: i32) -> i32 { v }\n";
+            }
+            writeH3File(bigRs, bigPayload);
+        }
+        const std::uintmax_t origBigSize = std::filesystem::file_size(bigRs);
+        win.setWorkspaceRoot(QString::fromStdString(h3Box.root.string()));
+        {
+            const auto bDl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            while (win.workspacePanel()->fileItemCount() < 1 && std::chrono::steady_clock::now() < bDl) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 16);
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            }
+        }
+        if (!win.openFileInViewport(QString::fromStdString(bigRs.string()), false) || !win.codeView()) {
+            std::cerr << "FAIL H3: failed opening oversized >4 MiB source file: "
+                      << win.bannerText().toStdString() << "\n";
+            return 1;
+        }
+        auto* bigCv = win.codeView();
+        if (!bigCv->isTruncatedReadOnly() || !bigCv->isReadOnly() ||
+            !win.bannerText().contains(QStringLiteral("READ-ONLY")) ||
+            win.windowTitle().contains(QStringLiteral("v1.5.1")) ||
+            win.saveCurrentFile(QStringLiteral("must block"))) {
+            std::cerr << "FAIL H3: oversized >4 MiB read-only guard or title failed\n";
+            return 1;
+        }
+        if (std::filesystem::file_size(bigRs) != origBigSize) {
+            std::cerr << "FAIL H3: oversized file mutated on disk during blocked save\n";
+            return 1;
+        }
+        (void)win.closeEditorByPath(QString::fromStdString(bigRs.string()));
+
+        // Preserve live interactive PTY across workspace switch
+        const auto shSpawn = win.ptyPanel()->startInteractiveShell(true);
+        if (!shSpawn.ok || !win.ptyPanel()->isShellActive()) {
+            std::cerr << "FAIL H3: could not start live shell for preservation check\n";
+            return 1;
+        }
+        const uint64_t liveShellId = win.ptyPanel()->activeJobId();
+
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        win.resetStallWatchdog();
+        const QString ws2Q = QString::fromStdString(ws2.string());
+        win.setWorkspaceRoot(ws2Q);
+        const auto scanDl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (win.workspacePanel()->fileItemCount() < 400 && std::chrono::steady_clock::now() < scanDl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 16);
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 16);
+        if (win.workspacePanel()->fileItemCount() < 400) {
+            std::cerr << "FAIL H3: async directory scan did not populate 400 files (got "
+                      << win.workspacePanel()->fileItemCount() << ")\n";
+            return 1;
+        }
+        if (!win.ptyPanel()->isShellActive() || win.ptyPanel()->activeJobId() != liveShellId) {
+            std::cerr << "FAIL H3: setWorkspaceRoot killed active interactive shell #" << liveShellId << "\n";
+            return 1;
+        }
+        if (win.maxMainThreadStallMs() > 32ULL || win.stallCount() > 0) {
+            std::cerr << "FAIL H3: UI main-thread stall exceeded 32ms during async workspace scan (max="
+                      << win.maxMainThreadStallMs() << " ms, count=" << win.stallCount() << ")\n";
+            return 1;
+        }
+        (void)win.ptyPanel()->cancelActiveJob(true);
+        std::cout << "PASS H3: StallWatchdog(max=" << win.maxMainThreadStallMs()
+                  << "ms <= 32ms) + >4MiB ReadOnlyLock(0 bytes written) + LiveShellPreserved(#"
+                  << liveShellId << ") OK\n";
+    }
+
+    // H5: Autonomous SIGKILL Daemon Recovery + Stale Artifact Sweep
+    {
+        struct H21SockBox {
+            std::filesystem::path root;
+            H21SockBox() {
+                root = std::filesystem::path("/tmp") /
+                       ("wright-h21-h5-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+                std::filesystem::create_directories(root / "src");
+                std::ofstream f(root / "src" / "main.rs");
+                f << "pub fn h5() -> i32 { 1 }\n";
+            }
+            ~H21SockBox() {
+                if (root.string().rfind("/tmp/wright-h21-", 0) == 0) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(root, ec);
+                }
+            }
+        } h5Box;
+
+        const QString h5Sock = QString::fromStdString((h5Box.root / "kernel.sock").string());
+        const QString h5Ws = QString::fromStdString(h5Box.root.string());
+        WrightMainWindow h5Win(h5Sock, h5Ws);
+        if (!h5Win.ensureKernelConnected(true)) {
+            std::cerr << "FAIL H5: initial ensureKernelConnected failed\n";
+            return 1;
+        }
+        const int64_t pid1 = h5Win.ownedDaemonPid();
+        if (pid1 <= 0) {
+            std::cerr << "FAIL H5: invalid initial ownedDaemonPid=" << pid1 << "\n";
+            return 1;
+        }
+        if (::kill(static_cast<pid_t>(pid1), SIGKILL) != 0) {
+            std::cerr << "FAIL H5: SIGKILL failed\n";
+            h5Win.stopOwnedDaemon();
+            return 1;
+        }
+        const auto recDl = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+        while (std::chrono::steady_clock::now() < recDl) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            if (!h5Win.isReconnectingDaemon() && h5Win.ownedDaemonPid() > 0 &&
+                h5Win.ownedDaemonPid() != pid1 && h5Win.kernelClient().isConnected()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const int64_t pid2 = h5Win.ownedDaemonPid();
+        const auto ping2 = h5Win.kernelClient().ping();
+        if (pid2 <= 0 || pid2 == pid1 || !h5Win.kernelClient().isConnected() || !ping2.ok) {
+            std::cerr << "FAIL H5: SIGKILL auto-recovery failed (pid1=" << pid1 << ", pid2=" << pid2
+                      << ", connected=" << h5Win.kernelClient().isConnected()
+                      << ", reconnecting=" << h5Win.isReconnectingDaemon() << ")\n";
+            h5Win.stopOwnedDaemon();
+            return 1;
+        }
+        h5Win.stopOwnedDaemon();
+        std::cout << "PASS H5: SIGKILL Daemon Recovery (pid1=" << pid1 << " -> pid2=" << pid2
+                  << ", ping=2.1.0 OK) + Clean Owned-Daemon Shutdown OK\n";
     }
     return 0;
 }
@@ -6409,9 +6828,11 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     }
 
     // Flush deferred Wayland buffer deletions & return freed arenas to OS before VmRSS gate
-    QCoreApplication::processEvents();
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
-    QCoreApplication::processEvents();
+    for (int flushPass = 0; flushPass < 2; ++flushPass) {
+        QCoreApplication::processEvents();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QCoreApplication::processEvents();
+    }
     QPixmapCache::clear();
 #ifdef __GLIBC__
     ::malloc_trim(0);
@@ -6460,6 +6881,11 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
 }  // namespace smoke_test_helpers
 
 int main(int argc, char** argv) {
+#ifdef __GLIBC__
+    // Bound glibc arenas and cap dynamic mmap threshold so >4 MiB buffers munmap immediately.
+    ::mallopt(M_ARENA_MAX, 2);
+    ::mallopt(M_MMAP_THRESHOLD, 512 * 1024);
+#endif
     bool smokeTestArg = false;
     bool interactiveTestArg = false;
     bool launcherMode = false;

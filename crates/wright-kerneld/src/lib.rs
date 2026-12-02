@@ -12,6 +12,7 @@ pub mod shm_simd;
 pub mod supervisor;
 pub mod synthesis;
 pub mod vcs;
+pub mod workspace_scan;
 
 use shm_simd::avx2_contains_subslice;
 use std::fmt;
@@ -232,6 +233,30 @@ pub fn validate_patch_with_rules(
     let mut violations = Vec::new();
     let target = target_path.unwrap_or("*");
 
+    #[inline(always)]
+    fn fast_contains(haystack: &[u8], needle: &[u8]) -> bool {
+        let n = needle.len();
+        if n == 0 {
+            return true;
+        }
+        if n > haystack.len() {
+            return false;
+        }
+        if haystack.len() < 128 {
+            let first = needle[0];
+            let end = haystack.len() - n + 1;
+            let mut i = 0usize;
+            while i < end {
+                if haystack[i] == first && &haystack[i..i + n] == needle {
+                    return true;
+                }
+                i += 1;
+            }
+            return false;
+        }
+        avx2_contains_subslice(haystack, needle)
+    }
+
     for rule in rules {
         let glob_ok = rule.globs.is_empty()
             || rule.globs.iter().any(|g| match_simple_glob(g, target));
@@ -259,25 +284,23 @@ pub fn validate_patch_with_rules(
         if !rule.forbid_removed_tokens.is_empty() {
             let before_b = before.as_bytes();
             let after_b = after.as_bytes();
-            let before_cnt: usize = rule
-                .forbid_removed_tokens
-                .iter()
-                .filter(|t| avx2_contains_subslice(before_b, t.as_bytes()))
-                .map(|t| before.matches(t.as_str()).count())
-                .sum();
-            if before_cnt > 0 {
-                let after_cnt: usize = rule
-                    .forbid_removed_tokens
-                    .iter()
-                    .filter(|t| avx2_contains_subslice(after_b, t.as_bytes()))
-                    .map(|t| after.matches(t.as_str()).count())
-                    .sum();
-                if after_cnt < before_cnt {
-                    violations.push(PremiseViolation {
-                        kind: rule.kind.clone(),
-                        detail: rule.detail.clone(),
-                    });
+            let mut removed = false;
+            for t in &rule.forbid_removed_tokens {
+                let tb = t.as_bytes();
+                if fast_contains(before_b, tb) {
+                    if !fast_contains(after_b, tb)
+                        || after.matches(t.as_str()).count() < before.matches(t.as_str()).count()
+                    {
+                        removed = true;
+                        break;
+                    }
                 }
+            }
+            if removed {
+                violations.push(PremiseViolation {
+                    kind: rule.kind.clone(),
+                    detail: rule.detail.clone(),
+                });
             }
         }
 
@@ -285,8 +308,9 @@ pub fn validate_patch_with_rules(
             let before_b = before.as_bytes();
             let after_b = after.as_bytes();
             let added_forbidden = rule.forbid_added_tokens.iter().any(|t| {
-                avx2_contains_subslice(after_b, t.as_bytes())
-                    && (!avx2_contains_subslice(before_b, t.as_bytes())
+                let tb = t.as_bytes();
+                fast_contains(after_b, tb)
+                    && (!fast_contains(before_b, tb)
                         || after.matches(t.as_str()).count() > before.matches(t.as_str()).count())
             });
             if added_forbidden {
@@ -301,20 +325,25 @@ pub fn validate_patch_with_rules(
             let had_trigger = rule
                 .require_paired_trigger
                 .iter()
-                .any(|t| avx2_contains_subslice(before.as_bytes(), t.as_bytes()));
-            let has_trigger = rule
-                .require_paired_trigger
-                .iter()
-                .any(|t| avx2_contains_subslice(after.as_bytes(), t.as_bytes()));
-            let added_bad = rule
-                .require_paired_forbidden
-                .iter()
-                .any(|t| avx2_contains_subslice(after.as_bytes(), t.as_bytes()));
-            if had_trigger && !has_trigger && (rule.require_paired_forbidden.is_empty() || added_bad) {
-                violations.push(PremiseViolation {
-                    kind: rule.kind.clone(),
-                    detail: rule.detail.clone(),
-                });
+                .any(|t| fast_contains(before.as_bytes(), t.as_bytes()));
+            if had_trigger {
+                let has_trigger = rule
+                    .require_paired_trigger
+                    .iter()
+                    .any(|t| fast_contains(after.as_bytes(), t.as_bytes()));
+                if !has_trigger {
+                    let added_bad = rule.require_paired_forbidden.is_empty()
+                        || rule
+                            .require_paired_forbidden
+                            .iter()
+                            .any(|t| fast_contains(after.as_bytes(), t.as_bytes()));
+                    if added_bad {
+                        violations.push(PremiseViolation {
+                            kind: rule.kind.clone(),
+                            detail: rule.detail.clone(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -333,8 +362,9 @@ pub fn validate_patch_against_premise(before: &str, after: &str) -> Result<(), V
 
 /// Extracts comparable `before` and `after` text projections from a unified diff patch.
 pub fn extract_patch_before_after(patch_text: &str) -> (String, String) {
-    let mut before = String::with_capacity(patch_text.len());
-    let mut after = String::with_capacity(patch_text.len());
+    let est = (patch_text.len() / 2).max(64);
+    let mut before = String::with_capacity(est);
+    let mut after = String::with_capacity(est);
     for line in patch_text.lines() {
         if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@") {
             continue;
@@ -406,7 +436,7 @@ pub mod wire {
     }
 
     pub fn encode_raw(val: &MsgValue) -> Result<Vec<u8>, WireError> {
-        let mut payload = Vec::with_capacity(64);
+        let mut payload = Vec::with_capacity(512);
         encode_value(val, &mut payload)?;
         if payload.len() > MAX_FRAME_BYTES {
             return Err(WireError::FrameTooLarge(payload.len()));

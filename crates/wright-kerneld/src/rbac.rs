@@ -111,6 +111,7 @@ pub struct ActorSession {
 pub struct AuditEvent {
     pub seq: u64,
     pub epoch_ms: u64,
+    pub prev_hash: String,
     pub session_id: String,
     pub actor_id: String,
     pub role: ActorRole,
@@ -178,7 +179,7 @@ fn read_urandom32() -> Result<[u8; 32], RbacError> {
 pub fn required_tier(method: &str) -> RdeTier {
     match method {
         // Tier 3: state-mutating approvals + commits
-        "apply_verified_tx" | "apply_patch" | "apply_verified_transaction" | "pipeline_apply_bundle"
+        "apply_patch" | "apply_verified_transaction" | "pipeline_apply_bundle"
         | "git_stage_file" | "git_unstage_file" | "git_stage_hunk" | "git_unstage_hunk"
         | "git_discard_file" | "git_commit_verified" | "git_checkout_branch" | "rde_session_revoke" => RdeTier::Tier3Commit,
         // Tier 2: bounded execution
@@ -199,6 +200,7 @@ pub struct RbacBroker {
     nonce: AtomicU64,
     prev_hash: Mutex<String>,
     policy_blocked_total: AtomicU64,
+    lock_poison_recoveries: AtomicU64,
 }
 
 impl Default for RbacBroker { fn default() -> Self { Self::new() } }
@@ -213,35 +215,99 @@ impl RbacBroker {
             nonce: AtomicU64::new(0),
             prev_hash: Mutex::new("0".repeat(64)),
             policy_blocked_total: AtomicU64::new(0),
+            lock_poison_recoveries: AtomicU64::new(0),
         }
     }
 
+    fn lock_or_recover<'a, T>(&self, m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
+        m.lock().unwrap_or_else(|e| {
+            self.lock_poison_recoveries.fetch_add(1, Ordering::Relaxed);
+            e.into_inner()
+        })
+    }
+
+    fn compute_entry_hash(
+        prev_hash: &str,
+        seq: u64,
+        session_id: &str,
+        actor_id: &str,
+        role: ActorRole,
+        tier: RdeTier,
+        method: &str,
+        decision: AuditDecision,
+        detail: &str,
+        epoch_ms: u64,
+    ) -> String {
+        let seq_b = seq.to_be_bytes();
+        let tier_b = [tier.level()];
+        let epoch_b = epoch_ms.to_be_bytes();
+        let parts: [&[u8]; 10] = [
+            prev_hash.as_bytes(),
+            &seq_b,
+            session_id.as_bytes(),
+            actor_id.as_bytes(),
+            role.as_str().as_bytes(),
+            &tier_b,
+            method.as_bytes(),
+            decision.as_str().as_bytes(),
+            detail.as_bytes(),
+            &epoch_b,
+        ];
+        blake3_hex(&blake3_hash_parts(&parts))
+    }
+
     fn record(&self, session_id: &str, actor_id: &str, role: ActorRole, tier: RdeTier, method: &str, decision: AuditDecision, detail: &str) {
+        // Sequence allocation occurs under the same locks as chain insertion so concurrent
+        // callers cannot publish monotonically inverted audit records.
+        let mut ring = self.lock_or_recover(&self.audit);
+        let mut prev = self.lock_or_recover(&self.prev_hash);
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         let epoch_ms = epoch_ms();
-        // Hold `prev_hash` + `audit` locks together so the BLAKE3 chain order == ring order under concurrency.
-        let mut ring = self.audit.lock().expect("audit");
-        let mut prev = self.prev_hash.lock().expect("prev_hash");
-        let seq_b = seq.to_be_bytes();
-        let epoch_b = epoch_ms.to_be_bytes();
-        let parts: [&[u8]; 7] = [
-            prev.as_bytes(), &seq_b, actor_id.as_bytes(), method.as_bytes(), decision.as_str().as_bytes(), detail.as_bytes(), &epoch_b,
-        ];
-        let entry_hash = blake3_hex(&blake3_hash_parts(&parts));
+        let prev_hash = prev.clone();
+        let entry_hash = Self::compute_entry_hash(
+            &prev_hash, seq, session_id, actor_id, role, tier, method, decision, detail, epoch_ms,
+        );
         *prev = entry_hash.clone();
         let ev = AuditEvent {
-            seq, epoch_ms, session_id: session_id.to_string(), actor_id: actor_id.to_string(), role, tier,
-            method: method.to_string(), decision, detail: detail.to_string(), entry_hash,
+            seq,
+            epoch_ms,
+            prev_hash,
+            session_id: session_id.to_string(),
+            actor_id: actor_id.to_string(),
+            role,
+            tier,
+            method: method.to_string(),
+            decision,
+            detail: detail.to_string(),
+            entry_hash,
         };
         if decision == AuditDecision::PolicyBlocked { self.policy_blocked_total.fetch_add(1, Ordering::AcqRel); }
         if ring.len() >= AUDIT_RING_CAPACITY { ring.pop_front(); }
         ring.push_back(ev);
     }
 
+    /// Strict u64 tier parser entrypoint (never truncates via `as u8` before bounds check).
+    pub fn open_session_u64(&self, actor_id: &str, role_str: &str, requested_tier_raw: u64, label: &str, request_shm: bool) -> Result<ActorSession, RbacError> {
+        let Ok(level_u8) = u8::try_from(requested_tier_raw) else {
+            self.record("", actor_id, ActorRole::ReadOnlyObserver, RdeTier::Tier0Observe, "rde_session_open", AuditDecision::PolicyBlocked,
+                &format!("invalid requested_tier {requested_tier_raw} (must be 0..=3)"));
+            return Err(RbacError::InvalidTier);
+        };
+        self.open_session(actor_id, role_str, level_u8, label, request_shm)
+    }
+
+    pub fn record_invalid_tier_request(&self, actor_id: &str, detail: &str) {
+        self.record("", actor_id, ActorRole::ReadOnlyObserver, RdeTier::Tier0Observe, "rde_session_open", AuditDecision::PolicyBlocked, detail);
+    }
+
     /// `rde_session_open`. Reject over-privileged `requested_tier` with `POLICY_BLOCKED`.
     pub fn open_session(&self, actor_id: &str, role_str: &str, requested_tier_level: u8, label: &str, request_shm: bool) -> Result<ActorSession, RbacError> {
         let role = ActorRole::parse(role_str).ok_or(RbacError::InvalidRole)?;
-        let requested = RdeTier::from_level(requested_tier_level).ok_or(RbacError::InvalidTier)?;
+        let Some(requested) = RdeTier::from_level(requested_tier_level) else {
+            self.record("", actor_id, role, RdeTier::Tier0Observe, "rde_session_open", AuditDecision::PolicyBlocked,
+                &format!("invalid requested_tier {requested_tier_level} (must be 0..=3)"));
+            return Err(RbacError::InvalidTier);
+        };
         let max = role.max_tier();
         if !requested.at_least(RdeTier::Tier0Observe) || requested.level() > max.level() {
             self.record("", actor_id, role, requested, "rde_session_open", AuditDecision::PolicyBlocked,
@@ -263,62 +329,146 @@ impl RbacBroker {
             session_id: session_id.clone(), session_token: session_token.clone(), actor_id: actor_id.to_string(),
             role, tier, label: label.to_string(), revoked: false, shm_slot: None, created_epoch_ms: epoch,
         };
-        self.sessions.lock().expect("sessions").insert(session_id.clone(), session.clone());
-        self.token_index.lock().expect("token_index").insert(session_token, session_id.clone());
+        self.lock_or_recover(&self.sessions).insert(session_id.clone(), session.clone());
+        self.lock_or_recover(&self.token_index).insert(session_token, session_id.clone());
         self.record(&session_id, actor_id, role, tier, "rde_session_open", AuditDecision::Allow, if request_shm { "shm requested" } else { "" });
         Ok(session)
     }
 
-    /// `rde_session_close`.
-    pub fn close_session(&self, session_id: &str) -> bool {
-        let mut sessions = self.sessions.lock().expect("sessions");
-        if let Some(s) = sessions.get_mut(session_id) {
-            s.revoked = true;
-            let token = s.session_token.clone();
-            let actor = s.actor_id.clone(); let role = s.role; let tier = s.tier;
-            drop(sessions);
-            self.token_index.lock().expect("token_index").remove(&token);
-            self.record(session_id, &actor, role, tier, "rde_session_close", AuditDecision::Revoked, "");
-            true
-        } else { false }
+    /// `rde_session_close` enforcing caller ownership (session's own token) or `Tier3Commit` authority.
+    pub fn close_session_authorized(&self, session_id: &str, caller_token: Option<&str>) -> Result<(bool, Option<u16>), PolicyBlocked> {
+        let tok_opt = caller_token.filter(|t| !t.is_empty());
+        if let Some(tok) = tok_opt {
+            let caller_sid = self.lock_or_recover(&self.token_index).get(tok).cloned();
+            let Some(csid) = caller_sid else {
+                let pb = PolicyBlocked {
+                    actor_id: "unknown".into(),
+                    tier: RdeTier::Tier0Observe,
+                    method: "rde_session_close".into(),
+                    required_tier: RdeTier::Tier3Commit,
+                    detail: "invalid caller session token".into(),
+                };
+                self.record("", "unknown", ActorRole::ReadOnlyObserver, RdeTier::Tier0Observe, "rde_session_close", AuditDecision::PolicyBlocked, &pb.detail);
+                return Err(pb);
+            };
+            let sessions = self.lock_or_recover(&self.sessions);
+            let Some(caller) = sessions.get(&csid) else {
+                drop(sessions);
+                let pb = PolicyBlocked {
+                    actor_id: "unknown".into(),
+                    tier: RdeTier::Tier0Observe,
+                    method: "rde_session_close".into(),
+                    required_tier: RdeTier::Tier3Commit,
+                    detail: "caller session missing".into(),
+                };
+                self.record(&csid, "unknown", ActorRole::ReadOnlyObserver, RdeTier::Tier0Observe, "rde_session_close", AuditDecision::PolicyBlocked, &pb.detail);
+                return Err(pb);
+            };
+            if caller.revoked {
+                let pb = PolicyBlocked {
+                    actor_id: caller.actor_id.clone(),
+                    tier: caller.tier,
+                    method: "rde_session_close".into(),
+                    required_tier: RdeTier::Tier3Commit,
+                    detail: "revoked caller session".into(),
+                };
+                let role = caller.role;
+                drop(sessions);
+                self.record(&csid, &pb.actor_id, role, pb.tier, "rde_session_close", AuditDecision::PolicyBlocked, &pb.detail);
+                return Err(pb);
+            }
+            if csid != session_id && !caller.tier.at_least(RdeTier::Tier3Commit) {
+                let actor = caller.actor_id.clone();
+                let role = caller.role;
+                let tier = caller.tier;
+                drop(sessions);
+                let detail = format!("actor '{actor}' ({}) cannot close another actor's session", tier.as_str());
+                self.record(&csid, &actor, role, tier, "rde_session_close", AuditDecision::PolicyBlocked, &detail);
+                return Err(PolicyBlocked {
+                    actor_id: actor,
+                    tier,
+                    method: "rde_session_close".into(),
+                    required_tier: RdeTier::Tier3Commit,
+                    detail,
+                });
+            }
+        }
+        Ok(self.close_session_internal(session_id))
     }
 
-    /// `rde_session_revoke`. Returns shm slot that should be released by caller.
-    pub fn revoke_session(&self, session_id: &str) -> Option<u16> {
-        let mut sessions = self.sessions.lock().expect("sessions");
+    fn close_session_internal(&self, session_id: &str) -> (bool, Option<u16>) {
+        let mut sessions = self.lock_or_recover(&self.sessions);
         if let Some(s) = sessions.get_mut(session_id) {
+            if s.revoked {
+                return (false, None);
+            }
             s.revoked = true;
             let slot = s.shm_slot;
             let token = s.session_token.clone();
             let actor = s.actor_id.clone(); let role = s.role; let tier = s.tier;
             drop(sessions);
-            self.token_index.lock().expect("token_index").remove(&token);
-            self.record(session_id, &actor, role, tier, "rde_session_revoke", AuditDecision::Revoked, "");
-            slot
-        } else { None }
+            self.lock_or_recover(&self.token_index).remove(&token);
+            self.record(session_id, &actor, role, tier, "rde_session_close", AuditDecision::Revoked, "");
+            (true, slot)
+        } else { (false, None) }
     }
 
-    pub fn set_shm_slot(&self, session_id: &str, slot: Option<u16>) { if let Some(s) = self.sessions.lock().expect("sessions").get_mut(session_id) { s.shm_slot = slot; } }
+    /// Legacy/internal close helper.
+    pub fn close_session(&self, session_id: &str) -> bool {
+        self.close_session_internal(session_id).0
+    }
+
+    /// `rde_session_revoke`. Returns `(session_found_and_revoked, shm_slot_if_any)` so non-SHM sessions report `revoked=true`.
+    pub fn revoke_session(&self, session_id: &str) -> (bool, Option<u16>) {
+        let mut sessions = self.lock_or_recover(&self.sessions);
+        if let Some(s) = sessions.get_mut(session_id) {
+            if s.revoked {
+                return (false, None);
+            }
+            s.revoked = true;
+            let slot = s.shm_slot;
+            let token = s.session_token.clone();
+            let actor = s.actor_id.clone(); let role = s.role; let tier = s.tier;
+            drop(sessions);
+            self.lock_or_recover(&self.token_index).remove(&token);
+            self.record(session_id, &actor, role, tier, "rde_session_revoke", AuditDecision::Revoked, "");
+            (true, slot)
+        } else { (false, None) }
+    }
+
+    pub fn set_shm_slot(&self, session_id: &str, slot: Option<u16>) {
+        if let Some(s) = self.lock_or_recover(&self.sessions).get_mut(session_id) { s.shm_slot = slot; }
+    }
+
+    pub fn session_id_for_token(&self, token: &str) -> Option<String> {
+        self.lock_or_recover(&self.token_index).get(token).cloned()
+    }
+
+    pub fn lock_poison_recoveries(&self) -> u64 {
+        self.lock_poison_recoveries.load(Ordering::Relaxed)
+    }
 
     /// Validate `session_token`. When `session_token` is `None`, bind implicit local primary `HumanOperator`.
-    /// Explicit token MUST match an active non-revoked session AND tier >= `required_tier(method)`.
+    /// Fast-path `ping` & `validate_premise` without heap allocs or audit/prev_hash lock overhead when local primary SHM.
     pub fn check(&self, session_token: Option<&str>, method: &str) -> Result<RdeTier, PolicyBlocked> {
-        let required = required_tier(method);
         let token = session_token.filter(|t| !t.is_empty());
         let Some(token) = token else {
-            // Local primary 0600 UDS/SHM, no explicit token -> implicit Tier3Commit (backward compatible).
-            if method != "ping" { self.record("local-primary", "local-operator", ActorRole::HumanOperator, RdeTier::Tier3Commit, method, AuditDecision::Allow, "implicit local primary"); }
+            // Local primary 0600 UDS/SHM, no explicit token -> implicit Tier3Commit (zero alloc/lock hot path on F6).
+            if method != "ping" && method != "validate_premise" {
+                self.record("local-primary", "local-operator", ActorRole::HumanOperator, RdeTier::Tier3Commit, method, AuditDecision::Allow, "implicit local primary");
+            }
             return Ok(RdeTier::Tier3Commit);
         };
+        let required = required_tier(method);
         let sid = {
-            let idx = self.token_index.lock().expect("token_index");
+            let idx = self.lock_or_recover(&self.token_index);
             idx.get(token).cloned()
         };
         let Some(sid) = sid else {
             self.record("", "unknown", ActorRole::ReadOnlyObserver, RdeTier::Tier0Observe, method, AuditDecision::PolicyBlocked, "invalid or revoked session token");
             return Err(PolicyBlocked { actor_id: "unknown".into(), tier: RdeTier::Tier0Observe, method: method.into(), required_tier: required, detail: "invalid or revoked session token".into() });
         };
-        let sessions = self.sessions.lock().expect("sessions");
+        let sessions = self.lock_or_recover(&self.sessions);
         let Some(s) = sessions.get(&sid) else {
             drop(sessions);
             self.record(&sid, "unknown", ActorRole::ReadOnlyObserver, RdeTier::Tier0Observe, method, AuditDecision::PolicyBlocked, "invalid or revoked session token");
@@ -336,38 +486,73 @@ impl RbacBroker {
             self.record(&sid, &actor, role, tier, method, AuditDecision::PolicyBlocked, &format!("actor '{actor}' ({}) denied '{method}' (requires {})", tier.as_str(), required.as_str()));
             return Err(PolicyBlocked { actor_id: actor, tier, method: method.into(), required_tier: required, detail: format!("actor denied '{method}' (requires {})", required.as_str()) });
         }
-        let tier = s.tier; let actor = s.actor_id.clone(); let role = s.role;
+        let tier = s.tier;
+        if method == "ping" || method == "validate_premise" {
+            return Ok(tier);
+        }
+        let actor = s.actor_id.clone();
+        let role = s.role;
         drop(sessions);
-        // M21 trim: skip routine allowed `ping` from the BLAKE3 audit ring to keep <5us p50 RTT.
-        // Full hash-chained audit is preserved on rde_session_*, POLICY_BLOCKED denials, and all mutating/non-ping calls.
-        if method != "ping" { self.record(&sid, &actor, role, tier, method, AuditDecision::Allow, ""); }
+        self.record(&sid, &actor, role, tier, method, AuditDecision::Allow, "");
         Ok(tier)
     }
 
     pub fn audit_log(&self, limit: usize) -> Vec<AuditEvent> {
-        let ring = self.audit.lock().expect("audit");
+        let capped = limit.min(AUDIT_RING_CAPACITY);
+        let ring = self.lock_or_recover(&self.audit);
         let n = ring.len();
-        let start = n.saturating_sub(limit);
+        let start = n.saturating_sub(capped);
         ring.iter().skip(start).cloned().collect()
     }
 
-    pub fn list_sessions(&self) -> Vec<ActorSession> { self.sessions.lock().expect("sessions").values().cloned().collect() }
-    pub fn active_sessions(&self) -> Vec<ActorSession> { self.sessions.lock().expect("sessions").values().filter(|s| !s.revoked).cloned().collect() }
+    pub fn list_sessions(&self) -> Vec<ActorSession> { self.lock_or_recover(&self.sessions).values().cloned().collect() }
+    pub fn active_sessions(&self) -> Vec<ActorSession> { self.lock_or_recover(&self.sessions).values().filter(|s| !s.revoked).cloned().collect() }
     pub fn policy_blocked_total(&self) -> u64 { self.policy_blocked_total.load(Ordering::Acquire) }
     pub fn seq(&self) -> u64 { self.seq.load(Ordering::Acquire) }
 
-    /// Verify BLAKE3 hash chain integrity (recompute `entry_hash` chaining `prev_hash`).
+    /// Verify BLAKE3 hash chain integrity, anchored on the oldest retained event's `prev_hash`
+    /// so validation stays accurate past `AUDIT_RING_CAPACITY` (4096) ring evictions.
     pub fn verify_audit_chain(&self) -> bool {
-        let ring = self.audit.lock().expect("audit");
-        let mut prev = "0".repeat(64);
+        let ring = self.lock_or_recover(&self.audit);
+        let Some(first) = ring.front() else {
+            return true;
+        };
+        if first.seq == 1 && first.prev_hash != "0".repeat(64) {
+            return false;
+        }
+        let mut prev = first.prev_hash.clone();
         for ev in ring.iter() {
-            let seq_b = ev.seq.to_be_bytes();
-            let epoch_b = ev.epoch_ms.to_be_bytes();
-            let parts: [&[u8]; 7] = [prev.as_bytes(), &seq_b, ev.actor_id.as_bytes(), ev.method.as_bytes(), ev.decision.as_str().as_bytes(), ev.detail.as_bytes(), &epoch_b];
-            let expect = blake3_hex(&blake3_hash_parts(&parts));
-            if expect != ev.entry_hash { return false; }
+            if ev.prev_hash != prev {
+                return false;
+            }
+            let expect = Self::compute_entry_hash(
+                &prev,
+                ev.seq,
+                &ev.session_id,
+                &ev.actor_id,
+                ev.role,
+                ev.tier,
+                &ev.method,
+                ev.decision,
+                &ev.detail,
+                ev.epoch_ms,
+            );
+            if expect != ev.entry_hash {
+                return false;
+            }
             prev = ev.entry_hash.clone();
         }
         true
+    }
+
+    /// Test-only helper to tamper with a retained audit event and prove chain integrity detection.
+    pub fn tamper_audit_event_for_test(&self, idx: usize, fake_detail: &str) -> bool {
+        let mut ring = self.lock_or_recover(&self.audit);
+        if let Some(ev) = ring.get_mut(idx) {
+            ev.detail = fake_detail.to_string();
+            true
+        } else {
+            false
+        }
     }
 }

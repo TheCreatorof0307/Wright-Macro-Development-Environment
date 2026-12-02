@@ -43,6 +43,7 @@ pub struct ShmSlot {
     pub state: ShmSlotState,
     pub session_id: Option<String>,
     pub actor_id: Option<String>,
+    pub session_token_hash: Option<String>,
     pub client_pid: Option<u32>,
     pub shm_name: Option<String>,
     pub telemetry: ShmSlotTelemetry,
@@ -57,6 +58,7 @@ impl ShmSlot {
             state: ShmSlotState::Free,
             session_id: None,
             actor_id: None,
+            session_token_hash: None,
             client_pid: None,
             shm_name: None,
             telemetry: ShmSlotTelemetry::default(),
@@ -102,6 +104,7 @@ pub struct ShmMux {
     slots: Vec<ShmSlot>,
     nonce: u64,
     active: usize,
+    revoked_transitions: u64,
     /// When `Some(1)`, only a single SHM slot is available (legacy F2 contention mode).
     max_slots: usize,
 }
@@ -112,7 +115,14 @@ impl ShmMux {
         for id in 0..MAX_SHM_SLOTS {
             slots.push(ShmSlot::empty(id as u16));
         }
-        Self { shm_prefix: shm_prefix.into(), slots, nonce: 0, active: 0, max_slots: MAX_SHM_SLOTS }
+        Self {
+            shm_prefix: shm_prefix.into(),
+            slots,
+            nonce: 0,
+            active: 0,
+            revoked_transitions: 0,
+            max_slots: MAX_SHM_SLOTS,
+        }
     }
 
     pub fn with_max_slots(mut self, max_slots: usize) -> Self {
@@ -137,12 +147,13 @@ impl ShmMux {
         self.nonce
     }
 
-    /// Allocate lowest FREE slot, create+attach its dedicated SHM ring, bind session/actor/pid.
+    /// Allocate lowest FREE slot, create+attach its dedicated SHM ring, bind session/actor/token_hash/pid.
     /// On saturation returns `ShmMuxError::Saturated` so caller can fall back to UDS.
-    pub fn allocate_slot(
+    pub fn allocate_slot_with_token(
         &mut self,
         session_id: impl Into<String>,
         actor_id: impl Into<String>,
+        session_token_hash: Option<String>,
         client_pid: Option<u32>,
     ) -> Result<u16, ShmMuxError> {
         if self.active >= self.max_slots {
@@ -163,6 +174,7 @@ impl ShmMux {
         slot.state = ShmSlotState::Leased;
         slot.session_id = Some(session_id);
         slot.actor_id = Some(actor_id);
+        slot.session_token_hash = session_token_hash;
         slot.client_pid = client_pid;
         slot.shm_name = Some(shm_name);
         slot.telemetry = ShmSlotTelemetry::default();
@@ -172,32 +184,59 @@ impl ShmMux {
         Ok(slot.slot_id)
     }
 
+    pub fn allocate_slot(
+        &mut self,
+        session_id: impl Into<String>,
+        actor_id: impl Into<String>,
+        client_pid: Option<u32>,
+    ) -> Result<u16, ShmMuxError> {
+        self.allocate_slot_with_token(session_id, actor_id, None, client_pid)
+    }
+
+    pub fn slot_token_hash(&self, slot_id: u16) -> Option<&str> {
+        self.slots
+            .get(slot_id as usize)
+            .and_then(|s| s.session_token_hash.as_deref())
+    }
+
+    pub fn revoked_transitions(&self) -> u64 {
+        self.revoked_transitions
+    }
+
     /// Release a slot: drop its `ShmArena` (munmap + shm_unlink), reset to FREE, clear bindings.
     pub fn release_slot(&mut self, slot_id: u16) -> bool {
         let Some(slot) = self.slots.get_mut(slot_id as usize) else { return false };
-        let was_leased = slot.state == ShmSlotState::Leased;
+        let was_active = matches!(slot.state, ShmSlotState::Leased | ShmSlotState::Revoked);
+        if let Some(ref arena) = slot.arena {
+            arena.signal_shutdown();
+        }
         slot.arena.take(); // drops ShmArena -> munmap + shm_unlink exactly this ring
         slot.state = ShmSlotState::Free;
         slot.session_id = None;
         slot.actor_id = None;
+        slot.session_token_hash = None;
         slot.client_pid = None;
         slot.shm_name = None;
         slot.telemetry = ShmSlotTelemetry::default();
         slot.last_active_epoch_ms = epoch_ms();
-        if was_leased {
+        if was_active {
             self.active = self.active.saturating_sub(1);
         }
         true
     }
 
+    /// Transitions a leased slot through explicit `ShmSlotState::Revoked` before reclaiming to `Free`.
     pub fn revoke_slot(&mut self, slot_id: u16) -> bool {
-        let ok = self.release_slot(slot_id);
-        if ok {
-            if let Some(slot) = self.slots.get_mut(slot_id as usize) {
-                slot.state = ShmSlotState::Free; // revoked slots are cleanly reclaimed to FREE
-            }
+        let Some(slot) = self.slots.get_mut(slot_id as usize) else { return false };
+        if slot.state == ShmSlotState::Leased {
+            slot.state = ShmSlotState::Revoked;
+            self.revoked_transitions += 1;
         }
-        ok
+        self.release_slot(slot_id)
+    }
+
+    pub fn stop_all(&mut self) {
+        self.clear();
     }
 
     /// Release every slot bound to `session_id`. Returns count released.

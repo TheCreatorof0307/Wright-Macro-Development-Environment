@@ -1,5 +1,5 @@
 use crate::ffi_arena::{
-    UniversalParser, detect_language, extract_fallback_proximity, uring_read_file,
+    OwnedBuffer, UniversalParser, detect_language, extract_fallback_proximity,
 };
 use crate::wire::{MsgValue, decode_raw, encode_raw};
 use crate::{PremiseRule, PremiseViolation, validate_patch_with_rules};
@@ -11,7 +11,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1019,10 +1019,10 @@ fn open_oplog_db(db_path: &Path) -> Result<Connection, VcsError> {
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.busy_timeout(Duration::from_millis(3000))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
+         PRAGMA synchronous=FULL;
          CREATE TABLE IF NOT EXISTS operations (
              seq INTEGER PRIMARY KEY AUTOINCREMENT,
              op_hash TEXT UNIQUE NOT NULL,
@@ -1053,68 +1053,48 @@ fn open_oplog_db(db_path: &Path) -> Result<Connection, VcsError> {
          );
          CREATE INDEX IF NOT EXISTS idx_ops_kind_seq ON operations(kind, seq DESC);",
     )?;
+    let qc: String = conn.query_row("PRAGMA quick_check;", [], |r| r.get(0))?;
+    if !qc.eq_ignore_ascii_case("ok") {
+        return Err(VcsError::InvalidRepo(format!("oplog SQLite quick_check failed: {qc}")));
+    }
     Ok(conn)
 }
 
 pub(crate) fn read_file_safe(path: &Path) -> Result<Vec<u8>, VcsError> {
-    match uring_read_file(path, 0, usize::MAX) {
-        Ok(b) => Ok(b),
-        Err(_) => Ok(fs::read(path)?),
+    let (buf, full_len, truncated) = OwnedBuffer::open_bounded(
+        path,
+        crate::ffi_arena::DEFAULT_BOUNDED_OPEN_BYTES,
+    )
+    .map_err(|e| VcsError::InvalidRepo(format!("bounded read failed for {}: {e}", path.display())))?;
+    if truncated || full_len > crate::ffi_arena::DEFAULT_BOUNDED_OPEN_BYTES as u64 {
+        return Err(VcsError::InvalidRepo(format!(
+            "file exceeds {} byte bounded-read cap: {}",
+            crate::ffi_arena::DEFAULT_BOUNDED_OPEN_BYTES,
+            path.display()
+        )));
     }
+    Ok(buf.as_bytes().to_vec())
 }
 
-pub(crate) fn collect_workspace_files(root: &Path) -> Result<Vec<(String, PathBuf, u32)>, VcsError> {
-    let mut out = Vec::new();
-    walk_dir(root, root, &mut out)?;
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+pub fn collect_workspace_files(root: &Path) -> Result<Vec<(String, PathBuf, u32)>, VcsError> {
+    collect_workspace_files_cancellable(root, None)
 }
 
-fn walk_dir(
+pub(crate) fn collect_workspace_files_cancellable(
     root: &Path,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf, u32)>,
-) -> Result<(), VcsError> {
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-            ) =>
-        {
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
-    for entry in rd {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == ".wright" || name_str == ".git" {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            walk_dir(root, &path, out)?;
-        } else if meta.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| VcsError::InvalidRepo(e.to_string()))?
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, path, meta.mode() & 0o7777));
-        }
-    }
-    Ok(())
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Vec<(String, PathBuf, u32)>, VcsError> {
+    let outcome = crate::workspace_scan::scan_workspace(
+        root,
+        &crate::workspace_scan::ScanLimits::default(),
+        cancel_flag,
+    )
+    .map_err(VcsError::InvalidRepo)?;
+    Ok(outcome
+        .files
+        .into_iter()
+        .map(|f| (f.rel_path, f.abs_path, f.mode))
+        .collect())
 }
 
 pub(crate) fn write_cas_chunk(cas_dir: &Path, hex_hash: &str, data: &[u8]) -> Result<bool, VcsError> {

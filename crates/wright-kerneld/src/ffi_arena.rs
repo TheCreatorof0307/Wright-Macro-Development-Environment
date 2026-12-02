@@ -161,7 +161,12 @@ pub fn uring_read_file(path: &Path, offset: u64, max_bytes: usize) -> Result<Vec
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Reads `path` completely into an owned heap buffer via `io_uring`, immune to `SIGBUS` truncation.
+pub const MAX_BUFFER_READ_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SEMANTIC_READ_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_EDITOR_DISPLAY_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_BOUNDED_OPEN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Reads `path` into an owned heap buffer via `io_uring`, immune to `SIGBUS` truncation.
 #[derive(Clone, Debug)]
 pub struct OwnedBuffer {
     data: Arc<[u8]>,
@@ -169,14 +174,43 @@ pub struct OwnedBuffer {
 
 impl OwnedBuffer {
     pub fn open(path: &Path) -> Result<Self, ArenaError> {
-        let bytes = match uring_read_file(path, 0, usize::MAX) {
+        let (buf, _, _) = Self::open_bounded(path, DEFAULT_BOUNDED_OPEN_BYTES)?;
+        Ok(buf)
+    }
+
+    /// Reads at most `max_bytes` from `path`, returning `(buffer, full_file_bytes, truncated)`.
+    /// Never passes unbounded `usize::MAX` into `uring_read_file`.
+    pub fn open_bounded(path: &Path, max_bytes: usize) -> Result<(Self, u64, bool), ArenaError> {
+        let meta_len = fs::metadata(path)?.len();
+        let cap = max_bytes.min(DEFAULT_BOUNDED_OPEN_BYTES);
+        let truncated = meta_len > cap as u64;
+        let bytes = match uring_read_file(path, 0, cap) {
             Ok(b) => b,
-            Err(ArenaError::Uring(_)) => fs::read(path)?,
+            Err(ArenaError::Uring(_)) => {
+                use std::io::Read;
+                let mut f = File::open(path)?;
+                let to_read = (meta_len as usize).min(cap);
+                let mut buf = vec![0u8; to_read];
+                let mut total = 0usize;
+                while total < to_read {
+                    let n = f.read(&mut buf[total..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                buf.truncate(total);
+                buf
+            }
             Err(e) => return Err(e),
         };
-        Ok(Self {
-            data: Arc::from(bytes),
-        })
+        Ok((
+            Self {
+                data: Arc::from(bytes),
+            },
+            meta_len,
+            truncated,
+        ))
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Self {

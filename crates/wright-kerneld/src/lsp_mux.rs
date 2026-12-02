@@ -7,7 +7,7 @@
 //! `rust-analyzer`, `pyright-langserver`, `gopls`, `zls`) in isolated process
 //! groups with hard `<= 250 ms` `poll()` deadlines and zero-orphan teardown.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -104,6 +104,97 @@ pub struct LspStatusReport {
     pub tier_b_fallbacks: u64,
 }
 
+/// Structural JSON-RPC top-level `"id"` integer parser (never matches nested `"id"` or `"id":1` vs `"id":10`).
+pub fn parse_jsonrpc_id(msg: &str) -> Option<i64> {
+    let b = msg.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while i < b.len() {
+        let ch = b[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if ch == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b'"' => {
+                if depth == 1 {
+                    let key_start = i + 1;
+                    i += 1;
+                    let mut esc = false;
+                    while i < b.len() {
+                        if esc {
+                            esc = false;
+                            i += 1;
+                            continue;
+                        }
+                        if b[i] == b'\\' {
+                            esc = true;
+                            i += 1;
+                            continue;
+                        }
+                        if b[i] == b'"' {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let is_id_key = &b[key_start..i.min(b.len())] == b"id";
+                    if i < b.len() {
+                        i += 1;
+                    }
+                    while i < b.len() && b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if is_id_key && i < b.len() && b[i] == b':' {
+                        i += 1;
+                        while i < b.len() && b[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if i < b.len() && (b[i] == b'-' || b[i].is_ascii_digit()) {
+                            let num_start = i;
+                            if b[i] == b'-' {
+                                i += 1;
+                            }
+                            while i < b.len() && b[i].is_ascii_digit() {
+                                i += 1;
+                            }
+                            if let Ok(s) = std::str::from_utf8(&b[num_start..i])
+                                && let Ok(v) = s.parse::<i64>()
+                            {
+                                return Some(v);
+                            }
+                        }
+                        return None;
+                    }
+                    continue;
+                } else {
+                    in_str = true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 struct ManagedLspChild {
     language: String,
     binary_name: String,
@@ -118,10 +209,74 @@ struct ManagedLspChild {
     requests_served: u64,
     last_error: Option<String>,
     read_buf: Vec<u8>,
+    doc_versions: HashMap<String, i32>,
 }
 
 impl ManagedLspChild {
+    fn emit_did_close_all(&mut self) {
+        let uris: Vec<String> = self.doc_versions.keys().cloned().collect();
+        for uri in uris {
+            let close_msg = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
+                json_escape(&uri)
+            );
+            let _ = self.send_json_rpc(&close_msg);
+        }
+        self.doc_versions.clear();
+    }
+
+    fn sync_document(&mut self, uri: &str, content: &str) -> Result<i32, String> {
+        let escaped_text = json_escape(content);
+        if let Some(ver) = self.doc_versions.get_mut(uri) {
+            *ver += 1;
+            let v = *ver;
+            let did_change = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\",\"version\":{v}}},\"contentChanges\":[{{\"text\":\"{escaped_text}\"}}]}}}}",
+                json_escape(uri)
+            );
+            self.send_json_rpc(&did_change)?;
+            return Ok(v);
+        }
+        if self.doc_versions.len() >= 128 {
+            if let Some(evict_uri) = self.doc_versions.keys().next().cloned() {
+                self.close_document(&evict_uri);
+            }
+        }
+        let did_open = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\",\"languageId\":\"{}\",\"version\":1,\"text\":\"{escaped_text}\"}}}}}}",
+            json_escape(uri),
+            json_escape(&self.language)
+        );
+        self.send_json_rpc(&did_open)?;
+        self.doc_versions.insert(uri.to_string(), 1);
+        Ok(1)
+    }
+
+    fn close_document(&mut self, uri: &str) {
+        if self.doc_versions.remove(uri).is_some() {
+            let msg = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}}}}}}",
+                json_escape(uri)
+            );
+            let _ = self.send_json_rpc(&msg);
+        }
+    }
+
     fn shutdown(&mut self) {
+        if self.initialized {
+            if !self.doc_versions.is_empty() {
+                self.emit_did_close_all();
+            }
+            let _ = self.send_json_rpc("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}");
+            let grace = Instant::now() + Duration::from_millis(25);
+            while Instant::now() < grace {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    self.pgid = -1;
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         if self.pgid > 0 {
             // SAFETY: Sends SIGTERM solely to isolated LSP child process group.
             unsafe {
@@ -156,7 +311,7 @@ impl ManagedLspChild {
     }
 
     fn read_message_bounded(&mut self, timeout_ms: u64) -> Result<String, String> {
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(20, 500));
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(20, 250));
         let fd = self.stdout.as_raw_fd();
 
         loop {
@@ -167,7 +322,7 @@ impl ManagedLspChild {
             if now >= deadline {
                 return Err(format!("LSP_TIMEOUT after {} ms", timeout_ms));
             }
-            let rem_ms = deadline.duration_since(now).as_millis().clamp(1, 500) as i32;
+            let rem_ms = deadline.duration_since(now).as_millis().clamp(1, 250) as i32;
             let mut pfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -210,7 +365,7 @@ impl ManagedLspChild {
         );
         self.send_json_rpc(&req)?;
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(25, 400));
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(25, 250));
         loop {
             let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
             if left == 0 {
@@ -225,9 +380,7 @@ impl ManagedLspChild {
                     return Err(e);
                 }
             };
-            let needle = format!("\"id\":{id}");
-            let needle_sp = format!("\"id\": {id}");
-            if msg.contains(&needle) || msg.contains(&needle_sp) {
+            if parse_jsonrpc_id(&msg) == Some(id) {
                 let _ = self.send_json_rpc(
                     "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
                 );
@@ -245,30 +398,27 @@ impl ManagedLspChild {
         one_based_col: u32,
         timeout_ms: u64,
     ) -> Result<Vec<CompletionItem>, String> {
-        self.ensure_initialized(timeout_ms)?;
-        let uri = format!("file://{}", json_escape(&file_path.to_string_lossy()));
-        let escaped_text = json_escape(content);
-        let did_open = format!(
-            "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"languageId\":\"{}\",\"version\":1,\"text\":\"{escaped_text}\"}}}}}}",
-            json_escape(&self.language)
-        );
-        self.send_json_rpc(&did_open)?;
+        let bounded = timeout_ms.clamp(25, 250);
+        self.ensure_initialized(bounded)?;
+        let raw_uri = format!("file://{}", file_path.to_string_lossy());
+        self.sync_document(&raw_uri, content)?;
 
         let id = self.next_id;
         self.next_id += 1;
         let zero_line = one_based_line.saturating_sub(1);
         let zero_char = one_based_col.saturating_sub(1);
+        let uri_escaped = json_escape(&raw_uri);
         let comp_req = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/completion\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":{zero_line},\"character\":{zero_char}}}}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"textDocument/completion\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri_escaped}\"}},\"position\":{{\"line\":{zero_line},\"character\":{zero_char}}}}}}}"
         );
         self.send_json_rpc(&comp_req)?;
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(25, 350));
+        let deadline = Instant::now() + Duration::from_millis(bounded);
         loop {
             let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
             if left == 0 {
                 self.timed_out_count += 1;
-                return Err(format!("LSP completion timeout ({timeout_ms} ms)"));
+                return Err(format!("LSP completion timeout ({bounded} ms)"));
             }
             let msg = match self.read_message_bounded(left) {
                 Ok(m) => m,
@@ -278,9 +428,7 @@ impl ManagedLspChild {
                     return Err(e);
                 }
             };
-            let needle = format!("\"id\":{id}");
-            let needle_sp = format!("\"id\": {id}");
-            if msg.contains(&needle) || msg.contains(&needle_sp) {
+            if parse_jsonrpc_id(&msg) == Some(id) {
                 self.requests_served += 1;
                 return Ok(parse_lsp_completion_labels(&msg, &self.binary_name));
             }
@@ -350,6 +498,13 @@ impl LspMultiplexer {
 
     pub fn record_tier_a(&mut self) {
         self.tier_a_queries += 1;
+    }
+
+    pub fn close_document_all(&mut self, file_path: &Path) {
+        let uri = format!("file://{}", file_path.to_string_lossy());
+        for child in self.active.values_mut() {
+            child.close_document(&uri);
+        }
     }
 
     pub fn shutdown_all(&mut self) {
@@ -489,6 +644,7 @@ impl LspMultiplexer {
                     requests_served: 0,
                     last_error: None,
                     read_buf: Vec::new(),
+                    doc_versions: HashMap::new(),
                 },
             );
         }

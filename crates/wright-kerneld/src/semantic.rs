@@ -1,4 +1,7 @@
-use crate::ffi_arena::{OwnedBuffer, TSLanguage, TSParser, TSPoint, TSTree, detect_language, extract_fallback_proximity};
+use crate::ffi_arena::{
+    MAX_SEMANTIC_READ_BYTES, OwnedBuffer, TSLanguage, TSParser, TSPoint, TSTree, detect_language,
+    extract_fallback_proximity,
+};
 use crate::registry::{RegistryError, classify_tier, exec_capability};
 use crate::vcs::{
     RepoTreeFile, VcsEngine, blake3_hash_parts, blake3_hex, collect_workspace_files,
@@ -6,15 +9,23 @@ use crate::vcs::{
     hex_32, load_tree_files, reconstruct_file_from_cas,
 };
 use crate::{
-    CapabilityTier, PremiseRule, PremiseViolationKind, match_simple_glob, validate_patch_with_rules,
+    CapabilityTier, PremiseRule, PremiseViolationKind, validate_patch_with_rules,
 };
 use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+pub use crate::workspace_scan::is_unbounded_workspace_root;
+
+pub const MAX_SEMANTIC_FILES: usize = 10_000;
+pub const MAX_SEMANTIC_FILE_BYTES: usize = MAX_SEMANTIC_READ_BYTES;
+pub const MAX_SEMANTIC_DEFS: usize = 200_000;
+pub const MAX_SEMANTIC_REFS: usize = 400_000;
+pub const MAX_EDGES_PER_DEF: usize = 256;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -430,19 +441,6 @@ pub struct SemanticGraph {
     pub skipped_unreadable: usize,
 }
 
-/// Returns `true` when `canon_root` points to `/` or `$HOME`, preventing unbounded root crawls.
-pub fn is_unbounded_workspace_root(canon_root: &Path) -> bool {
-    if canon_root == Path::new("/") {
-        return true;
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        && let Ok(canon_home) = fs::canonicalize(home)
-    {
-        return canon_root == canon_home;
-    }
-    false
-}
-
 /// Classifies any file by magic header (first 512 bytes) + normalized extension for Format-Agnostic Surfaces.
 pub fn classify_file_kind(path: &Path, head_bytes: &[u8]) -> &'static str {
     let magic = &head_bytes[..head_bytes.len().min(512)];
@@ -786,50 +784,44 @@ impl SemanticGraph {
         workspace_root: &Path,
         engine: &mut AstQueryEngine,
     ) -> Result<(Self, GraphIndexStats), String> {
+        Self::index_workspace_cancellable(workspace_root, engine, None)
+    }
+
+    pub fn index_workspace_cancellable(
+        workspace_root: &Path,
+        engine: &mut AstQueryEngine,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(Self, GraphIndexStats), String> {
         let t0 = Instant::now();
+        let limits = crate::workspace_scan::ScanLimits {
+            max_files: MAX_SEMANTIC_FILES,
+            max_file_bytes: MAX_SEMANTIC_FILE_BYTES as u64,
+            ..Default::default()
+        };
+        let scan = crate::workspace_scan::scan_workspace(workspace_root, &limits, cancel_flag)?;
         let canon = fs::canonicalize(workspace_root).map_err(|e| e.to_string())?;
-        if !canon.is_dir() {
-            return Err(format!("{} is not a directory", canon.display()));
-        }
-        if is_unbounded_workspace_root(&canon) {
-            return Err(format!(
-                "WorkspaceNotSelected: '{}' is too broad to crawl; open a project subdirectory",
-                canon.display()
-            ));
-        }
-        let ignore_pats = load_ignore_patterns(&canon);
-        let root_meta = fs::metadata(&canon).map_err(|e| e.to_string())?;
-        let mut visited_dirs: BTreeSet<(u64, u64)> = BTreeSet::new();
-        visited_dirs.insert((root_meta.dev(), root_meta.ino()));
-        let mut skipped_cycles = 0usize;
+        let skipped_cycles = scan.skipped_cycles;
         let mut skipped_binary = 0usize;
-        let mut skipped_unreadable = 0usize;
-        let mut files = Vec::new();
-        walk_semantic_files(
-            &canon,
-            &canon,
-            &ignore_pats,
-            &mut visited_dirs,
-            &mut skipped_cycles,
-            &mut skipped_unreadable,
-            &mut files,
-        )
-        .map_err(|e| e.to_string())?;
-        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut skipped_unreadable = scan.skipped_unreadable;
 
         let mut indexed_files = 0usize;
         let mut defs: Vec<SymbolDef> = Vec::new();
         let mut refs: Vec<RefSite> = Vec::new();
-        let mut defs_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        let mut refs_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        let mut defs_by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 
-        for (rel_path, abs_path) in &files {
-            if is_binary_or_media(Path::new(rel_path), &[]).is_some() {
+        for f in &scan.files {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("CANCELLED: index_workspace_graph cancelled".into());
+            }
+            if defs.len() >= MAX_SEMANTIC_DEFS || refs.len() >= MAX_SEMANTIC_REFS {
+                break;
+            }
+            if is_binary_or_media(Path::new(&f.rel_path), &[]).is_some() {
                 skipped_binary += 1;
                 continue;
             }
-            let Ok(buf) = OwnedBuffer::open(abs_path) else {
+            let Ok((buf, _full_len, _trunc)) =
+                OwnedBuffer::open_bounded(&f.abs_path, MAX_SEMANTIC_FILE_BYTES)
+            else {
                 skipped_unreadable += 1;
                 continue;
             };
@@ -838,58 +830,123 @@ impl SemanticGraph {
                 continue;
             }
             let probe = &bytes[..bytes.len().min(8192)];
-            if is_binary_or_media(Path::new(rel_path), probe).is_some() {
+            if is_binary_or_media(Path::new(&f.rel_path), probe).is_some() {
                 skipped_binary += 1;
                 continue;
             }
             indexed_files += 1;
-            let lang = detect_language(Path::new(rel_path), bytes);
-            let is_header = matches!(
-                Path::new(rel_path).extension().and_then(|s| s.to_str()),
-                Some("h" | "hpp" | "hh" | "hxx")
+            Self::parse_single_file_symbols(
+                &f.rel_path,
+                bytes,
+                probe,
+                engine,
+                &mut defs,
+                &mut refs,
             );
-            let has_cgo_import = lang == "go"
-                && String::from_utf8_lossy(probe).contains("import \"C\"");
+        }
 
-            if let Some(tree) = engine.parse(&lang, bytes) {
-                // SAFETY: `tree.raw` is valid across this synchronous AST walk.
-                unsafe {
-                    let root = ts_tree_root_node(tree.raw);
-                    extract_ast_defs_and_refs(
-                        root,
-                        rel_path,
-                        &lang,
-                        is_header,
-                        has_cgo_import,
-                        bytes,
-                        false,
-                        false,
-                        None,
-                        &mut defs,
-                        &mut refs,
-                    );
-                }
-            } else {
-                extract_fallback_defs_and_refs(rel_path, &lang, bytes, &mut defs);
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err("CANCELLED: index_workspace_graph cancelled".into());
+        }
+
+        let mut graph = Self {
+            root: canon,
+            defs,
+            refs,
+            defs_by_name: BTreeMap::new(),
+            refs_by_name: BTreeMap::new(),
+            defs_by_file: BTreeMap::new(),
+            adj: Vec::new(),
+            files_indexed: indexed_files,
+            ref_edges: 0,
+            ffi_edges: 0,
+            skipped_cycles,
+            skipped_binary,
+            skipped_unreadable,
+        };
+        graph.rebuild_indices_and_edges(cancel_flag)?;
+
+        let stats = GraphIndexStats {
+            files_indexed: graph.files_indexed,
+            symbols: graph.defs.len(),
+            ref_edges: graph.ref_edges,
+            ffi_edges: graph.ffi_edges,
+            skipped_cycles: graph.skipped_cycles,
+            skipped_binary: graph.skipped_binary,
+            skipped_unreadable: graph.skipped_unreadable,
+            index_us: t0.elapsed().as_micros() as u64,
+        };
+        Ok((graph, stats))
+    }
+
+    fn parse_single_file_symbols(
+        rel_path: &str,
+        bytes: &[u8],
+        probe: &[u8],
+        engine: &mut AstQueryEngine,
+        defs: &mut Vec<SymbolDef>,
+        refs: &mut Vec<RefSite>,
+    ) {
+        let lang = detect_language(Path::new(rel_path), bytes);
+        let is_header = matches!(
+            Path::new(rel_path).extension().and_then(|s| s.to_str()),
+            Some("h" | "hpp" | "hh" | "hxx")
+        );
+        let has_cgo_import =
+            lang == "go" && String::from_utf8_lossy(probe).contains("import \"C\"");
+
+        if let Some(tree) = engine.parse(&lang, bytes) {
+            // SAFETY: `tree.raw` is valid across this synchronous AST walk.
+            unsafe {
+                let root = ts_tree_root_node(tree.raw);
+                extract_ast_defs_and_refs(
+                    root,
+                    rel_path,
+                    &lang,
+                    is_header,
+                    has_cgo_import,
+                    bytes,
+                    false,
+                    false,
+                    None,
+                    defs,
+                    refs,
+                );
             }
+        } else {
+            extract_fallback_defs_and_refs(rel_path, &lang, bytes, defs);
+        }
+        if defs.len() > MAX_SEMANTIC_DEFS {
+            defs.truncate(MAX_SEMANTIC_DEFS);
+        }
+        if refs.len() > MAX_SEMANTIC_REFS {
+            refs.truncate(MAX_SEMANTIC_REFS);
+        }
+    }
+
+    fn rebuild_indices_and_edges(&mut self, cancel_flag: Option<&AtomicBool>) -> Result<(), String> {
+        for (idx, d) in self.defs.iter_mut().enumerate() {
+            d.id = idx;
+        }
+        self.defs_by_name.clear();
+        self.refs_by_name.clear();
+        self.defs_by_file.clear();
+        for d in &self.defs {
+            self.defs_by_name.entry(d.symbol_name.clone()).or_default().push(d.id);
+            self.defs_by_file.entry(d.rel_path.clone()).or_default().push(d.id);
+        }
+        for (idx, r) in self.refs.iter().enumerate() {
+            self.refs_by_name.entry(r.target_name.clone()).or_default().push(idx);
         }
 
-        for d in &defs {
-            defs_by_name.entry(d.symbol_name.clone()).or_default().push(d.id);
-            defs_by_file.entry(d.rel_path.clone()).or_default().push(d.id);
-        }
-        for (idx, r) in refs.iter().enumerate() {
-            refs_by_name.entry(r.target_name.clone()).or_default().push(idx);
-        }
-
-        let n = defs.len();
+        let n = self.defs.len();
         let mut adj: Vec<Vec<GraphEdge>> = vec![Vec::new(); n];
         let mut seen_pair: BTreeSet<(usize, usize)> = BTreeSet::new();
         let mut ref_edges = 0usize;
         let mut ffi_edges = 0usize;
 
         let mut add_undirected = |u: usize, v: usize, cross_file: bool, cross_ffi: bool| {
-            if u == v {
+            if u == v || adj[u].len() >= MAX_EDGES_PER_DEF || adj[v].len() >= MAX_EDGES_PER_DEF {
                 return;
             }
             let pair = if u < v { (u, v) } else { (v, u) };
@@ -912,35 +969,43 @@ impl SemanticGraph {
             }
         };
 
-        // Link call/reference edges
-        for r in &refs {
+        for (step, r) in self.refs.iter().enumerate() {
+            if step % 512 == 0 && cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("CANCELLED: edge construction cancelled".into());
+            }
             let Some(src_id) = r.enclosing_def_id else {
                 continue;
             };
-            let Some(targets) = defs_by_name.get(&r.target_name) else {
+            if src_id >= n {
+                continue;
+            }
+            let Some(targets) = self.defs_by_name.get(&r.target_name) else {
                 continue;
             };
-            let src_def = &defs[src_id];
+            let src_def = &self.defs[src_id];
             for &dst_id in targets {
                 if dst_id == src_id {
                     continue;
                 }
-                let dst_def = &defs[dst_id];
+                let dst_def = &self.defs[dst_id];
                 let cross_file = src_def.rel_path != dst_def.rel_path;
                 let cross_ffi = is_cross_ffi_pair(src_def, dst_def);
                 add_undirected(src_id, dst_id, cross_file, cross_ffi);
             }
         }
 
-        // Link matching-name FFI declarations across distinct language families
-        for ids in defs_by_name.values() {
+        for (step, ids) in self.defs_by_name.values().enumerate() {
+            if step % 256 == 0 && cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("CANCELLED: FFI link cancelled".into());
+            }
             if ids.len() < 2 {
                 continue;
             }
-            for i in 0..ids.len() {
-                for j in (i + 1)..ids.len() {
-                    let a = &defs[ids[i]];
-                    let b = &defs[ids[j]];
+            let cap = ids.len().min(64);
+            for i in 0..cap {
+                for j in (i + 1)..cap {
+                    let a = &self.defs[ids[i]];
+                    let b = &self.defs[ids[j]];
                     if a.is_ffi_boundary && b.is_ffi_boundary && is_cross_ffi_pair(a, b) {
                         add_undirected(a.id, b.id, a.rel_path != b.rel_path, true);
                     }
@@ -952,35 +1017,100 @@ impl SemanticGraph {
             neighbors.sort_by_key(|e| (e.to, e.cross_file, e.cross_ffi));
         }
 
-        let stats = GraphIndexStats {
-            files_indexed: indexed_files,
-            symbols: defs.len(),
-            ref_edges,
-            ffi_edges,
-            skipped_cycles,
-            skipped_binary,
-            skipped_unreadable,
-            index_us: t0.elapsed().as_micros() as u64,
-        };
-        Ok((
-            Self {
-                root: canon,
-                defs,
-                refs,
-                defs_by_name,
-                refs_by_name,
-                defs_by_file,
-                adj,
-                files_indexed: stats.files_indexed,
-                ref_edges: stats.ref_edges,
-                ffi_edges: stats.ffi_edges,
-                skipped_cycles,
-                skipped_binary,
-                skipped_unreadable,
-            },
-            stats,
-        ))
+        self.adj = adj;
+        self.ref_edges = ref_edges;
+        self.ffi_edges = ffi_edges;
+        Ok(())
     }
+
+    /// Incrementally updates cached symbols & edges for `<= 32` modified files without clearing the whole graph.
+    pub fn refresh_changed_files(
+        &mut self,
+        changed_paths: &[PathBuf],
+        engine: &mut AstQueryEngine,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        let mut target_rels: BTreeSet<String> = BTreeSet::new();
+        let mut to_reparse: Vec<(String, PathBuf)> = Vec::new();
+        let matcher = crate::workspace_scan::IgnoreMatcher::load(&self.root);
+
+        for p in changed_paths {
+            let Ok(rel) = normalize_rel_against_root(&self.root, p) else {
+                continue;
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            if target_rels.insert(rel.clone()) {
+                let abs = self.root.join(&rel);
+                if abs.is_file() && !matcher.is_ignored_rel(Path::new(&rel), false) {
+                    to_reparse.push((rel, abs));
+                }
+            }
+        }
+        if target_rels.is_empty() {
+            return Ok(());
+        }
+
+        // Remove stale defs and refs for modified files, preserving surviving def->id mapping for other refs.
+        let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(self.defs.len());
+        let mut kept_defs = Vec::with_capacity(self.defs.len());
+        for mut d in std::mem::take(&mut self.defs) {
+            if target_rels.contains(&d.rel_path) {
+                old_to_new.push(None);
+            } else {
+                let nid = kept_defs.len();
+                d.id = nid;
+                old_to_new.push(Some(nid));
+                kept_defs.push(d);
+            }
+        }
+        self.defs = kept_defs;
+
+        let mut kept_refs = Vec::with_capacity(self.refs.len());
+        for mut r in std::mem::take(&mut self.refs) {
+            if target_rels.contains(&r.rel_path) {
+                continue;
+            }
+            r.enclosing_def_id = r
+                .enclosing_def_id
+                .and_then(|old_id| old_to_new.get(old_id).copied().flatten());
+            kept_refs.push(r);
+        }
+        self.refs = kept_refs;
+
+        for (rel, abs) in to_reparse {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err("CANCELLED: incremental refresh cancelled".into());
+            }
+            if is_binary_or_media(Path::new(&rel), &[]).is_some() {
+                continue;
+            }
+            let Ok((buf, _, _)) = OwnedBuffer::open_bounded(&abs, MAX_SEMANTIC_FILE_BYTES) else {
+                continue;
+            };
+            let bytes = buf.as_bytes();
+            if bytes.is_empty() {
+                continue;
+            }
+            let probe = &bytes[..bytes.len().min(8192)];
+            if is_binary_or_media(Path::new(&rel), probe).is_some() {
+                continue;
+            }
+            Self::parse_single_file_symbols(&rel, bytes, probe, engine, &mut self.defs, &mut self.refs);
+        }
+
+        self.files_indexed = self
+            .defs
+            .iter()
+            .map(|d| d.rel_path.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        self.rebuild_indices_and_edges(cancel_flag)
+    }
+}
+
+impl SemanticGraph {
 
     pub fn iter_ffi_edges(&self) -> Vec<(String, String, String, String)> {
         let mut out = Vec::new();
@@ -1830,207 +1960,6 @@ pub fn verify_and_attest(
                 .collect(),
         )),
     }
-}
-
-fn load_ignore_patterns(root: &Path) -> Vec<String> {
-    let mut patterns = Vec::new();
-    for fname in [".wrightignore", ".gitignore"] {
-        if let Ok(text) = fs::read_to_string(root.join(fname)) {
-            for raw in text.lines() {
-                let line = raw.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-                    continue;
-                }
-                let clean = line.trim_start_matches("./").trim_start_matches('/');
-                if !clean.is_empty() {
-                    patterns.push(clean.to_string());
-                }
-            }
-        }
-    }
-    patterns
-}
-
-fn is_rel_ignored(rel: &Path, patterns: &[String]) -> bool {
-    if rel.components().any(|c| {
-        let s = c.as_os_str().to_string_lossy();
-        matches!(
-            s.as_ref(),
-            ".wright"
-                | ".git"
-                | "target"
-                | "build"
-                | "node_modules"
-                | ".cache"
-                | ".local"
-                | ".config"
-                | ".ssh"
-                | ".gnupg"
-                | ".cargo"
-                | ".rustup"
-                | ".gemini"
-                | ".agents"
-                | ".mozilla"
-                | "__pycache__"
-                | "_archive"
-                | "CMakeFiles"
-        )
-    }) {
-        return true;
-    }
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-    let fname = rel.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    for pat in patterns {
-        if let Some(dir_pat) = pat.strip_suffix('/') {
-            if rel_str == dir_pat || rel_str.starts_with(&format!("{dir_pat}/")) {
-                return true;
-            }
-            if !dir_pat.contains('/')
-                && rel.components().any(|c| c.as_os_str().to_string_lossy() == dir_pat)
-            {
-                return true;
-            }
-        } else if pat.contains('/') {
-            if match_simple_glob(pat, &rel_str) {
-                return true;
-            }
-        } else if match_simple_glob(pat, fname)
-            || rel
-                .components()
-                .any(|c| match_simple_glob(pat, &c.as_os_str().to_string_lossy()))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn walk_semantic_files(
-    canon_root: &Path,
-    dir: &Path,
-    ignore_pats: &[String],
-    visited_dirs: &mut BTreeSet<(u64, u64)>,
-    skipped_cycles: &mut usize,
-    skipped_unreadable: &mut usize,
-    out: &mut Vec<(String, PathBuf)>,
-) -> std::io::Result<()> {
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
-            ) =>
-        {
-            *skipped_unreadable += 1;
-            return Ok(());
-        }
-        Err(_) => {
-            *skipped_unreadable += 1;
-            return Ok(());
-        }
-    };
-    let mut paths: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|d| d.path())).collect();
-    paths.sort();
-
-    for path in paths {
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => {
-                *skipped_unreadable += 1;
-                continue;
-            }
-        };
-        let Ok(rel) = path.strip_prefix(canon_root) else {
-            continue;
-        };
-        if is_rel_ignored(rel, ignore_pats) {
-            continue;
-        }
-        if meta.is_dir() {
-            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                if matches!(
-                    name,
-                    ".git"
-                        | ".cache"
-                        | ".local"
-                        | ".config"
-                        | ".ssh"
-                        | ".gnupg"
-                        | ".mozilla"
-                        | ".npm"
-                        | ".rustup"
-                        | ".cargo"
-                        | ".gemini"
-                        | ".agents"
-                        | "node_modules"
-                        | "target"
-                        | "build"
-                        | "__pycache__"
-                        | ".venv"
-                        | "venv"
-                        | "dist"
-                        | "backups"
-                ) {
-                    continue;
-                }
-            }
-        } else if let Some(name) = path.file_name().and_then(|s| s.to_str())
-            && (name.ends_with(".onnx") || name.ends_with(".gguf"))
-        {
-            continue;
-        }
-
-        if meta.file_type().is_symlink() {
-            match fs::metadata(&path) {
-                Ok(target_meta) if target_meta.is_dir() => {
-                    let dev_ino = (target_meta.dev(), target_meta.ino());
-                    if !visited_dirs.insert(dev_ino) {
-                        *skipped_cycles += 1;
-                        continue;
-                    }
-                    if let Ok(canon_sub) = fs::canonicalize(&path)
-                        && canon_sub.starts_with(canon_root)
-                    {
-                        walk_semantic_files(
-                            canon_root,
-                            &path,
-                            ignore_pats,
-                            visited_dirs,
-                            skipped_cycles,
-                            skipped_unreadable,
-                            out,
-                        )?;
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    *skipped_unreadable += 1;
-                }
-            }
-            continue;
-        }
-
-        if meta.is_dir() {
-            let dev_ino = (meta.dev(), meta.ino());
-            if !visited_dirs.insert(dev_ino) {
-                *skipped_cycles += 1;
-                continue;
-            }
-            walk_semantic_files(
-                canon_root,
-                &path,
-                ignore_pats,
-                visited_dirs,
-                skipped_cycles,
-                skipped_unreadable,
-                out,
-            )?;
-        } else if meta.is_file() {
-            out.push((rel.to_string_lossy().replace('\\', "/"), path));
-        }
-    }
-    Ok(())
 }
 
 fn normalize_rel_against_root(canon_root: &Path, path: &Path) -> Result<String, String> {

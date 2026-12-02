@@ -1,15 +1,21 @@
 #pragma once
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QLocalSocket>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QStringList>
+#include <QThread>
 #include <QList>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -80,6 +86,8 @@ struct OpenBufferResult {
     bool ok{false};
     QString path;
     uint64_t byteLen{0};
+    uint64_t fullByteLen{0};
+    bool truncatedReadOnly{false};
     uint64_t lineCount{0};
     QString sha256;
     std::vector<ProximitySpan> spans;
@@ -980,7 +988,10 @@ public:
 
     [[nodiscard]] static QString defaultSocketPath();
 
-    bool connectToKernel(const QString& socketPath = defaultSocketPath(), int timeoutMs = 3000);
+    bool connectToKernel(
+        const QString& socketPath = defaultSocketPath(),
+        int timeoutMs = 3000,
+        bool negotiateShm = true);
     void disconnectFromKernel();
     [[nodiscard]] bool isConnected() const;
     [[nodiscard]] bool isShmAttached() const;
@@ -995,7 +1006,7 @@ public:
     };
     struct RdeShmSlot {
         uint16_t slotId{0}; QString state; QString actorId; QString sessionId;
-        uint64_t framesRx{0}; uint64_t framesTx{0}; uint64_t crcErrors{0};
+        uint64_t framesRx{0}; uint64_t framesTx{0}; uint64_t crcFramesChecked{0}; uint64_t crcErrors{0};
     };
     struct RdeAuditEvent {
         uint64_t seq{0}; QString actorId; QString role; uint8_t tier{0};
@@ -1030,7 +1041,27 @@ public:
 
     // M1-M5 RPCs
     [[nodiscard]] PingResult ping(int timeoutMs = 3000);
-    [[nodiscard]] OpenBufferResult openBuffer(const QString& path, int timeoutMs = 5000);
+    [[nodiscard]] OpenBufferResult openBuffer(
+        const QString& path,
+        int timeoutMs = 5000,
+        bool allowExternal = false);
+    bool setWorkspaceRootOnKernel(const QString& workspaceRoot, int timeoutMs = 3000);
+    bool reindexCancel(const QString& workspaceRoot = {}, int timeoutMs = 2000);
+
+    // Non-blocking QThread async RPC dispatcher (bounded queue, deadlines, cancellation)
+    static constexpr std::size_t kMaxPendingAsyncRpc = 64;
+    uint64_t enqueueAsyncRpc(
+        const MsgValue& request,
+        int timeoutMs,
+        std::shared_ptr<std::atomic<bool>> cancelFlag,
+        QObject* receiver,
+        std::function<void(std::optional<MsgValue>, QString)> callback);
+    void cancelAllAsyncRpc();
+    [[nodiscard]] std::size_t pendingAsyncRpcCount() const;
+    [[nodiscard]] static PingResult parsePingResponse(const std::optional<MsgValue>& resp, const QString& err);
+    [[nodiscard]] static IndexWorkspaceGraphResult parseIndexWorkspaceResponse(const std::optional<MsgValue>& resp, const QString& err);
+    [[nodiscard]] static InlineDiagnosticsResult parseIntelDiagnosticsResponse(const std::optional<MsgValue>& resp, const QString& err);
+    [[nodiscard]] static GitStatusResult parseGitStatusResponse(const std::optional<MsgValue>& resp, const QString& err);
     [[nodiscard]] ProximityResult queryProximity(const QString& path, uint32_t byteOffset, int timeoutMs = 5000);
     [[nodiscard]] PremiseResult validatePremise(const QString& patchText, int timeoutMs = 5000);
     [[nodiscard]] SearchCapabilitiesResult searchCapabilities(
@@ -1380,7 +1411,11 @@ public:
 
 private:
     std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);
-    std::optional<MsgValue> callUdsRpc(const MsgValue& request, int timeoutMs, QString& errOut);
+    std::optional<MsgValue> callUdsRpc(
+        const MsgValue& request,
+        int timeoutMs,
+        QString& errOut,
+        const std::atomic<bool>* cancelFlag = nullptr);
 
     QLocalSocket socket_;
     QString socketPath_;
@@ -1393,6 +1428,10 @@ private:
     std::size_t pingRingCount_{0};
     std::size_t pingRingCursor_{0};
     uint64_t lastPingRttNs_{0};
+
+    struct AsyncWorkerState;
+    std::unique_ptr<AsyncWorkerState> asyncWorker_;
+    std::atomic<uint64_t> nextAsyncReqId_{1};
 };
 
 }  // namespace wright::ipc

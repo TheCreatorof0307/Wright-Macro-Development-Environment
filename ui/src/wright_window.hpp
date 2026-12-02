@@ -14,6 +14,8 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDialog>
+#include <QElapsedTimer>
+#include <QEvent>
 #include <QFont>
 #include <QFrame>
 #include <QGridLayout>
@@ -43,6 +45,7 @@
 #include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <utility>
@@ -130,6 +133,8 @@ public:
     [[nodiscard]] const QString& currentPath() const { return currentPath_; }
     [[nodiscard]] const QString& baselineContent() const { return baselineContent_; }
     [[nodiscard]] bool isDirty() const { return dirty_; }
+    [[nodiscard]] bool isTruncatedReadOnly() const { return truncatedReadOnly_; }
+    [[nodiscard]] uint64_t fullByteLen() const { return fullByteLen_; }
     [[nodiscard]] uint64_t lastByteLen() const { return lastByteLen_; }
     [[nodiscard]] uint64_t lastLineCount() const { return lastLineCount_; }
     [[nodiscard]] const QString& lastSha256() const { return lastSha256_; }
@@ -178,6 +183,8 @@ private:
     int fontPt_{10};
     bool dirty_{false};
     bool suppressDirty_{false};
+    bool truncatedReadOnly_{false};
+    uint64_t fullByteLen_{0};
     std::vector<ipc::ProximitySpan> lastLocalBody_;
     std::vector<ipc::ProximitySpan> lastModuleSig_;
     std::vector<ipc::InlineDiagnostic> inlineDiagnostics_;
@@ -402,6 +409,7 @@ public:
     void setWorkspaceRoot(const QString& root);
     void setWorkspaceRootAsync(const QString& root, const QString& socketPath);
     void startAsyncGraphIndex(const QString& socketPath);
+    void cancelActiveIndex();
     [[nodiscard]] bool isIndexing() const { return indexing_; }
     [[nodiscard]] const QString& workspaceRoot() const { return workspaceRoot_; }
     ipc::IndexWorkspaceGraphResult refreshWorkspace();
@@ -420,6 +428,7 @@ public:
     [[nodiscard]] QTreeView* treeView() const { return treeView_; }
     [[nodiscard]] QStandardItemModel* treeModel() const { return treeModel_; }
     [[nodiscard]] QPushButton* refreshButton() const { return refreshBtn_; }
+    [[nodiscard]] QPushButton* cancelIndexButton() const { return cancelIndexBtn_; }
     [[nodiscard]] QLineEdit* filterEdit() const { return filterEdit_; }
 
 signals:
@@ -430,7 +439,23 @@ signals:
     void statusNotification(const QString& msg, bool isError);
 
 private:
+    struct ScannedEntry {
+        QString name;
+        QString relPath;
+        QString absPath;
+        QString ext;
+        int parentIndex{-1};
+        bool isDir{false};
+        int childCount{0};
+    };
+
     void populateDirectoryTree();
+    void populateDirectoryTreeAsync();
+    void applyScannedEntries(
+        uint64_t expectedGen,
+        const QString& scannedRoot,
+        const std::vector<ScannedEntry>& entries,
+        const std::vector<std::pair<QString, QString>>& files);
     void lockColumnGeometry();
     void showContextMenu(const QPoint& pos);
     void promptNewFile(const QString& parentDirAbs);
@@ -442,6 +467,7 @@ private:
     QLineEdit* filterEdit_{nullptr};
     QPushButton* openBtn_{nullptr};
     QPushButton* refreshBtn_{nullptr};
+    QPushButton* cancelIndexBtn_{nullptr};
     QTreeView* treeView_{nullptr};
     QStandardItemModel* treeModel_{nullptr};
     ExplorerFilterProxyModel* proxyModel_{nullptr};
@@ -449,6 +475,9 @@ private:
     std::map<QString, QString> gitBadges_;
     ipc::IndexWorkspaceGraphResult lastGraph_;
     std::atomic<uint64_t> indexGen_{0};
+    std::atomic<uint64_t> scanGen_{0};
+    std::shared_ptr<std::atomic<bool>> scanCancel_;
+    std::shared_ptr<std::atomic<bool>> indexCancelFlag_;
     bool indexing_{false};
 };
 
@@ -837,7 +866,8 @@ public:
     void setWorkingDir(const QString& cwd) { defaultCwd_ = cwd; }
     void appendKernelEvent(const QString& msg, bool isError = false);
 
-    ipc::JobSpawnResult startInteractiveShell();
+    ipc::JobSpawnResult startInteractiveShell(bool forceRestart = false);
+    void refreshDiagnosticsOnce();
     bool sendInterrupt();
     void dispatchShellText(const QString& cmd);
     ipc::JobSpawnResult spawnPtyCommand(
@@ -909,6 +939,8 @@ private:
     uint64_t streamOffset_{0};
     bool jobRunning_{false};
     bool shellMode_{false};
+    bool pollInFlight_{false};
+    uint64_t lastDroppedBytes_{0};
     int idleDrainTicks_{0};
     QString shellProfile_;
     class QComboBox* shellProfileCombo_{nullptr};
@@ -1061,11 +1093,23 @@ public:
     void openKeymapEditor();
     void applyKeymapShortcuts();
 
+    [[nodiscard]] uint64_t maxMainThreadStallMs() const { return maxMainThreadStallMs_; }
+    [[nodiscard]] uint64_t stallCount() const { return stallCount_; }
+    void resetStallWatchdog();
+    [[nodiscard]] bool isReconnectingDaemon() const { return daemonReconnecting_; }
+    [[nodiscard]] int daemonRestartAttempts() const { return daemonRestartAttempts_; }
+    [[nodiscard]] QString daemonStderrExcerpt() const { return daemonStderrTail_; }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 public slots:
     void showCommandPalette();
 
 private:
     void buildDefaultBspLayout();
+    void scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitStatus exitStatus);
+    void sweepStaleDaemonArtifacts();
     [[nodiscard]] std::vector<QString> openEditorPanelIds() const;
     [[nodiscard]] EditorTabPage* editorPageForPanel(const QString& panelId) const;
     void ensureWelcomePanelSync();
@@ -1148,6 +1192,19 @@ private:
     wright::intel::PeekDefinitionOverlay* peekOverlay_{nullptr};
     wright::intel::QuickFixPopup* quickFixPopup_{nullptr};
     QString lspStatusSummary_{QStringLiteral("Tier A Native")};
+
+    QElapsedTimer stallDispatchTimer_;
+    bool stallWatchdogInstalled_{false};
+    uint64_t maxMainThreadStallMs_{0};
+    uint64_t stallCount_{0};
+    uint64_t activeDiagnosticsReqGen_{0};
+    uint64_t completionReqGen_{0};
+    bool daemonReconnecting_{false};
+    bool stoppingOwnedDaemon_{false};
+    bool daemonSpawnByUi_{false};
+    int daemonRestartAttempts_{0};
+    QString daemonStdoutTail_;
+    QString daemonStderrTail_;
 };
 
 }  // namespace wright::ui

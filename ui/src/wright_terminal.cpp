@@ -68,6 +68,13 @@ WrightTerminalWidget::WrightTerminalWidget(QWidget* parent)
 }
 
 void WrightTerminalWidget::updateMetrics() {
+    for (int mask = 0; mask < 8; ++mask) {
+        QFont f = font_;
+        f.setBold((mask & 1) != 0);
+        f.setItalic((mask & 2) != 0);
+        f.setUnderline((mask & 4) != 0);
+        fontVariants_[static_cast<std::size_t>(mask)] = f;
+    }
     QFontMetricsF fm(font_);
     cellW_ = std::max(6.0, fm.horizontalAdvance(QLatin1Char('M')));
     cellH_ = std::max(12.0, std::ceil(fm.height()) + 1.0);
@@ -713,7 +720,8 @@ void WrightTerminalWidget::pasteClipboard() {
 void WrightTerminalWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.fillRect(rect(), defaultBg_);
-    p.setFont(font_);
+    int curFontVariant = 0;
+    p.setFont(fontVariants_[0]);
 
     const auto& grid = activeGrid();
     const int totalHist = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
@@ -753,11 +761,13 @@ void WrightTerminalWidget::paintEvent(QPaintEvent*) {
                 p.fillRect(cellRect, bg);
             }
             if (cell.ch != U' ') {
-                QFont f = font_;
-                if ((cell.attrs & AttrBold) != 0) f.setBold(true);
-                if ((cell.attrs & AttrItalic) != 0) f.setItalic(true);
-                if ((cell.attrs & AttrUnderline) != 0) f.setUnderline(true);
-                p.setFont(f);
+                const int variant = ((cell.attrs & AttrBold) != 0 ? 1 : 0)
+                                  | ((cell.attrs & AttrItalic) != 0 ? 2 : 0)
+                                  | ((cell.attrs & AttrUnderline) != 0 ? 4 : 0);
+                if (variant != curFontVariant) {
+                    p.setFont(fontVariants_[static_cast<std::size_t>(variant)]);
+                    curFontVariant = variant;
+                }
                 p.setPen(fg);
                 p.drawText(QPointF(x, y + ascent_), QString::fromUcs4(&cell.ch, 1));
             }

@@ -94,6 +94,10 @@ impl std::fmt::Display for SupervisorError {
 
 impl std::error::Error for SupervisorError {}
 
+pub const MAX_JOB_READ_BYTES: usize = 262_144;
+pub const MAX_JOB_WRITE_BYTES: usize = 65_536;
+pub const MAX_DIAG_SEEN: usize = 4096;
+
 #[derive(Default)]
 struct OutputRing {
     buf: VecDeque<u8>,
@@ -153,6 +157,9 @@ impl OutputRing {
     fn feed_diag_line(&mut self, raw_line: &str) {
         let clean = strip_ansi_sequences(raw_line);
         if let Some(d) = self.diag_state.process_line(&clean) {
+            if self.diagnostics.len() >= 2048 || self.diag_seen.len() >= MAX_DIAG_SEEN {
+                return;
+            }
             let key = (
                 d.file.clone(),
                 d.line,
@@ -161,21 +168,35 @@ impl OutputRing {
                 d.code.clone(),
                 d.message.clone(),
             );
-            if self.diag_seen.insert(key) && self.diagnostics.len() < 2048 {
+            if self.diag_seen.insert(key) {
                 self.diagnostics.push(d);
             }
         }
     }
 
-    fn read_since(&mut self, since_offset: u64, max_bytes: usize) -> (Vec<u8>, u64) {
+    fn read_since(&self, since_offset: u64, max_bytes: usize) -> (Vec<u8>, u64) {
         let effective = since_offset.max(self.head_offset).min(self.total_bytes);
         let start_idx = (effective - self.head_offset) as usize;
         let avail = self.buf.len().saturating_sub(start_idx);
-        let take = avail.min(max_bytes.max(1));
-        self.buf.make_contiguous();
-        let slice = self.buf.as_slices().0;
-        let data = slice[start_idx..start_idx + take].to_vec();
-        let next_offset = effective + take as u64;
+        let take = avail.min(max_bytes.clamp(1, MAX_JOB_READ_BYTES));
+        let (s1, s2) = self.buf.as_slices();
+        let mut data = Vec::with_capacity(take);
+        if take > 0 {
+            if start_idx < s1.len() {
+                let first_take = (s1.len() - start_idx).min(take);
+                data.extend_from_slice(&s1[start_idx..start_idx + first_take]);
+                let rem = take - first_take;
+                if rem > 0 {
+                    data.extend_from_slice(&s2[..rem.min(s2.len())]);
+                }
+            } else {
+                let s2_start = start_idx - s1.len();
+                if s2_start < s2.len() {
+                    data.extend_from_slice(&s2[s2_start..(s2_start + take).min(s2.len())]);
+                }
+            }
+        }
+        let next_offset = effective + data.len() as u64;
         (data, next_offset)
     }
 }
@@ -332,7 +353,7 @@ impl JobSupervisor {
         timeout_ms: Option<u64>,
     ) -> Result<JobSpawnInfo, SupervisorError> {
         {
-            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard.values().filter(|j| j.state == JobState::Running).count();
             if active >= MAX_CONCURRENT_JOBS {
                 return Err(SupervisorError::JobLimitReached);
@@ -412,7 +433,7 @@ impl JobSupervisor {
             .map(|ms| Instant::now() + Duration::from_millis(ms));
 
         {
-            let mut guard = self.inner.jobs.lock().expect("jobs lock");
+            let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
                 job_id,
                 JobRecord {
@@ -469,7 +490,7 @@ impl JobSupervisor {
         shell_profile: Option<&str>,
     ) -> Result<JobSpawnInfo, SupervisorError> {
         {
-            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let active = guard.values().filter(|j| j.state == JobState::Running).count();
             if active >= MAX_CONCURRENT_JOBS {
                 return Err(SupervisorError::JobLimitReached);
@@ -488,7 +509,7 @@ impl JobSupervisor {
         let arg_i = CString::new("-i").expect("valid cstr");
         let argv_ptrs: [*const c_char; 3] = [exec_c.as_ptr(), arg_i.as_ptr(), std::ptr::null()];
 
-        let env_strs = build_safe_envp();
+        let env_strs = build_safe_envp_for_mode(true);
         let mut env_ptrs: Vec<*const c_char> = env_strs.iter().map(|s| s.as_ptr()).collect();
         env_ptrs.push(std::ptr::null());
 
@@ -534,7 +555,7 @@ impl JobSupervisor {
 
         let job_id = self.inner.next_job_id.fetch_add(1, Ordering::Relaxed);
         {
-            let mut guard = self.inner.jobs.lock().expect("jobs lock");
+            let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(
                 job_id,
                 JobRecord {
@@ -572,7 +593,7 @@ impl JobSupervisor {
     /// preserving the persistent interactive shell itself).
     pub fn interrupt_job(&self, job_id: u64) -> Result<(), SupervisorError> {
         let (use_pty, pid) = {
-            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let job = guard
                 .get(&job_id)
                 .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -596,11 +617,12 @@ impl JobSupervisor {
         since_offset: u64,
         max_bytes: usize,
     ) -> Result<JobReadInfo, SupervisorError> {
-        let mut guard = self.inner.jobs.lock().expect("jobs lock");
+        let capped_bytes = max_bytes.clamp(1, MAX_JOB_READ_BYTES);
+        let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let job = guard
-            .get_mut(&job_id)
+            .get(&job_id)
             .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
-        let (data, next_offset) = job.ring.read_since(since_offset, max_bytes);
+        let (data, next_offset) = job.ring.read_since(since_offset, capped_bytes);
         Ok(JobReadInfo {
             job_id,
             state: job.state,
@@ -615,8 +637,15 @@ impl JobSupervisor {
     }
 
     pub fn write_job(&self, job_id: u64, data: &[u8]) -> Result<usize, SupervisorError> {
+        if data.len() > MAX_JOB_WRITE_BYTES {
+            return Err(SupervisorError::InvalidArg(format!(
+                "job_write payload {} bytes exceeds {} byte cap",
+                data.len(),
+                MAX_JOB_WRITE_BYTES
+            )));
+        }
         let write_fd = {
-            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let job = guard
                 .get(&job_id)
                 .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -662,7 +691,7 @@ impl JobSupervisor {
 
     pub fn resize_pty(&self, job_id: u64, cols: u16, rows: u16) -> Result<(), SupervisorError> {
         let (fd, pid) = {
-            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let job = guard
                 .get(&job_id)
                 .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -684,7 +713,7 @@ impl JobSupervisor {
 
     pub fn cancel_job(&self, job_id: u64, force: bool) -> Result<(bool, Option<i32>), SupervisorError> {
         let pid = {
-            let mut guard = self.inner.jobs.lock().expect("jobs lock");
+            let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let job = guard
                 .get_mut(&job_id)
                 .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -733,7 +762,7 @@ impl JobSupervisor {
         }
 
         {
-            let mut guard = self.inner.jobs.lock().expect("jobs lock");
+            let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = guard.get_mut(&job_id) {
                 drain_fd_nonblocking(job);
                 job.close_fds();
@@ -751,7 +780,7 @@ impl JobSupervisor {
     }
 
     pub fn diagnostics(&self, job_id: u64) -> Result<Vec<Diagnostic>, SupervisorError> {
-        let mut guard = self.inner.jobs.lock().expect("jobs lock");
+        let mut guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let job = guard
             .get_mut(&job_id)
             .ok_or_else(|| SupervisorError::NotFound(format!("job {job_id}")))?;
@@ -762,7 +791,7 @@ impl JobSupervisor {
     }
 
     pub fn list_jobs(&self) -> Vec<JobSummary> {
-        let guard = self.inner.jobs.lock().expect("jobs lock");
+        let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<JobSummary> = guard
             .values()
             .map(|j| JobSummary {
@@ -787,7 +816,7 @@ impl JobSupervisor {
 
     pub fn shutdown_all(&self) {
         let running_ids: Vec<u64> = {
-            let guard = self.inner.jobs.lock().expect("jobs lock");
+            let guard = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .values()
                 .filter(|j| j.state == JobState::Running)
@@ -825,7 +854,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
         let now = Instant::now();
 
         {
-            let guard = inner.jobs.lock().expect("jobs lock");
+            let guard = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             for j in guard.values() {
                 if j.state != JobState::Running {
                     continue;
@@ -876,7 +905,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
         // Handle readable/closed job outputs and check exits/timeouts cleanly.
         let mut timed_out_jobs: Vec<(u64, i32)> = Vec::new();
         {
-            let mut guard = inner.jobs.lock().expect("jobs lock");
+            let mut guard = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let now2 = Instant::now();
             let active_ids: Vec<u64> = guard
                 .values()
@@ -948,7 +977,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            let mut guard = inner.jobs.lock().expect("jobs lock");
+            let mut guard = inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = guard.get_mut(&jid) {
                 drain_fd_nonblocking(job);
                 job.close_fds();
@@ -967,7 +996,7 @@ fn record_completed(
     jobs: &mut HashMap<u64, JobRecord>,
     job_id: u64,
 ) {
-    let mut order = completed_order.lock().expect("completed order lock");
+    let mut order = completed_order.lock().unwrap_or_else(|e| e.into_inner());
     if !order.contains(&job_id) {
         order.push_back(job_id);
     }
@@ -1231,10 +1260,29 @@ fn resolve_interactive_shell() -> Result<(String, PathBuf), SupervisorError> {
 }
 
 fn build_safe_envp() -> Vec<CString> {
+    build_safe_envp_for_mode(false)
+}
+
+fn build_safe_envp_for_mode(include_interactive_session: bool) -> Vec<CString> {
     let mut vars: Vec<(String, String)> = Vec::new();
     for key in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR"] {
         if let Ok(val) = std::env::var(key) {
             vars.push((key.to_string(), val));
+        }
+    }
+    if include_interactive_session {
+        for key in [
+            "WAYLAND_DISPLAY",
+            "XDG_RUNTIME_DIR",
+            "DISPLAY",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "SHELL",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                vars.push((key.to_string(), val));
+            }
         }
     }
     if !vars.iter().any(|(k, _)| k == "PATH") {

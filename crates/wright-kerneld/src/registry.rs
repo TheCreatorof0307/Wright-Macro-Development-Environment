@@ -200,10 +200,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn init_schema(conn: &Connection) -> Result<(), RegistryError> {
+    conn.busy_timeout(Duration::from_millis(3000))?;
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
+        PRAGMA synchronous = FULL;
         CREATE TABLE IF NOT EXISTS capabilities (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
             name           TEXT NOT NULL,
@@ -226,6 +227,13 @@ fn init_schema(conn: &Connection) -> Result<(), RegistryError> {
         );
         ",
     )?;
+    let qc: String = conn.query_row("PRAGMA quick_check;", [], |r| r.get(0))?;
+    if !qc.eq_ignore_ascii_case("ok") {
+        return Err(RegistryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("registry SQLite quick_check failed: {qc}"),
+        )));
+    }
     Ok(())
 }
 
@@ -239,6 +247,10 @@ pub fn is_index_fresh(db_path: &Path, max_age: Duration) -> Option<usize> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
+    let quick_check: String = conn.query_row("PRAGMA quick_check;", [], |r| r.get(0)).ok()?;
+    if !quick_check.eq_ignore_ascii_case("ok") {
+        return None;
+    }
     let cache_ver: String = conn
         .query_row(
             "SELECT value FROM meta WHERE key = 'cache_version'",

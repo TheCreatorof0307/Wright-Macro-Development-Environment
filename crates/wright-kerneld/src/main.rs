@@ -1,23 +1,25 @@
 mod cli;
 
 use rusqlite::{Connection, OpenFlags};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::env;
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, TrySendError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wright_kerneld::CapabilityTier;
 use wright_kerneld::debugger::DebuggerManager;
 use wright_kerneld::ffi_arena::{
-    HopKind, OwnedBuffer, SyntaxTreeHandle, TSInputEdit, TSPoint, UniversalParser,
-    atomic_write_synced, detect_language, extract_fallback_proximity,
+    HopKind, MAX_BUFFER_READ_BYTES, MAX_EDITOR_DISPLAY_BYTES, OwnedBuffer, SyntaxTreeHandle,
+    TSInputEdit, TSPoint, UniversalParser, atomic_write_synced, detect_language,
+    extract_fallback_proximity,
 };
 use wright_kerneld::git_workbench::{
     git_blame, git_branches, git_checkout_branch, git_commit_verified, git_diff_hunks,
@@ -44,7 +46,7 @@ use wright_kerneld::semantic::{
     supplement_c_header_spans,
     is_binary_or_media, is_unbounded_workspace_root, validate_premise_ast, verify_and_attest,
 };
-use wright_kerneld::rbac::RbacBroker;
+use wright_kerneld::rbac::{AUDIT_RING_CAPACITY, RbacBroker, RdeTier};
 use wright_kerneld::shm_mux::ShmMux;
 use wright_kerneld::shm_simd::{
     SHM_ARENA_BYTES, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP, ShmArena, SlotWait,
@@ -60,9 +62,10 @@ use wright_kerneld::vcs::{CommitOutcome, OperationRecord, VcsEngine, blake3_hex}
 use wright_kerneld::wire::{
     MAX_FRAME_BYTES, MsgValue, decode_frame, decode_raw, encode_frame, encode_raw,
 };
+use wright_kerneld::workspace_scan::{IgnoreMatcher, resolve_confined_existing_or_target};
 use wright_kerneld::{
     DEFAULT_PREMISE_CONF, PremiseRule, extract_patch_before_after, load_or_init_premise_rules,
-    match_simple_glob, validate_patch_with_rules,
+    validate_patch_with_rules,
 };
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -122,91 +125,28 @@ struct CachedFileEntry {
     ast_spans: Option<Vec<CachedAstSpan>>,
 }
 
-#[derive(Clone)]
-struct IgnoreRules {
-    root: PathBuf,
-    patterns: Vec<String>,
-}
+const MAX_INOTIFY_WATCHES: usize = 8192;
+const INOTIFY_COALESCE_WINDOW_MS: u64 = 150;
+static TX_SEQ: AtomicU64 = AtomicU64::new(1);
+static TX_FAULT_INJECT_WRITE_STEP: AtomicU64 = AtomicU64::new(0);
 
-impl IgnoreRules {
-    fn load(root: &Path) -> Self {
-        let mut patterns = Vec::new();
-        for fname in [".wrightignore", ".gitignore"] {
-            if let Ok(text) = fs::read_to_string(root.join(fname)) {
-                for raw in text.lines() {
-                    let line = raw.trim();
-                    if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-                        continue;
-                    }
-                    let clean = line.trim_start_matches("./").trim_start_matches('/');
-                    if !clean.is_empty() {
-                        patterns.push(clean.to_string());
-                    }
-                }
-            }
-        }
-        Self {
-            root: root.to_path_buf(),
-            patterns,
-        }
-    }
-
-    fn is_hardcoded_excluded(rel: &Path) -> bool {
-        rel.components().any(|c| {
-            let s = c.as_os_str().to_string_lossy();
-            matches!(s.as_ref(), ".wright" | ".git" | "target" | "node_modules")
-        })
-    }
-
-    fn is_ignored(&self, abs_path: &Path) -> bool {
-        let Ok(rel) = abs_path.strip_prefix(&self.root) else {
-            return false;
-        };
-        if Self::is_hardcoded_excluded(rel) {
-            return true;
-        }
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() {
-            return false;
-        }
-        let file_name = rel
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-
-        for pat in &self.patterns {
-            if let Some(dir_pat) = pat.strip_suffix('/') {
-                if rel_str == dir_pat || rel_str.starts_with(&format!("{dir_pat}/")) {
-                    return true;
-                }
-                if !dir_pat.contains('/')
-                    && rel.components().any(|c| c.as_os_str().to_string_lossy() == dir_pat)
-                {
-                    return true;
-                }
-            } else if pat.contains('/') {
-                if match_simple_glob(pat, &rel_str) {
-                    return true;
-                }
-            } else if match_simple_glob(pat, file_name)
-                || rel.components().any(|c| {
-                    let s = c.as_os_str().to_string_lossy();
-                    match_simple_glob(pat, s.as_ref())
-                })
-            {
-                return true;
-            }
-        }
-        false
-    }
+fn lock_or_recover<'a, T>(m: &'a Mutex<T>, counter: &AtomicU64) -> MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(|e| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        e.into_inner()
+    })
 }
 
 struct InotifyWatcher {
     fd: RawFd,
     path_to_wd: Mutex<HashMap<String, i32>>,
     wd_to_path: Mutex<HashMap<i32, String>>,
-    roots: Mutex<Vec<IgnoreRules>>,
+    roots: Mutex<Vec<IgnoreMatcher>>,
     has_roots: AtomicBool,
+    watch_limit_reached: AtomicBool,
+    overflow_pending: AtomicBool,
+    lock_recoveries: AtomicU64,
+    coalesce_pending: Mutex<(BTreeSet<String>, Option<Instant>)>,
 }
 
 impl InotifyWatcher {
@@ -222,6 +162,10 @@ impl InotifyWatcher {
             wd_to_path: Mutex::new(HashMap::new()),
             roots: Mutex::new(Vec::new()),
             has_roots: AtomicBool::new(false),
+            watch_limit_reached: AtomicBool::new(false),
+            overflow_pending: AtomicBool::new(false),
+            lock_recoveries: AtomicU64::new(0),
+            coalesce_pending: Mutex::new((BTreeSet::new(), None)),
         })
     }
 
@@ -229,10 +173,18 @@ impl InotifyWatcher {
         self.has_roots.load(Ordering::Acquire)
     }
 
+    fn take_overflow_flag(&self) -> bool {
+        self.overflow_pending.swap(false, Ordering::AcqRel)
+    }
+
     fn add_watch_raw(&self, path_str: &str, mask: u32) -> bool {
         {
-            let guard = self.path_to_wd.lock().expect("watch lock");
+            let guard = lock_or_recover(&self.path_to_wd, &self.lock_recoveries);
             if guard.contains_key(path_str) {
+                return false;
+            }
+            if guard.len() >= MAX_INOTIFY_WATCHES {
+                self.watch_limit_reached.store(true, Ordering::Release);
                 return false;
             }
         }
@@ -242,14 +194,8 @@ impl InotifyWatcher {
         // SAFETY: `self.fd` is a valid inotify descriptor and `cpath` is NUL-terminated.
         let wd = unsafe { libc::inotify_add_watch(self.fd, cpath.as_ptr(), mask) };
         if wd >= 0 {
-            self.path_to_wd
-                .lock()
-                .expect("watch lock")
-                .insert(path_str.to_string(), wd);
-            self.wd_to_path
-                .lock()
-                .expect("watch lock")
-                .insert(wd, path_str.to_string());
+            lock_or_recover(&self.path_to_wd, &self.lock_recoveries).insert(path_str.to_string(), wd);
+            lock_or_recover(&self.wd_to_path, &self.lock_recoveries).insert(wd, path_str.to_string());
             true
         } else {
             false
@@ -257,22 +203,40 @@ impl InotifyWatcher {
     }
 
     fn watch_path(&self, path_str: &str) {
+        let p = Path::new(path_str);
+        if self.is_ignored_path(p, p.is_dir()) {
+            return;
+        }
         let mask = libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_MOVE_SELF;
         let _ = self.add_watch_raw(path_str, mask);
     }
 
-    fn is_ignored_path(&self, abs_path: &Path) -> bool {
-        let roots = self.roots.lock().expect("roots lock");
+    fn is_ignored_path(&self, abs_path: &Path, is_dir: bool) -> bool {
+        let roots = lock_or_recover(&self.roots, &self.lock_recoveries);
         for r in roots.iter() {
             if abs_path.starts_with(&r.root) {
-                return r.is_ignored(abs_path);
+                return r.is_ignored_abs(abs_path, is_dir);
             }
         }
         false
     }
 
+    fn should_descend_path(&self, abs_path: &Path) -> bool {
+        let roots = lock_or_recover(&self.roots, &self.lock_recoveries);
+        for r in roots.iter() {
+            if let Ok(rel) = abs_path.strip_prefix(&r.root) {
+                return r.should_descend_dir(rel);
+            }
+        }
+        true
+    }
+
     fn watch_dir_tree(&self, dir: &Path) -> usize {
-        if self.is_ignored_path(dir) {
+        if lock_or_recover(&self.path_to_wd, &self.lock_recoveries).len() >= MAX_INOTIFY_WATCHES {
+            self.watch_limit_reached.store(true, Ordering::Release);
+            return 0;
+        }
+        if !self.should_descend_path(dir) {
             return 0;
         }
         let mask = libc::IN_MODIFY
@@ -291,10 +255,14 @@ impl InotifyWatcher {
             return added;
         };
         for entry in rd.flatten() {
+            if self.watch_limit_reached.load(Ordering::Acquire) {
+                break;
+            }
             let p = entry.path();
             if let Ok(meta) = fs::symlink_metadata(&p)
                 && meta.is_dir()
                 && !meta.file_type().is_symlink()
+                && self.should_descend_path(&p)
             {
                 added += self.watch_dir_tree(&p);
             }
@@ -307,10 +275,10 @@ impl InotifyWatcher {
         if !canon.is_dir() {
             return Err(format!("{} is not a directory", canon.display()));
         }
-        let rules = IgnoreRules::load(&canon);
-        let pat_count = rules.patterns.len();
+        let rules = IgnoreMatcher::load(&canon);
+        let pat_count = rules.rule_count();
         {
-            let mut roots = self.roots.lock().expect("roots lock");
+            let mut roots = lock_or_recover(&self.roots, &self.lock_recoveries);
             if let Some(pos) = roots.iter().position(|r| r.root == canon) {
                 roots[pos] = rules;
             } else {
@@ -319,12 +287,13 @@ impl InotifyWatcher {
         }
         self.has_roots.store(true, Ordering::Release);
         let _ = self.watch_dir_tree(&canon);
-        let total_wds = self.path_to_wd.lock().expect("watch lock").len();
+        let total_wds = lock_or_recover(&self.path_to_wd, &self.lock_recoveries).len();
         Ok((total_wds, pat_count))
     }
 
-    fn drain_events(&self) -> Vec<String> {
-        let mut invalidated = Vec::new();
+    fn drain_events_raw(&self) -> (Vec<String>, bool) {
+        let mut invalidated = BTreeSet::new();
+        let mut overflow = false;
         let mut buf = [0u8; 8192];
         let hdr_size = std::mem::size_of::<libc::inotify_event>();
         loop {
@@ -346,6 +315,10 @@ impl InotifyWatcher {
                 let ev = unsafe {
                     std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>())
                 };
+                if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                    overflow = true;
+                    self.overflow_pending.store(true, Ordering::Release);
+                }
                 let name_len = ev.len as usize;
                 let name = if name_len > 0 && off + hdr_size + name_len <= n_usize {
                     let slice = &buf[off + hdr_size..off + hdr_size + name_len];
@@ -355,18 +328,21 @@ impl InotifyWatcher {
                     String::new()
                 };
 
-                let base_opt = self.wd_to_path.lock().expect("watch lock").get(&ev.wd).cloned();
+                let base_opt = lock_or_recover(&self.wd_to_path, &self.lock_recoveries)
+                    .get(&ev.wd)
+                    .cloned();
                 if let Some(base) = base_opt {
                     if (ev.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF)) != 0 {
-                        self.path_to_wd.lock().expect("watch lock").remove(&base);
-                        self.wd_to_path.lock().expect("watch lock").remove(&ev.wd);
+                        lock_or_recover(&self.path_to_wd, &self.lock_recoveries).remove(&base);
+                        lock_or_recover(&self.wd_to_path, &self.lock_recoveries).remove(&ev.wd);
                     }
                     let target_path = if name.is_empty() {
                         PathBuf::from(&base)
                     } else {
                         Path::new(&base).join(&name)
                     };
-                    if !self.is_ignored_path(&target_path) {
+                    let is_dir = (ev.mask & libc::IN_ISDIR) != 0 || target_path.is_dir();
+                    if !self.is_ignored_path(&target_path, is_dir) {
                         if (ev.mask & libc::IN_ISDIR) != 0
                             && (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
                         {
@@ -383,14 +359,58 @@ impl InotifyWatcher {
                                 | libc::IN_DELETE_SELF))
                             != 0
                         {
-                            invalidated.push(target_path.to_string_lossy().into_owned());
+                            invalidated.insert(target_path.to_string_lossy().into_owned());
                         }
                     }
                 }
                 off += hdr_size + name_len;
             }
         }
-        invalidated
+        (invalidated.into_iter().collect(), overflow)
+    }
+
+    fn drain_events(&self) -> Vec<String> {
+        let (items, _overflow) = self.drain_events_raw();
+        if !items.is_empty() {
+            let mut pend = lock_or_recover(&self.coalesce_pending, &self.lock_recoveries);
+            for p in &items {
+                pend.0.insert(p.clone());
+            }
+            if pend.1.is_none() {
+                pend.1 = Some(Instant::now());
+            }
+        }
+        items
+    }
+
+    /// Coalesces rapid inotify bursts over `INOTIFY_COALESCE_WINDOW_MS` (150 ms) for heavy
+    /// semantic graph sync triggers while returning `overflow = true` immediately on `IN_Q_OVERFLOW`.
+    fn poll_coalesced_graph_batch(&self, force: bool) -> (Vec<String>, bool) {
+        let (items, _) = self.drain_events_raw();
+        let overflow = self.take_overflow_flag();
+        let mut pend = lock_or_recover(&self.coalesce_pending, &self.lock_recoveries);
+        for p in items {
+            pend.0.insert(p);
+        }
+        if !pend.0.is_empty() && pend.1.is_none() {
+            pend.1 = Some(Instant::now());
+        }
+        if overflow {
+            let all: Vec<String> = std::mem::take(&mut pend.0).into_iter().collect();
+            pend.1 = None;
+            return (all, true);
+        }
+        let ready = force
+            || pend.0.len() >= 32
+            || pend
+                .1
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(INOTIFY_COALESCE_WINDOW_MS));
+        if ready && !pend.0.is_empty() {
+            let all: Vec<String> = std::mem::take(&mut pend.0).into_iter().collect();
+            pend.1 = None;
+            return (all, false);
+        }
+        (Vec::new(), false)
     }
 }
 
@@ -413,11 +433,16 @@ struct SharedKernelContext {
     confirm_secret: [u8; 32],
     caps_cache: Vec<CachedCap>,
     registry_summary: RegistrySummary,
+    indexed_tools_cached: u64,
     bigram_index: HashMap<u16, Vec<u32>>,
     premise_rules: Vec<PremiseRule>,
     premise_sha256_hex: String,
     fs_generation: AtomicU64,
     watcher: Option<InotifyWatcher>,
+    active_workspace_root: Mutex<Option<PathBuf>>,
+    reindex_coord: Mutex<HashMap<PathBuf, (u64, Arc<AtomicBool>)>>,
+    reindex_gen: AtomicU64,
+    pending_graph_deltas: Mutex<(BTreeSet<PathBuf>, bool)>,
     shm: Option<Arc<ShmArena>>,
     shm_lease: Mutex<ShmLease>,
     shm_mux: Mutex<ShmMux>,
@@ -426,6 +451,8 @@ struct SharedKernelContext {
     shm_crc_frames_checked: AtomicU64,
     prev_pkg_throttle: AtomicU64,
     prev_core_throttle: AtomicU64,
+    lock_poison_recoveries: AtomicU64,
+    isolated_panics: AtomicU64,
     supervisor: JobSupervisor,
     pipeline: Mutex<PipelineEngine>,
     pipeline_ctl: PipelineControl,
@@ -437,6 +464,11 @@ impl SharedKernelContext {
     fn load(db_path: PathBuf, premise_path: &Path, confirm_secret: [u8; 32], shm: Option<Arc<ShmArena>>) -> Arc<Self> {
         let caps_cache = load_caps_cache(&db_path);
         let registry_summary = read_registry_summary_ro(&db_path).unwrap_or_default();
+        let indexed_tools_cached = if registry_summary.unique_tools > 0 {
+            registry_summary.unique_tools as u64
+        } else {
+            count_capabilities_ro(&db_path).unwrap_or(0) as u64
+        };
         let bigram_index = build_bigram_index(&caps_cache);
         let premise_rules = load_or_init_premise_rules(premise_path);
         let premise_bytes = fs::read(premise_path)
@@ -450,11 +482,16 @@ impl SharedKernelContext {
             confirm_secret,
             caps_cache,
             registry_summary,
+            indexed_tools_cached,
             bigram_index,
             premise_rules,
             premise_sha256_hex,
             fs_generation: AtomicU64::new(1),
             watcher: InotifyWatcher::new(),
+            active_workspace_root: Mutex::new(None),
+            reindex_coord: Mutex::new(HashMap::new()),
+            reindex_gen: AtomicU64::new(1),
+            pending_graph_deltas: Mutex::new((BTreeSet::new(), false)),
             shm,
             shm_lease: Mutex::new(ShmLease {
                 owner_fd: None,
@@ -466,6 +503,8 @@ impl SharedKernelContext {
             shm_crc_frames_checked: AtomicU64::new(0),
             prev_pkg_throttle: AtomicU64::new(u64::MAX),
             prev_core_throttle: AtomicU64::new(u64::MAX),
+            lock_poison_recoveries: AtomicU64::new(0),
+            isolated_panics: AtomicU64::new(0),
             supervisor,
             pipeline: Mutex::new(pipeline_engine),
             pipeline_ctl: PipelineControl::new(),
@@ -476,9 +515,9 @@ impl SharedKernelContext {
 
     fn acquire_shm_lease(&self, caller_fd: Option<RawFd>) -> Result<u64, &'static str> {
         let Some(fd) = caller_fd else {
-            return Ok(self.shm_lease.lock().expect("shm lease").generation);
+            return Ok(lock_or_recover(&self.shm_lease, &self.lock_poison_recoveries).generation);
         };
-        let mut lease = self.shm_lease.lock().expect("shm lease");
+        let mut lease = lock_or_recover(&self.shm_lease, &self.lock_poison_recoveries);
         match lease.owner_fd {
             None => {
                 lease.owner_fd = Some(fd);
@@ -491,7 +530,7 @@ impl SharedKernelContext {
     }
 
     fn release_shm_lease_for_fd(&self, fd: RawFd) -> bool {
-        let mut lease = self.shm_lease.lock().expect("shm lease");
+        let mut lease = lock_or_recover(&self.shm_lease, &self.lock_poison_recoveries);
         if lease.owner_fd == Some(fd) {
             lease.owner_fd = None;
             if let Some(ref arena) = self.shm {
@@ -503,15 +542,73 @@ impl SharedKernelContext {
         }
     }
 
+    fn record_graph_deltas(&self, paths: &[String], overflow: bool) {
+        if paths.is_empty() && !overflow {
+            return;
+        }
+        let mut g = lock_or_recover(&self.pending_graph_deltas, &self.lock_poison_recoveries);
+        if overflow {
+            g.1 = true;
+            g.0.clear();
+        } else if !g.1 {
+            for p in paths {
+                g.0.insert(PathBuf::from(p));
+                if g.0.len() > 32 {
+                    g.1 = true;
+                    g.0.clear();
+                    break;
+                }
+            }
+        }
+    }
+
     fn drain_inotify_updates(&self) -> Vec<String> {
         if let Some(ref w) = self.watcher {
             let changed = w.drain_events();
-            if !changed.is_empty() {
+            let overflow = w.take_overflow_flag();
+            if !changed.is_empty() || overflow {
+                self.record_graph_deltas(&changed, overflow);
                 self.fs_generation.fetch_add(1, Ordering::Release);
             }
             return changed;
         }
         Vec::new()
+    }
+
+    fn begin_reindex(&self, canon_root: &Path) -> (u64, Arc<AtomicBool>) {
+        let reindex_gen = self.reindex_gen.fetch_add(1, Ordering::AcqRel);
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut map = lock_or_recover(&self.reindex_coord, &self.lock_poison_recoveries);
+        if let Some((_old_gen, old_flag)) = map.insert(canon_root.to_path_buf(), (reindex_gen, Arc::clone(&flag))) {
+            old_flag.store(true, Ordering::Release);
+        }
+        (reindex_gen, flag)
+    }
+
+    fn cancel_reindex(&self, root_opt: Option<&Path>) -> usize {
+        let mut map = lock_or_recover(&self.reindex_coord, &self.lock_poison_recoveries);
+        if let Some(r) = root_opt {
+            let canon = fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf());
+            if let Some((_g, flag)) = map.remove(&canon) {
+                flag.store(true, Ordering::Release);
+                return 1;
+            }
+            return 0;
+        }
+        let n = map.len();
+        for (_k, (_g, flag)) in map.drain() {
+            flag.store(true, Ordering::Release);
+        }
+        n
+    }
+
+    fn finish_reindex(&self, canon_root: &Path, reindex_gen: u64) {
+        let mut map = lock_or_recover(&self.reindex_coord, &self.lock_poison_recoveries);
+        if let Some((cur_gen, _)) = map.get(canon_root)
+            && *cur_gen == reindex_gen
+        {
+            map.remove(canon_root);
+        }
     }
 
     fn search_in_ram(&self, query: &str, max_tier: u8, limit: usize) -> Vec<&CapabilityRecord> {
@@ -594,12 +691,10 @@ struct KernelWorkerState {
 impl KernelWorkerState {
     fn new(shared: Arc<SharedKernelContext>) -> Self {
         let seen_fs_gen = shared.fs_generation.load(Ordering::Acquire);
-        let parser = UniversalParser::new().ok();
-        let ast_engine = AstQueryEngine::new().ok();
         Self {
             shared,
-            parser,
-            ast_engine,
+            parser: None,
+            ast_engine: None,
             vcs: VcsEngine::new(),
             buffer_cache: HashMap::new(),
             semantic_graphs: HashMap::new(),
@@ -616,7 +711,43 @@ impl KernelWorkerState {
         let cur = self.shared.fs_generation.load(Ordering::Acquire);
         if cur != self.seen_fs_gen {
             self.buffer_cache.clear();
-            self.semantic_graphs.clear();
+            let (deltas, overflow) = {
+                let mut g = lock_or_recover(
+                    &self.shared.pending_graph_deltas,
+                    &self.shared.lock_poison_recoveries,
+                );
+                let ov = g.1;
+                let vec: Vec<PathBuf> = std::mem::take(&mut g.0).into_iter().collect();
+                g.1 = false;
+                (vec, ov)
+            };
+            if overflow || deltas.len() > 32 || deltas.is_empty() {
+                self.semantic_graphs.clear();
+            } else if !self.semantic_graphs.is_empty() && self.ensure_ast_engine().is_ok() {
+                let eng = self.ast_engine.as_mut().expect("initialized");
+                let mut failed = false;
+                for (root, (g_ver, graph)) in self.semantic_graphs.iter_mut() {
+                    let matching: Vec<PathBuf> = deltas
+                        .iter()
+                        .filter(|p| p.starts_with(root))
+                        .cloned()
+                        .collect();
+                    if !matching.is_empty() {
+                        if graph.refresh_changed_files(&matching, eng, None).is_err() {
+                            failed = true;
+                            break;
+                        }
+                        *g_ver = cur;
+                    } else {
+                        *g_ver = cur;
+                    }
+                }
+                if failed {
+                    self.semantic_graphs.clear();
+                }
+            } else {
+                self.semantic_graphs.clear();
+            }
             self.seen_fs_gen = cur;
         }
     }
@@ -675,7 +806,15 @@ impl KernelWorkerState {
             None => true,
         };
         if needs_reload {
-            let buf = OwnedBuffer::open(path).map_err(|e| e.to_string())?;
+            let (buf, full_len, truncated) = OwnedBuffer::open_bounded(path, MAX_BUFFER_READ_BYTES)
+                .map_err(|e| e.to_string())?;
+            if truncated || full_len > MAX_BUFFER_READ_BYTES as u64 {
+                return Err(format!(
+                    "AST buffer exceeds {} byte cap: {}",
+                    MAX_BUFFER_READ_BYTES,
+                    path.display()
+                ));
+            }
             let bytes = buf.as_bytes();
             let probe = &bytes[..bytes.len().min(8192)];
             let lang = if let Some(bin_kind) = is_binary_or_media(path, probe) {
@@ -919,31 +1058,243 @@ fn is_body_candidate(kind: &str) -> bool {
         || kind.ends_with("method_definition")
 }
 
-fn resolve_confined_path(canon_root: &Path, raw_path: &str) -> Result<(String, PathBuf), String> {
-    if raw_path.is_empty() || raw_path.as_bytes().contains(&0) {
-        return Err("invalid empty or NUL path".into());
+fn fsync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
     }
-    let candidate = Path::new(raw_path);
-    let rel = if candidate.is_absolute() {
-        candidate
-            .strip_prefix(canon_root)
-            .map_err(|_| format!("path escapes repo_root: {raw_path}"))?
-            .to_path_buf()
-    } else {
-        candidate.to_path_buf()
-    };
+}
 
-    let mut clean_rel = PathBuf::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(p) => clean_rel.push(p),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("path traversal rejected: {raw_path}"));
+fn json_escape_tx(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_unescape_tx(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct TxJournalFileEntry {
+    abs_path: PathBuf,
+    existed: bool,
+    backup_name: String,
+}
+
+fn write_tx_journal(
+    tx_dir: &Path,
+    tx_id: &str,
+    status: &str,
+    created_epoch_ms: u64,
+    files: &[TxJournalFileEntry],
+) -> std::io::Result<()> {
+    let mut json = format!(
+        "{{\n  \"transaction_id\": \"{}\",\n  \"status\": \"{}\",\n  \"created_epoch_ms\": {},\n  \"files\": [\n",
+        json_escape_tx(tx_id),
+        json_escape_tx(status),
+        created_epoch_ms
+    );
+    for (idx, f) in files.iter().enumerate() {
+        let comma = if idx + 1 < files.len() { "," } else { "" };
+        json.push_str(&format!(
+            "    {{\"abs_path\":\"{}\",\"existed\":{},\"backup\":\"{}\"}}{}\n",
+            json_escape_tx(&f.abs_path.to_string_lossy()),
+            if f.existed { "true" } else { "false" },
+            json_escape_tx(&f.backup_name),
+            comma
+        ));
+    }
+    json.push_str("  ]\n}\n");
+    let jpath = tx_dir.join("journal.json");
+    atomic_write_synced(&jpath, json.as_bytes(), Some(0o600))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    fsync_dir(tx_dir);
+    Ok(())
+}
+
+fn extract_json_str_field(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = line.find(&pat)? + pat.len();
+    let bytes = line.as_bytes();
+    let mut i = start;
+    let mut esc = false;
+    while i < bytes.len() {
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\\' {
+            esc = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(json_unescape_tx(&line[start..i]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn remove_tx_dir_safely(tx_dir: &Path) {
+    if let Ok(rd) = fs::read_dir(tx_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() {
+                let _ = fs::remove_file(p);
             }
         }
     }
-    let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+    let _ = fs::remove_dir(tx_dir);
+}
+
+fn rollback_tx_dir(tx_dir: &Path, entries: &[TxJournalFileEntry]) {
+    for ent in entries.iter().rev() {
+        if ent.existed {
+            let bak = tx_dir.join(&ent.backup_name);
+            if let Ok(bytes) = fs::read(&bak) {
+                let _ = atomic_write_synced(&ent.abs_path, &bytes, None);
+                if let Some(p) = ent.abs_path.parent() {
+                    fsync_dir(p);
+                }
+            }
+        } else if ent.abs_path.exists() {
+            let _ = fs::remove_file(&ent.abs_path);
+            if let Some(p) = ent.abs_path.parent() {
+                fsync_dir(p);
+            }
+        }
+    }
+}
+
+pub fn recover_incomplete_transactions(repo_root: &Path) -> usize {
+    let tx_root = repo_root.join(".wright").join("tx");
+    let Ok(rd) = fs::read_dir(&tx_root) else {
+        return 0;
+    };
+    let mut recovered = 0usize;
+    for ent in rd.flatten() {
+        let tx_dir = ent.path();
+        if !tx_dir.is_dir() {
+            continue;
+        }
+        let jpath = tx_dir.join("journal.json");
+        let Ok(text) = fs::read_to_string(&jpath) else {
+            continue;
+        };
+        if text.contains("\"status\": \"COMMITTED\"") {
+            remove_tx_dir_safely(&tx_dir);
+            continue;
+        }
+        if text.contains("\"status\": \"ROLLED_BACK\"") {
+            remove_tx_dir_safely(&tx_dir);
+            continue;
+        }
+        let mut files = Vec::new();
+        for line in text.lines() {
+            if let (Some(abs_str), Some(bak)) = (
+                extract_json_str_field(line, "abs_path"),
+                extract_json_str_field(line, "backup"),
+            ) {
+                let existed = line.contains("\"existed\":true");
+                files.push(TxJournalFileEntry {
+                    abs_path: PathBuf::from(abs_str),
+                    existed,
+                    backup_name: bak,
+                });
+            }
+        }
+        if !files.is_empty() {
+            rollback_tx_dir(&tx_dir, &files);
+            recovered += 1;
+        }
+        remove_tx_dir_safely(&tx_dir);
+    }
+    recovered
+}
+
+fn policy_blocked_response(detail: impl Into<String>, ns: u64) -> (MsgValue, u64) {
+    (
+        MsgValue::Map(vec![
+            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+            (MsgValue::Str("code".into()), MsgValue::Str("POLICY_BLOCKED".into())),
+            (MsgValue::Str("status".into()), MsgValue::Str("POLICY_BLOCKED".into())),
+            (MsgValue::Str("error".into()), MsgValue::Str(detail.into())),
+            (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+        ]),
+        ns,
+    )
+}
+
+fn enforce_workspace_confinement(
+    state: &KernelWorkerState,
+    params: &[(MsgValue, MsgValue)],
+    caller_tier: RdeTier,
+    target_path: &str,
+    t0: Instant,
+) -> Result<(), (MsgValue, u64)> {
+    let allow_external = matches!(map_get(params, "allow_external"), Some(MsgValue::Bool(true)));
+    if allow_external {
+        if caller_tier != RdeTier::Tier3Commit {
+            return Err(policy_blocked_response(
+                "POLICY_BLOCKED: allow_external=true requires Tier3Commit operator",
+                t0.elapsed().as_nanos() as u64,
+            ));
+        }
+        return Ok(());
+    }
+    let root_opt = as_str(map_get(params, "workspace_root"))
+        .or_else(|| as_str(map_get(params, "repo_root")))
+        .and_then(|s| if s.is_empty() { None } else { fs::canonicalize(Path::new(s)).ok() })
+        .or_else(|| {
+            lock_or_recover(
+                &state.shared.active_workspace_root,
+                &state.shared.lock_poison_recoveries,
+            )
+            .clone()
+        });
+    let Some(canon_root) = root_opt else {
+        return Ok(());
+    };
+    if let Err(e) = resolve_confined_existing_or_target(&canon_root, target_path) {
+        return Err(policy_blocked_response(e, t0.elapsed().as_nanos() as u64));
+    }
+    Ok(())
+}
+
+fn resolve_confined_path(canon_root: &Path, raw_path: &str) -> Result<(String, PathBuf), String> {
+    let (rel_str, full) = resolve_confined_existing_or_target(canon_root, raw_path)?;
     if rel_str.is_empty() {
         return Err("target path resolves to repo root".into());
     }
@@ -954,21 +1305,9 @@ fn resolve_confined_path(canon_root: &Path, raw_path: &str) -> Result<(String, P
     {
         return Err(format!("writes to protected directory rejected: {rel_str}"));
     }
-
-    let full = canon_root.join(&clean_rel);
-    // Verify longest existing ancestor canonicalizes inside `canon_root` (prevents symlink escape).
-    let mut anc = full.as_path();
-    while !anc.exists() {
-        anc = anc
-            .parent()
-            .ok_or_else(|| format!("invalid target parent: {raw_path}"))?;
-    }
-    let canon_anc = fs::canonicalize(anc).map_err(|e| e.to_string())?;
-    if !canon_anc.starts_with(canon_root) {
-        return Err(format!("symlink escape rejected: {raw_path}"));
-    }
-    if full.exists()
-        && let Ok(meta) = fs::symlink_metadata(&full)
+    let raw_full = canon_root.join(&rel_str);
+    if raw_full.exists()
+        && let Ok(meta) = fs::symlink_metadata(&raw_full)
         && meta.file_type().is_symlink()
     {
         return Err(format!("symlink write target rejected: {raw_path}"));
@@ -999,31 +1338,37 @@ fn dispatch_rpc(
     // No explicit token -> implicit local primary HumanOperator (Tier3Commit) for backward compatibility.
     let session_token = as_str(map_get(root, "session_token"))
         .or_else(|| as_str(map_get(params, "session_token")));
-    if method != "rde_session_open" {
-        if let Err(pb) = state.shared.rbac.check(session_token, method) {
-            let ns = t0.elapsed().as_nanos() as u64;
-            return (
-                MsgValue::Map(vec![
-                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
-                    (MsgValue::Str("code".into()), MsgValue::Str("POLICY_BLOCKED".into())),
-                    (MsgValue::Str("status".into()), MsgValue::Str("POLICY_BLOCKED".into())),
-                    (MsgValue::Str("error".into()), MsgValue::Str(pb.to_string())),
-                    (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
-                    (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
-                ]),
-                ns,
-            );
+    let caller_tier = if method != "rde_session_open" {
+        match state.shared.rbac.check(session_token, method) {
+            Ok(t) => t,
+            Err(pb) => {
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
         }
-    }
+    } else {
+        RdeTier::Tier0Observe
+    };
 
     let resp = match method {
+        #[cfg(test)]
+        "__test_panic" => {
+            panic!("intentional dispatch panic for isolation falsification")
+        }
+        #[cfg(test)]
+        "__test_heavy_block" => {
+            std::thread::sleep(Duration::from_millis(200));
+            MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))])
+        }
         "ping" => {
-            state.sync_fs_generation();
-            let count = if state.shared.registry_summary.unique_tools > 0 {
-                state.shared.registry_summary.unique_tools as u64
-            } else {
-                count_capabilities_ro(&state.shared.db_path).unwrap_or(0) as u64
-            };
+            if state
+                .shared
+                .watcher
+                .as_ref()
+                .is_some_and(|w| w.has_watched_roots())
+            {
+                state.sync_fs_generation();
+            }
+            let count = state.shared.indexed_tools_cached;
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
@@ -1051,22 +1396,44 @@ fn dispatch_rpc(
                 ),
             ])
         }
-        // M21: `rde_session_open` (RdeTier role cap + BLAKE3 salted session token + optional SHM slot)
+        // M21: `rde_session_open` (strict u64 tier check + BLAKE3 salted session token + token-bound SHM slot)
         "rde_session_open" => {
             let actor_id = as_str(map_get(params, "actor_id")).unwrap_or("local-operator").to_string();
             let role_str = as_str(map_get(params, "role")).unwrap_or("ReadOnlyObserver").to_string();
-            let requested_tier = as_u64(map_get(params, "requested_tier")).unwrap_or(0) as u8;
+            let requested_tier_u64 = match map_get(params, "requested_tier") {
+                Some(MsgValue::Uint(u)) => *u,
+                _ => {
+                    state
+                        .shared
+                        .rbac
+                        .record_invalid_tier_request(&actor_id, "missing, signed, negative, or non-integer requested_tier");
+                    return policy_blocked_response(
+                        "POLICY_BLOCKED: requested_tier is required and must be MsgValue::Uint in 0..=3",
+                        t0.elapsed().as_nanos() as u64,
+                    );
+                }
+            };
             let label = as_str(map_get(params, "label")).unwrap_or("").to_string();
             let request_shm = matches!(map_get(params, "request_shm"), Some(MsgValue::Bool(true)));
-            match state.shared.rbac.open_session(&actor_id, &role_str, requested_tier, &label, request_shm) {
+            match state
+                .shared
+                .rbac
+                .open_session_u64(&actor_id, &role_str, requested_tier_u64, &label, request_shm)
+            {
                 Ok(session) => {
                     let mut slot_id: Option<u16> = None;
                     let mut shm_name = String::new();
                     let mut shm_ok = false;
                     if request_shm {
                         let pid = std::process::id();
-                        let mut mux = state.shared.shm_mux.lock().expect("shm_mux");
-                        if let Ok(id) = mux.allocate_slot(session.session_id.clone(), session.actor_id.clone(), Some(pid)) {
+                        let tok_hash = blake3_hex(session.session_token.as_bytes());
+                        let mut mux = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries);
+                        if let Ok(id) = mux.allocate_slot_with_token(
+                            session.session_id.clone(),
+                            session.actor_id.clone(),
+                            Some(tok_hash),
+                            Some(pid),
+                        ) {
                             slot_id = Some(id);
                             shm_name = mux.shm_name(id).unwrap_or("").to_string();
                             shm_ok = true;
@@ -1074,8 +1441,12 @@ fn dispatch_rpc(
                         drop(mux);
                         if let Some(id) = slot_id {
                             state.shared.rbac.set_shm_slot(&session.session_id, Some(id));
-                            let arena = state.shared.shm_mux.lock().expect("shm_mux").arena(id).cloned();
-                            if let Some(arena) = arena { state.shared.spawn_slot_listener(id, arena); }
+                            let arena = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                                .arena(id)
+                                .cloned();
+                            if let Some(arena) = arena {
+                                state.shared.spawn_slot_listener(id, arena);
+                            }
                         }
                     }
                     MsgValue::Map(vec![
@@ -1090,30 +1461,61 @@ fn dispatch_rpc(
                         (MsgValue::Str("shm_name".into()), MsgValue::Str(shm_name)),
                     ])
                 }
-                Err(e) => MsgValue::Map(vec![
-                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
-                    (MsgValue::Str("code".into()), MsgValue::Str("POLICY_BLOCKED".into())),
-                    (MsgValue::Str("error".into()), MsgValue::Str(e.to_string())),
-                ]),
+                Err(e) => {
+                    return policy_blocked_response(e.to_string(), t0.elapsed().as_nanos() as u64);
+                }
             }
         }
         "rde_session_close" => {
             let sid = as_str(map_get(params, "session_id")).unwrap_or("").to_string();
-            let closed = state.shared.rbac.close_session(&sid);
-            if closed {
-                let slots: Vec<u16> = state.shared.shm_mux.lock().expect("shm_mux").slot_for_session(&sid).into_iter().collect();
-                for id in slots { state.shared.stop_slot_listener(id); }
-                state.shared.shm_mux.lock().expect("shm_mux").release_session(&sid);
+            match state.shared.rbac.close_session_authorized(&sid, session_token) {
+                Ok((closed, _slot_opt)) => {
+                    if closed {
+                        let slots: Vec<u16> = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                            .slot_for_session(&sid)
+                            .into_iter()
+                            .collect();
+                        let mut deferred_self = false;
+                        for id in slots {
+                            if state.shared.stop_slot_listener(id) {
+                                deferred_self = true;
+                            }
+                        }
+                        if !deferred_self {
+                            lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                                .release_session(&sid);
+                        }
+                    }
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("closed".into()), MsgValue::Bool(closed)),
+                    ])
+                }
+                Err(pb) => {
+                    return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+                }
             }
-            MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("closed".into()), MsgValue::Bool(closed))])
         }
         "rde_session_revoke" => {
             let sid = as_str(map_get(params, "session_id")).unwrap_or("").to_string();
-            let slot = state.shared.rbac.revoke_session(&sid);
-            if let Some(id) = slot { state.shared.stop_slot_listener(id); }
-            state.shared.shm_mux.lock().expect("shm_mux").release_session(&sid);
-            if let Some(id) = slot { state.shared.shm_mux.lock().expect("shm_mux").revoke_slot(id); }
-            MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("revoked".into()), MsgValue::Bool(slot.is_some()))])
+            let (revoked, slot) = state.shared.rbac.revoke_session(&sid);
+            let mut deferred_self = false;
+            if let Some(id) = slot {
+                if state.shared.stop_slot_listener(id) {
+                    deferred_self = true;
+                } else {
+                    lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                        .revoke_slot(id);
+                }
+            }
+            if !deferred_self {
+                lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                    .release_session(&sid);
+            }
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("revoked".into()), MsgValue::Bool(revoked)),
+            ])
         }
         "rde_list_sessions" => {
             let sessions = state.shared.rbac.list_sessions();
@@ -1128,7 +1530,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("sessions".into()), MsgValue::Array(arr))])
         }
         "rde_shm_slots" => {
-            let mux = state.shared.shm_mux.lock().expect("shm_mux");
+            let mux = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries);
             let slots: Vec<MsgValue> = (0..wright_kerneld::shm_mux::MAX_SHM_SLOTS as u16).map(|id| {
                 let s = mux.slot(id);
                 MsgValue::Map(vec![
@@ -1138,6 +1540,7 @@ fn dispatch_rpc(
                     (MsgValue::Str("session_id".into()), s.and_then(|x| x.session_id.clone()).map(MsgValue::Str).unwrap_or(MsgValue::Nil)),
                     (MsgValue::Str("frames_rx".into()), MsgValue::Uint(s.map(|x| x.telemetry.frames_rx).unwrap_or(0))),
                     (MsgValue::Str("frames_tx".into()), MsgValue::Uint(s.map(|x| x.telemetry.frames_tx).unwrap_or(0))),
+                    (MsgValue::Str("crc_frames_checked".into()), MsgValue::Uint(s.map(|x| x.telemetry.crc_frames_checked).unwrap_or(0))),
                     (MsgValue::Str("crc_errors".into()), MsgValue::Uint(s.map(|x| x.telemetry.crc_errors).unwrap_or(0))),
                 ])
             }).collect();
@@ -1149,7 +1552,9 @@ fn dispatch_rpc(
             ])
         }
         "rde_audit_log" => {
-            let limit = as_u64(map_get(params, "limit")).unwrap_or(128) as usize;
+            let limit = as_u64(map_get(params, "limit"))
+                .unwrap_or(128)
+                .min(AUDIT_RING_CAPACITY as u64) as usize;
             let rbac = &state.shared.rbac;
             let events: Vec<MsgValue> = rbac.audit_log(limit).into_iter().map(|e| MsgValue::Map(vec![
                 (MsgValue::Str("seq".into()), MsgValue::Uint(e.seq)),
@@ -1158,6 +1563,7 @@ fn dispatch_rpc(
                 (MsgValue::Str("tier".into()), MsgValue::Uint(e.tier.level() as u64)),
                 (MsgValue::Str("method".into()), MsgValue::Str(e.method)),
                 (MsgValue::Str("decision".into()), MsgValue::Str(e.decision.as_str().into())),
+                (MsgValue::Str("prev_hash".into()), MsgValue::Str(e.prev_hash)),
                 (MsgValue::Str("entry_hash".into()), MsgValue::Str(e.entry_hash)),
                 (MsgValue::Str("detail".into()), MsgValue::Str(e.detail)),
             ])).collect();
@@ -1208,6 +1614,31 @@ fn dispatch_rpc(
                 return (err_response("SHM arena disabled on this daemon", ns), ns);
             }
         },
+        "set_workspace_root" => {
+            let root_str = as_str(map_get(params, "workspace_root"))
+                .or_else(|| as_str(map_get(params, "repo_root")))
+                .unwrap_or("");
+            if root_str.is_empty() {
+                *lock_or_recover(&state.shared.active_workspace_root, &state.shared.lock_poison_recoveries) = None;
+                MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))])
+            } else if let Ok(canon) = fs::canonicalize(Path::new(root_str)) {
+                if is_unbounded_workspace_root(&canon) {
+                    return policy_blocked_response(
+                        format!("WorkspaceNotSelected: '{}' is too broad", canon.display()),
+                        t0.elapsed().as_nanos() as u64,
+                    );
+                }
+                let recovered = recover_incomplete_transactions(&canon);
+                *lock_or_recover(&state.shared.active_workspace_root, &state.shared.lock_poison_recoveries) = Some(canon);
+                MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("recovered_transactions".into()), MsgValue::Uint(recovered as u64)),
+                ])
+            } else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid workspace_root: {root_str}"), ns), ns);
+            }
+        }
         "watch_workspace" => {
             let Some(root_str) = as_str(map_get(params, "repo_root"))
                 .or_else(|| as_str(map_get(params, "path")))
@@ -1215,20 +1646,23 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'repo_root' or 'path'", ns), ns);
             };
-            if let Ok(canon) = fs::canonicalize(Path::new(root_str))
-                && is_unbounded_workspace_root(&canon)
-            {
-                let ns = t0.elapsed().as_nanos() as u64;
-                return (
-                    err_response(
-                        format!(
-                            "WorkspaceNotSelected: '{}' is too broad to watch; open a project subdirectory",
-                            canon.display()
+            if let Ok(canon) = fs::canonicalize(Path::new(root_str)) {
+                if is_unbounded_workspace_root(&canon) {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        err_response(
+                            format!(
+                                "WorkspaceNotSelected: '{}' is too broad to watch; open a project subdirectory",
+                                canon.display()
+                            ),
+                            ns,
                         ),
                         ns,
-                    ),
-                    ns,
-                );
+                    );
+                }
+                let _ = recover_incomplete_transactions(&canon);
+                *lock_or_recover(&state.shared.active_workspace_root, &state.shared.lock_poison_recoveries) =
+                    Some(canon);
             }
             let Some(ref w) = state.shared.watcher else {
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -1250,11 +1684,27 @@ fn dispatch_rpc(
                 }
             }
         }
+        "watch_path" => {
+            let Some(path_str) = as_str(map_get(params, "path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'path'", ns), ns);
+            };
+            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, path_str, t0) {
+                return resp_err;
+            }
+            if let Some(ref w) = state.shared.watcher {
+                w.watch_path(path_str);
+            }
+            MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))])
+        }
         "open_buffer" => {
             let Some(path_str) = as_str(map_get(params, "path")) else {
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'path'", ns), ns);
             };
+            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, path_str, t0) {
+                return resp_err;
+            }
             state.sync_fs_generation();
             if let Some(ref w) = state.shared.watcher {
                 w.watch_path(path_str);
@@ -1267,13 +1717,14 @@ fn dispatch_rpc(
                     return (err_response(e.to_string(), ns), ns);
                 }
             };
-            let buf = match OwnedBuffer::open(path) {
+            let (buf, full_byte_len, _) = match OwnedBuffer::open_bounded(path, MAX_BUFFER_READ_BYTES) {
                 Ok(b) => b,
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (err_response(e.to_string(), ns), ns);
                 }
             };
+            let truncated_read_only = full_byte_len > MAX_EDITOR_DISPLAY_BYTES as u64;
             let bytes = buf.as_bytes();
             let sha = hex_32(&buf.sha256());
             let probe = &bytes[..bytes.len().min(8192)];
@@ -1297,6 +1748,7 @@ fn dispatch_rpc(
                 detect_language(path, bytes)
             };
             if bin_class.is_none()
+                && !truncated_read_only
                 && let Ok(parser) = state.ensure_parser()
                 && let Ok((lang, mut spans)) = parser.extract_proximity(path, bytes, 0)
             {
@@ -1341,6 +1793,8 @@ fn dispatch_rpc(
                 (MsgValue::Str("lang".into()), MsgValue::Str(detected_lang)),
                 (MsgValue::Str("file_kind".into()), MsgValue::Str(file_kind.into())),
                 (MsgValue::Str("byte_len".into()), MsgValue::Uint(byte_len)),
+                (MsgValue::Str("full_byte_len".into()), MsgValue::Uint(full_byte_len)),
+                (MsgValue::Str("truncated_read_only".into()), MsgValue::Bool(truncated_read_only)),
                 (MsgValue::Str("line_count".into()), MsgValue::Uint(line_count)),
                 (MsgValue::Str("sha256".into()), MsgValue::Str(sha)),
                 (
@@ -1975,6 +2429,7 @@ fn dispatch_rpc(
                     return (err_response(format!("invalid repo_root: {e}"), ns), ns);
                 }
             };
+            let _ = recover_incomplete_transactions(&canon_root);
             let Some(MsgValue::Array(raw_files)) = map_get(params, "files") else {
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'files' array", ns), ns);
@@ -1982,10 +2437,10 @@ fn dispatch_rpc(
             let message = as_str(map_get(params, "message")).unwrap_or("verified transaction");
             let auto_snapshot = matches!(map_get(params, "auto_snapshot"), Some(MsgValue::Bool(true)));
 
-            // Stage 1: Path Containment & Duplicate Guard
-            let mut staged: Vec<(String, PathBuf, String, String)> = Vec::with_capacity(raw_files.len());
+            // Stage 1: Path Containment, Bounds & Duplicate Guard
+            let mut staged: Vec<(String, PathBuf, bool, Vec<u8>, String, String)> = Vec::with_capacity(raw_files.len());
             let mut seen_paths = BTreeSet::new();
-            let mut net_lines = 0usize;
+            let mut signed_net_lines: i64 = 0;
             for item in raw_files {
                 let MsgValue::Map(m) = item else {
                     let ns = t0.elapsed().as_nanos() as u64;
@@ -2017,43 +2472,76 @@ fn dispatch_rpc(
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (err_response(format!("duplicate path in transaction: {rel_path}"), ns), ns);
                 }
-                let before_str = if abs_path.exists() {
-                    match OwnedBuffer::open(&abs_path) {
-                        Ok(b) => String::from_utf8_lossy(b.as_bytes()).into_owned(),
+                let existed = abs_path.exists();
+                let (before_bytes, before_str) = if existed {
+                    match OwnedBuffer::open_bounded(&abs_path, MAX_BUFFER_READ_BYTES) {
+                        Ok((b, full_len, truncated)) => {
+                            if truncated || full_len > MAX_BUFFER_READ_BYTES as u64 {
+                                let ns = t0.elapsed().as_nanos() as u64;
+                                return (err_response(format!("target file exceeds {} byte tx cap: {rel_path}", MAX_BUFFER_READ_BYTES), ns), ns);
+                            }
+                            let raw = b.as_bytes().to_vec();
+                            let s = String::from_utf8_lossy(&raw).into_owned();
+                            (raw, s)
+                        }
                         Err(e) => {
                             let ns = t0.elapsed().as_nanos() as u64;
                             return (err_response(e.to_string(), ns), ns);
                         }
                     }
                 } else {
-                    String::new()
+                    (Vec::new(), String::new())
                 };
-                net_lines += before_str.lines().count().abs_diff(new_content.lines().count());
-                staged.push((rel_path, abs_path, before_str, new_content.to_string()));
+                signed_net_lines += new_content.lines().count() as i64 - before_str.lines().count() as i64;
+                staged.push((rel_path, abs_path, existed, before_bytes, before_str, new_content.to_string()));
             }
 
-            // Stage 2: All-or-Nothing Premise Gate BEFORE touching any file on disk
+            // Stage 2: All-or-Nothing Premise Rule + AST Gate BEFORE touching any file on disk
             let file_count = staged.len();
-            let mut all_violations = Vec::new();
-            for (rel_path, _, before_str, after_str) in &staged {
+            let net_abs = signed_net_lines.unsigned_abs() as usize;
+            let mut all_violations: Vec<(String, String)> = Vec::new();
+            for (rel_path, _, _, _, before_str, after_str) in &staged {
                 if let Err(vs) = validate_patch_with_rules(
                     &state.shared.premise_rules,
                     Some(rel_path.as_str()),
                     before_str,
                     after_str,
                     Some(file_count),
-                    Some(net_lines),
+                    Some(net_abs),
                 ) {
-                    all_violations.extend(vs);
+                    for v in vs {
+                        all_violations.push((format!("{:?}", v.kind), v.detail));
+                    }
+                }
+                if let Err(e) = state.ensure_ast_engine() {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(format!("AST validation unavailable for {rel_path}: {e}"), ns), ns);
+                }
+                let eng = state.ast_engine.as_mut().expect("initialized");
+                let ast_res = validate_premise_ast(
+                    eng,
+                    Path::new(rel_path),
+                    before_str,
+                    after_str,
+                    &state.shared.premise_rules,
+                    &[],
+                );
+                if !ast_res.ok {
+                    for v in ast_res.violations {
+                        let kind_str = format!("{:?}", v.kind);
+                        if !all_violations.iter().any(|(k, d)| k == &kind_str && d == &v.detail) {
+                            all_violations.push((kind_str, v.detail));
+                        }
+                    }
                 }
             }
             if !all_violations.is_empty() {
                 let list = all_violations
                     .into_iter()
-                    .map(|v| {
+                    .map(|(kind, detail)| {
                         MsgValue::Map(vec![
-                            (MsgValue::Str("kind".into()), MsgValue::Str(format!("{:?}", v.kind))),
-                            (MsgValue::Str("detail".into()), MsgValue::Str(v.detail)),
+                            (MsgValue::Str("kind".into()), MsgValue::Str(kind)),
+                            (MsgValue::Str("detail".into()), MsgValue::Str(detail)),
                         ])
                     })
                     .collect();
@@ -2072,42 +2560,118 @@ fn dispatch_rpc(
                 );
             }
 
-            // Stage 3: Atomic sibling write + sync_all + rename
-            for (_, abs_path, _, after_str) in &staged {
-                if let Err(e) = atomic_write_synced(abs_path, after_str.as_bytes(), None) {
-                    let ns = t0.elapsed().as_nanos() as u64;
-                    return (err_response(e.to_string(), ns), ns);
-                }
-                state
-                    .buffer_cache
-                    .remove(&abs_path.to_string_lossy().into_owned());
-            }
+            // Stage 3: Pre-image Journal + Atomic Synced Multi-File Writes + Rollback on Failure
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let seq = TX_SEQ.fetch_add(1, Ordering::AcqRel);
+            let tx_id = format!("tx_{now_ms}_{seq}");
+            let tx_dir = canon_root.join(".wright").join("tx").join(&tx_id);
+            let mut journal_entries: Vec<TxJournalFileEntry> = Vec::with_capacity(staged.len());
             if !staged.is_empty() {
-                state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                if let Err(e) = fs::create_dir_all(&tx_dir) {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(format!("failed to create tx journal dir: {e}"), ns), ns);
+                }
+                for (idx, (_, abs_path, existed, before_bytes, _, _)) in staged.iter().enumerate() {
+                    let backup_name = format!("pre_{idx}.bak");
+                    if *existed {
+                        let bpath = tx_dir.join(&backup_name);
+                        if let Err(e) = atomic_write_synced(&bpath, before_bytes, Some(0o600)) {
+                            remove_tx_dir_safely(&tx_dir);
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response(format!("failed writing tx pre-image backup: {e}"), ns), ns);
+                        }
+                    }
+                    journal_entries.push(TxJournalFileEntry {
+                        abs_path: abs_path.clone(),
+                        existed: *existed,
+                        backup_name,
+                    });
+                }
+                if let Err(e) = write_tx_journal(&tx_dir, &tx_id, "IN_PROGRESS", now_ms, &journal_entries) {
+                    remove_tx_dir_safely(&tx_dir);
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(format!("failed writing tx journal: {e}"), ns), ns);
+                }
+
+                let fail_step = TX_FAULT_INJECT_WRITE_STEP.load(Ordering::Acquire);
+                let mut written_count = 0usize;
+                let mut write_err: Option<String> = None;
+                for (idx, (_, abs_path, _, _, _, after_str)) in staged.iter().enumerate() {
+                    if fail_step != 0 && (idx as u64 + 1) == fail_step {
+                        write_err = Some(format!("injected transaction write failure at step {}", idx + 1));
+                        break;
+                    }
+                    if let Err(e) = atomic_write_synced(abs_path, after_str.as_bytes(), None) {
+                        write_err = Some(e.to_string());
+                        break;
+                    }
+                    if let Some(p) = abs_path.parent() {
+                        fsync_dir(p);
+                    }
+                    written_count += 1;
+                    state
+                        .buffer_cache
+                        .remove(&abs_path.to_string_lossy().into_owned());
+                }
+                if let Some(err_str) = write_err {
+                    rollback_tx_dir(&tx_dir, &journal_entries);
+                    let _ = write_tx_journal(&tx_dir, &tx_id, "ROLLED_BACK", now_ms, &journal_entries);
+                    remove_tx_dir_safely(&tx_dir);
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        err_response(
+                            format!("transaction '{tx_id}' rolled back after write failure at file {written_count}: {err_str}"),
+                            ns,
+                        ),
+                        ns,
+                    );
+                }
+                if let Err(e) = write_tx_journal(&tx_dir, &tx_id, "COMMITTED", now_ms, &journal_entries) {
+                    rollback_tx_dir(&tx_dir, &journal_entries);
+                    let _ = write_tx_journal(&tx_dir, &tx_id, "ROLLED_BACK", now_ms, &journal_entries);
+                    remove_tx_dir_safely(&tx_dir);
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(format!("transaction '{tx_id}' rolled back after journal commit failure: {e}"), ns), ns);
+                }
             }
 
             // Stage 4: Optional auto-snapshot into WrightVCS oplog.db
             let mut snapshot_op_hash = MsgValue::Nil;
             if auto_snapshot && canon_root.join(".wright/oplog.db").exists() {
                 if let Err(e) = state.ensure_parser() {
+                    rollback_tx_dir(&tx_dir, &journal_entries);
+                    let _ = write_tx_journal(&tx_dir, &tx_id, "ROLLED_BACK", now_ms, &journal_entries);
+                    remove_tx_dir_safely(&tx_dir);
                     let ns = t0.elapsed().as_nanos() as u64;
-                    return (err_response(e, ns), ns);
+                    return (err_response(format!("transaction '{tx_id}' rolled back after snapshot parser failure: {e}"), ns), ns);
                 }
                 let parser = state.parser.as_mut().expect("initialized");
                 match state.vcs.snapshot(&canon_root, message, parser) {
                     Ok(snap) => snapshot_op_hash = MsgValue::Str(snap.op.op_hash),
                     Err(e) => {
+                        rollback_tx_dir(&tx_dir, &journal_entries);
+                        let _ = write_tx_journal(&tx_dir, &tx_id, "ROLLED_BACK", now_ms, &journal_entries);
+                        remove_tx_dir_safely(&tx_dir);
                         let ns = t0.elapsed().as_nanos() as u64;
-                        return (err_response(e.to_string(), ns), ns);
+                        return (err_response(format!("transaction '{tx_id}' rolled back after snapshot failure: {e}"), ns), ns);
                     }
                 }
+            }
+            if !staged.is_empty() {
+                remove_tx_dir_safely(&tx_dir);
+                state.shared.fs_generation.fetch_add(1, Ordering::Release);
             }
 
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("applied".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("APPLIED".into())),
+                (MsgValue::Str("transaction_id".into()), MsgValue::Str(tx_id)),
                 (MsgValue::Str("files_written".into()), MsgValue::Uint(staged.len() as u64)),
+                (MsgValue::Str("net_lines".into()), MsgValue::Int(signed_net_lines)),
                 (MsgValue::Str("snapshot_op_hash".into()), snapshot_op_hash),
             ])
         }
@@ -2130,8 +2694,11 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response(e, ns), ns);
             }
+            let (r_gen, cancel_flag) = state.shared.begin_reindex(&canon);
             let eng = state.ast_engine.as_mut().expect("initialized");
-            match SemanticGraph::index_workspace(&canon, eng) {
+            let idx_res = SemanticGraph::index_workspace_cancellable(&canon, eng, Some(&cancel_flag));
+            state.shared.finish_reindex(&canon, r_gen);
+            match idx_res {
                 Ok((graph, stats)) => {
                     let mut summary_indices: Vec<usize> = (0..graph.defs.len()).collect();
                     summary_indices.sort_by(|&a, &b| {
@@ -2172,11 +2739,34 @@ fn dispatch_rpc(
                         (MsgValue::Str("top_symbols".into()), MsgValue::Array(top_syms)),
                     ])
                 }
+                Err(e) if e.starts_with("CANCELLED") => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                            (MsgValue::Str("code".into()), MsgValue::Str("CANCELLED".into())),
+                            (MsgValue::Str("error".into()), MsgValue::Str(e)),
+                            (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+                            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                        ]),
+                        ns,
+                    );
+                }
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (err_response(e, ns), ns);
                 }
             }
+        }
+        "reindex_cancel" => {
+            let root_opt = as_str(map_get(params, "workspace_root"))
+                .or_else(|| as_str(map_get(params, "repo_root")))
+                .map(Path::new);
+            let cancelled = state.shared.cancel_reindex(root_opt);
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("cancelled".into()), MsgValue::Uint(cancelled as u64)),
+            ])
         }
         "query_nhop_proximity" => {
             let Some(ws_root) = as_str(map_get(params, "workspace_root"))
@@ -2475,7 +3065,13 @@ fn dispatch_rpc(
             }
         }
         "shell_spawn" => {
-            let cwd = as_str(map_get(params, "cwd")).map(PathBuf::from);
+            let cwd_str = as_str(map_get(params, "cwd"));
+            if let Some(c) = cwd_str {
+                if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, c, t0) {
+                    return resp_err;
+                }
+            }
+            let cwd = cwd_str.map(PathBuf::from);
             let cols = as_u64(map_get(params, "cols")).unwrap_or(100) as u16;
             let rows = as_u64(map_get(params, "rows")).unwrap_or(28) as u16;
             let shell_profile = as_str(map_get(params, "shell_profile")).map(str::to_string);
@@ -2497,7 +3093,7 @@ fn dispatch_rpc(
                     let ns = t0.elapsed().as_nanos() as u64;
                     let code = match e {
                         SupervisorError::JobLimitReached => "JOB_LIMIT_REACHED",
-                        SupervisorError::PolicyDenied(_) => "POLICY_DENIED",
+                        SupervisorError::PolicyDenied(_) => "POLICY_BLOCKED",
                         SupervisorError::NotFound(_) => "NOT_FOUND",
                         _ => "SPAWN_FAILED",
                     };
@@ -2578,7 +3174,7 @@ fn dispatch_rpc(
                     let ns = t0.elapsed().as_nanos() as u64;
                     let code = match e {
                         SupervisorError::JobLimitReached => "JOB_LIMIT_REACHED",
-                        SupervisorError::PolicyDenied(_) => "POLICY_DENIED",
+                        SupervisorError::PolicyDenied(_) => "POLICY_BLOCKED",
                         SupervisorError::NotFound(_) => "NOT_FOUND",
                         _ => "SPAWN_FAILED",
                     };
@@ -3196,13 +3792,12 @@ fn dispatch_rpc(
                 &state.shared.premise_rules,
             ) {
                 Ok(run) => {
-                    let sess = state
-                        .shared
-                        .pipeline
-                        .lock()
-                        .expect("pipeline engine lock")
-                        .active_agent_session()
-                        .cloned();
+                    let sess = lock_or_recover(
+                        &state.shared.pipeline,
+                        &state.shared.lock_poison_recoveries,
+                    )
+                    .active_agent_session()
+                    .cloned();
                     pipeline_run_to_msg(run, sess)
                 }
                 Err(PipelineError::PolicyBlocked(msg)) => {
@@ -3235,13 +3830,12 @@ fn dispatch_rpc(
                 &state.shared.premise_rules,
             ) {
                 Ok(run) => {
-                    let sess = state
-                        .shared
-                        .pipeline
-                        .lock()
-                        .expect("pipeline engine lock")
-                        .active_agent_session()
-                        .cloned();
+                    let sess = lock_or_recover(
+                        &state.shared.pipeline,
+                        &state.shared.lock_poison_recoveries,
+                    )
+                    .active_agent_session()
+                    .cloned();
                     pipeline_run_to_msg(run, sess)
                 }
                 Err(PipelineError::PolicyBlocked(msg)) => {
@@ -3267,7 +3861,7 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'pipeline_id'", ns), ns);
             };
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let mut eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             match eng.pause_pipeline(pid) {
                 Ok(run) => {
                     let sess = eng.active_agent_session().cloned();
@@ -3290,13 +3884,12 @@ fn dispatch_rpc(
                 pid,
             ) {
                 Ok(run) => {
-                    let sess = state
-                        .shared
-                        .pipeline
-                        .lock()
-                        .expect("pipeline engine lock")
-                        .active_agent_session()
-                        .cloned();
+                    let sess = lock_or_recover(
+                        &state.shared.pipeline,
+                        &state.shared.lock_poison_recoveries,
+                    )
+                    .active_agent_session()
+                    .cloned();
                     pipeline_run_to_msg(run, sess)
                 }
                 Err(e) => {
@@ -3307,7 +3900,7 @@ fn dispatch_rpc(
         }
         "pipeline_status" => {
             let pid_opt = as_str(map_get(params, "pipeline_id"));
-            let eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             let sess = eng.active_agent_session().cloned();
             if let Some(pid) = pid_opt {
                 match eng.get_run(pid).cloned() {
@@ -3326,7 +3919,7 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'bundle_id'", ns), ns);
             };
-            let eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             match eng.get_bundle(bid).cloned() {
                 Some(b) => bundle_to_msg(b),
                 None => {
@@ -3347,8 +3940,9 @@ fn dispatch_rpc(
                 return (err_response("missing 'bundle_id'", ns), ns);
             };
             let pid_opt = as_str(map_get(params, "pipeline_id"));
+            let _ = state.ensure_parser();
             let res = {
-                let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+                let mut eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
                 eng.apply_bundle(
                     Path::new(ws_root),
                     bid,
@@ -3415,7 +4009,7 @@ fn dispatch_rpc(
                 return (err_response("missing 'bundle_id'", ns), ns);
             };
             let pid_opt = as_str(map_get(params, "pipeline_id"));
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let mut eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             let ok = eng.discard_bundle(bid, pid_opt);
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(ok)),
@@ -3436,7 +4030,7 @@ fn dispatch_rpc(
                 _ => Vec::new(),
             };
             let allow_agents = matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let mut eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             match eng.attach_agent(agent_name, caps, allow_agents) {
                 Ok(sess) => agent_session_to_msg(Some(&sess)),
                 Err(e) => {
@@ -3447,7 +4041,7 @@ fn dispatch_rpc(
         }
         "detach_agent" => {
             let sid = as_str(map_get(params, "session_id"));
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let mut eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             let prev = eng.detach_agent(sid);
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -3505,7 +4099,7 @@ fn dispatch_rpc(
                     rationale: rat,
                 });
             }
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let mut eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             match eng.submit_agent_proposal(
                 sid,
                 Path::new(ws_root),
@@ -3544,11 +4138,14 @@ fn dispatch_rpc(
             }
         }
         "agent_status" => {
-            let eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             agent_session_to_msg(eng.active_agent_session())
         }
         "intel_complete" => {
             let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
+                return resp_err;
+            }
             let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
@@ -3575,7 +4172,7 @@ fn dispatch_rpc(
                 prefix_opt,
             );
             {
-                let mut mux = state.shared.lsp_mux.lock().expect("lsp_mux lock");
+                let mut mux = lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries);
                 mux.record_tier_a();
                 if use_lsp {
                     let lang = detect_language(Path::new(file_path), content.as_bytes());
@@ -3615,6 +4212,9 @@ fn dispatch_rpc(
         }
         "intel_hover" => {
             let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
+                return resp_err;
+            }
             let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
@@ -3630,7 +4230,7 @@ fn dispatch_rpc(
                 .as_ref()
                 .and_then(|c| state.semantic_graphs.get(c).map(|(_, g)| g));
 
-            state.shared.lsp_mux.lock().expect("lsp_mux lock").record_tier_a();
+            lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries).record_tier_a();
             let h = intel_hover(
                 graph_opt,
                 canon_ws.as_deref(),
@@ -3655,6 +4255,9 @@ fn dispatch_rpc(
         }
         "intel_definition" => {
             let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
+                return resp_err;
+            }
             let ws_opt = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
@@ -3670,7 +4273,7 @@ fn dispatch_rpc(
                 .as_ref()
                 .and_then(|c| state.semantic_graphs.get(c).map(|(_, g)| g));
 
-            state.shared.lsp_mux.lock().expect("lsp_mux lock").record_tier_a();
+            lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries).record_tier_a();
             let locs = intel_definition(
                 graph_opt,
                 canon_ws.as_deref(),
@@ -3704,11 +4307,14 @@ fn dispatch_rpc(
         }
         "intel_diagnostics" => {
             let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
+                return resp_err;
+            }
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| fs::read_to_string(file_path).unwrap_or_default());
             let baseline = as_str(map_get(params, "baseline_content"));
-            state.shared.lsp_mux.lock().expect("lsp_mux lock").record_tier_a();
+            lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries).record_tier_a();
             let diags = intel_diagnostics(
                 Path::new(file_path),
                 &content,
@@ -3736,6 +4342,9 @@ fn dispatch_rpc(
         }
         "intel_quick_fixes" => {
             let file_path = as_str(map_get(params, "file_path")).unwrap_or("buffer.rs");
+            if let Err(resp_err) = enforce_workspace_confinement(state, params, caller_tier, file_path, t0) {
+                return resp_err;
+            }
             let ws_opt = as_str(map_get(params, "workspace_root")).and_then(|w| fs::canonicalize(w).ok());
             let content = as_str(map_get(params, "content"))
                 .map(|s| s.to_string())
@@ -3743,7 +4352,7 @@ fn dispatch_rpc(
             let baseline = as_str(map_get(params, "baseline_content"));
             let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
 
-            state.shared.lsp_mux.lock().expect("lsp_mux lock").record_tier_a();
+            lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries).record_tier_a();
             let fixes = intel_quick_fixes(
                 ws_opt.as_deref(),
                 Path::new(file_path),
@@ -3774,7 +4383,7 @@ fn dispatch_rpc(
             ])
         }
         "lsp_status" => {
-            let rep = state.shared.lsp_mux.lock().expect("lsp_mux lock").status_report();
+            let rep = lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries).status_report();
             let srv_arr: Vec<MsgValue> = rep
                 .servers
                 .into_iter()
@@ -4335,7 +4944,7 @@ fn dispatch_rpc(
                     }
                 }
             }
-            let mut eng = state.shared.pipeline.lock().expect("pipeline engine lock");
+            let mut eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             match workspace_replace_quarantine(
                 Path::new(ws),
                 query,
@@ -4530,6 +5139,65 @@ fn pipeline_run_to_msg(run: PipelineRun, sess: Option<AgentSession>) -> MsgValue
     ])
 }
 
+fn dispatch_rpc_isolated(
+    req: &MsgValue,
+    state: &mut KernelWorkerState,
+    caller_fd: Option<RawFd>,
+) -> (MsgValue, u64) {
+    let t0 = Instant::now();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_rpc(req, state, caller_fd)
+    })) {
+        Ok(res) => res,
+        Err(_) => {
+            state.shared.isolated_panics.fetch_add(1, Ordering::AcqRel);
+            let ns = t0.elapsed().as_nanos() as u64;
+            (
+                MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (
+                        MsgValue::Str("code".into()),
+                        MsgValue::Str("INTERNAL_PANIC_ISOLATED".into()),
+                    ),
+                    (
+                        MsgValue::Str("error".into()),
+                        MsgValue::Str("worker handler panic isolated".into()),
+                    ),
+                    (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+                    (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                ]),
+                ns,
+            )
+        }
+    }
+}
+
+fn encode_shm_bounded_response(resp: &MsgValue, t0: Instant) -> Vec<u8> {
+    match encode_raw(resp) {
+        Ok(bytes) if bytes.len() <= SHM_SLOT_PAYLOAD_CAP => bytes,
+        _ => {
+            let ns = t0.elapsed().as_nanos() as u64;
+            let spill = MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                (
+                    MsgValue::Str("code".into()),
+                    MsgValue::Str("SHM_RESPONSE_TOO_LARGE_SPILL_UDS".into()),
+                ),
+                (
+                    MsgValue::Str("error".into()),
+                    MsgValue::Str(format!(
+                        "encoded SHM response exceeds {} byte cap; spill to UDS",
+                        SHM_SLOT_PAYLOAD_CAP
+                    )),
+                ),
+                (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+                (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+            ]);
+            encode_raw(&spill).unwrap_or_default()
+        }
+    }
+}
+
 fn spawn_shm_worker(shared: Arc<SharedKernelContext>) -> Option<std::thread::JoinHandle<()>> {
     let arena = shared.shm.clone()?;
     Some(std::thread::spawn(move || {
@@ -4539,6 +5207,7 @@ fn spawn_shm_worker(shared: Arc<SharedKernelContext>) -> Option<std::thread::Joi
         loop {
             match arena.wait_slot_epoch(arena.req_slot(), expected_seq, seen_epoch) {
                 SlotWait::Ready(seq) => {
+                    let t_slot = Instant::now();
                     state.shared.shm_crc_frames_checked.fetch_add(1, Ordering::Relaxed);
                     let expected_crc = arena.req_slot().payload_crc32c;
                     let len = arena.req_slot().payload_len as usize;
@@ -4566,14 +5235,13 @@ fn spawn_shm_worker(shared: Arc<SharedKernelContext>) -> Option<std::thread::Joi
                         )
                     } else {
                         match decode_raw(raw_req) {
-                            Ok(req) => dispatch_rpc(&req, &mut state, None),
+                            Ok(req) => dispatch_rpc_isolated(&req, &mut state, None),
                             Err(e) => (err_response(format!("decode error: {e}"), 0), 0),
                         }
                     };
                     if arena.ring_epoch() == seen_epoch {
-                        if let Ok(out_bytes) = encode_raw(&resp) {
-                            let _ = arena.publish_resp(seq, &out_bytes, kernel_ns);
-                        }
+                        let out_bytes = encode_shm_bounded_response(&resp, t_slot);
+                        let _ = arena.publish_resp(seq, &out_bytes, kernel_ns);
                         arena.req_slot().ack_seq.store(seq, Ordering::Release);
                         expected_seq = seq + 1;
                     } else {
@@ -4611,6 +5279,7 @@ pub(crate) fn read_framed_stream(stream: &mut UnixStream) -> std::io::Result<Opt
     Ok(Some(out))
 }
 
+#[cfg(test)]
 fn handle_one_request(stream: &mut UnixStream, state: &mut KernelWorkerState) -> bool {
     let framed = match read_framed_stream(stream) {
         Ok(Some(f)) => f,
@@ -4618,7 +5287,7 @@ fn handle_one_request(stream: &mut UnixStream, state: &mut KernelWorkerState) ->
     };
     let caller_fd = Some(stream.as_raw_fd());
     let (resp, _ns) = match decode_frame(&framed) {
-        Ok(req) => dispatch_rpc(&req, state, caller_fd),
+        Ok(req) => dispatch_rpc_isolated(&req, state, caller_fd),
         Err(e) => (err_response(format!("decode error: {e}"), 0), 0),
     };
     match encode_frame(&resp) {
@@ -4639,6 +5308,173 @@ fn serve_uds(sock_path: &Path, shared: Arc<SharedKernelContext>, once: bool) -> 
     serve_uds_with_stop(sock_path, shared, once, &SHUTDOWN)
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RpcLane {
+    FastControl,
+    HeavyIo,
+}
+
+fn classify_rpc_lane(req: &MsgValue) -> RpcLane {
+    let MsgValue::Map(root) = req else {
+        return RpcLane::FastControl;
+    };
+    let Some(method) = as_str(map_get(root, "method")) else {
+        return RpcLane::FastControl;
+    };
+    if method.starts_with("rde_")
+        || matches!(
+            method,
+            "ping"
+                | "validate_premise"
+                | "validate_premise_ast"
+                | "list_shell_profiles"
+                | "job_read"
+                | "job_write"
+                | "job_resize"
+                | "job_interrupt"
+                | "job_list"
+                | "job_cancel"
+                | "job_diagnostics"
+                | "pipeline_kill"
+                | "reindex_cancel"
+                | "negotiate_shm"
+                | "set_workspace_root"
+        )
+    {
+        RpcLane::FastControl
+    } else {
+        RpcLane::HeavyIo
+    }
+}
+
+struct RpcTask {
+    client_uid: u64,
+    caller_fd: RawFd,
+    req: MsgValue,
+    req_id: Option<MsgValue>,
+    enqueued_at: Instant,
+}
+
+struct RpcDone {
+    client_uid: u64,
+    framed_bytes: Vec<u8>,
+}
+
+struct ClientConn {
+    uid: u64,
+    fd: RawFd,
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+    write_queue: VecDeque<Vec<u8>>,
+    write_offset: usize,
+    eof_read: bool,
+}
+
+impl ClientConn {
+    fn new(uid: u64, stream: UnixStream) -> Self {
+        let fd = stream.as_raw_fd();
+        Self {
+            uid,
+            fd,
+            stream,
+            read_buf: Vec::new(),
+            write_queue: VecDeque::new(),
+            write_offset: 0,
+            eof_read: false,
+        }
+    }
+
+    fn flush_writes(&mut self) -> bool {
+        while let Some(front) = self.write_queue.front() {
+            match self.stream.write(&front[self.write_offset..]) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    self.write_offset += n;
+                    if self.write_offset >= front.len() {
+                        self.write_queue.pop_front();
+                        self.write_offset = 0;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
+fn create_nonblocking_wakeup_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element `c_int` buffer.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` succeeded and returned unique owned fds.
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+fn spawn_lane_workers(
+    name_prefix: &str,
+    worker_count: usize,
+    rx: Arc<Mutex<mpsc::Receiver<RpcTask>>>,
+    tx_done: mpsc::Sender<RpcDone>,
+    wake_write_fd: RawFd,
+    shared: Arc<SharedKernelContext>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let mut handles = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        let rx_c = Arc::clone(&rx);
+        let tx_done_c = tx_done.clone();
+        let shared_c = Arc::clone(&shared);
+        let h = std::thread::Builder::new()
+            .name(format!("{name_prefix}-{idx}"))
+            .spawn(move || {
+                let mut state = KernelWorkerState::new(shared_c);
+                loop {
+                    let task = {
+                        let guard = rx_c.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(task) = task else {
+                        break;
+                    };
+                    let queue_wait_ns = task.enqueued_at.elapsed().as_nanos() as u64;
+                    let exec_t0 = Instant::now();
+                    let (mut resp, _kns) =
+                        dispatch_rpc_isolated(&task.req, &mut state, Some(task.caller_fd));
+                    let exec_ns = exec_t0.elapsed().as_nanos() as u64;
+                    if let MsgValue::Map(ref mut entries) = resp {
+                        entries.push((MsgValue::Str("queue_wait_ns".into()), MsgValue::Uint(queue_wait_ns)));
+                        entries.push((MsgValue::Str("exec_ns".into()), MsgValue::Uint(exec_ns)));
+                        if let Some(ref rid) = task.req_id {
+                            entries.push((MsgValue::Str("request_id".into()), rid.clone()));
+                        }
+                    }
+                    if let Ok(out_bytes) = encode_frame(&resp) {
+                        let _ = tx_done_c.send(RpcDone {
+                            client_uid: task.client_uid,
+                            framed_bytes: out_bytes,
+                        });
+                        let byte = [1u8; 1];
+                        // SAFETY: `wake_write_fd` stays open until all workers join.
+                        unsafe {
+                            libc::write(
+                                wake_write_fd,
+                                byte.as_ptr().cast::<libc::c_void>(),
+                                1,
+                            );
+                        }
+                    }
+                }
+            })
+            .expect("spawn kernel lane worker");
+        handles.push(h);
+    }
+    handles
+}
+
 fn serve_uds_with_stop(
     sock_path: &Path,
     shared: Arc<SharedKernelContext>,
@@ -4655,34 +5491,66 @@ fn serve_uds_with_stop(
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
 
-    let shm_handle = spawn_shm_worker(Arc::clone(&shared));
-    let mut state = KernelWorkerState::new(Arc::clone(&shared));
+    let (wake_read_fd, wake_write_fd) = create_nonblocking_wakeup_pipe()?;
+    let (tx_fast, rx_fast) = mpsc::sync_channel::<RpcTask>(256);
+    let (tx_heavy, rx_heavy) = mpsc::sync_channel::<RpcTask>(32);
+    let (tx_done, rx_done) = mpsc::channel::<RpcDone>();
 
-    let mut clients: Vec<UnixStream> = Vec::new();
+    let shm_handle = spawn_shm_worker(Arc::clone(&shared));
+    let mut worker_handles = spawn_lane_workers(
+        "wright-fast",
+        2,
+        Arc::new(Mutex::new(rx_fast)),
+        tx_done.clone(),
+        wake_write_fd.as_raw_fd(),
+        Arc::clone(&shared),
+    );
+    worker_handles.extend(spawn_lane_workers(
+        "wright-heavy",
+        2,
+        Arc::new(Mutex::new(rx_heavy)),
+        tx_done.clone(),
+        wake_write_fd.as_raw_fd(),
+        Arc::clone(&shared),
+    ));
+
+    let mut clients: Vec<ClientConn> = Vec::new();
+    let mut next_uid = 1u64;
     let mut served_any = false;
+    let mut last_inotify_check = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
-        let mut pfds = Vec::with_capacity(2 + clients.len());
+        let mut pfds = Vec::with_capacity(3 + clients.len());
         pfds.push(libc::pollfd {
             fd: listener.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         });
+        pfds.push(libc::pollfd {
+            fd: wake_read_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
         let inotify_slot = if let Some(ref w) = shared.watcher {
+            let idx = pfds.len();
             pfds.push(libc::pollfd {
                 fd: w.fd,
                 events: libc::POLLIN,
                 revents: 0,
             });
-            Some(1usize)
+            Some(idx)
         } else {
             None
         };
         let client_base = pfds.len();
         for c in &clients {
+            let mut ev = if c.eof_read { 0 } else { libc::POLLIN };
+            if !c.write_queue.is_empty() {
+                ev |= libc::POLLOUT;
+            }
             pfds.push(libc::pollfd {
-                fd: c.as_raw_fd(),
-                events: libc::POLLIN,
+                fd: c.fd,
+                events: ev,
                 revents: 0,
             });
         }
@@ -4694,51 +5562,161 @@ fn serve_uds_with_stop(
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(err);
+            break;
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            let mut drain_buf = [0u8; 256];
+            loop {
+                // SAFETY: `drain_buf` is valid for non-blocking pipe drain.
+                let n = unsafe {
+                    libc::read(
+                        wake_read_fd.as_raw_fd(),
+                        drain_buf.as_mut_ptr().cast::<libc::c_void>(),
+                        drain_buf.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
         }
 
         if let Some(islot) = inotify_slot
             && (pfds[islot].revents & libc::POLLIN) != 0
-            && let Some(ref w) = shared.watcher
         {
-            let changed = w.drain_events();
-            if !changed.is_empty() {
-                for p in &changed {
-                    state.buffer_cache.remove(p);
-                }
+            let _ = shared.drain_inotify_updates();
+            last_inotify_check = Instant::now();
+        } else if last_inotify_check.elapsed() >= Duration::from_millis(INOTIFY_COALESCE_WINDOW_MS)
+            && let Some(ref w) = shared.watcher
+            && w.has_watched_roots()
+        {
+            let (batched, ov) = w.poll_coalesced_graph_batch(false);
+            if !batched.is_empty() || ov {
+                shared.record_graph_deltas(&batched, ov);
                 shared.fs_generation.fetch_add(1, Ordering::Release);
-                state.seen_fs_gen = shared.fs_generation.load(Ordering::Acquire);
             }
+            last_inotify_check = Instant::now();
         }
 
         if (pfds[0].revents & libc::POLLIN) != 0 {
             loop {
                 match listener.accept() {
                     Ok((stream, _addr)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                        clients.push(stream);
+                        let _ = stream.set_nonblocking(true);
+                        let uid = next_uid;
+                        next_uid += 1;
+                        clients.push(ClientConn::new(uid, stream));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e),
+                    Err(_) => break,
                 }
             }
         }
 
-        let mut keep = Vec::with_capacity(clients.len());
-        for (idx, mut client) in clients.into_iter().enumerate() {
+        for (idx, c) in clients.iter_mut().enumerate() {
             let revents = pfds.get(client_base + idx).map(|p| p.revents).unwrap_or(0);
-            if (revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                let fd = client.as_raw_fd();
-                if handle_one_request(&mut client, &mut state) {
-                    served_any = true;
-                    keep.push(client);
-                } else {
-                    shared.release_shm_lease_for_fd(fd);
+            if (revents & libc::POLLIN) != 0 && !c.eof_read {
+                let mut tmp = [0u8; 8192];
+                loop {
+                    match c.stream.read(&mut tmp) {
+                        Ok(0) => {
+                            c.eof_read = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            if c.read_buf.len() + n > MAX_FRAME_BYTES + 4 {
+                                c.eof_read = true;
+                                c.read_buf.clear();
+                                break;
+                            }
+                            c.read_buf.extend_from_slice(&tmp[..n]);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            c.eof_read = true;
+                            break;
+                        }
+                    }
                 }
+                while c.read_buf.len() >= 4 {
+                    let body_len = u32::from_be_bytes([
+                        c.read_buf[0],
+                        c.read_buf[1],
+                        c.read_buf[2],
+                        c.read_buf[3],
+                    ]) as usize;
+                    if body_len > MAX_FRAME_BYTES {
+                        c.eof_read = true;
+                        c.read_buf.clear();
+                        break;
+                    }
+                    if c.read_buf.len() < 4 + body_len {
+                        break;
+                    }
+                    let frame: Vec<u8> = c.read_buf.drain(..4 + body_len).collect();
+                    served_any = true;
+                    match decode_frame(&frame) {
+                        Ok(req) => {
+                            let req_id = match &req {
+                                MsgValue::Map(m) => map_get(m, "request_id").cloned(),
+                                _ => None,
+                            };
+                            let lane = classify_rpc_lane(&req);
+                            let task = RpcTask {
+                                client_uid: c.uid,
+                                caller_fd: c.fd,
+                                req,
+                                req_id: req_id.clone(),
+                                enqueued_at: Instant::now(),
+                            };
+                            let send_res = match lane {
+                                RpcLane::FastControl => tx_fast.try_send(task),
+                                RpcLane::HeavyIo => tx_heavy.try_send(task),
+                            };
+                            if let Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) = send_res {
+                                let mut entries = vec![
+                                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                                    (MsgValue::Str("code".into()), MsgValue::Str("BUSY_BACKPRESSURE".into())),
+                                    (MsgValue::Str("error".into()), MsgValue::Str("kernel worker queue saturated; retry".into())),
+                                    (MsgValue::Str("kernel_us".into()), MsgValue::Uint(0)),
+                                    (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(0)),
+                                ];
+                                if let Some(rid) = req_id {
+                                    entries.push((MsgValue::Str("request_id".into()), rid));
+                                }
+                                if let Ok(ob) = encode_frame(&MsgValue::Map(entries)) {
+                                    c.write_queue.push_back(ob);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(ob) = encode_frame(&err_response(format!("decode error: {e}"), 0)) {
+                                c.write_queue.push_back(ob);
+                            }
+                        }
+                    }
+                }
+            }
+            if (revents & (libc::POLLERR | libc::POLLHUP)) != 0 && c.read_buf.is_empty() {
+                c.eof_read = true;
+            }
+        }
+
+        while let Ok(done) = rx_done.try_recv() {
+            if let Some(c) = clients.iter_mut().find(|c| c.uid == done.client_uid) {
+                c.write_queue.push_back(done.framed_bytes);
+            }
+        }
+
+        let mut keep = Vec::with_capacity(clients.len());
+        for mut c in clients {
+            let write_ok = c.flush_writes();
+            if !write_ok || (c.eof_read && c.write_queue.is_empty()) {
+                shared.release_shm_lease_for_fd(c.fd);
             } else {
-                keep.push(client);
+                keep.push(c);
             }
         }
         clients = keep;
@@ -4748,15 +5726,26 @@ fn serve_uds_with_stop(
         }
     }
 
+    drop(tx_fast);
+    drop(tx_heavy);
+    drop(tx_done);
+    for h in worker_handles {
+        let _ = h.join();
+    }
+    drop(wake_read_fd);
+    drop(wake_write_fd);
+
+    shared.stop_all_slot_listeners();
+    lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).stop_all();
     shared.debugger.shutdown_all();
     shared.supervisor.shutdown_all();
     if let Some(ref arena) = shared.shm {
         arena.signal_shutdown();
     }
-        if let Some(h) = shm_handle {
+    if let Some(h) = shm_handle {
         let _ = h.join();
     }
-    shared.lsp_mux.lock().expect("lsp_mux lock").shutdown_all();
+    lock_or_recover(&shared.lsp_mux, &shared.lock_poison_recoveries).shutdown_all();
     let _ = fs::remove_file(sock_path);
     Ok(())
 }
@@ -4850,6 +5839,13 @@ fn main() {
         return;
     }
 
+    if let Ok(cwd) = env::current_dir() {
+        let rec = recover_incomplete_transactions(&cwd);
+        if rec > 0 {
+            eprintln!("recovered {rec} incomplete .wright/tx transactions on startup");
+        }
+    }
+
     let shm = match ShmArena::create_server(&shm_name) {
         Ok(a) => Some(Arc::new(a)),
         Err(e) => {
@@ -4896,10 +5892,10 @@ mod tests {
         assert!(b.check(Some(&obs.session_token), "workspace_replace_quarantine").is_err());
         assert!(b.check(Some(&obs.session_token), "job_spawn").is_err());
         assert!(b.check(Some(&obs.session_token), "git_commit_verified").is_err());
-        // T1 can propose into quarantine but is POLICY_BLOCKED on job_spawn and apply_verified_tx.
+        // T1 can propose into quarantine but is POLICY_BLOCKED on job_spawn and apply_verified_transaction.
         assert!(b.check(Some(&nmi.session_token), "workspace_replace_quarantine").is_ok());
         assert!(b.check(Some(&nmi.session_token), "job_spawn").is_err());
-        assert!(b.check(Some(&nmi.session_token), "apply_verified_tx").is_err());
+        assert!(b.check(Some(&nmi.session_token), "apply_verified_transaction").is_err());
         // VerifierNode T2 can execute but not commit.
         assert!(b.check(Some(&ver.session_token), "job_spawn").is_ok());
         assert!(b.check(Some(&ver.session_token), "git_commit_verified").is_err());
@@ -4909,7 +5905,7 @@ mod tests {
         assert!(b.check(None, "git_commit_verified").is_ok());
 
         // Revoking a session invalidates its token immediately.
-        assert!(b.revoke_session(&obs.session_id).is_some() || b.close_session(&obs.session_id));
+        assert!(b.revoke_session(&obs.session_id).0);
         assert!(b.check(Some(&obs.session_token), "ping").is_err());
 
         // BLAKE3 audit hash chain integrity across every event.
@@ -5787,6 +6783,616 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         srv_thread.join().unwrap();
     }
+
+    struct H21Sandbox {
+        root: PathBuf,
+    }
+
+    impl H21Sandbox {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = PathBuf::from(format!("/tmp/wright-h21-{tag}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&root).expect("mkdir h21 sandbox");
+            Self { root }
+        }
+    }
+
+    impl Drop for H21Sandbox {
+        fn drop(&mut self) {
+            if self.root.to_string_lossy().starts_with("/tmp/wright-h21-") {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    fn spawn_h21_server(
+        sb: &H21Sandbox,
+        tag: &str,
+    ) -> (PathBuf, Arc<SharedKernelContext>, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let sock = sb.root.join("kernel.sock");
+        let db = sb.root.join("caps.db");
+        index_capabilities(&db, Some("/usr/bin:/bin")).expect("caps");
+        let shm_name = format!("/wright-h21-{tag}-{}-{:x}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() & 0xffff_ffff);
+        let shm = Some(Arc::new(ShmArena::create_server(&shm_name).expect("shm")));
+        let prem = sb.root.join("premise.conf");
+        let shared = SharedKernelContext::load(db, &prem, ephemeral_secret(), shm);
+        let shared_c = Arc::clone(&shared);
+        let sock_c = sock.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_uds_with_stop(&sock_c, shared_c, false, &stop_c);
+        });
+        for _ in 0..80 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (sock, shared, stop, handle)
+    }
+
+    #[test]
+    fn test_h1_oversized_file_readonly_no_truncation() {
+        let sb = H21Sandbox::new("h1_oversized");
+        let big = sb.root.join("big_6m.rs");
+        let payload = vec![b'a'; 6 * 1024 * 1024];
+        fs::write(&big, &payload).unwrap();
+
+        let (sock, _shared, stop, handle) = spawn_h21_server(&sb, "ov");
+        let mut client = UnixStream::connect(&sock).unwrap();
+        let r = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("open_buffer".into())),
+                (MsgValue::Str("path".into()), MsgValue::Str(big.to_string_lossy().into_owned())),
+            ]),
+        );
+        let MsgValue::Map(m) = r else { panic!("open_buffer map") };
+        assert_eq!(map_get(&m, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&m, "truncated_read_only"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_u64(map_get(&m, "full_byte_len")), Some(6 * 1024 * 1024));
+        assert_eq!(fs::metadata(&big).unwrap().len(), 6 * 1024 * 1024);
+
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_h1_multifile_tx_injected_failure_rolls_back() {
+        let sb = H21Sandbox::new("h1_tx_rb");
+        let repo = sb.root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let f1 = repo.join("src/a.rs");
+        let f2 = repo.join("src/b.rs");
+        let orig1 = "pub fn a(x: f128) -> f128 { x }\n";
+        let orig2 = "pub fn b(y: f128) -> f128 { y }\n";
+        fs::write(&f1, orig1).unwrap();
+        fs::write(&f2, orig2).unwrap();
+
+        let (sock, _shared, stop, handle) = spawn_h21_server(&sb, "txrb");
+        let mut client = UnixStream::connect(&sock).unwrap();
+
+        TX_FAULT_INJECT_WRITE_STEP.store(2, Ordering::SeqCst);
+        let resp = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("apply_verified_transaction".into())),
+                (MsgValue::Str("repo_root".into()), MsgValue::Str(repo.to_string_lossy().into_owned())),
+                (
+                    MsgValue::Str("files".into()),
+                    MsgValue::Array(vec![
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("path".into()), MsgValue::Str("src/a.rs".into())),
+                            (MsgValue::Str("new_content".into()), MsgValue::Str("pub fn a(x: f128) -> f128 { x + 1.0 }\n".into())),
+                        ]),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("path".into()), MsgValue::Str("src/b.rs".into())),
+                            (MsgValue::Str("new_content".into()), MsgValue::Str("pub fn b(y: f128) -> f128 { y + 2.0 }\n".into())),
+                        ]),
+                    ]),
+                ),
+            ]),
+        );
+        TX_FAULT_INJECT_WRITE_STEP.store(0, Ordering::SeqCst);
+
+        let MsgValue::Map(m) = resp else { panic!("tx map") };
+        assert_eq!(map_get(&m, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+        assert_eq!(fs::read_to_string(&f2).unwrap(), orig2);
+
+        // Also prove startup incomplete journal recovery restores pre-image byte-for-byte.
+        let tx_dir = repo.join(".wright/tx/tx_crash_1");
+        fs::create_dir_all(&tx_dir).unwrap();
+        fs::write(tx_dir.join("pre_0.bak"), orig1.as_bytes()).unwrap();
+        write_tx_journal(
+            &tx_dir,
+            "tx_crash_1",
+            "IN_PROGRESS",
+            1,
+            &[TxJournalFileEntry {
+                abs_path: f1.clone(),
+                existed: true,
+                backup_name: "pre_0.bak".into(),
+            }],
+        )
+        .unwrap();
+        fs::write(&f1, b"CORRUPTED_BEFORE_CRASH").unwrap();
+        assert_eq!(recover_incomplete_transactions(&repo), 1);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), orig1);
+
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_h1_vcs_snapshot_excludes_secrets_and_build_dirs() {
+        let sb = H21Sandbox::new("h1_vcs_sec");
+        let repo = sb.root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join(".ssh")).unwrap();
+        fs::create_dir_all(repo.join("target")).unwrap();
+        fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+
+        fs::write(repo.join(".git/info/exclude"), "*.log\n!.env\n").unwrap();
+        fs::write(repo.join(".env"), "SECRET_TOKEN=12345\n").unwrap();
+        fs::write(repo.join("auth.json"), "{\"token\":\"xyz\"}\n").unwrap();
+        fs::write(repo.join(".ssh/id_ed25519"), "PRIVATE_KEY\n").unwrap();
+        fs::write(repo.join("target/blob.bin"), b"\x7fELF\x00\x01").unwrap();
+        fs::write(repo.join("node_modules/pkg/index.js"), "console.log(1)\n").unwrap();
+        fs::write(repo.join("src/ok.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+        let files = wright_kerneld::vcs::collect_workspace_files(&repo).unwrap();
+        let rels: Vec<String> = files.into_iter().map(|(r, _, _)| r).collect();
+        assert_eq!(rels, vec!["src/ok.rs".to_string()], "snapshot must contain only the non-secret source file");
+
+        let neg = sb.root.join("negation");
+        fs::create_dir_all(neg.join("ignored")).unwrap();
+        fs::write(neg.join(".gitignore"), "ignored/\n!ignored/keep.rs\n").unwrap();
+        fs::write(neg.join("ignored/keep.rs"), "pub fn keep() {}\n").unwrap();
+        fs::write(neg.join("ignored/drop.rs"), "pub fn drop_me() {}\n").unwrap();
+        let scanned = wright_kerneld::workspace_scan::scan_workspace(
+            &neg,
+            &wright_kerneld::workspace_scan::ScanLimits::default(),
+            None,
+        )
+        .unwrap();
+        let scanned_rels: Vec<String> = scanned.files.into_iter().map(|f| f.rel_path).collect();
+        assert!(scanned_rels.contains(&"ignored/keep.rs".to_string()), "negation did not re-include child: {scanned_rels:?}");
+        assert!(!scanned_rels.contains(&"ignored/drop.rs".to_string()));
+    }
+
+    #[test]
+    fn test_h2_concurrent_heavy_reindex_zero_control_stall() {
+        let sb = H21Sandbox::new("h2_conc");
+        let ws = sb.root.join("big_ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        for i in 0..500 {
+            fs::write(
+                ws.join(format!("src/m_{i:03}.rs")),
+                format!("pub fn f_{i}(x: i32) -> i32 {{ x + {i} }}\n"),
+            )
+            .unwrap();
+        }
+
+        let (sock, _shared, stop, handle) = spawn_h21_server(&sb, "conc");
+        let sock_heavy = sock.clone();
+        let ws_heavy = ws.clone();
+        let (heavy_sent_tx, heavy_sent_rx) = mpsc::channel();
+        let heavy_t = std::thread::spawn(move || {
+            let mut c = UnixStream::connect(&sock_heavy).unwrap();
+            let req = MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("index_workspace_graph".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_heavy.to_string_lossy().into_owned())),
+            ]);
+            c.write_all(&encode_frame(&req).unwrap()).unwrap();
+            c.flush().unwrap();
+            heavy_sent_tx.send(()).unwrap();
+            let framed = read_framed_stream(&mut c).unwrap().unwrap();
+            decode_frame(&framed).unwrap()
+        });
+        heavy_sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let mut fast_cli = UnixStream::connect(&sock).unwrap();
+        let mut ping_ns = Vec::new();
+        for i in 0..100 {
+            let t0 = Instant::now();
+            let pr = rpc_call(
+                &mut fast_cli,
+                &MsgValue::Map(vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+                    (MsgValue::Str("request_id".into()), MsgValue::Uint(100 + i)),
+                ]),
+            );
+            let el = t0.elapsed().as_nanos() as u64;
+            ping_ns.push(el);
+            let MsgValue::Map(pm) = pr else { panic!("ping") };
+            assert_eq!(map_get(&pm, "ok"), Some(&MsgValue::Bool(true)));
+            assert_eq!(as_u64(map_get(&pm, "request_id")), Some(100 + i));
+        }
+        ping_ns.sort_unstable();
+        let p99 = ping_ns[(ping_ns.len() * 99) / 100];
+        assert!(p99 < 1_000_000, "Lane A ping p99 must remain <1ms behind Lane B reindex: {} us", p99 / 1000);
+
+        let hr = heavy_t.join().unwrap();
+        let MsgValue::Map(hm) = hr else { panic!("reindex") };
+        assert!(map_get(&hm, "ok").is_some());
+
+        drop(fast_cli);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_h2_reindex_cancellation_and_backpressure() {
+        let sb = H21Sandbox::new("h2_cancel_bp");
+        let ws = sb.root.join("ws");
+        fs::create_dir_all(ws.join("src")).unwrap();
+        for i in 0..500 {
+            fs::write(
+                ws.join(format!("src/f_{i:03}.rs")),
+                format!("pub fn sym_{i}(a: i32) -> i32 {{ a * 2 }}\n"),
+            )
+            .unwrap();
+        }
+        let shared = SharedKernelContext::load(sb.root.join("caps.db"), &sb.root.join("prem.conf"), ephemeral_secret(), None);
+        let canon = fs::canonicalize(&ws).unwrap();
+        let (_g1, f1) = shared.begin_reindex(&canon);
+        let (_g2, f2) = shared.begin_reindex(&canon);
+        assert!(f1.load(Ordering::Acquire), "new reindex must cancel prior flag");
+        assert!(!f2.load(Ordering::Acquire));
+        let mut eng = AstQueryEngine::new().unwrap();
+        let res = SemanticGraph::index_workspace_cancellable(&canon, &mut eng, Some(&f1));
+        assert!(res.err().unwrap_or_default().starts_with("CANCELLED"));
+        drop(shared);
+
+        let (sock, _server_shared, stop, handle) = spawn_h21_server(&sb, "cancelbp");
+        let mut reindex_clients = Vec::new();
+        for _ in 0..5 {
+            let mut c = UnixStream::connect(&sock).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            let req = MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("index_workspace_graph".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws.to_string_lossy().into_owned())),
+            ]);
+            c.write_all(&encode_frame(&req).unwrap()).unwrap();
+            c.flush().unwrap();
+            reindex_clients.push(c);
+        }
+        let mut cancelled = 0usize;
+        let mut completed = 0usize;
+        for mut c in reindex_clients {
+            let framed = read_framed_stream(&mut c).unwrap().unwrap();
+            let MsgValue::Map(m) = decode_frame(&framed).unwrap() else { panic!("reindex response") };
+            if as_str(map_get(&m, "code")) == Some("CANCELLED") {
+                cancelled += 1;
+            } else if map_get(&m, "ok") == Some(&MsgValue::Bool(true)) {
+                completed += 1;
+            }
+        }
+        assert_eq!(cancelled, 4, "five rapid reindexes must cancel exactly the prior four");
+        assert_eq!(completed, 1, "the newest single-flight reindex must complete");
+
+        // Saturate the real 32-entry Lane B queue with test-only bounded blocking work.
+        let mut heavy_clients = Vec::new();
+        for _ in 0..40 {
+            let mut c = UnixStream::connect(&sock).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            let req = MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("__test_heavy_block".into()))]);
+            c.write_all(&encode_frame(&req).unwrap()).unwrap();
+            c.flush().unwrap();
+            heavy_clients.push(c);
+        }
+        let mut busy = 0usize;
+        let mut heavy_ok = 0usize;
+        for mut c in heavy_clients {
+            let framed = read_framed_stream(&mut c).unwrap().unwrap();
+            let MsgValue::Map(m) = decode_frame(&framed).unwrap() else { panic!("heavy response") };
+            if as_str(map_get(&m, "code")) == Some("BUSY_BACKPRESSURE") {
+                busy += 1;
+            } else if map_get(&m, "ok") == Some(&MsgValue::Bool(true)) {
+                heavy_ok += 1;
+            }
+        }
+        assert!(busy > 0, "saturated Lane B must emit BUSY_BACKPRESSURE");
+        assert!(heavy_ok > 0, "accepted Lane B work must still complete");
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_h2_dispatch_panic_isolation_and_slot_shutdown() {
+        let sb = H21Sandbox::new("h2_panic");
+        let (sock, shared, stop, handle) = spawn_h21_server(&sb, "panic");
+
+        // Open an SHM slot listener to verify clean stop+join on daemon shutdown.
+        let mut client = UnixStream::connect(&sock).unwrap();
+        let open_r = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rde_session_open".into())),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str("panic-op".into())),
+                (MsgValue::Str("role".into()), MsgValue::Str("HumanOperator".into())),
+                (MsgValue::Str("requested_tier".into()), MsgValue::Uint(3)),
+                (MsgValue::Str("request_shm".into()), MsgValue::Bool(true)),
+            ]),
+        );
+        let MsgValue::Map(om) = open_r else { panic!("open") };
+        assert_eq!(map_get(&om, "shm_attached"), Some(&MsgValue::Bool(true)));
+
+        // Drive a real handler panic through the worker; catch_unwind must return an explicit
+        // error response and leave both the daemon and subsequent control RPCs healthy.
+        let panic_r = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("__test_panic".into()))]),
+        );
+        let MsgValue::Map(panic_m) = panic_r else { panic!("panic isolation response") };
+        assert_eq!(map_get(&panic_m, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&panic_m, "code")), Some("INTERNAL_PANIC_ISOLATED"));
+
+        let ping_r = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
+        );
+        let MsgValue::Map(pm) = ping_r else { panic!("ping") };
+        assert_eq!(map_get(&pm, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(lock_or_recover(&shared.shm_slot_listeners, &shared.lock_poison_recoveries).len(), 1);
+
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert_eq!(lock_or_recover(&shared.shm_slot_listeners, &shared.lock_poison_recoveries).len(), 0);
+    }
+
+    #[test]
+    fn test_h4_rbac_tier_truncation_ownership_and_non_shm_revoke() {
+        let sb = H21Sandbox::new("h4_rbac");
+        let (sock, _shared, stop, handle) = spawn_h21_server(&sb, "rbac");
+        let mut client = UnixStream::connect(&sock).unwrap();
+
+        // 256 would wrap `as u8` to 0; negative int also invalid -> POLICY_BLOCKED.
+        for bad_tier in [MsgValue::Uint(256), MsgValue::Int(-1), MsgValue::Int(1), MsgValue::Uint(4), MsgValue::Nil] {
+            let r = rpc_call(
+                &mut client,
+                &MsgValue::Map(vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("rde_session_open".into())),
+                    (MsgValue::Str("actor_id".into()), MsgValue::Str("obs".into())),
+                    (MsgValue::Str("role".into()), MsgValue::Str("ReadOnlyObserver".into())),
+                    (MsgValue::Str("requested_tier".into()), bad_tier),
+                ]),
+            );
+            let MsgValue::Map(m) = r else { panic!("open map") };
+            assert_eq!(map_get(&m, "ok"), Some(&MsgValue::Bool(false)));
+            assert_eq!(as_str(map_get(&m, "code")), Some("POLICY_BLOCKED"));
+        }
+        let missing_tier = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rde_session_open".into())),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str("obs".into())),
+                (MsgValue::Str("role".into()), MsgValue::Str("ReadOnlyObserver".into())),
+            ]),
+        );
+        let MsgValue::Map(missing_m) = missing_tier else { panic!("missing tier response") };
+        assert_eq!(as_str(map_get(&missing_m, "code")), Some("POLICY_BLOCKED"));
+
+        // Open non-SHM Tier3 session + Tier0 observer session.
+        let r_h = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rde_session_open".into())),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str("owner".into())),
+                (MsgValue::Str("role".into()), MsgValue::Str("HumanOperator".into())),
+                (MsgValue::Str("requested_tier".into()), MsgValue::Uint(3)),
+                (MsgValue::Str("request_shm".into()), MsgValue::Bool(false)),
+            ]),
+        );
+        let MsgValue::Map(mh) = r_h else { panic!("owner") };
+        let owner_sid = as_str(map_get(&mh, "session_id")).unwrap().to_string();
+
+        let r_o = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rde_session_open".into())),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str("obs".into())),
+                (MsgValue::Str("role".into()), MsgValue::Str("ReadOnlyObserver".into())),
+                (MsgValue::Str("requested_tier".into()), MsgValue::Uint(0)),
+            ]),
+        );
+        let MsgValue::Map(mo) = r_o else { panic!("obs") };
+        let obs_tok = as_str(map_get(&mo, "session_token")).unwrap().to_string();
+
+        // Tier0 cannot close owner's session.
+        let deny_close = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rde_session_close".into())),
+                (MsgValue::Str("session_id".into()), MsgValue::Str(owner_sid.clone())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(obs_tok)),
+            ]),
+        );
+        let MsgValue::Map(dc) = deny_close else { panic!("deny") };
+        assert_eq!(as_str(map_get(&dc, "code")), Some("POLICY_BLOCKED"));
+
+        // Revoke on valid non-SHM session returns revoked=true.
+        let rev = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rde_session_revoke".into())),
+                (MsgValue::Str("session_id".into()), MsgValue::Str(owner_sid)),
+            ]),
+        );
+        let MsgValue::Map(rm) = rev else { panic!("rev") };
+        assert_eq!(map_get(&rm, "revoked"), Some(&MsgValue::Bool(true)));
+
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_h4_audit_chain_valid_past_4096_eviction() {
+        let b = RbacBroker::new();
+        let ops = b.open_session("audit-op", "HumanOperator", 3, "a", false).unwrap();
+        for _ in 0..5000 {
+            assert!(b.check(Some(&ops.session_token), "git_stage_file").is_ok());
+        }
+        assert!(b.seq() > 4096);
+        assert!(b.verify_audit_chain(), "audit chain must remain valid past 4096 evictions");
+        assert!(b.tamper_audit_event_for_test(200, "tampered"));
+        assert!(!b.verify_audit_chain(), "tampered middle audit entry must fail chain check");
+    }
+
+    #[test]
+    fn test_h4_slot_crc_verification_and_token_binding() {
+        let sb = H21Sandbox::new("h4_slot_crc");
+        let (sock, _shared, stop, handle) = spawn_h21_server(&sb, "slotcrc");
+        let mut client = UnixStream::connect(&sock).unwrap();
+
+        let open_r = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rde_session_open".into())),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str("slot-actor".into())),
+                (MsgValue::Str("role".into()), MsgValue::Str("HumanOperator".into())),
+                (MsgValue::Str("requested_tier".into()), MsgValue::Uint(3)),
+                (MsgValue::Str("request_shm".into()), MsgValue::Bool(true)),
+            ]),
+        );
+        let MsgValue::Map(om) = open_r else { panic!("open") };
+        let shm_name = as_str(map_get(&om, "shm_name")).unwrap().to_string();
+        let token = as_str(map_get(&om, "session_token")).unwrap().to_string();
+        let slot_id = as_u64(map_get(&om, "slot_id")).unwrap();
+        let arena = ShmArena::open_client(&shm_name).expect("open slot shm");
+
+        // 1. Missing token on leased slot -> POLICY_BLOCKED
+        let no_tok = encode_raw(&MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+        ])).unwrap();
+        let (resp1, _) = arena.client_call(1, &no_tok).unwrap();
+        let MsgValue::Map(m1) = decode_raw(&resp1).unwrap() else { panic!("m1") };
+        assert_eq!(as_str(map_get(&m1, "code")), Some("POLICY_BLOCKED"));
+
+        // 2. Corrupted payload with mismatched CRC -> SHM_CRC32C_MISMATCH + crc_errors incremented
+        let seq_corrupt = 2u64;
+        let bad_payload = b"corrupted";
+        arena.write_req_payload(bad_payload).unwrap();
+        {
+            let slot_req = arena.req_slot();
+            unsafe {
+                let rp = std::ptr::addr_of!(*slot_req) as *mut wright_kerneld::shm_simd::ShmSlotHeader;
+                (*rp).payload_len = bad_payload.len() as u32;
+                (*rp).payload_crc32c = crc32c_hw(bad_payload) ^ 0x01;
+            }
+            slot_req.futex_word.store(seq_corrupt as u32, Ordering::Release);
+            slot_req.seq.store(seq_corrupt, Ordering::SeqCst);
+            if slot_req.waiters.load(Ordering::SeqCst) != 0 {
+                wright_kerneld::shm_simd::futex_wake(&slot_req.futex_word, 1);
+            }
+        }
+        let resp_corrupt_len = match arena.wait_slot(arena.resp_slot(), seq_corrupt) {
+            Some(rseq) => {
+                assert_eq!(rseq, seq_corrupt);
+                arena.resp_slot().payload_len as usize
+            }
+            None => panic!("corrupt resp lost"),
+        };
+        let MsgValue::Map(m_crc) = decode_raw(arena.resp_payload(resp_corrupt_len)).unwrap() else { panic!("mcrc") };
+        assert_eq!(as_str(map_get(&m_crc, "code")), Some("SHM_CRC32C_MISMATCH"));
+
+        // 3. Valid CRC + invalid MessagePack -> DECODE_ERROR and NOT counted as crc_error!
+        let mal = vec![0xc1u8; 4]; // invalid msgpack marker with valid CRC via client_call
+        let (resp_dec, _) = arena.client_call(3, &mal).unwrap();
+        let MsgValue::Map(mdec) = decode_raw(&resp_dec).unwrap() else { panic!("mdec") };
+        assert_eq!(as_str(map_get(&mdec, "code")), Some("DECODE_ERROR"));
+
+        // 4. Valid token -> OK!
+        let ok_req = encode_raw(&MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(token)),
+        ])).unwrap();
+        let (resp_ok, _) = arena.client_call(4, &ok_req).unwrap();
+        let MsgValue::Map(mok) = decode_raw(&resp_ok).unwrap() else { panic!("mok") };
+        assert_eq!(map_get(&mok, "ok"), Some(&MsgValue::Bool(true)));
+
+        let slots_r = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("rde_shm_slots".into()))]),
+        );
+        let MsgValue::Map(sm) = slots_r else { panic!("slots") };
+        let Some(MsgValue::Array(arr)) = map_get(&sm, "slots") else { panic!("arr") };
+        let MsgValue::Map(slot_m) = &arr[slot_id as usize] else { panic!("slot_m") };
+        assert_eq!(as_u64(map_get(slot_m, "crc_errors")), Some(1));
+        assert!(as_u64(map_get(slot_m, "crc_frames_checked")).unwrap() >= 4);
+
+        drop(arena);
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_h4_lsp_exact_json_id_and_doc_versions() {
+        use wright_kerneld::lsp_mux::{LspMultiplexer, parse_jsonrpc_id};
+        assert_eq!(parse_jsonrpc_id("{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{}}"), Some(10));
+        assert_ne!(parse_jsonrpc_id("{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"id\":1}}"), Some(1));
+        assert_eq!(parse_jsonrpc_id("{\"jsonrpc\":\"2.0\",\"result\":{\"id\":1},\"id\": 1}"), Some(1));
+
+        let sb = H21Sandbox::new("h4_lsp");
+        let log_path = sb.root.join("lsp_wire.log");
+        let mock_lsp = sb.root.join("mock_lsp.py");
+        let rs_file = sb.root.join("main.rs");
+        fs::write(&rs_file, "fn main() {}\n").unwrap();
+        let log_q = format!("{:?}", log_path.to_string_lossy());
+        let py_script = [
+            "#!/usr/bin/env python3",
+            "import sys, json",
+            &format!("log = open({log_q}, 'a')"),
+            "def send(obj):",
+            "    b = json.dumps(obj).encode()",
+            "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)",
+            "    sys.stdout.buffer.flush()",
+            "while True:",
+            "    hdr = b''",
+            "    while not hdr.endswith(b'\\r\\n\\r\\n'):",
+            "        c = sys.stdin.buffer.read(1)",
+            "        if not c: sys.exit(0)",
+            "        hdr += c",
+            "    n = int([l.split(b':')[1] for l in hdr.split(b'\\r\\n') if l.lower().startswith(b'content-length')][0])",
+            "    body = sys.stdin.buffer.read(n).decode()",
+            "    msg = json.loads(body)",
+            "    log.write(msg.get('method','') + ':' + str(msg.get('params',{}).get('textDocument',{}).get('version','')) + '\\n')",
+            "    log.flush()",
+            "    if 'id' in msg:",
+            "        if msg['method'] == 'initialize':",
+            "            send({'jsonrpc':'2.0','id':msg['id'],'result':{'capabilities':{}}})",
+            "        elif msg['method'] == 'textDocument/completion':",
+            "            send({'jsonrpc':'2.0','id':msg['id'],'result':[{'label':'mock_fn','kind':3}]})",
+        ].join("\n");
+        fs::write(&mock_lsp, py_script).unwrap();
+        fs::set_permissions(&mock_lsp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut mux = LspMultiplexer::new();
+        mux.register_override("rust", mock_lsp);
+        let c1 = mux.query_tier_b_completions("rust", Some(&sb.root), &rs_file, "fn main() {}", 1, 1, 200);
+        assert!(!c1.is_empty());
+        let c2 = mux.query_tier_b_completions("rust", Some(&sb.root), &rs_file, "fn main() { let x = 1; }", 1, 1, 200);
+        assert!(!c2.is_empty());
+        mux.close_document_all(&rs_file);
+        mux.shutdown_all();
+
+        let trace = fs::read_to_string(&log_path).unwrap();
+        assert!(trace.contains("textDocument/didOpen:1"), "trace={trace}");
+        assert!(trace.contains("textDocument/didChange:2"), "trace={trace}");
+        assert!(trace.contains("textDocument/didClose:"), "trace={trace}");
+    }
 }
 
 impl SharedKernelContext {
@@ -5800,37 +7406,86 @@ impl SharedKernelContext {
             .spawn(move || {
                 let mut worker = KernelWorkerState::new(shared.clone());
                 let req_slot = arena.req_slot();
-                let mut expected_seq = req_slot.seq.load(Ordering::Acquire).wrapping_add(1);
+                let mut expected_seq = 1u64;
                 while !stop_c.load(Ordering::Acquire) {
                     match arena.wait_slot(req_slot, expected_seq) {
                         Some(seq) => {
+                            let t_slot = Instant::now();
+                            let expected_crc = req_slot.payload_crc32c;
                             let len = req_slot.payload_len as usize;
                             let payload = arena.req_payload(len).to_vec();
+                            let actual_crc = crc32c_hw(&payload);
                             let seq_for_resp = seq;
-                            // CRC32C verification is performed by ShmArena; record per-slot truth.
                             {
-                                let mut mux = shared.shm_mux.lock().expect("shm_mux");
+                                let mut mux = lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries);
                                 mux.record_rx(slot_id, 1);
                                 mux.record_crc_checked(slot_id, 1);
                             }
-                            let req = match wright_kerneld::wire::decode_raw(&payload) {
-                                Ok(v) => v,
-                                Err(_) => {
-                                    arena.record_crc32c_error();
-                                    shared.shm_mux.lock().expect("shm_mux").record_crc_error(slot_id);
-                                    let ns = 0u64;
-                                    let _ = arena.publish_resp(seq_for_resp, &[], ns);
-                                    expected_seq = seq.wrapping_add(1);
-                                    continue;
+                            let resp = if expected_crc != actual_crc {
+                                arena.record_crc32c_error();
+                                lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).record_crc_error(slot_id);
+                                MsgValue::Map(vec![
+                                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                                    (MsgValue::Str("code".into()), MsgValue::Str("SHM_CRC32C_MISMATCH".into())),
+                                    (
+                                        MsgValue::Str("error".into()),
+                                        MsgValue::Str(format!(
+                                            "SHM_CRC32C_MISMATCH: expected=0x{expected_crc:08x}, actual=0x{actual_crc:08x}"
+                                        )),
+                                    ),
+                                    (MsgValue::Str("kernel_us".into()), MsgValue::Uint(0)),
+                                    (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(0)),
+                                ])
+                            } else {
+                                match wright_kerneld::wire::decode_raw(&payload) {
+                                    Err(e) => MsgValue::Map(vec![
+                                        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                                        (MsgValue::Str("code".into()), MsgValue::Str("DECODE_ERROR".into())),
+                                        (MsgValue::Str("error".into()), MsgValue::Str(format!("decode error: {e}"))),
+                                        (MsgValue::Str("kernel_us".into()), MsgValue::Uint(0)),
+                                        (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(0)),
+                                    ]),
+                                    Ok(req) => {
+                                        let expected_tok_hash = lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries)
+                                            .slot_token_hash(slot_id)
+                                            .map(str::to_string);
+                                        let token_ok = match expected_tok_hash {
+                                            Some(ref eh) => {
+                                                let tok = match &req {
+                                                    MsgValue::Map(root) => as_str(map_get(root, "session_token")).or_else(|| {
+                                                        match map_get(root, "params") {
+                                                            Some(MsgValue::Map(p)) => as_str(map_get(p, "session_token")),
+                                                            _ => None,
+                                                        }
+                                                    }),
+                                                    _ => None,
+                                                };
+                                                tok.filter(|t| !t.is_empty())
+                                                    .is_some_and(|t| blake3_hex(t.as_bytes()) == *eh)
+                                            }
+                                            None => true,
+                                        };
+                                        if !token_ok {
+                                            policy_blocked_response(
+                                                "POLICY_BLOCKED: SHM slot session_token missing or mismatched",
+                                                0,
+                                            )
+                                            .0
+                                        } else {
+                                            dispatch_rpc_isolated(&req, &mut worker, None).0
+                                        }
+                                    }
                                 }
                             };
-                            let t0 = Instant::now();
-                            let (resp, _ns) = dispatch_rpc(&req, &mut worker, None);
-                            let kernel_ns = t0.elapsed().as_nanos() as u64;
-                            let resp_bytes = wright_kerneld::wire::encode_raw(&resp).unwrap_or_default();
+                            let kernel_ns = t_slot.elapsed().as_nanos() as u64;
+                            let resp_bytes = encode_shm_bounded_response(&resp, t_slot);
                             let _ = arena.publish_resp(seq_for_resp, &resp_bytes, kernel_ns);
-                            shared.shm_mux.lock().expect("shm_mux").record_tx(slot_id, 1);
+                            lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).record_tx(slot_id, 1);
                             expected_seq = seq.wrapping_add(1);
+                            if stop_c.load(Ordering::Acquire) {
+                                lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).revoke_slot(slot_id);
+                                break;
+                            }
                         }
                         None => {
                             // Shutdown / reset; loop re-checks stop flag. No busy-spin.
@@ -5839,18 +7494,33 @@ impl SharedKernelContext {
                 }
             })
             .expect("spawn shm-mux slot listener");
-        self.shm_slot_listeners.lock().expect("listeners").insert(slot_id, (stop, handle));
+        lock_or_recover(&self.shm_slot_listeners, &self.lock_poison_recoveries).insert(slot_id, (stop, handle));
     }
 
-    /// Signal stop, wake futex, join thread, drop slot SHM (munmap+shm_unlink). Only this slot.
-    fn stop_slot_listener(self: &std::sync::Arc<Self>, slot_id: u16) {
-        let entry = self.shm_slot_listeners.lock().expect("listeners").remove(&slot_id);
+    /// Signal stop, wake futex, join thread unless called from inside that listener thread itself.
+    /// Returns `true` when deferred to the listener thread after it publishes its final reply.
+    fn stop_slot_listener(self: &std::sync::Arc<Self>, slot_id: u16) -> bool {
+        let entry = lock_or_recover(&self.shm_slot_listeners, &self.lock_poison_recoveries).remove(&slot_id);
         if let Some((stop, handle)) = entry {
             stop.store(true, Ordering::Release);
-            if let Some(arena) = self.shm_mux.lock().expect("shm_mux").arena(slot_id).cloned() {
+            if handle.thread().id() == std::thread::current().id() {
+                return true;
+            }
+            if let Some(arena) = lock_or_recover(&self.shm_mux, &self.lock_poison_recoveries).arena(slot_id).cloned() {
                 arena.signal_shutdown(); // sets shutdown flag + wakes req futex; wait_slot returns None
             }
             let _ = handle.join();
+        }
+        false
+    }
+
+    fn stop_all_slot_listeners(self: &std::sync::Arc<Self>) {
+        let keys: Vec<u16> = lock_or_recover(&self.shm_slot_listeners, &self.lock_poison_recoveries)
+            .keys()
+            .copied()
+            .collect();
+        for id in keys {
+            self.stop_slot_listener(id);
         }
     }
 }
