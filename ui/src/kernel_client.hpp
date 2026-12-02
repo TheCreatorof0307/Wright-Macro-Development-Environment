@@ -1753,6 +1753,190 @@ public:
         const QString& releaseId,
         int timeoutMs = 15000);
 
+    // ---- M23 v2.3.0: Vertical Control Bus, Hardware Leases, Swarm Overlays & Ring 1 ----
+    struct BusEnvelopeInfo {
+        uint64_t busSeq{0};
+        uint64_t monoNs{0};
+        QString topic;
+        QString actorId;
+        QString summary;
+    };
+    struct BusPollResult {
+        bool ok{false};
+        uint64_t latestSeq{0};
+        uint64_t oldestSeq{0};
+        uint64_t droppedEvents{0};
+        uint64_t activeSubscribers{0};
+        std::vector<BusEnvelopeInfo> events;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct ResourceLeaseInfo {
+        uint64_t leaseId{0};
+        QString actorId;
+        QString lane;
+        uint32_t cpuSlots{0};
+        uint64_t memBudgetBytes{0};
+        uint64_t ioBudgetBytes{0};
+        uint64_t acquiredMonoNs{0};
+        uint64_t deadlineMonoNs{0};
+        bool thermalClamped{false};
+    };
+    struct ResourceLeasesResult {
+        bool ok{false};
+        uint32_t maxComputeSlots{2};
+        uint32_t activeComputeSlots{0};
+        QString thermalTempC;
+        int64_t thermalTempMilliC{0};
+        bool thermalClamped{false};
+        bool ring1Allowed{true};
+        uint64_t memAvailKib{0};
+        uint64_t backpressureTotal{0};
+        uint64_t deadlineExceededTotal{0};
+        uint64_t thermalYieldsTotal{0};
+        std::vector<ResourceLeaseInfo> activeLeases;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct Ring1WarmedInfo {
+        QString relPath;
+        QString lang;
+        QString blake3Hash;
+        uint64_t symbolCount{0};
+        uint64_t warmedEpochMs{0};
+    };
+    struct Ring1AlertInfo {
+        QString actorId;
+        QString reason;
+        uint64_t burstCount{0};
+        QString containmentAction;
+        uint64_t epochMs{0};
+    };
+    struct Ring1StatusResult {
+        bool ok{false};
+        QString state;
+        uint64_t eventsProcessed{0};
+        uint64_t cacheWarmedTotal{0};
+        uint64_t cacheEntries{0};
+        uint64_t anomalyAlertsTotal{0};
+        uint64_t thermalYields{0};
+        uint64_t isolatedPanics{0};
+        uint64_t lastLatencyUs{0};
+        bool recovered{false};
+        std::vector<Ring1WarmedInfo> recentWarmed;
+        std::vector<Ring1AlertInfo> recentAlerts;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct OverlayOpenResult {
+        bool ok{false};
+        QString code;
+        QString overlayId;
+        QString workspaceRoot;
+        QString actorId;
+        QString baseOpHash;
+        QString state;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct OverlayPutResult {
+        bool ok{false};
+        QString code;
+        QString overlayId;
+        QString relPath;
+        QString blake3Hash;
+        uint64_t byteLen{0};
+        bool premiseOk{false};
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct OverlaySummaryInfo {
+        QString overlayId;
+        QString workspaceRoot;
+        QString actorId;
+        QString baseOpHash;
+        QString state;
+        uint64_t fileCount{0};
+        uint64_t createdEpochMs{0};
+    };
+    struct OverlayListResult {
+        bool ok{false};
+        std::vector<OverlaySummaryInfo> overlays;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct SemanticConflictInfo {
+        QString file;
+        QString symbolName;
+        QStringList conflictingActors;
+        QString reason;
+        QString baseHash;
+    };
+    struct MergedOverlayFileInfo {
+        QString relPath;
+        QString blake3Hash;
+        uint64_t byteLen{0};
+        uint64_t autoMergedSymbols{0};
+    };
+    struct OverlayMergeResult {
+        bool ok{false};
+        QString code;
+        bool dryRun{true};
+        bool applied{false};
+        QString transactionId;
+        QString opHash;
+        QString astMerkleRoot;
+        QStringList contributingActors;
+        uint64_t autoMergedSymbols{0};
+        std::vector<MergedOverlayFileInfo> mergedFiles;
+        std::vector<SemanticConflictInfo> conflicts;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+
+    [[nodiscard]] int subscribeBusWake(
+        uint64_t& subIdOut,
+        uint64_t& latestSeqOut,
+        const QStringList& topics = {},
+        int timeoutMs = 1500);
+    [[nodiscard]] bool busUnsubscribe(uint64_t subId, int timeoutMs = 2000);
+    [[nodiscard]] BusPollResult busPollEvents(
+        uint64_t sinceSeq = 0,
+        uint32_t limit = 64,
+        const QStringList& topics = {},
+        uint64_t subId = 0,
+        int timeoutMs = 3000);
+    [[nodiscard]] uint64_t busPublishEditorFocus(
+        const QString& workspaceRoot,
+        const QString& relPath,
+        int timeoutMs = 2000);
+    [[nodiscard]] ResourceLeasesResult rdeResourceLeases(int timeoutMs = 3000);
+    [[nodiscard]] Ring1StatusResult rdeRing1Status(int timeoutMs = 3000);
+    [[nodiscard]] Ring1StatusResult ring1InjectTestPanic(int timeoutMs = 3000);
+    [[nodiscard]] OverlayOpenResult vcsOverlayOpen(
+        const QString& workspaceRoot,
+        const QString& actorId = {},
+        const QString& baseOpHash = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] OverlayPutResult vcsOverlayPut(
+        const QString& overlayId,
+        const QString& relPath,
+        const QString& content,
+        int timeoutMs = 8000);
+    [[nodiscard]] OverlayListResult vcsOverlayList(
+        const QString& workspaceRoot = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] bool vcsOverlayDiscard(
+        const QString& overlayId,
+        QString& errOut,
+        int timeoutMs = 5000);
+    [[nodiscard]] OverlayMergeResult vcsOverlayMergeNway(
+        const QString& workspaceRoot,
+        const QStringList& overlayIds,
+        bool apply = false,
+        const QString& commitMessage = {},
+        int timeoutMs = 20000);
+
 private:
     std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);
     std::optional<MsgValue> callUdsRpc(

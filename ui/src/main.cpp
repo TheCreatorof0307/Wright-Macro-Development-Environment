@@ -1092,7 +1092,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT RDE  v2.2.0"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT RDE  v2.3.0"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -1848,7 +1848,7 @@ WrightMainWindow::WrightMainWindow(
       isSecondaryWindow_(secondaryWindow) {
     static std::atomic<uint64_t> sWindowSeq{1};
     windowId_ = QStringLiteral("win_%1").arg(sWindowSeq.fetch_add(1, std::memory_order_relaxed));
-    setWindowTitle(QStringLiteral("Wright RDE v2.2.0"));
+    setWindowTitle(QStringLiteral("Wright RDE v2.3.0"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -2588,6 +2588,10 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void WrightMainWindow::closeEvent(QCloseEvent* event) {
+    detachBusWake();
+    if (rdeSessionsPanel_) {
+        rdeSessionsPanel_->detachBusWakeNotifier();
+    }
     closeAllOwnedSurfaces(false);
     if (cicdPanel_) {
         cicdPanel_->detachStageWakeNotifier();
@@ -2605,6 +2609,10 @@ void WrightMainWindow::closeEvent(QCloseEvent* event) {
 WrightMainWindow::~WrightMainWindow() {
     stoppingOwnedDaemon_ = true;
     hide();
+    detachBusWake();
+    if (rdeSessionsPanel_) {
+        rdeSessionsPanel_->detachBusWakeNotifier();
+    }
     const auto secs = secondaryWindows_;
     secondaryWindows_.clear();
     for (const auto& sw : secs) {
@@ -3576,8 +3584,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright RDE v2.2.0")
-                : QStringLiteral("Wright RDE v2.2.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright RDE v2.3.0")
+                : QStringLiteral("Wright RDE v2.3.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -3605,7 +3613,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
         pipelinePanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright RDE v2.2.0 (Kernel v%1) — %2%3%4")
+        setWindowTitle(QStringLiteral("Wright RDE v2.3.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -3647,8 +3655,15 @@ void WrightMainWindow::syncUiToActivePanel() {
     if (!cv->isDirty() && !cv->isTruncatedReadOnly() && client_.isConnected()) {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
+    if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
+        const QString rel = QDir(workspaceRoot_).relativeFilePath(absPath);
+        if (!rel.isEmpty() && !rel.startsWith(QStringLiteral("..")) && rel != lastPublishedFocusRel_) {
+            lastPublishedFocusRel_ = rel;
+            (void)client_.busPublishEditorFocus(workspaceRoot_, rel);
+        }
+    }
     setWindowTitle(
-        QStringLiteral("Wright RDE v2.2.0 (Kernel v%1) — %2%3%4")
+        QStringLiteral("Wright RDE v2.3.0 (Kernel v%1) — %2%3%4")
             .arg(kernelVersion_,
                  absPath,
                  cv->isDirty() ? QStringLiteral(" •") : QString(),
@@ -3692,6 +3707,10 @@ void WrightMainWindow::stopOwnedDaemon() {
     const bool prevStop = stoppingOwnedDaemon_;
     stoppingOwnedDaemon_ = true;
     daemonReconnecting_ = false;
+    detachBusWake();
+    if (rdeSessionsPanel_) {
+        rdeSessionsPanel_->detachBusWakeNotifier();
+    }
     client_.cancelAllAsyncRpc();
     client_.disconnectFromKernel();
     if (ownedDaemon_) {
@@ -3825,6 +3844,75 @@ void WrightMainWindow::refreshWelcomeDashboard() {
         lastOpDurationUs_);
 }
 
+void WrightMainWindow::attachBusWake() {
+    detachBusWake();
+    if (stoppingOwnedDaemon_ || !client_.isConnected()) {
+        return;
+    }
+    uint64_t subId = 0;
+    uint64_t latestSeq = 0;
+    const int fd = client_.subscribeBusWake(subId, latestSeq);
+    if (fd < 0) {
+        return;
+    }
+    busWakeFd_ = fd;
+    busSubId_ = subId;
+    if (latestSeq > lastBusSeq_) {
+        lastBusSeq_ = latestSeq;
+    }
+    busWakeNotifier_ = new QSocketNotifier(busWakeFd_, QSocketNotifier::Read, this);
+    connect(busWakeNotifier_, &QSocketNotifier::activated, this, &WrightMainWindow::onBusWakeActivated);
+}
+
+void WrightMainWindow::detachBusWake() {
+    if (busWakeNotifier_) {
+        busWakeNotifier_->setEnabled(false);
+        delete busWakeNotifier_;
+        busWakeNotifier_ = nullptr;
+    }
+    if (busSubId_ > 0 && client_.isConnected()) {
+        (void)client_.busUnsubscribe(busSubId_);
+    }
+    busSubId_ = 0;
+    if (busWakeFd_ >= 0) {
+        ::close(busWakeFd_);
+        busWakeFd_ = -1;
+    }
+}
+
+void WrightMainWindow::onBusWakeActivated() {
+    if (busWakeFd_ >= 0) {
+        uint64_t val = 0;
+        while (::read(busWakeFd_, &val, sizeof(val)) > 0) {}
+    }
+    ++busWakeCount_;
+    if (stoppingOwnedDaemon_ || !client_.isConnected()) {
+        return;
+    }
+    if (busPollInFlight_) {
+        busDrainPending_ = true;
+        return;
+    }
+    busPollInFlight_ = true;
+    do {
+        busDrainPending_ = false;
+        const auto poll = client_.busPollEvents(lastBusSeq_, 64, {}, busSubId_);
+        if (poll.ok) {
+            if (poll.latestSeq > lastBusSeq_) {
+                lastBusSeq_ = poll.latestSeq;
+            }
+            if (rdeSessionsPanel_) {
+                rdeSessionsPanel_->applyBusPollResult(poll);
+                if (rdeSessionsPanel_->isVisible() && rdeSessionsPanel_->tabWidget()
+                    && rdeSessionsPanel_->tabWidget()->currentIndex() == 3) {
+                    rdeSessionsPanel_->refreshSuperKernel();
+                }
+            }
+        }
+    } while (busDrainPending_ && !stoppingOwnedDaemon_ && client_.isConnected());
+    busPollInFlight_ = false;
+}
+
 bool WrightMainWindow::connectKernel() {
     if (!client_.connectToKernel(socketPath_, 400)) {
         updateStatusBar(0, 0);
@@ -3843,9 +3931,10 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright RDE v2.2.0 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright RDE v2.3.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
+        attachBusWake();
         refreshLspStatus();
         updateStatusBar(transportKernelUs_, transportRttUs_);
         ptyCtrl_->appendKernelEvent(
@@ -4023,6 +4112,10 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
         cicdPanel_->setSocketPath(socketPath_);
         cicdPanel_->setWorkspaceRoot(workspaceRoot_);
     }
+    if (rdeSessionsPanel_) {
+        rdeSessionsPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
+    lastPublishedFocusRel_.clear();
     if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
         (void)client_.setWorkspaceRootOnKernel(workspaceRoot_);
         (void)ptyCtrl_->startInteractiveShell(false);
@@ -4770,7 +4863,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright RDE v2.2.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright RDE v2.3.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -4822,7 +4915,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright RDE v2.2.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
+        QStringLiteral("Wright RDE v2.3.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -5106,7 +5199,9 @@ struct M16Sandbox {
 
 void writeSandboxFile(const std::filesystem::path& p, const std::string& content) {
     const std::string s = p.string();
-    if (s.rfind("/tmp/wright-m16-", 0) != 0 && s.rfind("/tmp/wright-m22-", 0) != 0) {
+    if (s.rfind("/tmp/wright-m16-", 0) != 0
+        && s.rfind("/tmp/wright-m22-", 0) != 0
+        && s.rfind("/tmp/wright-m23-", 0) != 0) {
         std::abort();
     }
     std::filesystem::create_directories(p.parent_path());
@@ -5345,7 +5440,7 @@ int runRealRepoFalsification(const QString& socketPath) {
 
     // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v2.0.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -6117,8 +6212,8 @@ int runDailyDriverM185Gate(const QString& socketPath) {
     }
 
     // 1. Version parity check: exact v2.0.0 on UI + Kernel
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)"))) {
         std::cerr << "FAIL F13.5: version skew title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -6664,8 +6759,8 @@ int runFlagshipV200Gate(const QString& sockPath) {
         std::cerr << "FAIL F15: connectKernel failed\n";
         return 1;
     }
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)"))) {
         std::cerr << "FAIL F15: v2.0.0 version parity failed: title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -6901,10 +6996,10 @@ int runFlagshipV200Gate(const QString& sockPath) {
     // F16: M21 RdeMuxRbacAndShells
     {
         // version parity
-        if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
-            !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
-            win.kernelVersion() != QStringLiteral("2.2.0")) {
-            std::cerr << "FAIL F16: version parity Wright RDE v2.2.0 (Kernel v2.2.0) not met\n"; return 1;
+        if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
+            !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
+            win.kernelVersion() != QStringLiteral("2.3.0")) {
+            std::cerr << "FAIL F16: version parity Wright RDE v2.3.0 (Kernel v2.3.0) not met\n"; return 1;
         }
         if (!win.rdePanel()) { std::cerr << "FAIL F16: RdeSessionsPanel missing\n"; return 1; }
         (void)win.dockHost()->focusPanel(QStringLiteral("panel.rde"));
@@ -6957,7 +7052,7 @@ int runFlagshipV200Gate(const QString& sockPath) {
         const QPixmap shot = win.grab();
         if (!shot.save(capPath)) { std::cerr << "FAIL F16: failed saving " << capPath.toStdString() << "\n"; return 1; }
         std::cout << "VISUAL_CAPTURE_M21: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height() << ", " << QFileInfo(capPath).size() << " bytes)\n";
-        std::cout << "PASS F16: M21 RdeMuxRbacAndShells (K=16 SHM + RdeTier RBAC POLICY_BLOCKED + BLAKE3 audit + agnostic shells + Wright RDE v2.2.0) OK\n";
+        std::cout << "PASS F16: M21 RdeMuxRbacAndShells (K=16 SHM + RdeTier RBAC POLICY_BLOCKED + BLAKE3 audit + agnostic shells + Wright RDE v2.3.0) OK\n";
     }
 
     // H3: UI Stall Watchdog, >4 MiB Read-Only Data-Loss Guard & Interactive Shell Preservation
@@ -7139,7 +7234,7 @@ int runFlagshipV200Gate(const QString& sockPath) {
         }
         h5Win.stopOwnedDaemon();
         std::cout << "PASS H5: SIGKILL Daemon Recovery (pid1=" << pid1 << " -> pid2=" << pid2
-                  << ", ping=2.2.0 OK) + Clean Owned-Daemon Shutdown OK\n";
+                  << ", ping=2.3.0 OK) + Clean Owned-Daemon Shutdown OK\n";
     }
     return 0;
 }
@@ -7182,9 +7277,9 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
     QCoreApplication::processEvents();
 
     // 1. Version Parity Check
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)")) ||
-        win.kernelVersion() != QStringLiteral("2.2.0")) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
+        win.kernelVersion() != QStringLiteral("2.3.0")) {
         std::cerr << "FAIL F17: version parity mismatch title=" << win.windowTitle().toStdString()
                   << " status=" << win.statusBarText().toStdString() << "\n";
         return 1;
@@ -7278,7 +7373,7 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
         return 1;
     }
     const auto pingAfterSec = win.kernelClient().ping();
-    if (!pingAfterSec.ok || pingAfterSec.version != QStringLiteral("2.2.0")) {
+    if (!pingAfterSec.ok || pingAfterSec.version != QStringLiteral("2.3.0")) {
         std::cerr << "FAIL F17: closing secondary window disrupted primary daemon!\n";
         return 1;
     }
@@ -7500,7 +7595,268 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
         return 1;
     }
 
-    std::cout << "PASS F17: M22 AtomicSurfacesCrudAndCiCd (Atomic Open/Close/ForceKill 0-orphan + DetachedWindow + Explorer CRUD/OCC/TrashRestore + CiCdPanel DAG/Provenance/Rollback/PremiseBlock + Wright RDE v2.2.0) OK\n";
+    std::cout << "PASS F17: M22 AtomicSurfacesCrudAndCiCd (Atomic Open/Close/ForceKill 0-orphan + DetachedWindow + Explorer CRUD/OCC/TrashRestore + CiCdPanel DAG/Provenance/Rollback/PremiseBlock + Wright RDE v2.3.0) OK\n";
+    return 0;
+}
+
+int runM23SuperKernelSwarmGate(const QString& socketPath) {
+    using namespace wright::ui;
+    using namespace wright::dock;
+
+    struct M23UiBox {
+        std::filesystem::path root;
+        M23UiBox() {
+            root = std::filesystem::path("/tmp") /
+                   ("wright-m23-ui-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(root / "src");
+            std::filesystem::create_directories(root / ".wright");
+        }
+        ~M23UiBox() {
+            const std::string s = root.string();
+            if (s.rfind("/tmp/wright-m23-", 0) == 0) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+        M23UiBox(const M23UiBox&) = delete;
+        M23UiBox& operator=(const M23UiBox&) = delete;
+        [[nodiscard]] QString qpath(const char* rel = nullptr) const {
+            return rel ? QString::fromStdString((root / rel).string())
+                       : QString::fromStdString(root.string());
+        }
+    } box;
+
+    // Seed sibling module files so Ring 1 Predictive Pre-Warmer warms real locality
+    std::string baseSwarmSrc = "// Wright RDE v2.3.0 10-Actor Swarm Merkle-AST Fixture\nmod sibling_helper;\n\n";
+    for (int i = 0; i < 10; ++i) {
+        baseSwarmSrc += "pub fn lane_fn_" + std::to_string(i) + "(x: f128) -> f128 {\n    x + "
+                        + std::to_string(i) + ".0\n}\n\n";
+    }
+    writeSandboxFile(box.root / "src" / "swarm_kernel.rs", baseSwarmSrc);
+    writeSandboxFile(
+        box.root / "src" / "sibling_helper.rs",
+        "pub fn manifold_step(v: f128) -> f128 {\n    v * 2.0\n}\n");
+
+    WrightMainWindow win(socketPath, box.qpath());
+    win.resize(1440, 900);
+    win.show();
+    if (!win.ensureKernelConnected(false)) {
+        std::cerr << "FAIL F18: could not connect to test daemon at " << socketPath.toStdString() << "\n";
+        return 1;
+    }
+    QCoreApplication::processEvents();
+
+    // 1. Strict Version Parity: Wright RDE v2.3.0 (Kernel v2.3.0)
+    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
+        win.kernelVersion() != QStringLiteral("2.3.0")) {
+        std::cerr << "FAIL F18: version parity mismatch title=" << win.windowTitle().toStdString()
+                  << " status=" << win.statusBarText().toStdString() << "\n";
+        return 1;
+    }
+
+    // 2. Zero-Poll eventfd Bus Subscription + QSocketNotifier Wake Proof
+    if (!win.hasBusWake()) {
+        std::cerr << "FAIL F18: WrightMainWindow::hasBusWake() is false\n";
+        return 1;
+    }
+    const uint64_t seqBefore = win.lastBusSeq();
+    const uint64_t wakesBefore = win.busWakeCount();
+
+    auto& kc = win.kernelClient();
+    const auto crudRes = kc.crudCreate(
+        box.qpath(),
+        QStringLiteral("src/m23_bus_probe.rs"),
+        QStringLiteral("file"),
+        QStringLiteral("pub fn bus_probe(x: f128) -> f128 { x + 1.0 }\n"));
+    if (!crudRes.ok) {
+        std::cerr << "FAIL F18: crud_create failed: " << crudRes.error.toStdString() << "\n";
+        return 1;
+    }
+    const uint64_t focusSeq = kc.busPublishEditorFocus(box.qpath(), QStringLiteral("src/swarm_kernel.rs"));
+    if (focusSeq == 0) {
+        std::cerr << "FAIL F18: bus_publish_editor_focus failed\n";
+        return 1;
+    }
+    for (int i = 0; i < 30; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        if (win.busWakeCount() > wakesBefore && win.lastBusSeq() > seqBefore) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (win.busWakeCount() <= wakesBefore || win.lastBusSeq() <= seqBefore) {
+        std::cerr << "FAIL F18: QSocketNotifier bus wake did not fire (wakes=" << win.busWakeCount()
+                  << " seq=" << win.lastBusSeq() << ")\n";
+        return 1;
+    }
+
+    // 3. 10-Actor Swarm Merkle-AST Overlay Merge + Conflict Proof
+    QStringList ovIds;
+    ovIds.reserve(10);
+    for (int i = 0; i < 10; ++i) {
+        const QString actor = QStringLiteral("nmi-swarm-%1").arg(i, 2, 10, QLatin1Char('0'));
+        const auto opened = kc.vcsOverlayOpen(box.qpath(), actor);
+        if (!opened.ok || opened.overlayId.isEmpty()) {
+            std::cerr << "FAIL F18: vcs_overlay_open failed for actor " << actor.toStdString()
+                      << ": " << opened.error.toStdString() << "\n";
+            return 1;
+        }
+        QString edited = QString::fromStdString(baseSwarmSrc);
+        const QString fromFn = QStringLiteral("pub fn lane_fn_%1(x: f128) -> f128 {\n    x + %1.0\n}").arg(i);
+        const QString toFn = QStringLiteral("pub fn lane_fn_%1(x: f128) -> f128 {\n    x * 2.0 + %2.0\n}")
+                                 .arg(i)
+                                 .arg(100 + i);
+        edited.replace(fromFn, toFn);
+        const auto put = kc.vcsOverlayPut(opened.overlayId, QStringLiteral("src/swarm_kernel.rs"), edited);
+        if (!put.ok || !put.premiseOk) {
+            std::cerr << "FAIL F18: vcs_overlay_put failed for " << actor.toStdString()
+                      << ": " << put.error.toStdString() << "\n";
+            return 1;
+        }
+        ovIds.push_back(opened.overlayId);
+    }
+
+    // Canonical disk must stay untouched before apply=true
+    if (readSandboxFile(box.root / "src" / "swarm_kernel.rs") != baseSwarmSrc) {
+        std::cerr << "FAIL F18: canonical file mutated before apply=true\n";
+        return 1;
+    }
+
+    const auto merged = kc.vcsOverlayMergeNway(
+        box.qpath(),
+        ovIds,
+        true,
+        QStringLiteral("M23 F18 10-actor swarm merkle-ast consensus"));
+    if (!merged.ok || !merged.applied || merged.opHash.isEmpty()) {
+        std::cerr << "FAIL F18: 10-actor vcs_overlay_merge_nway failed: " << merged.error.toStdString() << "\n";
+        return 1;
+    }
+    const std::string mergedDisk = readSandboxFile(box.root / "src" / "swarm_kernel.rs");
+    for (int i = 0; i < 10; ++i) {
+        const std::string needle = "x * 2.0 + " + std::to_string(100 + i) + ".0";
+        if (mergedDisk.find(needle) == std::string::npos) {
+            std::cerr << "FAIL F18: merged file missing edit for actor " << i << " (" << needle << ")\n";
+            return 1;
+        }
+    }
+
+    // Overlapping conflict proof -> SEMANTIC_CONFLICT with 0 disk corruption
+    const auto c1 = kc.vcsOverlayOpen(box.qpath(), QStringLiteral("conflict-alpha"));
+    const auto c2 = kc.vcsOverlayOpen(box.qpath(), QStringLiteral("conflict-beta"));
+    if (!c1.ok || !c2.ok) {
+        std::cerr << "FAIL F18: failed opening conflict overlays\n";
+        return 1;
+    }
+    QString editA = QString::fromStdString(mergedDisk);
+    QString editB = QString::fromStdString(mergedDisk);
+    editA.replace(QStringLiteral("x * 2.0 + 100.0"), QStringLiteral("x * 7.0 + 700.0"));
+    editB.replace(QStringLiteral("x * 2.0 + 100.0"), QStringLiteral("x * 9.0 + 900.0"));
+    (void)kc.vcsOverlayPut(c1.overlayId, QStringLiteral("src/swarm_kernel.rs"), editA);
+    (void)kc.vcsOverlayPut(c2.overlayId, QStringLiteral("src/swarm_kernel.rs"), editB);
+    const auto confRes = kc.vcsOverlayMergeNway(
+        box.qpath(),
+        QStringList{c1.overlayId, c2.overlayId},
+        true,
+        QStringLiteral("should conflict"));
+    if (confRes.ok || confRes.code != QStringLiteral("SEMANTIC_CONFLICT") || confRes.conflicts.empty()) {
+        std::cerr << "FAIL F18: expected SEMANTIC_CONFLICT, got ok=" << confRes.ok
+                  << " code=" << confRes.code.toStdString() << "\n";
+        return 1;
+    }
+    if (readSandboxFile(box.root / "src" / "swarm_kernel.rs") != mergedDisk) {
+        std::cerr << "FAIL F18: conflicting merge mutated canonical disk bytes!\n";
+        return 1;
+    }
+
+    // 4. Ring 1 Fault Isolation & Super Kernel UI Deck
+    const auto panicRes = kc.ring1InjectTestPanic();
+    if (!panicRes.ok || panicRes.isolatedPanics < 1 || panicRes.state != QStringLiteral("ACTIVE")) {
+        std::cerr << "FAIL F18: ring1_inject_test_panic failed (state=" << panicRes.state.toStdString()
+                  << " panics=" << panicRes.isolatedPanics << ")\n";
+        return 1;
+    }
+    const auto r1Stat = kc.rdeRing1Status();
+    if (!r1Stat.ok || r1Stat.state != QStringLiteral("ACTIVE") || r1Stat.isolatedPanics < 1) {
+        std::cerr << "FAIL F18: rde_ring1_status not ACTIVE after panic recovery\n";
+        return 1;
+    }
+    const auto leases = kc.rdeResourceLeases();
+    if (!leases.ok || leases.maxComputeSlots < 1 || leases.thermalTempC.isEmpty()) {
+        std::cerr << "FAIL F18: rde_resource_leases failed\n";
+        return 1;
+    }
+
+    // Open merged file in main editor + focus RdeSessionsPanel -> Super Kernel & Swarm sub-tab
+    (void)win.openFileInViewport(box.qpath("src/swarm_kernel.rs"), false);
+    if (!win.rdePanel()) {
+        std::cerr << "FAIL F18: RdeSessionsPanel missing\n";
+        return 1;
+    }
+    if (auto* g = win.dockHost()->findGroupForPanel(QStringLiteral("panel.rde"))) {
+        g->setVisible(true);
+    }
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.rde"));
+    win.rdePanel()->setWorkspaceRoot(box.qpath());
+    win.rdePanel()->selectSuperKernelTab();
+    win.hideBanner();
+    win.statusBar()->clearMessage();
+    win.resize(1440, 900);
+    for (int i = 0; i < 6; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    QCoreApplication::processEvents();
+
+    const QString skSummary = win.rdePanel()->superKernelSummaryText();
+    if (!skSummary.contains(QStringLiteral("Bus Seq: #")) ||
+        !skSummary.contains(QStringLiteral("Compute Leases:")) ||
+        !skSummary.contains(QStringLiteral("Thermal:")) ||
+        !skSummary.contains(QStringLiteral("Ring 1: ACTIVE")) ||
+        !skSummary.contains(QStringLiteral("Panics:"))) {
+        std::cerr << "FAIL F18: Super Kernel summary strip missing fields: " << skSummary.toStdString() << "\n";
+        return 1;
+    }
+    if (win.rdePanel()->swarmLeaseRowCount() < 1 || win.rdePanel()->busFeedRowCount() < 1) {
+        std::cerr << "FAIL F18: Super Kernel tables empty (leasesSwarm="
+                  << win.rdePanel()->swarmLeaseRowCount()
+                  << " busFeed=" << win.rdePanel()->busFeedRowCount() << ")\n";
+        return 1;
+    }
+
+    // 5. Visual Capture (1440x900)
+    const QString capPath = QStringLiteral("/mnt/kira1/build/wright-sde/m23_superkernel_swarm.png");
+    const QPixmap shot = win.grab();
+    if (shot.width() != 1440 || shot.height() != 900 || !shot.save(capPath)) {
+        std::cerr << "FAIL F18: visual capture failed (" << shot.width() << "x" << shot.height() << ")\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M23: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height()
+              << ", " << QFileInfo(capPath).size() << " bytes)\n";
+
+    // Clean teardown of zero-poll eventfd subscriber & owned surfaces
+    QString discErr;
+    (void)kc.vcsOverlayDiscard(c1.overlayId, discErr);
+    (void)kc.vcsOverlayDiscard(c2.overlayId, discErr);
+    win.detachBusWake();
+    if (win.hasBusWake()) {
+        std::cerr << "FAIL F18: busWakeNotifier_ leaked after detachBusWake()\n";
+        return 1;
+    }
+    win.closeAllOwnedSurfaces(true);
+    if (win.ptyPanel()) {
+        (void)win.ptyPanel()->cancelActiveJob(true);
+    }
+
+    std::cout << "PASS F18: M23 SuperKernelBusLeasesSwarmAndRing1 (Zero-Poll eventfd Bus wakes="
+              << win.busWakeCount() << " seq=#" << win.lastBusSeq()
+              << " + 10-Actor Swarm Merkle-AST Merge/Conflict + Hardware Leases "
+              << leases.activeComputeSlots << "/" << leases.maxComputeSlots
+              << " @" << leases.thermalTempC.toStdString()
+              << "C + Ring1 IsolatedPanics=" << r1Stat.isolatedPanics
+              << " Warmed=" << r1Stat.cacheWarmedTotal
+              << " + Wright RDE v2.3.0) OK\n";
     return 0;
 }
 
@@ -7519,8 +7875,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("2.2.0")) {
-        std::cerr << "FAIL: expected kernel version 2.0.0, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("2.3.0")) {
+        std::cerr << "FAIL: expected kernel version 2.3.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -7542,7 +7898,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.2.0 (Kernel v2.2.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }
@@ -7972,7 +8328,12 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     }
 
     // F11: Real-Repo Structural Parity & Visual Frame Captures against /home/kira0/wright-sde (READ-ONLY)
-    // Release SHM lease cleanly from sandbox window first so F11 attaches via SHM directly!
+    // Release bus wake, owned test surfaces & SHM lease cleanly from sandbox window first so F11..F18 run with zero ghost subscribers!
+    win.detachBusWake();
+    if (win.rdePanel()) {
+        win.rdePanel()->detachBusWakeNotifier();
+    }
+    win.closeAllOwnedSurfaces(true);
     cli.disconnectFromKernel();
     auto reclaimWindowBuffers = []() {
         for (int pass = 0; pass < 3; ++pass) {
@@ -8011,9 +8372,14 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     if (runM22AtomicCrudCiCdGate(win.socketPath()) != 0) {
         return 1;
     }
+    reclaimWindowBuffers();
+    if (runM23SuperKernelSwarmGate(win.socketPath()) != 0) {
+        return 1;
+    }
 
-    // Flush deferred Wayland buffer releases & return freed arenas to OS before VmRSS gate
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    // Flush wl_surface.destroy to Wayland compositor first, allow wl_buffer.release roundtrip, then reclaim arenas before VmRSS gate
+    reclaimWindowBuffers();
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
     reclaimWindowBuffers();
 
     const double uiRss = readVmRssMiB(QStringLiteral("/proc/self/status"));

@@ -8,14 +8,18 @@ pub mod lsp_mux;
 pub mod pipeline;
 pub mod rbac;
 pub mod registry;
+pub mod resource_lease;
+pub mod ring1_core;
 pub mod semantic;
 pub mod shm_mux;
 pub mod shm_simd;
 pub mod supervisor;
 pub mod surfaces;
+pub mod swarm_vcs;
 pub mod synthesis;
 pub mod vcs;
 pub mod workspace_scan;
+pub mod wright_bus;
 
 use shm_simd::avx2_contains_subslice;
 use std::fmt;

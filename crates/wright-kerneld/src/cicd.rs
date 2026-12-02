@@ -24,12 +24,15 @@ use crate::PremiseRule;
 use crate::crud::detect_static_precision_narrowing;
 use crate::ffi_arena::{OwnedBuffer, atomic_write_synced, detect_language};
 use crate::rbac::RdeTier;
+use crate::resource_lease::{ExecutionLane, LeaseError, ResourceLeaseManager};
 use crate::semantic::{AstQueryEngine, validate_premise_ast};
 use crate::supervisor::{JobState, JobSupervisor};
 use crate::vcs::{blake3_hash_parts, blake3_hex};
+use crate::wire::MsgValue;
 use crate::workspace_scan::{
     ScanLimits, is_unbounded_workspace_root, resolve_confined_existing_or_target, scan_workspace,
 };
+use crate::wright_bus::{BusTopic, WrightBus};
 
 const MAX_STAGE_LOG_BYTES: usize = 65_536;
 const THERMAL_CLAMP_THRESHOLD_C: f64 = 88.0;
@@ -1743,6 +1746,42 @@ pub fn rollback_local_release(
     })
 }
 
+/// Emits a structured `BusTopic::CiCdEvent` vertical control-bus notification on CD rollback.
+pub fn emit_cicd_rollback_event(
+    bus: &WrightBus,
+    actor_id: &str,
+    workspace_root: &Path,
+    res: &CiRollbackResult,
+) -> u64 {
+    bus.publish(
+        BusTopic::CiCdEvent,
+        actor_id,
+        format!(
+            "ROLLBACK {} ({} verified artifacts)",
+            res.release_id, res.verified_artifacts
+        ),
+        MsgValue::Map(vec![
+            (MsgValue::Str("event".into()), MsgValue::Str("ROLLBACK".into())),
+            (
+                MsgValue::Str("workspace_root".into()),
+                MsgValue::Str(workspace_root.to_string_lossy().into_owned()),
+            ),
+            (
+                MsgValue::Str("release_id".into()),
+                MsgValue::Str(res.release_id.clone()),
+            ),
+            (
+                MsgValue::Str("bundle_hash".into()),
+                MsgValue::Str(res.bundle_hash.clone()),
+            ),
+            (
+                MsgValue::Str("verified_artifacts".into()),
+                MsgValue::Uint(res.verified_artifacts as u64),
+            ),
+        ]),
+    )
+}
+
 // ============================================================================
 // Concurrent DAG Execution Manager (`CiCdManager`)
 // ============================================================================
@@ -1758,17 +1797,65 @@ struct ActiveRunInner {
 pub struct CiCdManager {
     supervisor: Arc<JobSupervisor>,
     premise_rules: Vec<PremiseRule>,
+    bus: Option<Arc<WrightBus>>,
+    leases: Option<Arc<ResourceLeaseManager>>,
     runs: Mutex<HashMap<String, Arc<ActiveRunInner>>>,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
 
 impl CiCdManager {
     pub fn new(supervisor: Arc<JobSupervisor>, premise_rules: Vec<PremiseRule>) -> Self {
+        Self::with_superkernel(supervisor, premise_rules, None, None)
+    }
+
+    pub fn with_superkernel(
+        supervisor: Arc<JobSupervisor>,
+        premise_rules: Vec<PremiseRule>,
+        bus: Option<Arc<WrightBus>>,
+        leases: Option<Arc<ResourceLeaseManager>>,
+    ) -> Self {
         Self {
             supervisor,
             premise_rules,
+            bus,
+            leases,
             runs: Mutex::new(HashMap::new()),
             workers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn effective_thermal_cap(&self) -> (usize, Option<f64>) {
+        if let Some(ref leases) = self.leases {
+            let snap = leases.snapshot();
+            (snap.max_compute_slots.max(1) as usize, Some(snap.thermal_temp_c))
+        } else {
+            read_thermal_concurrency_cap()
+        }
+    }
+
+    fn emit_bus_stage_event(
+        bus: Option<&Arc<WrightBus>>,
+        actor_id: &str,
+        run_id: &str,
+        stage_id: &str,
+        phase: &str,
+        status: &str,
+        detail: &str,
+    ) {
+        if let Some(b) = bus {
+            b.publish(
+                BusTopic::CiCdEvent,
+                actor_id,
+                format!("CI {run_id} stage '{stage_id}' ({phase}) -> {status}"),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("event".into()), MsgValue::Str("CiCdStageChanged".into())),
+                    (MsgValue::Str("run_id".into()), MsgValue::Str(run_id.into())),
+                    (MsgValue::Str("stage_id".into()), MsgValue::Str(stage_id.into())),
+                    (MsgValue::Str("phase".into()), MsgValue::Str(phase.into())),
+                    (MsgValue::Str("status".into()), MsgValue::Str(status.into())),
+                    (MsgValue::Str("detail".into()), MsgValue::Str(detail.into())),
+                ]),
+            );
         }
     }
 
@@ -1849,7 +1936,7 @@ impl CiCdManager {
             ));
         }
         let spec = load_ci_spec(&canon_root, spec_rel)?;
-        let (thermal_cap, thermal_temp_c) = read_thermal_concurrency_cap();
+        let (thermal_cap, thermal_temp_c) = self.effective_thermal_cap();
         let started_ms = epoch_ms();
         let seq = CICD_RUN_SEQ.fetch_add(1, Ordering::AcqRel);
         let run_id = format!("ci_{started_ms}_{seq}");
@@ -2037,7 +2124,7 @@ impl CiCdManager {
         let mut stage_threads: Vec<thread::JoinHandle<()>> = Vec::new();
 
         loop {
-            let (thermal_cap, thermal_temp_c) = read_thermal_concurrency_cap();
+            let (thermal_cap, thermal_temp_c) = self.effective_thermal_cap();
             {
                 let mut snap = handle.snapshot.lock().unwrap_or_else(|e| e.into_inner());
                 snap.thermal_cap = thermal_cap;
@@ -2127,10 +2214,25 @@ impl CiCdManager {
                 let root_clone = canon_root.to_path_buf();
                 let sup_clone = Arc::clone(&self.supervisor);
                 let rules_clone = self.premise_rules.clone();
+                let bus_clone = self.bus.clone();
+                let leases_clone = self.leases.clone();
                 let handle_clone = Arc::clone(handle);
                 let states_clone = Arc::clone(&states);
 
                 let jh = thread::spawn(move || {
+                    let (run_id_ev, actor_ev) = {
+                        let s = handle_clone.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        (s.run_id.clone(), s.actor_id.clone())
+                    };
+                    Self::emit_bus_stage_event(
+                        bus_clone.as_ref(),
+                        &actor_ev,
+                        &run_id_ev,
+                        &stage_spec.id,
+                        stage_spec.phase.as_str(),
+                        "RUNNING",
+                        &stage_spec.name,
+                    );
                     let final_code = run_single_stage(
                         idx,
                         &stage_spec,
@@ -2140,6 +2242,29 @@ impl CiCdManager {
                         &rules_clone,
                         caller_tier,
                         &handle_clone,
+                        leases_clone.as_ref(),
+                    );
+                    let (st_status, st_err, rel_id) = {
+                        let s = handle_clone.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            s.stages[idx].status.clone(),
+                            s.stages[idx].error.clone(),
+                            s.release_id.clone(),
+                        )
+                    };
+                    let detail = if stage_spec.phase == CiPhase::DeployLocal && !rel_id.is_empty() {
+                        format!("release={rel_id}")
+                    } else {
+                        st_err
+                    };
+                    Self::emit_bus_stage_event(
+                        bus_clone.as_ref(),
+                        &actor_ev,
+                        &run_id_ev,
+                        &stage_spec.id,
+                        stage_spec.phase.as_str(),
+                        &st_status,
+                        &detail,
                     );
                     {
                         let mut st_vec = states_clone.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -2201,9 +2326,18 @@ impl CiCdManager {
         }
         {
             let mut snap = handle.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            snap.status = final_snap.status;
+            snap.status = final_snap.status.clone();
             snap.completed_epoch_ms = final_snap.completed_epoch_ms;
         }
+        Self::emit_bus_stage_event(
+            self.bus.as_ref(),
+            &final_snap.actor_id,
+            &final_snap.run_id,
+            "*",
+            "PIPELINE",
+            &final_snap.status,
+            &final_snap.release_id,
+        );
 
         let (lock, cvar) = &handle.done_cond;
         let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2222,8 +2356,73 @@ fn run_single_stage(
     premise_rules: &[PremiseRule],
     caller_tier: RdeTier,
     handle: &Arc<ActiveRunInner>,
+    leases: Option<&Arc<ResourceLeaseManager>>,
 ) -> u8 {
     let t0 = Instant::now();
+    // Acquire an explicit ExecutionLane::CiCdStage hardware lease (bounded retry if
+    // another compute lane briefly occupies the slot; drops deterministically on exit).
+    let lease_guard = if let Some(lm) = leases {
+        let actor_id = {
+            handle
+                .snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .actor_id
+                .clone()
+        };
+        let deadline_ms = stage.timeout_secs.saturating_mul(1_000).clamp(5_000, 300_000);
+        let mut acquired = None;
+        let mut last_err: Option<LeaseError> = None;
+        for attempt in 0..25 {
+            match lm.acquire(
+                &actor_id,
+                ExecutionLane::CiCdStage,
+                1,
+                64 * 1024 * 1024,
+                32 * 1024 * 1024,
+                deadline_ms,
+            ) {
+                Ok(g) => {
+                    acquired = Some(g);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 24 {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        if let Some(g) = acquired {
+            Some(g)
+        } else {
+            let err_msg = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "LEASE_EXHAUSTED_BACKPRESSURE".to_string());
+            let mut snap = handle.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+            snap.stages[idx].duration_ms = t0.elapsed().as_millis() as u64;
+            snap.stages[idx].exit_code = Some(1);
+            snap.stages[idx].status = "FAILED".to_string();
+            snap.stages[idx].error = err_msg.clone();
+            snap.stages[idx].log = format!("CI stage lease denied: {err_msg}\n");
+            return 3;
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref lg) = lease_guard
+        && let Err(e) = lg.check_deadline()
+    {
+        let mut snap = handle.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        snap.stages[idx].duration_ms = t0.elapsed().as_millis() as u64;
+        snap.stages[idx].exit_code = Some(1);
+        snap.stages[idx].status = "FAILED".to_string();
+        snap.stages[idx].error = e.to_string();
+        return 3;
+    }
+
     match stage.phase {
         CiPhase::VerifyPremise => {
             let (ok, log, err) = execute_verify_premise_stage(canon_root, premise_rules);

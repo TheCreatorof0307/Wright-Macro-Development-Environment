@@ -1129,6 +1129,82 @@ pub(crate) fn write_cas_chunk(cas_dir: &Path, hex_hash: &str, data: &[u8]) -> Re
     Ok(true)
 }
 
+/// Public CAS helper for Swarm overlays: splits `bytes` via FastCDC, compresses chunks with Zstd,
+/// stores them into `.wright/cas` with ECC sidecars, and returns `(file_blake3, [(chunk_hash, raw_len)])`.
+pub fn store_cas_blob_chunks(
+    cas_dir: &Path,
+    bytes: &[u8],
+) -> Result<(String, Vec<(String, u64)>), VcsError> {
+    fs::create_dir_all(cas_dir.join("tmp"))?;
+    let file_hash = blake3_hex(bytes);
+    let ranges = fastcdc_chunk(bytes);
+    let mut chunks = Vec::with_capacity(ranges.len());
+    for (st, en) in ranges {
+        let slice = &bytes[st..en];
+        let ch_hex = blake3_hex(slice);
+        let _ = write_cas_chunk(cas_dir, &ch_hex, slice)?;
+        chunks.push((ch_hex, slice.len() as u64));
+    }
+    Ok((file_hash, chunks))
+}
+
+/// Public CAS reader for Swarm overlays: reconstructs & BLAKE3-verifies `bytes` from `.wright/cas`.
+pub fn load_cas_blob_chunks(
+    wright_dir: &Path,
+    expected_file_blake3: &str,
+    chunks: &[(String, u64)],
+) -> Result<Vec<u8>, VcsError> {
+    let cas_dir = wright_dir.join("cas");
+    let ecc_dir = wright_dir.join("ecc");
+    let total_len: usize = chunks.iter().map(|(_, l)| *l as usize).sum();
+    let mut out = Vec::with_capacity(total_len);
+    for (ch_hex, raw_len) in chunks {
+        let path = cas_dir.join(&ch_hex[..2]).join(format!("{ch_hex}.zst"));
+        let raw = match read_file_safe(&path) {
+            Ok(compressed) => {
+                let direct = zstd_decompress(&compressed, Some(*raw_len as usize))
+                    .ok()
+                    .and_then(|r| {
+                        if blake3_hex(&r) == *ch_hex && r.len() as u64 == *raw_len {
+                            Some(r)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(valid) = direct {
+                    valid
+                } else {
+                    crate::integrity::recover_zst_chunk_and_heal(
+                        &cas_dir,
+                        &ecc_dir,
+                        ch_hex,
+                        Some(*raw_len as usize),
+                        &compressed,
+                    )
+                    .map_err(|e| VcsError::EccUncorrectable(e.to_string()))?
+                }
+            }
+            Err(_) => crate::integrity::recover_zst_chunk_and_heal(
+                &cas_dir,
+                &ecc_dir,
+                ch_hex,
+                Some(*raw_len as usize),
+                &[],
+            )
+            .map_err(|e| VcsError::EccUncorrectable(e.to_string()))?,
+        };
+        out.extend_from_slice(&raw);
+    }
+    let full_hex = blake3_hex(&out);
+    if full_hex != expected_file_blake3 {
+        return Err(VcsError::CorruptChunk {
+            expected: expected_file_blake3.to_string(),
+            actual: full_hex,
+        });
+    }
+    Ok(out)
+}
+
 pub(crate) fn reconstruct_file_from_cas(
     conn: &Connection,
     wright_dir: &Path,

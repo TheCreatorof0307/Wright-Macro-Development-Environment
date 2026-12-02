@@ -32,6 +32,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QResizeEvent>
+#include <QSocketNotifier>
 #include <QSortFilterProxyModel>
 #include <QStackedWidget>
 #include <QStandardItemModel>
@@ -1199,12 +1200,23 @@ public:
     [[nodiscard]] int daemonRestartAttempts() const { return daemonRestartAttempts_; }
     [[nodiscard]] QString daemonStderrExcerpt() const { return daemonStderrTail_; }
 
+    // M23 v2.3.0 Zero-Poll eventfd Vertical Control Bus Lifecycle & F18 Inspection
+    void attachBusWake();
+    void detachBusWake();
+    [[nodiscard]] bool hasBusWake() const { return busWakeNotifier_ != nullptr && busWakeFd_ >= 0; }
+    [[nodiscard]] uint64_t busWakeCount() const { return busWakeCount_; }
+    [[nodiscard]] uint64_t lastBusSeq() const { return lastBusSeq_; }
+    [[nodiscard]] uint64_t busSubId() const { return busSubId_; }
+
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
 
 public slots:
     void showCommandPalette();
+
+private slots:
+    void onBusWakeActivated();
 
 private:
     void buildDefaultBspLayout();
@@ -1324,6 +1336,16 @@ private:
     int daemonRestartAttempts_{0};
     QString daemonStdoutTail_;
     QString daemonStderrTail_;
+
+    // M23 Zero-Poll eventfd Vertical Control Bus Handles
+    int busWakeFd_{-1};
+    uint64_t busSubId_{0};
+    uint64_t lastBusSeq_{0};
+    uint64_t busWakeCount_{0};
+    bool busPollInFlight_{false};
+    bool busDrainPending_{false};
+    QSocketNotifier* busWakeNotifier_{nullptr};
+    QString lastPublishedFocusRel_;
 };
 
 }  // namespace wright::ui

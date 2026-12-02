@@ -16,10 +16,12 @@ use crate::PremiseRule;
 use crate::ffi_arena::{OwnedBuffer, atomic_write_synced, detect_language};
 use crate::semantic::{AstPremiseViolation, AstQueryEngine, validate_premise_ast};
 use crate::vcs::{blake3_hash, blake3_hash_parts, blake3_hex};
+use crate::wire::MsgValue;
 use crate::workspace_scan::{
     is_hard_excluded_dir_name, is_hard_excluded_file_name, is_hard_excluded_rel,
     is_unbounded_workspace_root, resolve_confined_existing_or_target,
 };
+use crate::wright_bus::{BusTopic, WrightBus};
 
 pub const CRUD_MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 
@@ -993,4 +995,32 @@ pub fn crud_list_trash(workspace_root: &Path) -> Result<Vec<TrashEntry>, CrudErr
             .then_with(|| a.tombstone_id.cmp(&b.tombstone_id))
     });
     Ok(entries)
+}
+
+/// Emits a structured `BusTopic::CrudMutated` vertical control-bus event after
+/// any transactional workspace CRUD mutation (`crud_create`, `crud_update`,
+/// `crud_rename`, `crud_delete`, `crud_restore`).
+pub fn emit_crud_bus_event(
+    bus: &WrightBus,
+    op: &str,
+    actor_id: &str,
+    workspace_root: &Path,
+    rel_path: &str,
+    detail: &str,
+) -> u64 {
+    let ws = fs::canonicalize(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    bus.publish(
+        BusTopic::CrudMutated,
+        actor_id,
+        format!("{op} {rel_path}"),
+        MsgValue::Map(vec![
+            (MsgValue::Str("op".into()), MsgValue::Str(op.into())),
+            (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws)),
+            (MsgValue::Str("rel_path".into()), MsgValue::Str(rel_path.into())),
+            (MsgValue::Str("detail".into()), MsgValue::Str(detail.into())),
+        ]),
+    )
 }

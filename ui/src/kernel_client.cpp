@@ -4884,6 +4884,646 @@ WrightKernelClient::CiRollbackResult WrightKernelClient::cicdRollback(
     return res;
 }
 
+int WrightKernelClient::subscribeBusWake(
+    uint64_t& subIdOut,
+    uint64_t& latestSeqOut,
+    const QStringList& topics,
+    int timeoutMs) {
+    subIdOut = 0;
+    latestSeqOut = 0;
+    if (socketPath_.isEmpty()) {
+        return -1;
+    }
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("bus_subscribe_wake")},
+    };
+    if (!topics.isEmpty()) {
+        MsgArray arr;
+        arr.reserve(static_cast<std::size_t>(topics.size()));
+        for (const QString& t : topics) {
+            arr.emplace_back(t);
+        }
+        reqMap.emplace_back(MsgValue::fromStr("topics"), MsgValue(std::move(arr)));
+    }
+    if (!sessionToken_.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("session_token"), MsgValue(sessionToken_));
+    }
+    const auto frameOpt = encodeFrame(MsgValue(std::move(reqMap)));
+    if (!frameOpt.has_value() || frameOpt->isEmpty()) {
+        return -1;
+    }
+    const QByteArray& frame = *frameOpt;
+
+    const QByteArray sockPathUtf8 = socketPath_.toUtf8();
+    sockaddr_un addr{};
+    if (sockPathUtf8.isEmpty() || static_cast<std::size_t>(sockPathUtf8.size()) >= sizeof(addr.sun_path)) {
+        return -1;
+    }
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sockPathUtf8.constData(), static_cast<std::size_t>(sockPathUtf8.size()));
+
+    const int rawFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (rawFd < 0) {
+        return -1;
+    }
+    struct FdGuard {
+        int fd{-1};
+        ~FdGuard() {
+            if (fd >= 0) ::close(fd);
+        }
+    } sockGuard{rawFd};
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(100, timeoutMs));
+    auto remainingMs = [&]() -> int {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return 0;
+        return static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    };
+
+    if (::connect(rawFd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        if (errno != EINPROGRESS) {
+            return -1;
+        }
+        pollfd pfd{};
+        pfd.fd = rawFd;
+        pfd.events = POLLOUT;
+        const int prc = ::poll(&pfd, 1, remainingMs());
+        if (prc <= 0) return -1;
+        int soErr = 0;
+        socklen_t soLen = sizeof(soErr);
+        if (::getsockopt(rawFd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) != 0 || soErr != 0) {
+            return -1;
+        }
+    }
+
+    qsizetype sent = 0;
+    while (sent < frame.size()) {
+        const ssize_t n = ::send(
+            rawFd,
+            frame.constData() + sent,
+            static_cast<std::size_t>(frame.size() - sent),
+            MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<qsizetype>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const int rem = remainingMs();
+            if (rem <= 0) return -1;
+            pollfd pfd{};
+            pfd.fd = rawFd;
+            pfd.events = POLLOUT;
+            if (::poll(&pfd, 1, rem) <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+
+    QByteArray rx;
+    rx.reserve(256);
+    int wakeFd = -1;
+    uint32_t expectedTotal = 0;
+    uint8_t buf[512];
+    alignas(cmsghdr) uint8_t cbuf[64];
+
+    for (;;) {
+        const int rem = remainingMs();
+        if (rem <= 0) {
+            if (wakeFd >= 0) ::close(wakeFd);
+            return -1;
+        }
+        pollfd pfd{};
+        pfd.fd = rawFd;
+        pfd.events = POLLIN;
+        const int prc = ::poll(&pfd, 1, rem);
+        if (prc < 0 && errno == EINTR) continue;
+        if (prc <= 0) {
+            if (wakeFd >= 0) ::close(wakeFd);
+            return -1;
+        }
+
+        iovec iov{};
+        iov.iov_base = buf;
+        iov.iov_len = sizeof(buf);
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+
+        const ssize_t n = ::recvmsg(rawFd, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (wakeFd >= 0) ::close(wakeFd);
+            return -1;
+        }
+        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                const std::size_t dataLen =
+                    (cmsg->cmsg_len >= CMSG_LEN(0)) ? (cmsg->cmsg_len - CMSG_LEN(0)) : 0u;
+                const std::size_t fdCount = dataLen / sizeof(int);
+                const auto* fdPtr = reinterpret_cast<const unsigned char*>(CMSG_DATA(cmsg));
+                for (std::size_t i = 0; i < fdCount; ++i) {
+                    int recFd = -1;
+                    std::memcpy(&recFd, fdPtr + i * sizeof(int), sizeof(int));
+                    if (wakeFd < 0 && recFd >= 0) {
+                        wakeFd = recFd;
+                    } else if (recFd >= 0) {
+                        ::close(recFd);
+                    }
+                }
+            }
+        }
+        if (n == 0) break;
+        rx.append(reinterpret_cast<const char*>(buf), static_cast<qsizetype>(n));
+        if (expectedTotal == 0 && rx.size() >= 4) {
+            const uint32_t bodyLen = readU32BE(reinterpret_cast<const uint8_t*>(rx.constData()));
+            if (bodyLen > kMaxFrameBytes) {
+                if (wakeFd >= 0) ::close(wakeFd);
+                return -1;
+            }
+            expectedTotal = 4u + bodyLen;
+        }
+        if (expectedTotal > 0 && static_cast<uint32_t>(rx.size()) >= expectedTotal) {
+            break;
+        }
+    }
+
+    if (expectedTotal == 0 || static_cast<uint32_t>(rx.size()) < expectedTotal || wakeFd < 0) {
+        if (wakeFd >= 0) ::close(wakeFd);
+        return -1;
+    }
+    const auto decoded = decodeFrame(rx.left(static_cast<qsizetype>(expectedTotal)));
+    if (!decoded.has_value()) {
+        ::close(wakeFd);
+        return -1;
+    }
+    const auto* m = std::get_if<MsgMap>(&decoded->data);
+    if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) {
+        ::close(wakeFd);
+        return -1;
+    }
+    subIdOut = asUint(mapFind(*m, QStringLiteral("sub_id")));
+    latestSeqOut = asUint(mapFind(*m, QStringLiteral("latest_seq")));
+    const int flags = ::fcntl(wakeFd, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
+        (void)::fcntl(wakeFd, F_SETFL, flags | O_NONBLOCK);
+    }
+    return wakeFd;
+}
+
+bool WrightKernelClient::busUnsubscribe(uint64_t subId, int timeoutMs) {
+    if (subId == 0) return false;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("bus_unsubscribe")},
+        {MsgValue::fromStr("sub_id"), MsgValue(subId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) return false;
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    return m && asBool(mapFind(*m, QStringLiteral("ok")));
+}
+
+WrightKernelClient::BusPollResult WrightKernelClient::busPollEvents(
+    uint64_t sinceSeq,
+    uint32_t limit,
+    const QStringList& topics,
+    uint64_t subId,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("bus_poll_events")},
+        {MsgValue::fromStr("since_seq"), MsgValue(sinceSeq)},
+        {MsgValue::fromStr("limit"), MsgValue(static_cast<uint64_t>(limit))},
+    };
+    if (subId > 0) {
+        reqMap.emplace_back(MsgValue::fromStr("sub_id"), MsgValue(subId));
+    }
+    if (!topics.isEmpty()) {
+        MsgArray arr;
+        arr.reserve(static_cast<std::size_t>(topics.size()));
+        for (const QString& t : topics) arr.emplace_back(t);
+        reqMap.emplace_back(MsgValue::fromStr("topics"), MsgValue(std::move(arr)));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    BusPollResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("bus_poll_events failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed bus_poll_events response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.latestSeq = asUint(mapFind(*m, QStringLiteral("latest_seq")));
+    res.oldestSeq = asUint(mapFind(*m, QStringLiteral("oldest_seq")));
+    res.droppedEvents = asUint(mapFind(*m, QStringLiteral("dropped_events")));
+    res.activeSubscribers = asUint(mapFind(*m, QStringLiteral("active_subscribers")));
+    if (const auto* evs = mapFind(*m, QStringLiteral("events"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&evs->data)) {
+            res.events.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* em = std::get_if<MsgMap>(&item.data);
+                if (!em) continue;
+                BusEnvelopeInfo env;
+                env.busSeq = asUint(mapFind(*em, QStringLiteral("bus_seq")));
+                env.monoNs = asUint(mapFind(*em, QStringLiteral("mono_ns")));
+                env.topic = asQString(mapFind(*em, QStringLiteral("topic")));
+                env.actorId = asQString(mapFind(*em, QStringLiteral("actor_id")));
+                env.summary = asQString(mapFind(*em, QStringLiteral("summary")));
+                res.events.push_back(std::move(env));
+            }
+        }
+    }
+    return res;
+}
+
+uint64_t WrightKernelClient::busPublishEditorFocus(
+    const QString& workspaceRoot,
+    const QString& relPath,
+    int timeoutMs) {
+    if (workspaceRoot.isEmpty() || relPath.isEmpty()) return 0;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("bus_publish_editor_focus")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) return 0;
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) return 0;
+    return asUint(mapFind(*m, QStringLiteral("bus_seq")));
+}
+
+WrightKernelClient::ResourceLeasesResult WrightKernelClient::rdeResourceLeases(int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("rde_resource_leases")},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    ResourceLeasesResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("rde_resource_leases failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed rde_resource_leases response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.maxComputeSlots = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("max_compute_slots"))));
+    res.activeComputeSlots = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("active_compute_slots"))));
+    res.thermalTempC = asQString(mapFind(*m, QStringLiteral("thermal_temp_c")));
+    res.thermalTempMilliC = asInt(mapFind(*m, QStringLiteral("thermal_temp_millic")));
+    res.thermalClamped = asBool(mapFind(*m, QStringLiteral("thermal_clamped")));
+    res.ring1Allowed = asBool(mapFind(*m, QStringLiteral("ring1_allowed")));
+    res.memAvailKib = asUint(mapFind(*m, QStringLiteral("mem_avail_kib")));
+    res.backpressureTotal = asUint(mapFind(*m, QStringLiteral("backpressure_total")));
+    res.deadlineExceededTotal = asUint(mapFind(*m, QStringLiteral("deadline_exceeded_total")));
+    res.thermalYieldsTotal = asUint(mapFind(*m, QStringLiteral("thermal_yields_total")));
+    if (const auto* ls = mapFind(*m, QStringLiteral("active_leases"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ls->data)) {
+            res.activeLeases.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* lm = std::get_if<MsgMap>(&item.data);
+                if (!lm) continue;
+                ResourceLeaseInfo li;
+                li.leaseId = asUint(mapFind(*lm, QStringLiteral("lease_id")));
+                li.actorId = asQString(mapFind(*lm, QStringLiteral("actor_id")));
+                li.lane = asQString(mapFind(*lm, QStringLiteral("lane")));
+                li.cpuSlots = static_cast<uint32_t>(asUint(mapFind(*lm, QStringLiteral("cpu_slots"))));
+                li.memBudgetBytes = asUint(mapFind(*lm, QStringLiteral("mem_budget_bytes")));
+                li.ioBudgetBytes = asUint(mapFind(*lm, QStringLiteral("io_budget_bytes")));
+                li.acquiredMonoNs = asUint(mapFind(*lm, QStringLiteral("acquired_mono_ns")));
+                li.deadlineMonoNs = asUint(mapFind(*lm, QStringLiteral("deadline_mono_ns")));
+                li.thermalClamped = asBool(mapFind(*lm, QStringLiteral("thermal_clamped")));
+                res.activeLeases.push_back(std::move(li));
+            }
+        }
+    }
+    return res;
+}
+
+static WrightKernelClient::Ring1StatusResult decodeRing1Status(
+    const std::optional<MsgValue>& resp,
+    const QString& err,
+    const QString& fallbackName) {
+    WrightKernelClient::Ring1StatusResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? fallbackName + QStringLiteral(" failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed ") + fallbackName + QStringLiteral(" response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.state = asQString(mapFind(*m, QStringLiteral("state")));
+    res.eventsProcessed = asUint(mapFind(*m, QStringLiteral("events_processed")));
+    res.cacheWarmedTotal = asUint(mapFind(*m, QStringLiteral("cache_warmed_total")));
+    res.cacheEntries = asUint(mapFind(*m, QStringLiteral("cache_entries")));
+    res.anomalyAlertsTotal = asUint(mapFind(*m, QStringLiteral("anomaly_alerts_total")));
+    res.thermalYields = asUint(mapFind(*m, QStringLiteral("thermal_yields")));
+    res.isolatedPanics = asUint(mapFind(*m, QStringLiteral("isolated_panics")));
+    res.lastLatencyUs = asUint(mapFind(*m, QStringLiteral("last_latency_us")));
+    res.recovered = asBool(mapFind(*m, QStringLiteral("recovered")));
+    if (const auto* wv = mapFind(*m, QStringLiteral("recent_warmed"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&wv->data)) {
+            res.recentWarmed.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* wm = std::get_if<MsgMap>(&item.data);
+                if (!wm) continue;
+                WrightKernelClient::Ring1WarmedInfo wi;
+                wi.relPath = asQString(mapFind(*wm, QStringLiteral("rel_path")));
+                wi.lang = asQString(mapFind(*wm, QStringLiteral("lang")));
+                wi.blake3Hash = asQString(mapFind(*wm, QStringLiteral("blake3_hash")));
+                wi.symbolCount = asUint(mapFind(*wm, QStringLiteral("symbol_count")));
+                wi.warmedEpochMs = asUint(mapFind(*wm, QStringLiteral("warmed_epoch_ms")));
+                res.recentWarmed.push_back(std::move(wi));
+            }
+        }
+    }
+    if (const auto* av = mapFind(*m, QStringLiteral("recent_alerts"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&av->data)) {
+            res.recentAlerts.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* am = std::get_if<MsgMap>(&item.data);
+                if (!am) continue;
+                WrightKernelClient::Ring1AlertInfo ai;
+                ai.actorId = asQString(mapFind(*am, QStringLiteral("actor_id")));
+                ai.reason = asQString(mapFind(*am, QStringLiteral("reason")));
+                ai.burstCount = asUint(mapFind(*am, QStringLiteral("burst_count")));
+                ai.containmentAction = asQString(mapFind(*am, QStringLiteral("containment_action")));
+                ai.epochMs = asUint(mapFind(*am, QStringLiteral("epoch_ms")));
+                res.recentAlerts.push_back(std::move(ai));
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::Ring1StatusResult WrightKernelClient::rdeRing1Status(int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("rde_ring1_status")},
+    });
+    return decodeRing1Status(callRpc(req, timeoutMs, err), err, QStringLiteral("rde_ring1_status"));
+}
+
+WrightKernelClient::Ring1StatusResult WrightKernelClient::ring1InjectTestPanic(int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("ring1_inject_test_panic")},
+    });
+    return decodeRing1Status(callRpc(req, timeoutMs, err), err, QStringLiteral("ring1_inject_test_panic"));
+}
+
+WrightKernelClient::OverlayOpenResult WrightKernelClient::vcsOverlayOpen(
+    const QString& workspaceRoot,
+    const QString& actorId,
+    const QString& baseOpHash,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("vcs_overlay_open")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    if (!actorId.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("actor_id"), MsgValue(actorId));
+    if (!baseOpHash.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("base_op_hash"), MsgValue(baseOpHash));
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    OverlayOpenResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("vcs_overlay_open failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed vcs_overlay_open response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.overlayId = asQString(mapFind(*m, QStringLiteral("overlay_id")));
+    res.workspaceRoot = asQString(mapFind(*m, QStringLiteral("workspace_root")));
+    res.actorId = asQString(mapFind(*m, QStringLiteral("actor_id")));
+    res.baseOpHash = asQString(mapFind(*m, QStringLiteral("base_op_hash")));
+    res.state = asQString(mapFind(*m, QStringLiteral("state")));
+    return res;
+}
+
+WrightKernelClient::OverlayPutResult WrightKernelClient::vcsOverlayPut(
+    const QString& overlayId,
+    const QString& relPath,
+    const QString& content,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("vcs_overlay_put")},
+        {MsgValue::fromStr("overlay_id"), MsgValue(overlayId)},
+        {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        {MsgValue::fromStr("content"), MsgValue(content)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    OverlayPutResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("vcs_overlay_put failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed vcs_overlay_put response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.overlayId = asQString(mapFind(*m, QStringLiteral("overlay_id")));
+    res.relPath = asQString(mapFind(*m, QStringLiteral("rel_path")));
+    res.blake3Hash = asQString(mapFind(*m, QStringLiteral("blake3_hash")));
+    res.byteLen = asUint(mapFind(*m, QStringLiteral("byte_len")));
+    res.premiseOk = asBool(mapFind(*m, QStringLiteral("premise_ok")));
+    return res;
+}
+
+WrightKernelClient::OverlayListResult WrightKernelClient::vcsOverlayList(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("vcs_overlay_list")},
+    };
+    if (!workspaceRoot.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    OverlayListResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("vcs_overlay_list failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed vcs_overlay_list response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (const auto* ovs = mapFind(*m, QStringLiteral("overlays"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ovs->data)) {
+            res.overlays.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* om = std::get_if<MsgMap>(&item.data);
+                if (!om) continue;
+                OverlaySummaryInfo si;
+                si.overlayId = asQString(mapFind(*om, QStringLiteral("overlay_id")));
+                si.workspaceRoot = asQString(mapFind(*om, QStringLiteral("workspace_root")));
+                si.actorId = asQString(mapFind(*om, QStringLiteral("actor_id")));
+                si.baseOpHash = asQString(mapFind(*om, QStringLiteral("base_op_hash")));
+                si.state = asQString(mapFind(*om, QStringLiteral("state")));
+                si.fileCount = asUint(mapFind(*om, QStringLiteral("file_count")));
+                si.createdEpochMs = asUint(mapFind(*om, QStringLiteral("created_epoch_ms")));
+                res.overlays.push_back(std::move(si));
+            }
+        }
+    }
+    return res;
+}
+
+bool WrightKernelClient::vcsOverlayDiscard(
+    const QString& overlayId,
+    QString& errOut,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("vcs_overlay_discard")},
+        {MsgValue::fromStr("overlay_id"), MsgValue(overlayId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        errOut = err.isEmpty() ? QStringLiteral("vcs_overlay_discard failed") : err;
+        return false;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        errOut = QStringLiteral("malformed vcs_overlay_discard response");
+        return false;
+    }
+    const bool ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    if (!ok) {
+        errOut = asQString(mapFind(*m, QStringLiteral("error")));
+    }
+    return ok;
+}
+
+WrightKernelClient::OverlayMergeResult WrightKernelClient::vcsOverlayMergeNway(
+    const QString& workspaceRoot,
+    const QStringList& overlayIds,
+    bool apply,
+    const QString& commitMessage,
+    int timeoutMs) {
+    QString err;
+    MsgArray idArr;
+    idArr.reserve(static_cast<std::size_t>(overlayIds.size()));
+    for (const QString& id : overlayIds) {
+        idArr.emplace_back(id);
+    }
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("vcs_overlay_merge_nway")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("overlay_ids"), MsgValue(std::move(idArr))},
+        {MsgValue::fromStr("apply"), MsgValue(apply)},
+    };
+    if (!commitMessage.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("commit_message"), MsgValue(commitMessage));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    OverlayMergeResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("vcs_overlay_merge_nway failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed vcs_overlay_merge_nway response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.dryRun = asBool(mapFind(*m, QStringLiteral("dry_run")));
+    res.applied = asBool(mapFind(*m, QStringLiteral("applied")));
+    res.transactionId = asQString(mapFind(*m, QStringLiteral("transaction_id")));
+    res.opHash = asQString(mapFind(*m, QStringLiteral("op_hash")));
+    res.astMerkleRoot = asQString(mapFind(*m, QStringLiteral("ast_merkle_root")));
+    res.autoMergedSymbols = asUint(mapFind(*m, QStringLiteral("auto_merged_symbols")));
+    if (const auto* av = mapFind(*m, QStringLiteral("contributing_actors"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&av->data)) {
+            for (const auto& item : *arr) {
+                const QString a = asQString(&item);
+                if (!a.isEmpty()) res.contributingActors.push_back(a);
+            }
+        }
+    }
+    if (const auto* mv = mapFind(*m, QStringLiteral("merged_files"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&mv->data)) {
+            res.mergedFiles.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* fm = std::get_if<MsgMap>(&item.data);
+                if (!fm) continue;
+                MergedOverlayFileInfo fi;
+                fi.relPath = asQString(mapFind(*fm, QStringLiteral("rel_path")));
+                fi.blake3Hash = asQString(mapFind(*fm, QStringLiteral("blake3_hash")));
+                fi.byteLen = asUint(mapFind(*fm, QStringLiteral("byte_len")));
+                fi.autoMergedSymbols = asUint(mapFind(*fm, QStringLiteral("auto_merged_symbols")));
+                res.mergedFiles.push_back(std::move(fi));
+            }
+        }
+    }
+    if (const auto* cv = mapFind(*m, QStringLiteral("conflicts"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&cv->data)) {
+            res.conflicts.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* cm = std::get_if<MsgMap>(&item.data);
+                if (!cm) continue;
+                SemanticConflictInfo ci;
+                ci.file = asQString(mapFind(*cm, QStringLiteral("file")));
+                ci.symbolName = asQString(mapFind(*cm, QStringLiteral("symbol_name")));
+                ci.reason = asQString(mapFind(*cm, QStringLiteral("reason")));
+                ci.baseHash = asQString(mapFind(*cm, QStringLiteral("base_hash")));
+                if (const auto* ca = mapFind(*cm, QStringLiteral("conflicting_actors"))) {
+                    if (const auto* carr = std::get_if<MsgArray>(&ca->data)) {
+                        for (const auto& a : *carr) {
+                            const QString s = asQString(&a);
+                            if (!s.isEmpty()) ci.conflictingActors.push_back(s);
+                        }
+                    }
+                }
+                res.conflicts.push_back(std::move(ci));
+            }
+        }
+    }
+    return res;
+}
+
 }  // namespace wright::ipc
 
 #ifdef WRIGHT_IPC_TEST_MAIN
@@ -5810,25 +6450,46 @@ bool runF9Rde(const QString& sockPath) {
         std::cerr << "FAIL F9-RDE: Tier 0 ReadOnlyObserver should NOT be allowed to call rde_session_revoke\n";
         return false;
     }
-    if (!obs.rdeSessionClose(os.sessionId)) {
+    // M23 Ring 1 Behavioral Anomaly Sentinel: 3rd POLICY_BLOCKED violation from f9-observer
+    // (git_commit_verified + job_spawn + rde_session_revoke) triggers deterministic auto-containment.
+    // Separately verify a well-behaved Tier 0 ReadOnlyObserver (1 violation < burst threshold 3)
+    // is still blocked on rde_session_revoke yet CAN close its own session cleanly.
+    WrightKernelClient obsSelf;
+    if (!obsSelf.connectToKernel(sockPath, 3000)) return false;
+    WrightKernelClient::RdeSession osSelf; QString ose;
+    if (!obsSelf.rdeSessionOpen(QStringLiteral("f9-selfclose"), QStringLiteral("ReadOnlyObserver"), 0, QStringLiteral("selfclose"), true, osSelf, ose)) {
+        std::cerr << "FAIL F9-RDE: selfclose observer open failed\n";
+        return false;
+    }
+    obsSelf.setSessionToken(osSelf.sessionToken);
+    if (obsSelf.rdeSessionRevoke(osSelf.sessionId)) {
+        std::cerr << "FAIL F9-RDE: Tier 0 f9-selfclose should NOT be allowed to call rde_session_revoke\n";
+        return false;
+    }
+    if (!obsSelf.rdeSessionClose(osSelf.sessionId)) {
         std::cerr << "FAIL F9-RDE: observer close own session failed\n";
         return false;
     }
+    // Wait briefly for Ring 1 Anomaly Sentinel to finish auto-containing f9-observer's SHM slot
     uint32_t cap2 = 0, act2 = 0; QList<WrightKernelClient::RdeShmSlot> sl2;
     if (probe.rdeShmSlots(cap2, act2, sl2)) {
         std::cerr << "FAIL F9-RDE: revoked session token was NOT blocked on rde_shm_slots\n";
         return false;
     }
-    // Re-check as primary local UDS client -> active == 0 (all 8 SHM slots reclaimed)
-    uint32_t cap3 = 0, act3 = 0; QList<WrightKernelClient::RdeShmSlot> sl3;
+    // Re-check as primary local UDS client -> active == 0 (all SHM slots reclaimed, including auto-contained f9-observer)
+    uint32_t cap3 = 0, act3 = 99; QList<WrightKernelClient::RdeShmSlot> sl3;
     WrightKernelClient check;
     if (!check.connectToKernel(sockPath, 3000)) {
         std::cerr << "FAIL F9-RDE: check.connectToKernel failed\n";
         return false;
     }
-    if (!check.rdeShmSlots(cap3, act3, sl3)) {
-        std::cerr << "FAIL F9-RDE: check.rdeShmSlots failed\n";
-        return false;
+    for (int waitIter = 0; waitIter < 30; ++waitIter) {
+        if (!check.rdeShmSlots(cap3, act3, sl3)) {
+            std::cerr << "FAIL F9-RDE: check.rdeShmSlots failed\n";
+            return false;
+        }
+        if (act3 == 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (act3 != 0) { std::cerr << "FAIL F9-RDE: slots not reclaimed active=" << act3 << "\n"; return false; }
     std::cout << "PASS F9-RDE: 8 concurrent SHM clients slots 0..7, 0 CRC, active==8->0, ReadOnlyObserver POLICY_BLOCKED git_commit_verified+job_spawn, BLAKE3 chain_valid, policy_blocked_total=" << policyBlockedTotal << "\n";
@@ -5926,7 +6587,7 @@ int main(int argc, char** argv) {
         std::cout << "SHM_ATTACHED: " << (client.isShmAttached() ? "YES" : "NO") << "\n";
 
         const PingResult p = client.ping();
-        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("2.2.0") || p.indexedTools <= 100) {
+        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("2.3.0") || p.indexedTools <= 100) {
             std::cerr << "FAIL: ping version mismatch or low tools (version=" << p.version.toStdString() << ")\n";
             return 1;
         }

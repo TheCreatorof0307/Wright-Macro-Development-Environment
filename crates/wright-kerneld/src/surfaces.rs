@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,8 @@ use crate::debugger::DebuggerManager;
 use crate::lsp_mux::LspMultiplexer;
 use crate::rbac::RbacBroker;
 use crate::supervisor::JobSupervisor;
+use crate::wire::MsgValue;
+use crate::wright_bus::{BusTopic, WrightBus};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SurfaceKind {
@@ -167,6 +169,7 @@ fn path_from_lsp_or_file(lsp_uri: Option<&str>, file_path: Option<&str>) -> Opti
 
 pub struct SurfaceRegistry {
     records: Mutex<HashMap<String, SurfaceRecord>>,
+    bus: Mutex<Option<Arc<WrightBus>>>,
     next_seq: AtomicU64,
     lock_poison_recoveries: AtomicU64,
 }
@@ -181,9 +184,28 @@ impl SurfaceRegistry {
     pub fn new() -> Self {
         Self {
             records: Mutex::new(HashMap::new()),
+            bus: Mutex::new(None),
             next_seq: AtomicU64::new(1),
             lock_poison_recoveries: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_bus(&self, bus: Arc<WrightBus>) {
+        let mut guard = self.bus.lock().unwrap_or_else(|e| {
+            self.lock_poison_recoveries.fetch_add(1, Ordering::Relaxed);
+            e.into_inner()
+        });
+        *guard = Some(bus);
+    }
+
+    fn bus_clone(&self) -> Option<Arc<WrightBus>> {
+        self.bus
+            .lock()
+            .unwrap_or_else(|e| {
+                self.lock_poison_recoveries.fetch_add(1, Ordering::Relaxed);
+                e.into_inner()
+            })
+            .clone()
     }
 
     fn lock_records(&self) -> std::sync::MutexGuard<'_, HashMap<String, SurfaceRecord>> {
@@ -236,8 +258,25 @@ impl SurfaceRegistry {
             },
             opened_epoch_ms: epoch_ms(),
         };
-        let mut map = self.lock_records();
-        map.insert(surface_id, rec.clone());
+        {
+            let mut map = self.lock_records();
+            map.insert(surface_id, rec.clone());
+        }
+        if let Some(bus) = self.bus_clone() {
+            bus.publish(
+                BusTopic::SurfaceEvent,
+                &rec.owner_actor,
+                format!("SurfaceOpened {} ({}) {}", rec.surface_id, rec.kind.as_str(), rec.title),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("event".into()), MsgValue::Str("SurfaceOpened".into())),
+                    (MsgValue::Str("surface_id".into()), MsgValue::Str(rec.surface_id.clone())),
+                    (MsgValue::Str("kind".into()), MsgValue::Str(rec.kind.as_str().into())),
+                    (MsgValue::Str("title".into()), MsgValue::Str(rec.title.clone())),
+                    (MsgValue::Str("window_id".into()), MsgValue::Str(rec.window_id.clone())),
+                    (MsgValue::Str("state".into()), MsgValue::Str(rec.state.as_str().into())),
+                ]),
+            );
+        }
         Ok(rec)
     }
 
@@ -451,6 +490,29 @@ impl SurfaceRegistry {
             SurfaceState::Closed
         };
         let _ = self.finish_close(surface_id, force_kill);
+
+        if let Some(bus) = self.bus_clone() {
+            let ev_name = if force_kill { "SurfaceKilled" } else { "SurfaceClosed" };
+            bus.publish(
+                BusTopic::SurfaceEvent,
+                &snap.owner_actor,
+                format!(
+                    "{ev_name} {} ({}) jobs={reaped_jobs} debug={reaped_debug} sessions={reaped_sessions}",
+                    snap.surface_id,
+                    snap.kind.as_str()
+                ),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("event".into()), MsgValue::Str(ev_name.into())),
+                    (MsgValue::Str("surface_id".into()), MsgValue::Str(snap.surface_id.clone())),
+                    (MsgValue::Str("kind".into()), MsgValue::Str(snap.kind.as_str().into())),
+                    (MsgValue::Str("final_state".into()), MsgValue::Str(final_state.as_str().into())),
+                    (MsgValue::Str("reaped_jobs".into()), MsgValue::Uint(reaped_jobs)),
+                    (MsgValue::Str("reaped_debug".into()), MsgValue::Uint(reaped_debug)),
+                    (MsgValue::Str("reaped_sessions".into()), MsgValue::Uint(reaped_sessions)),
+                    (MsgValue::Str("lsp_closed".into()), MsgValue::Bool(lsp_closed)),
+                ]),
+            );
+        }
 
         Ok(SurfaceReapReport {
             surface_id: snap.surface_id,

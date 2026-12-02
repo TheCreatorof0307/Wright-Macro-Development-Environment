@@ -178,20 +178,23 @@ fn read_urandom32() -> Result<[u8; 32], RbacError> {
 /// Map an RPC method to its minimum required `RdeTier`.
 pub fn required_tier(method: &str) -> RdeTier {
     match method {
-        // Tier 3: state-mutating approvals + commits + sovereign workspace mutations + CD rollback
+        // Tier 3: state-mutating approvals + commits + sovereign workspace mutations + CD rollback + Ring 1 test panic
         "apply_patch" | "apply_verified_transaction" | "pipeline_apply_bundle"
         | "git_stage_file" | "git_unstage_file" | "git_stage_hunk" | "git_unstage_hunk"
         | "git_discard_file" | "git_commit_verified" | "git_checkout_branch" | "rde_session_revoke"
         | "crud_create" | "crud_update" | "crud_rename" | "crud_delete" | "crud_restore"
-        | "cicd_rollback" => RdeTier::Tier3Commit,
+        | "cicd_rollback" | "ring1_inject_test_panic" => RdeTier::Tier3Commit,
         // Tier 2: bounded execution + surface lifecycle + CI execution
         "job_spawn" | "shell_spawn" | "pipeline_start" | "pipeline_step" | "debug_launch" | "debug_command"
         | "job_write" | "job_resize" | "job_cancel" | "job_interrupt"
         | "surface_open" | "surface_commit" | "surface_bind_resource" | "surface_close" | "surface_kill"
         | "cicd_run_start" | "cicd_cancel" | "cicd_kill" => RdeTier::Tier2Execute,
-        // Tier 1: propose into quarantine only
-        "workspace_replace_quarantine" | "agent_propose" | "validate_premise" | "validate_premise_ast" => RdeTier::Tier1Propose,
-        // Tier 0: reads, ping, RDE reads, shell list, surface_list, crud_read, crud_list_trash, cicd_load_spec/status/list
+        // Tier 1: propose into quarantine / ephemeral swarm overlays (apply=true checked dynamically for Tier3Commit)
+        "workspace_replace_quarantine" | "agent_propose" | "validate_premise" | "validate_premise_ast"
+        | "vcs_overlay_open" | "vcs_overlay_put" | "vcs_overlay_discard" | "vcs_overlay_merge_nway" => RdeTier::Tier1Propose,
+        // Tier 0: reads, ping, RDE reads, shell list, surface_list, crud_read, crud_list_trash,
+        // cicd_load_spec/status/list, bus_subscribe_wake/unsubscribe/poll_events/publish_editor_focus,
+        // rde_resource_leases, rde_ring1_status, vcs_overlay_list
         _ => RdeTier::Tier0Observe,
     }
 }
@@ -438,6 +441,53 @@ impl RbacBroker {
             self.record(session_id, &actor, role, tier, "rde_session_revoke", AuditDecision::Revoked, "");
             (true, slot)
         } else { (false, None) }
+    }
+
+    /// Ring 1 anomaly containment hook: deterministically revokes active non-human
+    /// Tier 0/1 sessions belonging to `actor_id` while NEVER touching `HumanOperator`
+    /// or Tier 2/3 sessions. Returns `(session_id, shm_slot)` pairs for SHM teardown.
+    pub fn contain_nonhuman_actor(&self, actor_id: &str, reason: &str) -> Vec<(String, Option<u16>)> {
+        let mut to_revoke: Vec<(String, String, ActorRole, RdeTier, Option<u16>)> = Vec::new();
+        {
+            let mut sessions = self.lock_or_recover(&self.sessions);
+            for s in sessions.values_mut() {
+                if !s.revoked
+                    && s.actor_id == actor_id
+                    && s.role != ActorRole::HumanOperator
+                    && s.tier.level() <= RdeTier::Tier1Propose.level()
+                {
+                    s.revoked = true;
+                    to_revoke.push((
+                        s.session_id.clone(),
+                        s.session_token.clone(),
+                        s.role,
+                        s.tier,
+                        s.shm_slot,
+                    ));
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(to_revoke.len());
+        if !to_revoke.is_empty() {
+            let mut idx = self.lock_or_recover(&self.token_index);
+            for (_, tok, _, _, _) in &to_revoke {
+                idx.remove(tok);
+            }
+            drop(idx);
+            for (sid, _, role, tier, slot) in to_revoke {
+                self.record(
+                    &sid,
+                    actor_id,
+                    role,
+                    tier,
+                    "ring1_anomaly_contain",
+                    AuditDecision::Revoked,
+                    reason,
+                );
+                out.push((sid, slot));
+            }
+        }
+        out
     }
 
     pub fn set_shm_slot(&self, session_id: &str, slot: Option<u16>) {

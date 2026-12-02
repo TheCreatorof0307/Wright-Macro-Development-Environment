@@ -1,5 +1,7 @@
 use crate::CapabilityTier;
 use crate::registry::{classify_tier, compute_confirm_token, sha256_file_hex};
+use crate::wire::MsgValue;
+use crate::wright_bus::{BusTopic, WrightBus};
 use rusqlite::{Connection, OpenFlags, params};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int};
@@ -305,6 +307,7 @@ struct SupervisorInner {
     confirm_secret: [u8; 32],
     jobs: Mutex<HashMap<u64, JobRecord>>,
     completed_order: Mutex<VecDeque<u64>>,
+    bus: Mutex<Option<Arc<WrightBus>>>,
     notify_fd: RawFd,
     shutdown: AtomicBool,
     next_job_id: AtomicU64,
@@ -337,6 +340,33 @@ impl SupervisorInner {
             eprintln!("wright-kerneld supervisor: recovered poisoned completion-order lock");
             e.into_inner()
         })
+    }
+
+    fn emit_job_bus(&self, event: &str, job_id: u64, tool: &str, pid: i32, exit_code: Option<i32>) {
+        let bus_opt = self
+            .bus
+            .lock()
+            .unwrap_or_else(|e| {
+                self.lock_poison_recoveries.fetch_add(1, Ordering::Relaxed);
+                e.into_inner()
+            })
+            .clone();
+        if let Some(bus) = bus_opt {
+            let summary = match exit_code {
+                Some(c) => format!("{event} job#{job_id} ({tool}) exit={c}"),
+                None => format!("{event} job#{job_id} ({tool}) pid={pid}"),
+            };
+            let mut fields = vec![
+                (MsgValue::Str("event".into()), MsgValue::Str(event.into())),
+                (MsgValue::Str("job_id".into()), MsgValue::Uint(job_id)),
+                (MsgValue::Str("tool".into()), MsgValue::Str(tool.into())),
+                (MsgValue::Str("pid".into()), MsgValue::Int(i64::from(pid))),
+            ];
+            if let Some(c) = exit_code {
+                fields.push((MsgValue::Str("exit_code".into()), MsgValue::Int(i64::from(c))));
+            }
+            bus.publish(BusTopic::JobEvent, "supervisor", summary, MsgValue::Map(fields));
+        }
     }
 
     fn reserve_job(self: &Arc<Self>) -> Result<SpawnReservation, SupervisorError> {
@@ -385,6 +415,7 @@ impl JobSupervisor {
             confirm_secret,
             jobs: Mutex::new(HashMap::new()),
             completed_order: Mutex::new(VecDeque::new()),
+            bus: Mutex::new(None),
             notify_fd,
             shutdown: AtomicBool::new(false),
             next_job_id: AtomicU64::new(1),
@@ -397,6 +428,16 @@ impl JobSupervisor {
             inner,
             worker: Some(worker),
         })
+    }
+
+    pub fn set_bus(&self, bus: Arc<WrightBus>) {
+        let mut g = self.inner.bus.lock().unwrap_or_else(|e| {
+            self.inner
+                .lock_poison_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+            e.into_inner()
+        });
+        *g = Some(bus);
     }
 
     pub fn lock_poison_recoveries(&self) -> u64 {
@@ -534,6 +575,7 @@ impl JobSupervisor {
             );
         }
         self.wake();
+        self.inner.emit_job_bus("JobSpawned", job_id, &base_name, pid, None);
 
         Ok(JobSpawnInfo {
             job_id,
@@ -659,6 +701,7 @@ impl JobSupervisor {
             );
         }
         self.wake();
+        self.inner.emit_job_bus("JobSpawned", job_id, &base_name, pid, None);
 
         Ok(JobSpawnInfo {
             job_id,
@@ -1082,6 +1125,7 @@ impl JobSupervisor {
             );
         }
         self.wake();
+        self.inner.emit_job_bus("JobSpawned", job_id, &base_name, pid, None);
 
         Ok(JobSpawnInfo {
             job_id,
@@ -1240,6 +1284,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
 
         // Handle readable/closed job outputs and check exits/timeouts cleanly.
         let mut timed_out_jobs: Vec<(u64, i32)> = Vec::new();
+        let mut exited_bus_events: Vec<(u64, String, i32, i32)> = Vec::new();
         {
             let mut guard = inner.lock_jobs();
             let now2 = Instant::now();
@@ -1295,9 +1340,13 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                     job.exit_code = Some(code);
                     job.signal = sig_opt;
                     job.signal_wake();
+                    exited_bus_events.push((jid, job.tool.clone(), job.pid, code));
                     record_completed(&inner, &mut guard, jid);
                 }
             }
+        }
+        for (jid, tool, pid, code) in exited_bus_events {
+            inner.emit_job_bus("JobExited", jid, &tool, pid, Some(code));
         }
 
         for (jid, pid) in timed_out_jobs {

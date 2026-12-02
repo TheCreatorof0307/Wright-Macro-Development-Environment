@@ -17,12 +17,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wright_kerneld::CapabilityTier;
 use wright_kerneld::cicd::{
     CiCdManager, CiError, CiReleaseRecord, CiRunSnapshot, CiRunSummary, CiSpec,
-    list_persisted_releases, list_persisted_runs, load_ci_spec, rollback_local_release,
-    run_headless_ci_cli,
+    emit_cicd_rollback_event, list_persisted_releases, list_persisted_runs, load_ci_spec,
+    rollback_local_release, run_headless_ci_cli,
 };
 use wright_kerneld::crud::{
     CrudError, crud_create, crud_delete, crud_list_trash, crud_read, crud_rename, crud_restore,
-    crud_update,
+    crud_update, emit_crud_bus_event,
 };
 use wright_kerneld::debugger::DebuggerManager;
 use wright_kerneld::surfaces::{
@@ -59,12 +59,17 @@ use wright_kerneld::semantic::{
     is_binary_or_media, is_unbounded_workspace_root, validate_premise_ast, verify_and_attest,
 };
 use wright_kerneld::rbac::{AUDIT_RING_CAPACITY, RbacBroker, RdeTier};
+use wright_kerneld::resource_lease::{
+    ExecutionLane, LeaseError, ResourceLeaseManager, ResourceLeasesSnapshot,
+};
+use wright_kerneld::ring1_core::{Ring1Core, Ring1StatusSnapshot};
 use wright_kerneld::shm_mux::ShmMux;
 use wright_kerneld::shm_simd::{
     SHM_ARENA_BYTES, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP, ShmArena, SlotWait,
     avx2_contains_subslice, avx2_line_offsets, default_shm_name,
 };
 use wright_kerneld::supervisor::{JobSupervisor, SupervisorError, list_shell_profiles};
+use wright_kerneld::swarm_vcs::{SemanticConflictTicket, SwarmError, SwarmVcsManager};
 use wright_kerneld::synthesis::{
     QuarantinedPatch, SynthesisError, run_internal_so_worker, run_synthesis_plugin,
     synthesize_ffi_shim, synthesize_transform,
@@ -75,6 +80,7 @@ use wright_kerneld::wire::{
     MAX_FRAME_BYTES, MsgValue, decode_frame, decode_raw, encode_frame, encode_raw,
 };
 use wright_kerneld::workspace_scan::{IgnoreMatcher, resolve_confined_existing_or_target};
+use wright_kerneld::wright_bus::{BusEnvelope, BusTopic, WrightBus};
 use wright_kerneld::{
     DEFAULT_PREMISE_CONF, PremiseRule, extract_patch_before_after, load_or_init_premise_rules,
     validate_patch_with_rules,
@@ -470,6 +476,10 @@ struct SharedKernelContext {
     supervisor: Arc<JobSupervisor>,
     surfaces: SurfaceRegistry,
     cicd: Arc<CiCdManager>,
+    bus: Arc<WrightBus>,
+    leases: Arc<ResourceLeaseManager>,
+    swarm_vcs: Arc<SwarmVcsManager>,
+    ring1: Arc<Ring1Core>,
     pipeline: Mutex<PipelineEngine>,
     pipeline_ctl: PipelineControl,
     lsp_mux: Mutex<LspMultiplexer>,
@@ -490,50 +500,105 @@ impl SharedKernelContext {
         let premise_bytes = fs::read(premise_path)
             .unwrap_or_else(|_| DEFAULT_PREMISE_CONF.as_bytes().to_vec());
         let premise_sha256_hex = blake3_hex(&premise_bytes);
+        let bus = Arc::new(WrightBus::new());
+        let leases = ResourceLeaseManager::new(Arc::clone(&bus));
         let supervisor = Arc::new(
             JobSupervisor::new(db_path.clone(), confirm_secret)
                 .expect("failed to start JobSupervisor"),
         );
-        let cicd = Arc::new(CiCdManager::new(Arc::clone(&supervisor), premise_rules.clone()));
+        supervisor.set_bus(Arc::clone(&bus));
+        let surfaces = SurfaceRegistry::new();
+        surfaces.set_bus(Arc::clone(&bus));
+        let cicd = Arc::new(CiCdManager::with_superkernel(
+            Arc::clone(&supervisor),
+            premise_rules.clone(),
+            Some(Arc::clone(&bus)),
+            Some(Arc::clone(&leases)),
+        ));
+        let swarm_vcs = SwarmVcsManager::new(
+            Arc::clone(&bus),
+            Arc::clone(&leases),
+            premise_rules.clone(),
+        );
         let pipeline_engine = PipelineEngine::new(db_path.clone());
-        Arc::new(Self {
-            db_path,
-            confirm_secret,
-            caps_cache,
-            registry_summary,
-            indexed_tools_cached,
-            bigram_index,
-            premise_rules,
-            premise_sha256_hex,
-            fs_generation: AtomicU64::new(1),
-            watcher: InotifyWatcher::new(),
-            active_workspace_root: Mutex::new(None),
-            reindex_coord: Mutex::new(HashMap::new()),
-            reindex_gen: AtomicU64::new(1),
-            transaction_locks: Mutex::new(HashMap::new()),
-            pending_graph_deltas: Mutex::new((BTreeSet::new(), false)),
-            shm,
-            shm_lease: Mutex::new(ShmLease {
-                owner_fd: None,
-                generation: 0,
-            }),
-            shm_mux: Mutex::new(ShmMux::new(default_shm_name())),
-            shm_slot_listeners: Mutex::new(std::collections::HashMap::new()),
-            shm_slot_retired: Mutex::new(Vec::new()),
-            rbac: RbacBroker::new(),
-            shm_crc_frames_checked: AtomicU64::new(0),
-            prev_pkg_throttle: AtomicU64::new(u64::MAX),
-            prev_core_throttle: AtomicU64::new(u64::MAX),
-            lock_poison_recoveries: AtomicU64::new(0),
-            isolated_panics: AtomicU64::new(0),
-            supervisor,
-            surfaces: SurfaceRegistry::new(),
-            cicd,
-            pipeline: Mutex::new(pipeline_engine),
-            pipeline_ctl: PipelineControl::new(),
-            lsp_mux: Mutex::new(LspMultiplexer::new()),
-            debugger: DebuggerManager::new(),
+        Arc::new_cyclic(|weak_ctx: &std::sync::Weak<Self>| {
+            let weak_for_ring1 = weak_ctx.clone();
+            let contain_cb = Arc::new(move |actor_id: &str, reason: &str| -> usize {
+                let Some(ctx) = weak_for_ring1.upgrade() else {
+                    return 0;
+                };
+                let revoked = ctx.rbac.contain_nonhuman_actor(actor_id, reason);
+                for (sid, slot_opt) in &revoked {
+                    if let Some(slot_id) = slot_opt {
+                        let _ = ctx.stop_slot_listener(*slot_id);
+                        lock_or_recover(&ctx.shm_mux, &ctx.lock_poison_recoveries)
+                            .revoke_slot(*slot_id);
+                    }
+                    lock_or_recover(&ctx.shm_mux, &ctx.lock_poison_recoveries)
+                        .release_session(sid);
+                }
+                revoked.len()
+            });
+            let ring1 = Ring1Core::start(
+                Arc::clone(&bus),
+                Arc::clone(&leases),
+                contain_cb,
+            );
+            Self {
+                db_path,
+                confirm_secret,
+                caps_cache,
+                registry_summary,
+                indexed_tools_cached,
+                bigram_index,
+                premise_rules,
+                premise_sha256_hex,
+                fs_generation: AtomicU64::new(1),
+                watcher: InotifyWatcher::new(),
+                active_workspace_root: Mutex::new(None),
+                reindex_coord: Mutex::new(HashMap::new()),
+                reindex_gen: AtomicU64::new(1),
+                transaction_locks: Mutex::new(HashMap::new()),
+                pending_graph_deltas: Mutex::new((BTreeSet::new(), false)),
+                shm,
+                shm_lease: Mutex::new(ShmLease {
+                    owner_fd: None,
+                    generation: 0,
+                }),
+                shm_mux: Mutex::new(ShmMux::new(default_shm_name())),
+                shm_slot_listeners: Mutex::new(std::collections::HashMap::new()),
+                shm_slot_retired: Mutex::new(Vec::new()),
+                rbac: RbacBroker::new(),
+                shm_crc_frames_checked: AtomicU64::new(0),
+                prev_pkg_throttle: AtomicU64::new(u64::MAX),
+                prev_core_throttle: AtomicU64::new(u64::MAX),
+                lock_poison_recoveries: AtomicU64::new(0),
+                isolated_panics: AtomicU64::new(0),
+                supervisor,
+                surfaces,
+                cicd,
+                bus,
+                leases,
+                swarm_vcs,
+                ring1,
+                pipeline: Mutex::new(pipeline_engine),
+                pipeline_ctl: PipelineControl::new(),
+                lsp_mux: Mutex::new(LspMultiplexer::new()),
+                debugger: DebuggerManager::new(),
+            }
         })
+    }
+
+    fn emit_policy_blocked(&self, actor_id: &str, method: &str, detail: &str) {
+        self.bus.publish(
+            BusTopic::PolicyBlocked,
+            actor_id,
+            format!("POLICY_BLOCKED {method} ({actor_id}): {detail}"),
+            MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str(method.into())),
+                (MsgValue::Str("detail".into()), MsgValue::Str(detail.into())),
+            ]),
+        );
     }
 
     fn acquire_shm_lease(&self, caller_fd: Option<RawFd>) -> Result<u64, &'static str> {
@@ -1485,6 +1550,9 @@ fn dispatch_rpc(
         match state.shared.rbac.check(session_token, method) {
             Ok(t) => t,
             Err(pb) => {
+                state
+                    .shared
+                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
                 return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
             }
         }
@@ -1509,7 +1577,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("2.2.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("2.3.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -1599,7 +1667,11 @@ fn dispatch_rpc(
                     ])
                 }
                 Err(e) => {
-                    return policy_blocked_response(e.to_string(), t0.elapsed().as_nanos() as u64);
+                    let msg = e.to_string();
+                    state
+                        .shared
+                        .emit_policy_blocked(&actor_id, "rde_session_open", &msg);
+                    return policy_blocked_response(msg, t0.elapsed().as_nanos() as u64);
                 }
             }
         }
@@ -1627,6 +1699,9 @@ fn dispatch_rpc(
                     ])
                 }
                 Err(pb) => {
+                    state
+                        .shared
+                        .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
                     return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
                 }
             }
@@ -1757,7 +1832,18 @@ fn dispatch_rpc(
                         t0.elapsed().as_nanos() as u64,
                     );
                 }
-                *lock_or_recover(&state.shared.active_workspace_root, &state.shared.lock_poison_recoveries) = Some(canon);
+                let prev_root = {
+                    let mut g = lock_or_recover(
+                        &state.shared.active_workspace_root,
+                        &state.shared.lock_poison_recoveries,
+                    );
+                    g.replace(canon.clone())
+                };
+                if let Some(old) = prev_root
+                    && old != canon
+                {
+                    let _ = state.shared.cancel_reindex(Some(&old));
+                }
                 MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                     (MsgValue::Str("recovered_transactions".into()), MsgValue::Uint(0)),
@@ -2858,10 +2944,73 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response(e, ns), ns);
             }
+            let (_, lease_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            let lease_timeout_ms = as_u64(map_get(params, "timeout_ms")).unwrap_or(60_000);
+            // Register single-flight reindex generation BEFORE acquiring the HeavyCompute slot
+            // so a newer request immediately cancels any stale in-flight reindex on the same
+            // workspace and lets it drop its hardware lease cleanly (even under 1-slot thermal clamp).
             let (r_gen, cancel_flag) = state.shared.begin_reindex(&canon);
+            let mut heavy_lease_opt = None;
+            let mut last_lease_err: Option<LeaseError> = None;
+            let handoff_dl = Instant::now() + Duration::from_millis(300);
+            loop {
+                if cancel_flag.load(Ordering::Acquire) {
+                    let _ = state.shared.finish_reindex(&canon, r_gen);
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                            (MsgValue::Str("code".into()), MsgValue::Str("CANCELLED".into())),
+                            (
+                                MsgValue::Str("error".into()),
+                                MsgValue::Str(
+                                    "CANCELLED: superseded by newer workspace reindex".into(),
+                                ),
+                            ),
+                            (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+                            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                        ]),
+                        ns,
+                    );
+                }
+                match state.shared.leases.acquire(
+                    &lease_actor,
+                    ExecutionLane::HeavyCompute,
+                    1,
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    lease_timeout_ms,
+                ) {
+                    Ok(g) => {
+                        heavy_lease_opt = Some(g);
+                        break;
+                    }
+                    Err(le) => {
+                        let is_sat = le.code == "LEASE_EXHAUSTED_BACKPRESSURE";
+                        last_lease_err = Some(le);
+                        if !is_sat || Instant::now() >= handoff_dl {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+            let Some(heavy_lease) = heavy_lease_opt else {
+                let _ = state.shared.finish_reindex(&canon, r_gen);
+                let ns = t0.elapsed().as_nanos() as u64;
+                let le = last_lease_err.unwrap_or_else(|| {
+                    LeaseError::new("LEASE_EXHAUSTED_BACKPRESSURE", "compute slots saturated")
+                });
+                return (lease_err_to_msg(le, ns), ns);
+            };
             let eng = state.ast_engine.as_mut().expect("initialized");
             let idx_res = SemanticGraph::index_workspace_cancellable(&canon, eng, Some(&cancel_flag));
             let publish_current = state.shared.finish_reindex(&canon, r_gen);
+            if let Err(le) = heavy_lease.check_deadline() {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (lease_err_to_msg(le, ns), ns);
+            }
+            drop(heavy_lease);
             let idx_res = if !publish_current || cancel_flag.load(Ordering::Acquire) {
                 Err("CANCELLED: stale reindex generation cannot publish a graph".to_string())
             } else {
@@ -5387,10 +5536,20 @@ fn dispatch_rpc(
             ) {
                 Ok(res) => {
                     state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    let detail = format!("kind={} rel={} bytes={}", res.kind, res.rel_path, res.byte_len);
                     state.shared.rbac.record_audit_event(
                         session_token,
                         "crud_create",
-                        &format!("kind={} rel={} bytes={}", res.kind, res.rel_path, res.byte_len),
+                        &detail,
+                    );
+                    emit_crud_bus_event(
+                        &state.shared.bus,
+                        "crud_create",
+                        &actor_id,
+                        Path::new(ws),
+                        &res.rel_path,
+                        &detail,
                     );
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -5407,10 +5566,14 @@ fn dispatch_rpc(
                 }
                 Err(e) => {
                     if e.code == "POLICY_BLOCKED" {
+                        let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                         state
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_create", &e.message);
+                        state
+                            .shared
+                            .emit_policy_blocked(&actor_id, "crud_create", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5505,10 +5668,20 @@ fn dispatch_rpc(
                 Ok(res) => {
                     state.buffer_cache.clear();
                     state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    let detail = format!("rel={} bytes={} etag={}", res.rel_path, res.byte_len, &res.etag[..12]);
                     state.shared.rbac.record_audit_event(
                         session_token,
                         "crud_update",
-                        &format!("rel={} bytes={} etag={}", res.rel_path, res.byte_len, &res.etag[..12]),
+                        &detail,
+                    );
+                    emit_crud_bus_event(
+                        &state.shared.bus,
+                        "crud_update",
+                        &actor_id,
+                        Path::new(ws),
+                        &res.rel_path,
+                        &detail,
                     );
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -5523,10 +5696,14 @@ fn dispatch_rpc(
                 }
                 Err(e) => {
                     if e.code == "POLICY_BLOCKED" {
+                        let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                         state
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_update", &e.message);
+                        state
+                            .shared
+                            .emit_policy_blocked(&actor_id, "crud_update", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5551,10 +5728,20 @@ fn dispatch_rpc(
                 Ok(res) => {
                     state.buffer_cache.clear();
                     state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    let detail = format!("from={} to={}", res.from_rel, res.to_rel);
                     state.shared.rbac.record_audit_event(
                         session_token,
                         "crud_rename",
-                        &format!("from={} to={}", res.from_rel, res.to_rel),
+                        &detail,
+                    );
+                    emit_crud_bus_event(
+                        &state.shared.bus,
+                        "crud_rename",
+                        &actor_id,
+                        Path::new(ws),
+                        &res.to_rel,
+                        &detail,
                     );
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -5564,10 +5751,14 @@ fn dispatch_rpc(
                 }
                 Err(e) => {
                     if e.code == "POLICY_BLOCKED" {
+                        let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                         state
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_rename", &e.message);
+                        state
+                            .shared
+                            .emit_policy_blocked(&actor_id, "crud_rename", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5589,10 +5780,19 @@ fn dispatch_rpc(
                 Ok(res) => {
                     state.buffer_cache.clear();
                     state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    let detail = format!("tombstone={} rel={}", res.tombstone_id, res.original_rel_path);
                     state.shared.rbac.record_audit_event(
                         session_token,
                         "crud_delete",
-                        &format!("tombstone={} rel={}", res.tombstone_id, res.original_rel_path),
+                        &detail,
+                    );
+                    emit_crud_bus_event(
+                        &state.shared.bus,
+                        "crud_delete",
+                        &actor_id,
+                        Path::new(ws),
+                        &res.original_rel_path,
+                        &detail,
                     );
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -5622,6 +5822,9 @@ fn dispatch_rpc(
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_delete", &e.message);
+                        state
+                            .shared
+                            .emit_policy_blocked(&actor_id, "crud_delete", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5641,10 +5844,20 @@ fn dispatch_rpc(
                 Ok(res) => {
                     state.buffer_cache.clear();
                     state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                    let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    let detail = format!("tombstone={} restored={}", res.tombstone_id, res.restored_rel_path);
                     state.shared.rbac.record_audit_event(
                         session_token,
                         "crud_restore",
-                        &format!("tombstone={} restored={}", res.tombstone_id, res.restored_rel_path),
+                        &detail,
+                    );
+                    emit_crud_bus_event(
+                        &state.shared.bus,
+                        "crud_restore",
+                        &actor_id,
+                        Path::new(ws),
+                        &res.restored_rel_path,
+                        &detail,
                     );
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -5665,10 +5878,14 @@ fn dispatch_rpc(
                 }
                 Err(e) => {
                     if e.code == "POLICY_BLOCKED" {
+                        let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                         state
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_restore", &e.message);
+                        state
+                            .shared
+                            .emit_policy_blocked(&actor_id, "crud_restore", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5746,6 +5963,9 @@ fn dispatch_rpc(
                     "deploy=true local CD promotion",
                 )
             {
+                state
+                    .shared
+                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
                 return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
             }
             let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
@@ -5862,6 +6082,7 @@ fn dispatch_rpc(
             };
             match rollback_local_release(Path::new(ws), release_id) {
                 Ok(res) => {
+                    let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                     state.shared.rbac.record_audit_event(
                         session_token,
                         "cicd_rollback",
@@ -5872,6 +6093,7 @@ fn dispatch_rpc(
                             &res.bundle_hash[..res.bundle_hash.len().min(12)]
                         ),
                     );
+                    emit_cicd_rollback_event(&state.shared.bus, &actor_id, Path::new(ws), &res);
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                         (MsgValue::Str("release_id".into()), MsgValue::Str(res.release_id)),
@@ -5890,6 +6112,701 @@ fn dispatch_rpc(
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (ci_err_to_msg(e, ns), ns);
                 }
+            }
+        }
+
+        // =====================================================================
+        // M23 System 1 — Unified Vertical Control Bus (eventfd + SCM_RIGHTS)
+        // =====================================================================
+        "bus_subscribe_wake" => {
+            if caller_fd.is_none() {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response("bus_subscribe_wake requires UDS transport", ns),
+                    ns,
+                );
+            }
+            let topics_opt: Option<Vec<BusTopic>> = match map_get(params, "topics") {
+                Some(MsgValue::Array(arr)) if !arr.is_empty() => {
+                    let mut out = Vec::new();
+                    for v in arr {
+                        if let Some(s) = as_str(Some(v))
+                            && let Some(t) = BusTopic::parse(s)
+                        {
+                            out.push(t);
+                        }
+                    }
+                    if out.is_empty() { None } else { Some(out) }
+                }
+                _ => None,
+            };
+            match state.shared.bus.subscribe(topics_opt) {
+                Ok((sub_id, latest_seq, fd)) => {
+                    state.pending_response_fd = Some(fd);
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("sub_id".into()), MsgValue::Uint(sub_id)),
+                        (MsgValue::Str("latest_seq".into()), MsgValue::Uint(latest_seq)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            }
+        }
+        "bus_unsubscribe" => {
+            let Some(sub_id) = as_u64(map_get(params, "sub_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'sub_id'", ns), ns);
+            };
+            let removed = state.shared.bus.unsubscribe(sub_id);
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("sub_id".into()), MsgValue::Uint(sub_id)),
+                (MsgValue::Str("unsubscribed".into()), MsgValue::Bool(removed)),
+            ])
+        }
+        "bus_poll_events" => {
+            let since_seq = as_u64(map_get(params, "since_seq")).unwrap_or(0);
+            let limit = as_u64(map_get(params, "limit")).unwrap_or(64) as usize;
+            let sub_id = as_u64(map_get(params, "sub_id")).filter(|&id| id > 0);
+            let topics_opt: Option<Vec<BusTopic>> = match map_get(params, "topics") {
+                Some(MsgValue::Array(arr)) if !arr.is_empty() => {
+                    let mut out = Vec::new();
+                    for v in arr {
+                        if let Some(s) = as_str(Some(v))
+                            && let Some(t) = BusTopic::parse(s)
+                        {
+                            out.push(t);
+                        }
+                    }
+                    if out.is_empty() { None } else { Some(out) }
+                }
+                _ => None,
+            };
+            let res = state.shared.bus.poll_since(
+                since_seq,
+                limit,
+                topics_opt.as_deref(),
+                sub_id,
+            );
+            let evs: Vec<MsgValue> = res.events.iter().map(bus_envelope_to_msg).collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("latest_seq".into()), MsgValue::Uint(res.latest_seq)),
+                (MsgValue::Str("oldest_seq".into()), MsgValue::Uint(res.oldest_seq)),
+                (MsgValue::Str("dropped_events".into()), MsgValue::Uint(res.dropped_events)),
+                (
+                    MsgValue::Str("active_subscribers".into()),
+                    MsgValue::Uint(res.active_subscribers as u64),
+                ),
+                (MsgValue::Str("events".into()), MsgValue::Array(evs)),
+            ])
+        }
+        "bus_publish_editor_focus" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(rel_path) = as_str(map_get(params, "rel_path"))
+                .or_else(|| as_str(map_get(params, "path")))
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+            let ws_clean = fs::canonicalize(Path::new(ws))
+                .unwrap_or_else(|_| PathBuf::from(ws))
+                .to_string_lossy()
+                .into_owned();
+            let seq = state.shared.bus.publish(
+                BusTopic::EditorFocus,
+                &actor_id,
+                format!("EditorFocus {rel_path}"),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_clean)),
+                    (MsgValue::Str("rel_path".into()), MsgValue::Str(rel_path.into())),
+                ]),
+            );
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("bus_seq".into()), MsgValue::Uint(seq)),
+            ])
+        }
+
+        // =====================================================================
+        // M23 System 2 — Bare-Metal Hardware Lease Allocator Telemetry
+        // =====================================================================
+        "rde_resource_leases" => {
+            let snap = state.shared.leases.snapshot();
+            resource_leases_to_msg(&snap)
+        }
+
+        // =====================================================================
+        // M23 System 4 — Isolated Ring 1 Cognitive Co-Processor Plane
+        // =====================================================================
+        "rde_ring1_status" => {
+            let st = state.shared.ring1.status();
+            ring1_status_to_msg(&st, None)
+        }
+        "ring1_inject_test_panic" => {
+            let before = state.shared.ring1.status().isolated_panics;
+            let st = state.shared.ring1.inject_test_panic();
+            let recovered = st.isolated_panics > before && st.state == "ACTIVE";
+            state.shared.rbac.record_audit_event(
+                session_token,
+                "ring1_inject_test_panic",
+                &format!(
+                    "recovered={recovered} isolated_panics={} state={}",
+                    st.isolated_panics, st.state
+                ),
+            );
+            ring1_status_to_msg(&st, Some(recovered))
+        }
+
+        // =====================================================================
+        // M23 System 3 — 10-Actor Swarm Merkle-AST WrightVCS Overlays
+        // =====================================================================
+        "vcs_overlay_open" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            let actor_id = as_str(map_get(params, "actor_id"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&caller_actor);
+            let base_op_hash = as_str(map_get(params, "base_op_hash")).filter(|s| !s.is_empty());
+            match state
+                .shared
+                .swarm_vcs
+                .open_overlay(Path::new(ws), actor_id, base_op_hash)
+            {
+                Ok(ov) => {
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "vcs_overlay_open",
+                        &format!("overlay={} actor={}", ov.overlay_id, ov.actor_id),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("overlay_id".into()), MsgValue::Str(ov.overlay_id)),
+                        (MsgValue::Str("workspace_root".into()), MsgValue::Str(ov.workspace_root)),
+                        (MsgValue::Str("actor_id".into()), MsgValue::Str(ov.actor_id)),
+                        (MsgValue::Str("base_op_hash".into()), MsgValue::Str(ov.base_op_hash)),
+                        (MsgValue::Str("state".into()), MsgValue::Str(ov.state.as_str().into())),
+                    ])
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "vcs_overlay_open", &e.message);
+                        state
+                            .shared
+                            .emit_policy_blocked(&caller_actor, "vcs_overlay_open", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (swarm_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "vcs_overlay_put" => {
+            let Some(overlay_id) = as_str(map_get(params, "overlay_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'overlay_id'", ns), ns);
+            };
+            let Some(rel_path) = as_str(map_get(params, "rel_path")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'rel_path'", ns), ns);
+            };
+            let Some(content) = as_str(map_get(params, "content")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'content'", ns), ns);
+            };
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            if let Some(owner) = state.shared.swarm_vcs.overlay_owner(overlay_id)
+                && owner != caller_actor
+                && let Err(pb) = state.shared.rbac.enforce_min_tier(
+                    session_token,
+                    "vcs_overlay_put",
+                    RdeTier::Tier3Commit,
+                    "write into another actor's overlay",
+                )
+            {
+                state
+                    .shared
+                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
+            match state
+                .shared
+                .swarm_vcs
+                .put_file(overlay_id, rel_path, content)
+            {
+                Ok(entry) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("overlay_id".into()), MsgValue::Str(overlay_id.into())),
+                    (MsgValue::Str("rel_path".into()), MsgValue::Str(entry.rel_path)),
+                    (MsgValue::Str("blake3_hash".into()), MsgValue::Str(entry.blake3_hash)),
+                    (MsgValue::Str("byte_len".into()), MsgValue::Uint(entry.byte_len)),
+                    (MsgValue::Str("premise_ok".into()), MsgValue::Bool(entry.premise_ok)),
+                ]),
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state
+                            .shared
+                            .rbac
+                            .record_policy_blocked(session_token, "vcs_overlay_put", &e.message);
+                        state
+                            .shared
+                            .emit_policy_blocked(&caller_actor, "vcs_overlay_put", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (swarm_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "vcs_overlay_list" => {
+            let ws_filter = as_str(map_get(params, "workspace_root")).filter(|s| !s.is_empty());
+            let overlays = state
+                .shared
+                .swarm_vcs
+                .list_overlays(ws_filter.map(Path::new));
+            let arr: Vec<MsgValue> = overlays
+                .into_iter()
+                .map(|ov| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("overlay_id".into()), MsgValue::Str(ov.overlay_id)),
+                        (MsgValue::Str("workspace_root".into()), MsgValue::Str(ov.workspace_root)),
+                        (MsgValue::Str("actor_id".into()), MsgValue::Str(ov.actor_id)),
+                        (MsgValue::Str("base_op_hash".into()), MsgValue::Str(ov.base_op_hash)),
+                        (MsgValue::Str("state".into()), MsgValue::Str(ov.state.as_str().into())),
+                        (
+                            MsgValue::Str("file_count".into()),
+                            MsgValue::Uint(ov.touched_files as u64),
+                        ),
+                        (
+                            MsgValue::Str("created_epoch_ms".into()),
+                            MsgValue::Uint(ov.created_epoch_ms),
+                        ),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("overlays".into()), MsgValue::Array(arr)),
+            ])
+        }
+        "vcs_overlay_discard" => {
+            let Some(overlay_id) = as_str(map_get(params, "overlay_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'overlay_id'", ns), ns);
+            };
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            if let Some(owner) = state.shared.swarm_vcs.overlay_owner(overlay_id)
+                && owner != caller_actor
+                && let Err(pb) = state.shared.rbac.enforce_min_tier(
+                    session_token,
+                    "vcs_overlay_discard",
+                    RdeTier::Tier3Commit,
+                    "discard another actor's overlay",
+                )
+            {
+                state
+                    .shared
+                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
+            match state
+                .shared
+                .swarm_vcs
+                .discard_overlay(overlay_id, &caller_actor)
+            {
+                Ok(_) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("overlay_id".into()), MsgValue::Str(overlay_id.into())),
+                    (MsgValue::Str("state".into()), MsgValue::Str("DISCARDED".into())),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (swarm_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "vcs_overlay_merge_nway" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(MsgValue::Array(raw_ids)) = map_get(params, "overlay_ids") else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'overlay_ids' array", ns), ns);
+            };
+            let overlay_ids: Vec<String> = raw_ids
+                .iter()
+                .filter_map(|v| as_str(Some(v)).map(str::to_string))
+                .collect();
+            let apply = matches!(map_get(params, "apply"), Some(MsgValue::Bool(true)));
+            let commit_message = as_str(map_get(params, "commit_message"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or("swarm n-way merkle-ast merge");
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+
+            if apply
+                && let Err(pb) = state.shared.rbac.enforce_min_tier(
+                    session_token,
+                    "vcs_overlay_merge_nway",
+                    RdeTier::Tier3Commit,
+                    "apply=true canonical swarm merge",
+                )
+            {
+                state
+                    .shared
+                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
+
+            if let Err(e) = state.ensure_parser() {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(e, ns), ns);
+            }
+            if let Err(e) = state.ensure_ast_engine() {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(e, ns), ns);
+            }
+            let plan = {
+                let parser = state.parser.as_mut().expect("initialized");
+                let ast_eng = state.ast_engine.as_mut().expect("initialized");
+                match state.shared.swarm_vcs.plan_merge_nway(
+                    Path::new(ws),
+                    &overlay_ids,
+                    apply,
+                    &caller_actor,
+                    parser,
+                    ast_eng,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        if e.code == "POLICY_BLOCKED" {
+                            state.shared.rbac.record_policy_blocked(
+                                session_token,
+                                "vcs_overlay_merge_nway",
+                                &e.message,
+                            );
+                            state.shared.emit_policy_blocked(
+                                &caller_actor,
+                                "vcs_overlay_merge_nway",
+                                &e.message,
+                            );
+                        }
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (swarm_err_to_msg(e, ns), ns);
+                    }
+                }
+            };
+
+            let merged_files_msg: Vec<MsgValue> = plan
+                .merged_files
+                .iter()
+                .map(|f| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("rel_path".into()), MsgValue::Str(f.rel_path.clone())),
+                        (
+                            MsgValue::Str("blake3_hash".into()),
+                            MsgValue::Str(f.blake3_hash.clone()),
+                        ),
+                        (
+                            MsgValue::Str("byte_len".into()),
+                            MsgValue::Uint(f.merged_bytes.len() as u64),
+                        ),
+                        (
+                            MsgValue::Str("auto_merged_symbols".into()),
+                            MsgValue::Uint(f.auto_merged_symbols as u64),
+                        ),
+                    ])
+                })
+                .collect();
+            let actors_msg: Vec<MsgValue> = plan
+                .contributing_actors
+                .iter()
+                .cloned()
+                .map(MsgValue::Str)
+                .collect();
+
+            if !apply {
+                MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("dry_run".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("applied".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("merged_files".into()), MsgValue::Array(merged_files_msg)),
+                    (
+                        MsgValue::Str("ast_merkle_root".into()),
+                        MsgValue::Str(plan.ast_merkle_root),
+                    ),
+                    (
+                        MsgValue::Str("contributing_actors".into()),
+                        MsgValue::Array(actors_msg),
+                    ),
+                    (
+                        MsgValue::Str("auto_merged_symbols".into()),
+                        MsgValue::Uint(plan.total_auto_merged_symbols as u64),
+                    ),
+                    (MsgValue::Str("conflicts".into()), MsgValue::Array(vec![])),
+                ])
+            } else {
+                // Canonical atomic commit: rollback-journaled write + signed WrightVCS commit.
+                let canon_root = plan.workspace_root.clone();
+                let transaction_mutex = state.shared.transaction_mutex(&canon_root);
+                let _tx_guard = lock_or_recover(
+                    transaction_mutex.as_ref(),
+                    &state.shared.lock_poison_recoveries,
+                );
+                let _ = recover_incomplete_transactions(&canon_root);
+
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let tx_seq = TX_SEQ.fetch_add(1, Ordering::AcqRel);
+                let tx_id = format!("swarm_tx_{now_ms}_{tx_seq}");
+                let tx_dir = canon_root.join(".wright").join("tx").join(&tx_id);
+
+                let mut staged_tx: Vec<(PathBuf, bool, Vec<u8>, Vec<u8>)> =
+                    Vec::with_capacity(plan.merged_files.len());
+                for mf in &plan.merged_files {
+                    let (_, abs_path) = match resolve_confined_path(&canon_root, &mf.rel_path) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response(format!("POLICY_BLOCKED: {e}"), ns), ns);
+                        }
+                    };
+                    let existed = abs_path.exists();
+                    let before_bytes = if existed {
+                        match OwnedBuffer::open_bounded(&abs_path, MAX_BUFFER_READ_BYTES) {
+                            Ok((b, full_len, trunc))
+                                if !trunc && full_len <= MAX_BUFFER_READ_BYTES as u64 =>
+                            {
+                                b.as_bytes().to_vec()
+                            }
+                            Ok(_) => {
+                                let ns = t0.elapsed().as_nanos() as u64;
+                                return (
+                                    err_response(
+                                        format!("target exceeds transaction cap: {}", mf.rel_path),
+                                        ns,
+                                    ),
+                                    ns,
+                                );
+                            }
+                            Err(e) => {
+                                let ns = t0.elapsed().as_nanos() as u64;
+                                return (err_response(e.to_string(), ns), ns);
+                            }
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    staged_tx.push((abs_path, existed, before_bytes, mf.merged_bytes.clone()));
+                }
+
+                let mut journal_entries: Vec<TxJournalFileEntry> =
+                    Vec::with_capacity(staged_tx.len());
+                if !staged_tx.is_empty() {
+                    if let Err(e) = fs::create_dir_all(&tx_dir) {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(format!("create tx dir failed: {e}"), ns), ns);
+                    }
+                    for (idx, (abs_path, existed, before_bytes, _)) in staged_tx.iter().enumerate() {
+                        let backup_name = format!("pre_{idx}.bak");
+                        if *existed
+                            && let Err(e) = atomic_write_synced(
+                                &tx_dir.join(&backup_name),
+                                before_bytes,
+                                Some(0o600),
+                            )
+                        {
+                            remove_tx_dir_safely(&tx_dir);
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response(format!("write pre-image failed: {e}"), ns), ns);
+                        }
+                        journal_entries.push(TxJournalFileEntry {
+                            abs_path: abs_path.clone(),
+                            existed: *existed,
+                            backup_name,
+                        });
+                    }
+                    if let Err(e) =
+                        write_tx_journal(&tx_dir, &tx_id, "IN_PROGRESS", now_ms, &journal_entries)
+                    {
+                        remove_tx_dir_safely(&tx_dir);
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(format!("write tx journal failed: {e}"), ns), ns);
+                    }
+
+                    let mut written = 0usize;
+                    let mut write_err: Option<String> = None;
+                    for (abs_path, _, _, new_bytes) in &staged_tx {
+                        if let Err(e) = atomic_write_synced(abs_path, new_bytes, None) {
+                            write_err = Some(e.to_string());
+                            break;
+                        }
+                        written += 1;
+                        if let Some(p) = abs_path.parent()
+                            && let Err(e) = fsync_dir(p)
+                        {
+                            write_err = Some(format!("fsync parent failed: {e}"));
+                            break;
+                        }
+                        state
+                            .buffer_cache
+                            .remove(&abs_path.to_string_lossy().into_owned());
+                    }
+                    if let Some(err_str) = write_err {
+                        let _ = rollback_and_mark(
+                            &tx_dir,
+                            &tx_id,
+                            now_ms,
+                            &journal_entries[..written.min(journal_entries.len())],
+                        );
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (
+                            err_response(
+                                format!("swarm merge rolled back after write error: {err_str}"),
+                                ns,
+                            ),
+                            ns,
+                        );
+                    }
+                    if let Err(e) =
+                        write_tx_journal(&tx_dir, &tx_id, "COMMITTED", now_ms, &journal_entries)
+                    {
+                        let _ = rollback_and_mark(&tx_dir, &tx_id, now_ms, &journal_entries);
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (
+                            err_response(format!("swarm merge rolled back on journal commit: {e}"), ns),
+                            ns,
+                        );
+                    }
+                }
+
+                // Signed WrightVCS commit with multi-actor provenance
+                if !canon_root.join(".wright").join("oplog.db").exists()
+                    && let Err(e) = state.vcs.init_repo(&canon_root)
+                {
+                    let _ = rollback_and_mark(&tx_dir, &tx_id, now_ms, &journal_entries);
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        err_response(format!("swarm merge vcs init failed (rolled back): {e}"), ns),
+                        ns,
+                    );
+                }
+                let provenance_msg = format!(
+                    "{commit_message} [actors={} overlays={} ast_merkle_root={} premise={}]",
+                    plan.contributing_actors.join(","),
+                    plan.overlay_ids.join(","),
+                    &plan.ast_merkle_root[..plan.ast_merkle_root.len().min(16)],
+                    &state.shared.premise_sha256_hex[..state.shared.premise_sha256_hex.len().min(16)]
+                );
+                let parser = state.parser.as_mut().expect("initialized");
+                let op_hash = match state.vcs.commit(
+                    &canon_root,
+                    &provenance_msg,
+                    &state.shared.premise_rules,
+                    &state.shared.premise_sha256_hex,
+                    parser,
+                ) {
+                    Ok(CommitOutcome::Committed(res)) => res.op.op_hash,
+                    Ok(CommitOutcome::Rejected(vs)) => {
+                        let _ = rollback_and_mark(&tx_dir, &tx_id, now_ms, &journal_entries);
+                        let detail = vs
+                            .into_iter()
+                            .map(|v| format!("[{:?}] {}", v.kind, v.detail))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (
+                            err_response(
+                                format!("PREMISE_BLOCKED: VCS commit rejected (rolled back): {detail}"),
+                                ns,
+                            ),
+                            ns,
+                        );
+                    }
+                    Err(e) => {
+                        let _ = rollback_and_mark(&tx_dir, &tx_id, now_ms, &journal_entries);
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (
+                            err_response(format!("swarm vcs commit failed (rolled back): {e}"), ns),
+                            ns,
+                        );
+                    }
+                };
+
+                if !staged_tx.is_empty() {
+                    remove_tx_dir_safely(&tx_dir);
+                    state.shared.fs_generation.fetch_add(1, Ordering::Release);
+                }
+
+                state.shared.swarm_vcs.mark_merged(&plan.overlay_ids);
+                state.shared.bus.publish(
+                    BusTopic::SwarmOverlayEvent,
+                    &caller_actor,
+                    format!(
+                        "committed N-way merge ({} overlays, {} actors, op={})",
+                        plan.overlay_ids.len(),
+                        plan.contributing_actors.len(),
+                        &op_hash[..op_hash.len().min(12)]
+                    ),
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("action".into()), MsgValue::Str("merge_commit".into())),
+                        (MsgValue::Str("op_hash".into()), MsgValue::Str(op_hash.clone())),
+                        (
+                            MsgValue::Str("ast_merkle_root".into()),
+                            MsgValue::Str(plan.ast_merkle_root.clone()),
+                        ),
+                        (
+                            MsgValue::Str("overlay_count".into()),
+                            MsgValue::Uint(plan.overlay_ids.len() as u64),
+                        ),
+                    ]),
+                );
+                state.shared.rbac.record_audit_event(
+                    session_token,
+                    "vcs_overlay_merge_nway",
+                    &format!(
+                        "tx={tx_id} op={} actors={} files={} ast_root={}",
+                        &op_hash[..op_hash.len().min(12)],
+                        plan.contributing_actors.len(),
+                        plan.merged_files.len(),
+                        &plan.ast_merkle_root[..plan.ast_merkle_root.len().min(12)]
+                    ),
+                );
+
+                MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("dry_run".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("applied".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("transaction_id".into()), MsgValue::Str(tx_id)),
+                    (MsgValue::Str("op_hash".into()), MsgValue::Str(op_hash)),
+                    (MsgValue::Str("merged_files".into()), MsgValue::Array(merged_files_msg)),
+                    (
+                        MsgValue::Str("ast_merkle_root".into()),
+                        MsgValue::Str(plan.ast_merkle_root),
+                    ),
+                    (
+                        MsgValue::Str("contributing_actors".into()),
+                        MsgValue::Array(actors_msg),
+                    ),
+                    (
+                        MsgValue::Str("auto_merged_symbols".into()),
+                        MsgValue::Uint(plan.total_auto_merged_symbols as u64),
+                    ),
+                    (MsgValue::Str("conflicts".into()), MsgValue::Array(vec![])),
+                ])
             }
         }
         other => {
@@ -5969,6 +6886,189 @@ fn ci_err_to_msg(err: CiError, ns: u64) -> MsgValue {
         (MsgValue::Str("error".into()), MsgValue::Str(err.message)),
         (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
         (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+    ])
+}
+
+fn bus_envelope_to_msg(ev: &BusEnvelope) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("bus_seq".into()), MsgValue::Uint(ev.bus_seq)),
+        (MsgValue::Str("mono_ns".into()), MsgValue::Uint(ev.mono_ns)),
+        (MsgValue::Str("topic".into()), MsgValue::Str(ev.topic.as_str().into())),
+        (MsgValue::Str("actor_id".into()), MsgValue::Str(ev.actor_id.clone())),
+        (MsgValue::Str("summary".into()), MsgValue::Str(ev.summary.clone())),
+        (MsgValue::Str("payload".into()), ev.payload.clone()),
+    ])
+}
+
+fn lease_err_to_msg(err: LeaseError, ns: u64) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+        (MsgValue::Str("code".into()), MsgValue::Str(err.code.into())),
+        (MsgValue::Str("error".into()), MsgValue::Str(err.to_string())),
+        (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+        (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+    ])
+}
+
+fn resource_leases_to_msg(snap: &ResourceLeasesSnapshot) -> MsgValue {
+    let temp_str = format!("{:.1}", snap.thermal_temp_c);
+    let temp_mc = (snap.thermal_temp_c * 1000.0).round() as i64;
+    let leases_arr: Vec<MsgValue> = snap
+        .active_leases
+        .iter()
+        .map(|l| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("lease_id".into()), MsgValue::Uint(l.lease_id)),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str(l.actor_id.clone())),
+                (MsgValue::Str("lane".into()), MsgValue::Str(l.lane.as_str().into())),
+                (MsgValue::Str("cpu_slots".into()), MsgValue::Uint(l.cpu_slots as u64)),
+                (
+                    MsgValue::Str("mem_budget_bytes".into()),
+                    MsgValue::Uint(l.mem_budget_bytes),
+                ),
+                (
+                    MsgValue::Str("io_budget_bytes".into()),
+                    MsgValue::Uint(l.io_budget_bytes),
+                ),
+                (
+                    MsgValue::Str("acquired_mono_ns".into()),
+                    MsgValue::Uint(l.acquired_mono_ns),
+                ),
+                (
+                    MsgValue::Str("deadline_mono_ns".into()),
+                    MsgValue::Uint(l.deadline_mono_ns),
+                ),
+                (MsgValue::Str("thermal_clamped".into()), MsgValue::Bool(l.thermal_clamped)),
+            ])
+        })
+        .collect();
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (
+            MsgValue::Str("max_compute_slots".into()),
+            MsgValue::Uint(snap.max_compute_slots as u64),
+        ),
+        (
+            MsgValue::Str("active_compute_slots".into()),
+            MsgValue::Uint(snap.active_compute_slots as u64),
+        ),
+        (MsgValue::Str("thermal_temp_c".into()), MsgValue::Str(temp_str)),
+        (MsgValue::Str("thermal_temp_millic".into()), MsgValue::Int(temp_mc)),
+        (MsgValue::Str("thermal_clamped".into()), MsgValue::Bool(snap.thermal_clamped)),
+        (
+            MsgValue::Str("ring1_allowed".into()),
+            MsgValue::Bool(!snap.thermal_clamped),
+        ),
+        (MsgValue::Str("mem_avail_kib".into()), MsgValue::Uint(snap.mem_avail_kib)),
+        (
+            MsgValue::Str("backpressure_total".into()),
+            MsgValue::Uint(snap.backpressure_total),
+        ),
+        (
+            MsgValue::Str("deadline_exceeded_total".into()),
+            MsgValue::Uint(snap.deadline_exceeded_total),
+        ),
+        (
+            MsgValue::Str("thermal_yields_total".into()),
+            MsgValue::Uint(snap.thermal_yields_total),
+        ),
+        (MsgValue::Str("active_leases".into()), MsgValue::Array(leases_arr)),
+    ])
+}
+
+fn ring1_status_to_msg(st: &Ring1StatusSnapshot, recovered_opt: Option<bool>) -> MsgValue {
+    let recent_warmed: Vec<MsgValue> = st
+        .recent_warmed
+        .iter()
+        .map(|w| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("rel_path".into()), MsgValue::Str(w.path.clone())),
+                (MsgValue::Str("lang".into()), MsgValue::Str(w.lang.clone())),
+                (MsgValue::Str("blake3_hash".into()), MsgValue::Str(w.blake3_hash.clone())),
+                (MsgValue::Str("symbol_count".into()), MsgValue::Uint(w.symbol_count as u64)),
+                (MsgValue::Str("warmed_epoch_ms".into()), MsgValue::Uint(w.warmed_epoch_ms)),
+            ])
+        })
+        .collect();
+    let recent_alerts: Vec<MsgValue> = st
+        .recent_alerts
+        .iter()
+        .map(|a| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("actor_id".into()), MsgValue::Str(a.actor_id.clone())),
+                (MsgValue::Str("reason".into()), MsgValue::Str(a.reason.clone())),
+                (MsgValue::Str("burst_count".into()), MsgValue::Uint(a.burst_count as u64)),
+                (
+                    MsgValue::Str("containment_action".into()),
+                    MsgValue::Str(a.containment_action.clone()),
+                ),
+                (MsgValue::Str("epoch_ms".into()), MsgValue::Uint(a.epoch_ms)),
+            ])
+        })
+        .collect();
+    let mut entries = vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("state".into()), MsgValue::Str(st.state.clone())),
+        (
+            MsgValue::Str("events_processed".into()),
+            MsgValue::Uint(st.events_processed),
+        ),
+        (
+            MsgValue::Str("cache_warmed_total".into()),
+            MsgValue::Uint(st.cache_warmed_total),
+        ),
+        (MsgValue::Str("cache_entries".into()), MsgValue::Uint(st.cache_entries as u64)),
+        (
+            MsgValue::Str("anomaly_alerts_total".into()),
+            MsgValue::Uint(st.anomaly_alerts_total),
+        ),
+        (MsgValue::Str("thermal_yields".into()), MsgValue::Uint(st.thermal_yields)),
+        (
+            MsgValue::Str("isolated_panics".into()),
+            MsgValue::Uint(st.isolated_panics),
+        ),
+        (MsgValue::Str("last_latency_us".into()), MsgValue::Uint(st.last_latency_us)),
+        (MsgValue::Str("recent_warmed".into()), MsgValue::Array(recent_warmed)),
+        (MsgValue::Str("recent_alerts".into()), MsgValue::Array(recent_alerts)),
+    ];
+    if let Some(rec) = recovered_opt {
+        entries.push((MsgValue::Str("recovered".into()), MsgValue::Bool(rec)));
+    }
+    MsgValue::Map(entries)
+}
+
+fn swarm_err_to_msg(err: SwarmError, ns: u64) -> MsgValue {
+    let conflicts: Vec<MsgValue> = err.conflicts.iter().map(conflict_ticket_to_msg).collect();
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+        (MsgValue::Str("code".into()), MsgValue::Str(err.code)),
+        (MsgValue::Str("error".into()), MsgValue::Str(err.message)),
+        (MsgValue::Str("conflicts".into()), MsgValue::Array(conflicts)),
+        (MsgValue::Str("merged_files".into()), MsgValue::Array(vec![])),
+        (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+        (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+    ])
+}
+
+fn conflict_ticket_to_msg(t: &SemanticConflictTicket) -> MsgValue {
+    let actors: Vec<MsgValue> = t
+        .conflicting_actors
+        .iter()
+        .cloned()
+        .map(MsgValue::Str)
+        .collect();
+    let hashes: Vec<(MsgValue, MsgValue)> = t
+        .actor_hashes
+        .iter()
+        .map(|(k, v)| (MsgValue::Str(k.clone()), MsgValue::Str(v.clone())))
+        .collect();
+    MsgValue::Map(vec![
+        (MsgValue::Str("file".into()), MsgValue::Str(t.file.clone())),
+        (MsgValue::Str("symbol_name".into()), MsgValue::Str(t.symbol_name.clone())),
+        (MsgValue::Str("conflicting_actors".into()), MsgValue::Array(actors)),
+        (MsgValue::Str("reason".into()), MsgValue::Str(t.reason.clone())),
+        (MsgValue::Str("base_hash".into()), MsgValue::Str(t.base_hash.clone())),
+        (MsgValue::Str("actor_hashes".into()), MsgValue::Map(hashes)),
     ])
 }
 
@@ -6473,7 +7573,7 @@ fn try_dispatch_inline_ping(req: &MsgValue, shared: &SharedKernelContext) -> Opt
             let base = MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("2.2.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("2.3.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(shared.indexed_tools_cached)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -6498,7 +7598,10 @@ fn try_dispatch_inline_ping(req: &MsgValue, shared: &SharedKernelContext) -> Opt
             ]);
             attach_kernel_timing(base, t0)
         }
-        Err(pb) => policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64),
+        Err(pb) => {
+            shared.emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+            policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64)
+        }
     };
     if let MsgValue::Map(ref mut entries) = resp {
         entries.push((MsgValue::Str("queue_wait_ns".into()), MsgValue::Uint(0)));
@@ -6539,6 +7642,12 @@ fn classify_rpc_lane(req: &MsgValue) -> RpcLane {
                 | "cicd_kill"
                 | "cicd_list_runs"
                 | "cicd_list_releases"
+                | "bus_subscribe_wake"
+                | "bus_unsubscribe"
+                | "bus_poll_events"
+                | "bus_publish_editor_focus"
+                | "ring1_inject_test_panic"
+                | "vcs_overlay_list"
         )
     {
         RpcLane::FastControl
@@ -6825,7 +7934,8 @@ fn serve_uds_with_stop(
         }
 
         // SAFETY: `pfds` points to a valid contiguous array of `pollfd`.
-        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 50) };
+        let poll_timeout_ms = if once { 50 } else { 250 };
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, poll_timeout_ms) };
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -7017,6 +8127,7 @@ fn serve_uds_with_stop(
     drop(wake_read_fd);
     drop(wake_write_fd);
 
+    shared.ring1.shutdown();
     shared.cicd.shutdown_all();
     for sid in shared.surfaces.all_live_ids() {
         let _ = shared.surfaces.close_or_kill(
@@ -7033,6 +8144,7 @@ fn serve_uds_with_stop(
             },
         );
     }
+    shared.bus.shutdown_all();
     shared.stop_all_slot_listeners();
     lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).stop_all();
     shared.debugger.shutdown_all();
@@ -7365,7 +8477,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("2.2.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("2.3.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -7674,7 +8786,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("2.2.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("2.3.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -7724,7 +8836,7 @@ mod tests {
             &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("2.2.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("2.3.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -8065,7 +9177,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("2.2.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("2.3.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 
@@ -9487,6 +10599,984 @@ mod tests {
             r2.release_id
         );
         st.shared.supervisor.shutdown_all();
+    }
+
+    // =========================================================================
+    // M23 v2.3.0 Adversarial Verification Suite (10 Tests, RAII /tmp/wright-m23-*)
+    // =========================================================================
+
+    struct M23Sandbox {
+        root: PathBuf,
+    }
+
+    impl M23Sandbox {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let s = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = PathBuf::from(format!(
+                "/tmp/wright-m23-{tag}-{}-{nanos}-{s}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&root).expect("create M23Sandbox root");
+            Self { root }
+        }
+
+        fn path_str(&self) -> String {
+            self.root.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for M23Sandbox {
+        fn drop(&mut self) {
+            if self.root.to_string_lossy().starts_with("/tmp/wright-m23-") {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    fn m23_make_worker(sb: &M23Sandbox) -> KernelWorkerState {
+        let db = sb.root.join(".wright_m23_caps.db");
+        let prem = sb.root.join(".wright_m23_premise.conf");
+        let shared = SharedKernelContext::load(db, &prem, [23u8; 32], None);
+        KernelWorkerState::new(shared)
+    }
+
+    fn m23_shutdown(st: &KernelWorkerState) {
+        st.shared.ring1.shutdown();
+        st.shared.cicd.shutdown_all();
+        st.shared.bus.shutdown_all();
+        st.shared.supervisor.shutdown_all();
+    }
+
+    fn m23_dispatch(
+        state: &mut KernelWorkerState,
+        entries: Vec<(&str, MsgValue)>,
+    ) -> Vec<(MsgValue, MsgValue)> {
+        let req = MsgValue::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (MsgValue::Str(k.into()), v))
+                .collect(),
+        );
+        let (resp, _) = dispatch_rpc_isolated(&req, state, None);
+        match resp {
+            MsgValue::Map(m) => m,
+            other => panic!("expected Map response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_m23_bus_monotonic_order_eventfd_wake_and_slow_subscriber_nonblocking() {
+        let bus = Arc::new(WrightBus::new());
+        let (fast_sub, start_seq, fast_fd) = bus.subscribe(None).expect("subscribe fast");
+        let (slow_sub, _slow_start, _slow_fd) = bus.subscribe(None).expect("subscribe slow");
+        assert_eq!(start_seq, 0);
+
+        let t0 = Instant::now();
+        let mut prev_seq = 0u64;
+        for i in 0..200u64 {
+            let seq = bus.publish(
+                BusTopic::HardwareTelemetry,
+                "kernel",
+                format!("tick-{i}"),
+                MsgValue::Map(vec![(MsgValue::Str("i".into()), MsgValue::Uint(i))]),
+            );
+            assert!(seq > prev_seq, "bus_seq must be strictly monotonic");
+            prev_seq = seq;
+        }
+
+        // Fast subscriber eventfd MUST wake well within < 20 ms
+        let mut pfd = libc::pollfd {
+            fd: fast_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid local pollfd on owned eventfd.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+        assert!(ready > 0 && (pfd.revents & libc::POLLIN) != 0, "eventfd did not wake within 20 ms");
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // Drain counter and poll monotonically
+        let mut cnt = 0u64;
+        // SAFETY: draining non-blocking eventfd.
+        unsafe {
+            let _ = libc::read(
+                fast_fd.as_raw_fd(),
+                (&mut cnt as *mut u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            );
+        }
+        assert!(cnt >= 200);
+
+        let r1 = bus.poll_since(0, 128, None, Some(fast_sub));
+        assert_eq!(r1.events.len(), 128);
+        assert_eq!(r1.events.first().unwrap().bus_seq, 1);
+        assert_eq!(r1.events.last().unwrap().bus_seq, 128);
+        let r2 = bus.poll_since(128, 128, None, Some(fast_sub));
+        assert_eq!(r2.events.len(), 72);
+        assert_eq!(r2.events.first().unwrap().bus_seq, 129);
+        assert_eq!(r2.events.last().unwrap().bus_seq, 200);
+
+        // Publish 600 more events (exceeding ring capacity 512) without touching slow_sub:
+        // publishers MUST NOT block and slow_sub MUST record dropped_events > 0.
+        let t_flood = Instant::now();
+        for i in 200..800u64 {
+            let seq = bus.publish(
+                BusTopic::HardwareTelemetry,
+                "kernel",
+                format!("flood-{i}"),
+                MsgValue::Nil,
+            );
+            assert_eq!(seq, i + 1);
+        }
+        assert!(
+            t_flood.elapsed() < Duration::from_millis(250),
+            "slow subscriber blocked Ring 0 publishers"
+        );
+        assert!(
+            bus.subscriber_dropped_events(slow_sub) > 0,
+            "stalled subscriber must record dropped_events > 0"
+        );
+        let slow_poll = bus.poll_since(0, 64, None, Some(slow_sub));
+        assert!(slow_poll.dropped_events > 0);
+
+        assert!(bus.unsubscribe(fast_sub));
+        assert!(bus.unsubscribe(slow_sub));
+        bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m23_bus_vertical_integration_surfaces_crud_cicd_emit_events() {
+        let sb = M23Sandbox::new("bus_vertical");
+        let mut st = m23_make_worker(&sb);
+        let base_seq = st.shared.bus.latest_seq();
+
+        // 1. Surface open + kill -> SurfaceEvent
+        let s_open = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("surface_open".into())),
+                ("kind", MsgValue::Str("EditorTab".into())),
+                ("title", MsgValue::Str("alpha.rs".into())),
+            ],
+        );
+        assert_eq!(map_get(&s_open, "ok"), Some(&MsgValue::Bool(true)));
+        let sid = as_str(map_get(&s_open, "surface_id")).unwrap().to_string();
+        let s_kill = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("surface_kill".into())),
+                ("surface_id", MsgValue::Str(sid)),
+            ],
+        );
+        assert_eq!(map_get(&s_kill, "ok"), Some(&MsgValue::Bool(true)));
+
+        // 2. Transactional crud_create -> CrudMutated
+        let c_res = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("crud_create".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("rel_path", MsgValue::Str("src/demo.rs".into())),
+                ("kind", MsgValue::Str("file".into())),
+                ("content", MsgValue::Str("pub fn ok(x: f128) -> f128 { x }\n".into())),
+            ],
+        );
+        assert_eq!(map_get(&c_res, "ok"), Some(&MsgValue::Bool(true)));
+
+        // 3. Sovereign CI stage -> CiCdEvent
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        let ci_json = r#"{
+          "name": "m23-bus-ci",
+          "version": "2.3.0",
+          "stages": [
+            { "id": "premise", "name": "Premise", "phase": "VERIFY_PREMISE", "depends_on": [] }
+          ]
+        }"#;
+        fs::write(sb.root.join(".wright/ci.json"), ci_json).unwrap();
+        let snap = st
+            .shared
+            .cicd
+            .run_sync(&sb.root, None, false, "operator", RdeTier::Tier3Commit)
+            .expect("ci run");
+        assert_eq!(snap.status, "PASSED");
+
+        let polled = st.shared.bus.poll_since(base_seq, 128, None, None);
+        let mut saw_surface_open = false;
+        let mut saw_surface_kill = false;
+        let mut saw_crud = false;
+        let mut saw_cicd = false;
+        let mut last_seq = base_seq;
+        for ev in &polled.events {
+            assert!(ev.bus_seq > last_seq, "vertical events must be strictly ordered");
+            last_seq = ev.bus_seq;
+            match ev.topic {
+                BusTopic::SurfaceEvent => {
+                    if ev.summary.contains("SurfaceOpened") {
+                        saw_surface_open = true;
+                    }
+                    if ev.summary.contains("SurfaceKilled") {
+                        saw_surface_kill = true;
+                    }
+                }
+                BusTopic::CrudMutated => {
+                    if ev.summary.contains("crud_create") {
+                        saw_crud = true;
+                    }
+                }
+                BusTopic::CiCdEvent => {
+                    saw_cicd = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_surface_open, "missing SurfaceOpened event");
+        assert!(saw_surface_kill, "missing SurfaceKilled event");
+        assert!(saw_crud, "missing CrudMutated event");
+        assert!(saw_cicd, "missing CiCdEvent event");
+        m23_shutdown(&st);
+    }
+
+    #[test]
+    fn test_m23_hardware_lease_saturation_thermal_clamp_and_deadline_expiry() {
+        let bus = Arc::new(WrightBus::new());
+        let lm = ResourceLeaseManager::new(Arc::clone(&bus));
+        // Pin cool silicon first so baseline max_compute_slots == 2 deterministically
+        lm.set_simulated_temp_c(Some(58.0));
+        let snap0 = lm.snapshot();
+        assert_eq!(snap0.max_compute_slots, 2);
+        assert!(!snap0.thermal_clamped);
+
+        // Saturate both compute slots -> 3rd compute acquire MUST fail with LEASE_EXHAUSTED_BACKPRESSURE
+        let g1 = lm
+            .acquire("worker-a", ExecutionLane::HeavyCompute, 1, 1024, 1024, 5_000)
+            .expect("slot 1");
+        let g2 = lm
+            .acquire("worker-b", ExecutionLane::SwarmOverlay, 1, 1024, 1024, 5_000)
+            .expect("slot 2");
+        let sat_err = lm
+            .acquire("worker-c", ExecutionLane::CiCdStage, 1, 1024, 1024, 5_000)
+            .expect_err("3rd compute slot must backpressure");
+        assert_eq!(sat_err.code, "LEASE_EXHAUSTED_BACKPRESSURE");
+
+        // FastControl MUST remain immune even while compute slots are 100% saturated
+        let fast_g = lm
+            .acquire("operator", ExecutionLane::FastControl, 0, 0, 0, 1_000)
+            .expect("FastControl must never block on compute saturation");
+        drop(fast_g);
+        drop(g2);
+        drop(g1);
+        assert_eq!(lm.snapshot().active_compute_slots, 0);
+
+        // Simulated 90.0 C thermal clamp -> max_compute_slots == 1, Ring1Cognitive yields with LEASE_THERMAL_YIELD
+        lm.set_simulated_temp_c(Some(90.0));
+        let hot = lm.snapshot();
+        assert!(hot.thermal_clamped);
+        assert_eq!(hot.max_compute_slots, 1);
+
+        let r1_err = lm
+            .acquire("wright-ring1", ExecutionLane::Ring1Cognitive, 0, 1024, 1024, 1_000)
+            .expect_err("Ring1Cognitive must yield under >= 88.0 C");
+        assert_eq!(r1_err.code, "LEASE_THERMAL_YIELD");
+
+        // FastControl still succeeds unblocked under thermal clamp
+        let fast_hot = lm
+            .acquire("operator", ExecutionLane::FastControl, 0, 0, 0, 1_000)
+            .expect("FastControl immune under thermal clamp");
+        drop(fast_hot);
+
+        // Under thermal clamp, only 1 compute slot is permitted
+        let h1 = lm
+            .acquire("ci", ExecutionLane::CiCdStage, 1, 1024, 1024, 5_000)
+            .expect("single clamped compute slot");
+        let h2_err = lm
+            .acquire("reindex", ExecutionLane::HeavyCompute, 1, 1024, 1024, 5_000)
+            .expect_err("2nd compute slot blocked under thermal clamp");
+        assert_eq!(h2_err.code, "LEASE_EXHAUSTED_BACKPRESSURE");
+        drop(h1);
+
+        // Monotonic deadline expiration -> TEMPORAL_DEADLINE_EXCEEDED
+        lm.set_simulated_temp_c(Some(55.0));
+        let short_g = lm
+            .acquire("deadline-test", ExecutionLane::HeavyCompute, 1, 1024, 1024, 1)
+            .expect("acquire 1ms lease");
+        std::thread::sleep(Duration::from_millis(5));
+        let exp_err = short_g
+            .check_deadline()
+            .expect_err("expired monotonic deadline must return TEMPORAL_DEADLINE_EXCEEDED");
+        assert_eq!(exp_err.code, "TEMPORAL_DEADLINE_EXCEEDED");
+        drop(short_g);
+
+        let final_snap = lm.snapshot();
+        assert!(final_snap.backpressure_total >= 2);
+        assert!(final_snap.thermal_yields_total >= 1);
+        assert!(final_snap.deadline_exceeded_total >= 1);
+        assert_eq!(final_snap.active_compute_slots, 0);
+        bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m23_swarm_10_actor_overlays_disjoint_nway_merkle_ast_merge_and_git_fsck() {
+        let sb = M23Sandbox::new("swarm_10actor");
+        let mut st = m23_make_worker(&sb);
+        st.shared.leases.set_simulated_temp_c(Some(55.0));
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+
+        let mut base_src = String::from("// Swarm 10-actor fixture\n\n");
+        for i in 0..10usize {
+            base_src.push_str(&format!(
+                "pub fn kernel_fn_{i}(x: f128) -> f128 {{\n    x + {i}.0\n}}\n\n"
+            ));
+        }
+        let target_file = sb.root.join("src/swarm_target.rs");
+        fs::write(&target_file, &base_src).unwrap();
+
+        // Initialize WrightVCS base commit
+        let mut parser = UniversalParser::new().expect("parser");
+        st.vcs.init_repo(&sb.root).expect("vcs init");
+        let base_commit = st
+            .vcs
+            .commit(
+                &sb.root,
+                "base 10-fn fixture",
+                &st.shared.premise_rules,
+                &st.shared.premise_sha256_hex,
+                &mut parser,
+            )
+            .expect("base commit");
+        let base_op_hash = match base_commit {
+            CommitOutcome::Committed(c) => c.op.op_hash,
+            CommitOutcome::Rejected(vs) => panic!("unexpected base rejection: {vs:?}"),
+        };
+
+        // Open 10 distinct actor overlays, each modifying only its own disjoint function
+        let mut overlay_ids: Vec<String> = Vec::with_capacity(10);
+        for i in 0..10usize {
+            let actor = format!("nmi-swarm-{i:02}");
+            let open_r = m23_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("vcs_overlay_open".into())),
+                    ("workspace_root", MsgValue::Str(sb.path_str())),
+                    ("actor_id", MsgValue::Str(actor)),
+                    ("base_op_hash", MsgValue::Str(base_op_hash.clone())),
+                ],
+            );
+            assert_eq!(map_get(&open_r, "ok"), Some(&MsgValue::Bool(true)));
+            let ov_id = as_str(map_get(&open_r, "overlay_id")).unwrap().to_string();
+
+            let edited = base_src.replace(
+                &format!("pub fn kernel_fn_{i}(x: f128) -> f128 {{\n    x + {i}.0\n}}"),
+                &format!(
+                    "pub fn kernel_fn_{i}(x: f128) -> f128 {{\n    x * 2.0 + {}.0\n}}",
+                    100 + i
+                ),
+            );
+            let put_r = m23_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("vcs_overlay_put".into())),
+                    ("overlay_id", MsgValue::Str(ov_id.clone())),
+                    ("rel_path", MsgValue::Str("src/swarm_target.rs".into())),
+                    ("content", MsgValue::Str(edited)),
+                ],
+            );
+            assert_eq!(map_get(&put_r, "ok"), Some(&MsgValue::Bool(true)));
+            assert_eq!(map_get(&put_r, "premise_ok"), Some(&MsgValue::Bool(true)));
+            overlay_ids.push(ov_id);
+        }
+
+        // Canonical disk file MUST remain 100% untouched before apply=true!
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), base_src);
+
+        // Verify strict algebraic order-invariance: forward vs reversed overlay order produce identical AST Merkle root!
+        let fwd_dry = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_merge_nway".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                (
+                    "overlay_ids",
+                    MsgValue::Array(overlay_ids.iter().cloned().map(MsgValue::Str).collect()),
+                ),
+                ("apply", MsgValue::Bool(false)),
+            ],
+        );
+        assert_eq!(map_get(&fwd_dry, "ok"), Some(&MsgValue::Bool(true)));
+        let fwd_root = as_str(map_get(&fwd_dry, "ast_merkle_root")).unwrap().to_string();
+
+        let rev_ids: Vec<MsgValue> = overlay_ids.iter().rev().cloned().map(MsgValue::Str).collect();
+        let rev_dry = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_merge_nway".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("overlay_ids", MsgValue::Array(rev_ids)),
+                ("apply", MsgValue::Bool(false)),
+            ],
+        );
+        assert_eq!(map_get(&rev_dry, "ok"), Some(&MsgValue::Bool(true)));
+        let rev_root = as_str(map_get(&rev_dry, "ast_merkle_root")).unwrap().to_string();
+        assert_eq!(
+            fwd_root, rev_root,
+            "N-way Merkle-AST merge must be algebraically order-invariant"
+        );
+
+        // Now apply=true (Tier 3 Commit)
+        let applied = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_merge_nway".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                (
+                    "overlay_ids",
+                    MsgValue::Array(overlay_ids.iter().cloned().map(MsgValue::Str).collect()),
+                ),
+                ("apply", MsgValue::Bool(true)),
+                ("commit_message", MsgValue::Str("10-actor swarm consensus".into())),
+            ],
+        );
+        assert_eq!(map_get(&applied, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&applied, "applied"), Some(&MsgValue::Bool(true)));
+        let op_hash = as_str(map_get(&applied, "op_hash")).unwrap().to_string();
+        assert!(!op_hash.is_empty());
+
+        let merged_disk = fs::read_to_string(&target_file).unwrap();
+        for i in 0..10usize {
+            let expected = format!("x * 2.0 + {}.0", 100 + i);
+            assert!(
+                merged_disk.contains(&expected),
+                "missing actor {i} edit '{expected}' in merged file"
+            );
+        }
+
+        // Verify signed provenance in WrightVCS log
+        let ops = st.vcs.log(&sb.root, 5).expect("vcs log");
+        assert!(
+            ops.iter().any(|o| o.op_hash == op_hash && o.message.contains("nmi-swarm-09")),
+            "WrightVCS log must contain signed multi-actor provenance"
+        );
+
+        // Export to standard Git bare repository and verify `git fsck --full` returns 0 errors!
+        let bare_git = sb.root.join("exported.git");
+        let exp = vcs_git_export(&mut st.vcs, &sb.root, &bare_git, "main").expect("git export");
+        assert!(exp.exported_commits >= 2);
+        let fsck = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&bare_git)
+            .args(["fsck", "--full", "--strict"])
+            .output()
+            .expect("run git fsck");
+        assert!(
+            fsck.status.success(),
+            "git fsck failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&fsck.stdout),
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+        m23_shutdown(&st);
+    }
+
+    #[test]
+    fn test_m23_swarm_overlapping_ast_edit_emits_semantic_conflict_zero_disk_mutation() {
+        let sb = M23Sandbox::new("swarm_conflict");
+        let mut st = m23_make_worker(&sb);
+        st.shared.leases.set_simulated_temp_c(Some(55.0));
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+
+        let base_src = "pub fn compute(x: f128) -> f128 {\n    x + 1.0\n}\n";
+        let target = sb.root.join("src/math.rs");
+        fs::write(&target, base_src).unwrap();
+
+        let o1 = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_open".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("actor_id", MsgValue::Str("actor-alpha".into())),
+            ],
+        );
+        let o2 = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_open".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("actor_id", MsgValue::Str("actor-beta".into())),
+            ],
+        );
+        let id1 = as_str(map_get(&o1, "overlay_id")).unwrap().to_string();
+        let id2 = as_str(map_get(&o2, "overlay_id")).unwrap().to_string();
+
+        let _ = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_put".into())),
+                ("overlay_id", MsgValue::Str(id1.clone())),
+                ("rel_path", MsgValue::Str("src/math.rs".into())),
+                ("content", MsgValue::Str("pub fn compute(x: f128) -> f128 {\n    x + 10.0\n}\n".into())),
+            ],
+        );
+        let _ = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_put".into())),
+                ("overlay_id", MsgValue::Str(id2.clone())),
+                ("rel_path", MsgValue::Str("src/math.rs".into())),
+                ("content", MsgValue::Str("pub fn compute(x: f128) -> f128 {\n    x * 99.0\n}\n".into())),
+            ],
+        );
+
+        let merge = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_merge_nway".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("overlay_ids", MsgValue::Array(vec![MsgValue::Str(id1), MsgValue::Str(id2)])),
+                ("apply", MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&merge, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&merge, "code")), Some("SEMANTIC_CONFLICT"));
+        let Some(MsgValue::Array(conflicts)) = map_get(&merge, "conflicts") else {
+            panic!("expected conflicts array");
+        };
+        assert!(!conflicts.is_empty());
+        let MsgValue::Map(ticket) = &conflicts[0] else {
+            panic!("expected conflict ticket map");
+        };
+        assert_eq!(as_str(map_get(ticket, "symbol_name")), Some("compute"));
+        assert_eq!(as_str(map_get(ticket, "reason")), Some("OVERLAPPING_AST_SYMBOL_EDIT"));
+        let Some(MsgValue::Array(c_actors)) = map_get(ticket, "conflicting_actors") else {
+            panic!("expected conflicting_actors");
+        };
+        let names: Vec<&str> = c_actors.iter().filter_map(|v| as_str(Some(v))).collect();
+        assert!(names.contains(&"actor-alpha") && names.contains(&"actor-beta"));
+
+        // 0 canonical bytes mutated on disk!
+        assert_eq!(fs::read_to_string(&target).unwrap(), base_src);
+        m23_shutdown(&st);
+    }
+
+    #[test]
+    fn test_m23_swarm_poisoned_f128_narrowing_in_disjoint_fn_hard_rejected() {
+        let sb = M23Sandbox::new("swarm_poison_f128");
+        let mut st = m23_make_worker(&sb);
+        st.shared.leases.set_simulated_temp_c(Some(55.0));
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+
+        let base_src = "pub fn alpha(x: f128) -> f128 {\n    x + 1.0\n}\n\npub fn beta(y: f128) -> f128 {\n    y + 2.0\n}\n";
+        let target = sb.root.join("src/precision.rs");
+        fs::write(&target, base_src).unwrap();
+
+        let o1 = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_open".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("actor_id", MsgValue::Str("clean-actor".into())),
+            ],
+        );
+        let o2 = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_open".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("actor_id", MsgValue::Str("poison-actor".into())),
+            ],
+        );
+        let id1 = as_str(map_get(&o1, "overlay_id")).unwrap().to_string();
+        let id2 = as_str(map_get(&o2, "overlay_id")).unwrap().to_string();
+
+        // Clean edit on alpha()
+        let clean_edit = base_src.replace("x + 1.0", "x + 42.0");
+        let _ = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_put".into())),
+                ("overlay_id", MsgValue::Str(id1.clone())),
+                ("rel_path", MsgValue::Str("src/precision.rs".into())),
+                ("content", MsgValue::Str(clean_edit)),
+            ],
+        );
+        // Poisoned f128 -> f64 narrowing in disjoint beta()
+        let poison_edit = base_src.replace("pub fn beta(y: f128) -> f128", "pub fn beta(y: f64) -> f64");
+        let p2 = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_put".into())),
+                ("overlay_id", MsgValue::Str(id2.clone())),
+                ("rel_path", MsgValue::Str("src/precision.rs".into())),
+                ("content", MsgValue::Str(poison_edit)),
+            ],
+        );
+        assert_eq!(map_get(&p2, "premise_ok"), Some(&MsgValue::Bool(false)));
+
+        let merge = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_merge_nway".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("overlay_ids", MsgValue::Array(vec![MsgValue::Str(id1), MsgValue::Str(id2)])),
+                ("apply", MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&merge, "ok"), Some(&MsgValue::Bool(false)));
+        let Some(MsgValue::Array(conflicts)) = map_get(&merge, "conflicts") else {
+            panic!("expected PREMISE_BLOCKED conflict ticket");
+        };
+        assert!(conflicts.iter().any(|c| {
+            matches!(c, MsgValue::Map(m) if as_str(map_get(m, "reason")) == Some("PREMISE_BLOCKED"))
+        }));
+        // 0 canonical disk bytes mutated!
+        assert_eq!(fs::read_to_string(&target).unwrap(), base_src);
+        m23_shutdown(&st);
+    }
+
+    #[test]
+    fn test_m23_swarm_overlay_secret_denylist_and_rbac_tier_enforcement() {
+        let sb = M23Sandbox::new("swarm_rbac");
+        let mut st = m23_make_worker(&sb);
+        st.shared.leases.set_simulated_temp_c(Some(55.0));
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        let target = sb.root.join("src/app.rs");
+        fs::write(&target, "pub fn main_fn() -> u64 { 1 }\n").unwrap();
+
+        // Open a Tier 1 NmiWorker session
+        let sess = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("rde_session_open".into())),
+                ("actor_id", MsgValue::Str("nmi-tier1".into())),
+                ("role", MsgValue::Str("NmiWorker".into())),
+                ("requested_tier", MsgValue::Uint(1)),
+                ("request_shm", MsgValue::Bool(false)),
+            ],
+        );
+        assert_eq!(map_get(&sess, "ok"), Some(&MsgValue::Bool(true)));
+        let tok = as_str(map_get(&sess, "session_token")).unwrap().to_string();
+
+        // Open overlay as Tier 1 worker
+        let ov = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_open".into())),
+                ("session_token", MsgValue::Str(tok.clone())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+            ],
+        );
+        assert_eq!(map_get(&ov, "ok"), Some(&MsgValue::Bool(true)));
+        let ov_id = as_str(map_get(&ov, "overlay_id")).unwrap().to_string();
+
+        // .env MUST be blocked with POLICY_BLOCKED
+        let env_put = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_put".into())),
+                ("session_token", MsgValue::Str(tok.clone())),
+                ("overlay_id", MsgValue::Str(ov_id.clone())),
+                ("rel_path", MsgValue::Str(".env".into())),
+                ("content", MsgValue::Str("SECRET=leak\n".into())),
+            ],
+        );
+        assert_eq!(map_get(&env_put, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&env_put, "code")), Some("POLICY_BLOCKED"));
+
+        // ../escape.rs MUST be blocked with POLICY_BLOCKED
+        let esc_put = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_put".into())),
+                ("session_token", MsgValue::Str(tok.clone())),
+                ("overlay_id", MsgValue::Str(ov_id.clone())),
+                ("rel_path", MsgValue::Str("../escape.rs".into())),
+                ("content", MsgValue::Str("fn escape() {}\n".into())),
+            ],
+        );
+        assert_eq!(map_get(&esc_put, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&esc_put, "code")), Some("POLICY_BLOCKED"));
+
+        // Valid edit staged cleanly
+        let ok_put = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_put".into())),
+                ("session_token", MsgValue::Str(tok.clone())),
+                ("overlay_id", MsgValue::Str(ov_id.clone())),
+                ("rel_path", MsgValue::Str("src/app.rs".into())),
+                ("content", MsgValue::Str("pub fn main_fn() -> u64 { 2 }\n".into())),
+            ],
+        );
+        assert_eq!(map_get(&ok_put, "ok"), Some(&MsgValue::Bool(true)));
+
+        // Tier 1 NmiWorker CAN dry-run apply=false
+        let dry = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_merge_nway".into())),
+                ("session_token", MsgValue::Str(tok.clone())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("overlay_ids", MsgValue::Array(vec![MsgValue::Str(ov_id.clone())])),
+                ("apply", MsgValue::Bool(false)),
+            ],
+        );
+        assert_eq!(map_get(&dry, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&dry, "dry_run"), Some(&MsgValue::Bool(true)));
+
+        // Tier 1 NmiWorker MUST be hard-blocked (POLICY_BLOCKED) on apply=true!
+        let apply_denied = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("vcs_overlay_merge_nway".into())),
+                ("session_token", MsgValue::Str(tok)),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("overlay_ids", MsgValue::Array(vec![MsgValue::Str(ov_id)])),
+                ("apply", MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&apply_denied, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&apply_denied, "code")), Some("POLICY_BLOCKED"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "pub fn main_fn() -> u64 { 1 }\n");
+        m23_shutdown(&st);
+    }
+
+    #[test]
+    fn test_m23_ring1_predictive_prewarmer_warms_locality_and_yields_under_thermal_clamp() {
+        let sb = M23Sandbox::new("ring1_prewarm");
+        let mut st = m23_make_worker(&sb);
+        st.shared.leases.set_simulated_temp_c(Some(55.0));
+
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        fs::write(
+            sb.root.join("src/main.rs"),
+            "mod helper;\nfn main() { helper::run(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            sb.root.join("src/helper.rs"),
+            "pub fn run() -> u64 { 42 }\npub fn aux() -> u64 { 7 }\n",
+        )
+        .unwrap();
+        fs::write(
+            sb.root.join("src/sibling.rs"),
+            "pub fn sibling_op() -> u64 { 9 }\n",
+        )
+        .unwrap();
+
+        // Publish EditorFocus -> Ring 1 pre-warmer wakes and warms sibling/imported files
+        let focus = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("bus_publish_editor_focus".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("rel_path", MsgValue::Str("src/main.rs".into())),
+            ],
+        );
+        assert_eq!(map_get(&focus, "ok"), Some(&MsgValue::Bool(true)));
+
+        let mut warmed = 0u64;
+        for _ in 0..40 {
+            let s = st.shared.ring1.status();
+            warmed = s.cache_warmed_total;
+            if warmed >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(warmed >= 1, "expected Ring 1 pre-warmer to warm >= 1 adjacent file");
+
+        // Under simulated 90.0 C thermal clamp, Ring 1 MUST immediately yield (thermal_yields >= 1)
+        st.shared.leases.set_simulated_temp_c(Some(90.0));
+        let _ = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("bus_publish_editor_focus".into())),
+                ("workspace_root", MsgValue::Str(sb.path_str())),
+                ("rel_path", MsgValue::Str("src/helper.rs".into())),
+            ],
+        );
+
+        let mut yields = 0u64;
+        for _ in 0..40 {
+            let s = st.shared.ring1.status();
+            yields = s.thermal_yields;
+            if yields >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(yields >= 1, "expected Ring 1 to yield immediately under 90.0 C thermal clamp");
+        m23_shutdown(&st);
+    }
+
+    #[test]
+    fn test_m23_ring1_anomaly_sentinel_detects_policy_burst_and_contains_nonhuman() {
+        let sb = M23Sandbox::new("ring1_anomaly");
+        let mut st = m23_make_worker(&sb);
+        st.shared.leases.set_simulated_temp_c(Some(55.0));
+
+        // Open one HumanOperator Tier 3 session and one misbehaving NmiWorker Tier 1 session
+        let human = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("rde_session_open".into())),
+                ("actor_id", MsgValue::Str("human-m".into())),
+                ("role", MsgValue::Str("HumanOperator".into())),
+                ("requested_tier", MsgValue::Uint(3)),
+                ("request_shm", MsgValue::Bool(false)),
+            ],
+        );
+        let human_tok = as_str(map_get(&human, "session_token")).unwrap().to_string();
+
+        let rogue = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("rde_session_open".into())),
+                ("actor_id", MsgValue::Str("rogue-nmi".into())),
+                ("role", MsgValue::Str("NmiWorker".into())),
+                ("requested_tier", MsgValue::Uint(1)),
+                ("request_shm", MsgValue::Bool(false)),
+            ],
+        );
+        let rogue_tok = as_str(map_get(&rogue, "session_token")).unwrap().to_string();
+        let rogue_sid = as_str(map_get(&rogue, "session_id")).unwrap().to_string();
+
+        let base_seq = st.shared.bus.latest_seq();
+        // Fire 3 POLICY_BLOCKED violations from rogue-nmi (attempting Tier 3 crud_create)
+        for _ in 0..3 {
+            let denied = m23_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("crud_create".into())),
+                    ("session_token", MsgValue::Str(rogue_tok.clone())),
+                    ("workspace_root", MsgValue::Str(sb.path_str())),
+                    ("rel_path", MsgValue::Str("bad.rs".into())),
+                    ("kind", MsgValue::Str("file".into())),
+                    ("content", MsgValue::Str("fn x() {}\n".into())),
+                ],
+            );
+            assert_eq!(map_get(&denied, "ok"), Some(&MsgValue::Bool(false)));
+            assert_eq!(as_str(map_get(&denied, "code")), Some("POLICY_BLOCKED"));
+        }
+
+        // Wait for Ring 1 Anomaly Sentinel to emit AnomalyAlert and revoke rogue-nmi
+        let mut alerts = 0u64;
+        for _ in 0..50 {
+            let s = st.shared.ring1.status();
+            alerts = s.anomaly_alerts_total;
+            if alerts >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(alerts >= 1, "expected Ring 1 Anomaly Sentinel to trigger AnomalyAlert");
+
+        let polled = st
+            .shared
+            .bus
+            .poll_since(base_seq, 128, Some(&[BusTopic::AnomalyAlert]), None);
+        assert!(
+            polled.events.iter().any(|e| e.actor_id == "rogue-nmi" || e.summary.contains("rogue-nmi")),
+            "expected AnomalyAlert on wright_bus for rogue-nmi"
+        );
+
+        // rogue-nmi session MUST now be revoked while HumanOperator session stays 100% active!
+        let sessions = st.shared.rbac.list_sessions();
+        let rogue_rec = sessions.iter().find(|s| s.session_id == rogue_sid).expect("rogue session");
+        assert!(rogue_rec.revoked, "rogue NmiWorker session must be auto-contained/revoked");
+
+        let human_ping = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("ping".into())),
+                ("session_token", MsgValue::Str(human_tok)),
+            ],
+        );
+        assert_eq!(map_get(&human_ping, "ok"), Some(&MsgValue::Bool(true)));
+        m23_shutdown(&st);
+    }
+
+    #[test]
+    fn test_m23_ring1_panic_isolation_zero_ring0_stall_and_clean_shutdown() {
+        let sb = M23Sandbox::new("ring1_panic");
+        let sock_path = sb.root.join("wright-m23-panic.sock");
+        let db = sb.root.join("caps.db");
+        let prem = sb.root.join("premise.conf");
+        let shared = SharedKernelContext::load(db, &prem, [23u8; 32], None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let sock_bg = sock_path.clone();
+        let shared_bg = Arc::clone(&shared);
+        let server = std::thread::spawn(move || {
+            let _ = serve_uds_with_stop(&sock_bg, shared_bg, false, &stop_bg);
+        });
+
+        for _ in 0..80 {
+            if sock_path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sock_path.exists(), "test daemon socket did not bind");
+
+        let send_rpc = |stream: &mut UnixStream, req: &MsgValue| -> Vec<(MsgValue, MsgValue)> {
+            let bytes = encode_frame(req).unwrap();
+            stream.write_all(&bytes).unwrap();
+            stream.flush().unwrap();
+            let raw = read_framed_stream(stream).unwrap().unwrap();
+            match decode_frame(&raw).unwrap() {
+                MsgValue::Map(m) => m,
+                other => panic!("expected map, got {other:?}"),
+            }
+        };
+
+        let mut c_panic = UnixStream::connect(&sock_path).unwrap();
+        let mut c_ping = UnixStream::connect(&sock_path).unwrap();
+
+        // Inject controlled panic in Ring 1 via Tier 3 RPC
+        let panic_req = MsgValue::Map(vec![(
+            MsgValue::Str("method".into()),
+            MsgValue::Str("ring1_inject_test_panic".into()),
+        )]);
+        let panic_resp = send_rpc(&mut c_panic, &panic_req);
+        assert_eq!(map_get(&panic_resp, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&panic_resp, "isolated_panics"), Some(&MsgValue::Uint(1)));
+        assert_eq!(as_str(map_get(&panic_resp, "state")), Some("ACTIVE"));
+
+        // Ring 0 ping latency stays < 1 ms immediately after Ring 1 panic recovery
+        let ping_req = MsgValue::Map(vec![(
+            MsgValue::Str("method".into()),
+            MsgValue::Str("ping".into()),
+        )]);
+        let _ = send_rpc(&mut c_ping, &ping_req); // warm connection
+        let mut samples_us = Vec::new();
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            let r = send_rpc(&mut c_ping, &ping_req);
+            let us = t0.elapsed().as_micros() as u64;
+            assert_eq!(map_get(&r, "ok"), Some(&MsgValue::Bool(true)));
+            assert_eq!(as_str(map_get(&r, "version")), Some("2.3.0"));
+            samples_us.push(us);
+        }
+        samples_us.sort_unstable();
+        let p50_us = samples_us[samples_us.len() / 2];
+        assert!(
+            p50_us < 1000,
+            "Ring 0 ping p50 stalled after Ring 1 panic: {p50_us} us"
+        );
+
+        drop(c_panic);
+        drop(c_ping);
+
+        // Clean daemon shutdown MUST leave 0 leaked threads/subscribers and remove socket
+        stop.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&sock_path);
+        server.join().expect("server thread must join cleanly");
+        assert_eq!(shared.bus.active_subscribers(), 0);
+        assert_eq!(shared.ring1.status().state, "STOPPED");
+        assert!(!sock_path.exists());
     }
 }
 
