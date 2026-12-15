@@ -6,7 +6,14 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use wright_kerneld::wire::{MsgValue, decode_frame, encode_frame};
 
-const CLI_SUBCOMMANDS: &[&str] = &["ping", "vcs", "graph", "premise"];
+const CLI_SUBCOMMANDS: &[&str] = &[
+    "ping",
+    "vcs",
+    "graph",
+    "premise",
+    "enroll-principal",
+    "revoke-principal",
+];
 
 pub(crate) fn is_cli_invocation(args: &[String]) -> bool {
     let mut skip_next = false;
@@ -45,6 +52,18 @@ pub(crate) fn run_cli(args: &[String]) -> i32 {
     {
         print_usage();
         return 0;
+    }
+
+    if parsed.positionals[0] == "enroll-principal" {
+        return run_enroll_principal(&parsed.positionals[1..], parsed.json);
+    }
+    if parsed.positionals[0] == "revoke-principal" {
+        return run_revoke_principal(&parsed.positionals[1..], &parsed.socket, parsed.json);
+    }
+    if parsed.positionals[0] == "vcs"
+        && parsed.positionals.get(1).map(String::as_str) == Some("reanchor-local")
+    {
+        return run_vcs_reanchor_local(&parsed.positionals[2..], parsed.json);
     }
 
     let req = match build_request(&parsed.positionals) {
@@ -183,6 +202,10 @@ fn build_vcs_request(args: &[String]) -> Result<MsgValue, String> {
     match sub.as_str() {
         "init" => Ok(MsgValue::Map(vec![
             (MsgValue::Str("method".into()), MsgValue::Str("vcs_init".into())),
+            (MsgValue::Str("repo_root".into()), MsgValue::Str(repo_root)),
+        ])),
+        "reanchor" => Ok(MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("vcs_reanchor".into())),
             (MsgValue::Str("repo_root".into()), MsgValue::Str(repo_root)),
         ])),
         "snapshot" => {
@@ -424,10 +447,333 @@ fn build_premise_request(args: &[String]) -> Result<MsgValue, String> {
     ]))
 }
 
-fn call_uds(sock_path: &Path, req: &MsgValue) -> Result<MsgValue, String> {
+fn default_principals_db_path() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("wright-sde/principals.db");
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".local/share/wright-sde/principals.db");
+    }
+    // SAFETY: `geteuid()` is always safe.
+    let uid = unsafe { libc::geteuid() };
+    env::temp_dir().join(format!("wright-sde-state-{uid}/principals.db"))
+}
+
+fn run_enroll_principal(args: &[String], json: bool) -> i32 {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let actor = match take_opt(args, "--actor") {
+        Ok(Some(v)) => v.to_string(),
+        _ => {
+            eprintln!("usage: wright-kerneld enroll-principal --actor <id> --role <HumanOperator|VerifierNode|NmiWorker|ReadOnlyObserver> --tier <0..3> [--principals-db <path>] [--secret-out <0600-path>]");
+            return 1;
+        }
+    };
+    let role = match take_opt(args, "--role") {
+        Ok(Some(v)) => v.to_string(),
+        _ => {
+            eprintln!("error: --role is required");
+            return 1;
+        }
+    };
+    let tier: u8 = match take_opt(args, "--tier") {
+        Ok(Some(v)) => match v.parse::<u8>() {
+            Ok(t) => t,
+            Err(_) => {
+                eprintln!("error: --tier must be 0..=3");
+                return 1;
+            }
+        },
+        _ => {
+            eprintln!("error: --tier is required");
+            return 1;
+        }
+    };
+    let db_path = match take_opt(args, "--principals-db") {
+        Ok(Some(p)) => PathBuf::from(p),
+        Ok(None) => default_principals_db_path(),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let secret_out = match take_opt(args, "--secret-out") {
+        Ok(v) => v.map(PathBuf::from),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let rbac = wright_kerneld::rbac::RbacBroker::new();
+    if let Err(e) = rbac.attach_principals_db(&db_path) {
+        eprintln!("error: failed opening principals db {}: {e:?}", db_path.display());
+        return 1;
+    }
+    match rbac.enroll_principal(&actor, &role, tier) {
+        Ok((info, secret)) => {
+            if let Some(ref out_path) = secret_out {
+                let write_res = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(out_path)
+                    .and_then(|mut f| {
+                        f.write_all(format!("{secret}\n").as_bytes())?;
+                        f.sync_all()
+                    });
+                if let Err(e) = write_res {
+                    eprintln!("error: failed writing 0600 secret to {}: {e}", out_path.display());
+                    return 1;
+                }
+                let _ = fs::set_permissions(out_path, fs::Permissions::from_mode(0o600));
+                if json {
+                    println!(
+                        "{{\"ok\":true,\"principal_id\":{},\"actor_id\":{},\"role\":{},\"tier\":{},\"key_fingerprint\":{},\"secret_out\":{},\"principals_db\":{}}}",
+                        json_escape(&info.principal_id),
+                        json_escape(&info.actor_id),
+                        json_escape(info.role.as_str()),
+                        info.tier.level(),
+                        json_escape(&info.key_fingerprint),
+                        json_escape(&out_path.to_string_lossy()),
+                        json_escape(&db_path.to_string_lossy()),
+                    );
+                } else {
+                    println!("principal_id: {}", info.principal_id);
+                    println!("actor_id: {}", info.actor_id);
+                    println!("role: {} (tier {})", info.role.as_str(), info.tier.level());
+                    println!("key_fingerprint: {}", info.key_fingerprint);
+                    println!("secret_written_0600: {}", out_path.display());
+                }
+                return 0;
+            }
+            if json {
+                println!(
+                    "{{\"ok\":true,\"principal_id\":{},\"actor_id\":{},\"role\":{},\"tier\":{},\"key_fingerprint\":{},\"principal_secret\":{},\"principals_db\":{}}}",
+                    json_escape(&info.principal_id),
+                    json_escape(&info.actor_id),
+                    json_escape(info.role.as_str()),
+                    info.tier.level(),
+                    json_escape(&info.key_fingerprint),
+                    json_escape(&secret),
+                    json_escape(&db_path.to_string_lossy()),
+                );
+            } else {
+                println!("principal_id: {}", info.principal_id);
+                println!("actor_id: {}", info.actor_id);
+                println!("role: {} (tier {})", info.role.as_str(), info.tier.level());
+                println!("key_fingerprint: {}", info.key_fingerprint);
+                println!("principal_secret: {secret}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: enroll_principal failed: {e:?}");
+            1
+        }
+    }
+}
+
+fn run_revoke_principal(args: &[String], socket: &Path, json: bool) -> i32 {
+    let pid = match take_opt(args, "--principal-id") {
+        Ok(Some(v)) => v.to_string(),
+        _ => {
+            eprintln!("usage: wright-kerneld revoke-principal --principal-id <prn_...> [--reason <text>] [--offline] [--principals-db <path>]");
+            return 1;
+        }
+    };
+    let reason = take_opt(args, "--reason")
+        .ok()
+        .flatten()
+        .unwrap_or("operator CLI revocation");
+    let explicit_db = match take_opt(args, "--principals-db") {
+        Ok(v) => v.map(PathBuf::from),
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let offline = args.iter().any(|a| a == "--offline") || explicit_db.is_some();
+
+    if !offline {
+        // Default mode: revoke via live daemon RPC so active sessions & SHM slots are terminated immediately.
+        let req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("rde_principal_revoke".into())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("principal_id".into()), MsgValue::Str(pid.clone())),
+                    (MsgValue::Str("reason".into()), MsgValue::Str(reason.to_string())),
+                ]),
+            ),
+        ]);
+        return match call_uds(socket, &req) {
+            Ok(resp) => {
+                let ok = matches!(val_get(&resp, "ok"), Some(MsgValue::Bool(true)));
+                if !ok {
+                    let err_msg = as_str(val_get(&resp, "error")).unwrap_or("rde_principal_revoke rejected");
+                    if json {
+                        println!("{{\"ok\":false,\"mode\":\"live_rpc\",\"error\":{}}}", json_escape(err_msg));
+                    } else {
+                        eprintln!("error: live RPC revoke failed: {err_msg}");
+                    }
+                    return 1;
+                }
+                let revoked = match val_get(&resp, "revoked_sessions") {
+                    Some(MsgValue::Uint(n)) => *n,
+                    Some(MsgValue::Int(n)) if *n >= 0 => *n as u64,
+                    _ => 0,
+                };
+                if json {
+                    println!(
+                        "{{\"ok\":true,\"mode\":\"live_rpc\",\"principal_id\":{},\"revoked_sessions\":{revoked}}}",
+                        json_escape(&pid)
+                    );
+                } else {
+                    println!(
+                        "revoked principal {pid} via live daemon RPC (live sessions terminated: {revoked})"
+                    );
+                }
+                0
+            }
+            Err(msg) => {
+                if json {
+                    println!(
+                        "{{\"ok\":false,\"mode\":\"live_rpc\",\"error\":{}}}",
+                        json_escape(&format!("{msg}; pass --offline for DB-only revocation when daemon is stopped"))
+                    );
+                } else {
+                    eprintln!(
+                        "error: live daemon RPC unreachable ({msg}); pass --offline if daemon is stopped and you intend DB-only revocation"
+                    );
+                }
+                1
+            }
+        };
+    }
+
+    let db_path = explicit_db.unwrap_or_else(default_principals_db_path);
+    let rbac = wright_kerneld::rbac::RbacBroker::new();
+    if let Err(e) = rbac.attach_principals_db(&db_path) {
+        eprintln!("error: failed opening principals db {}: {e:?}", db_path.display());
+        return 1;
+    }
+    match rbac.revoke_principal(&pid, reason) {
+        Ok(_) => {
+            if json {
+                println!(
+                    "{{\"ok\":true,\"mode\":\"offline_db_only\",\"principal_id\":{},\"principals_db\":{},\"live_sessions_terminated\":null}}",
+                    json_escape(&pid),
+                    json_escape(&db_path.to_string_lossy())
+                );
+            } else {
+                println!(
+                    "revoked principal {pid} offline in {} (DB only: live daemon sessions are NOT terminated until RPC revoke or daemon restart)",
+                    db_path.display()
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: revoke_principal failed: {e:?}");
+            1
+        }
+    }
+}
+
+fn run_vcs_reanchor_local(args: &[String], json: bool) -> i32 {
+    let repo_root = resolve_dir_arg(take_opt(args, "--repo").ok().flatten());
+    let force_break_glass = args.iter().any(|a| a == "--force-break-glass");
+    let mut vcs = wright_kerneld::vcs::VcsEngine::new();
+    let res = if force_break_glass {
+        eprintln!(
+            "WARNING: --force-break-glass active — bypassing existing external VCS HEAD anchor verification for {repo_root}"
+        );
+        vcs.reanchor_repo_force_break_glass(Path::new(&repo_root))
+    } else {
+        vcs.reanchor_repo(Path::new(&repo_root))
+    };
+    match res {
+        Ok(op) => {
+            if json {
+                println!(
+                    "{{\"ok\":true,\"repo_root\":{},\"force_break_glass\":{force_break_glass},\"seq\":{},\"op_hash\":{},\"tree_hash\":{}}}",
+                    json_escape(&repo_root),
+                    op.seq,
+                    json_escape(&op.op_hash),
+                    json_escape(&op.tree_hash),
+                );
+            } else {
+                println!(
+                    "reanchored {repo_root} (break_glass={force_break_glass}): seq={} op={} tree={}",
+                    op.seq, op.op_hash, op.tree_hash
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: reanchor-local failed: {e}");
+            1
+        }
+    }
+}
+
+fn read_bootstrap_operator_token(sock_path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    if let Ok(env_tok) = env::var("WRIGHT_SESSION_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let mut tok_os = sock_path.as_os_str().to_os_string();
+    tok_os.push(".token");
+    let tok_path = PathBuf::from(tok_os);
+    // Atomic O_NOFOLLOW open + fstat on the open descriptor eliminates lstat-to-open TOCTOU.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tok_path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    // SAFETY: `geteuid()` is always safe.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid || (meta.permissions().mode() & 0o077) != 0 {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(256).read_to_string(&mut raw).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub(crate) fn call_uds(sock_path: &Path, req: &MsgValue) -> Result<MsgValue, String> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("failed to connect to {}: {e}", sock_path.display()))?;
-    let framed = encode_frame(req).map_err(|e| format!("encode error: {e}"))?;
+    let authed_req = match req {
+        MsgValue::Map(entries) if map_get(entries, "session_token").is_none() => {
+            if let Some(tok) = read_bootstrap_operator_token(sock_path) {
+                let mut cloned = entries.clone();
+                cloned.push((MsgValue::Str("session_token".into()), MsgValue::Str(tok)));
+                MsgValue::Map(cloned)
+            } else {
+                req.clone()
+            }
+        }
+        _ => req.clone(),
+    };
+    let framed = encode_frame(&authed_req).map_err(|e| format!("encode error: {e}"))?;
     stream
         .write_all(&framed)
         .map_err(|e| format!("socket write error: {e}"))?;
@@ -577,7 +923,9 @@ fn print_usage() {
          Usage:\n\
            wright-kerneld [--socket <path>] [--db <path>] [--shm <name>] [--once] [--index-only|--reindex]\n\
            wright-kerneld ping [--socket <path>] [--json]\n\
-           wright-kerneld vcs <init|snapshot|diff|commit|log|restore|merge|git-export|git-import|attest> [args...] [--repo <dir>] [--socket <path>] [--json]\n\
+           wright-kerneld vcs <init|snapshot|diff|commit|log|restore|merge|git-export|git-import|attest|reanchor|reanchor-local> [args...] [--repo <dir>] [--force-break-glass] [--socket <path>] [--json]\n\
+           wright-kerneld enroll-principal --actor-id <id> --role <role> --tier <0..3> [--secret-out <path>] [--principals-db <path>] [--json]\n\
+           wright-kerneld revoke-principal --principal-id <prn_...> [--reason <text>] [--offline] [--principals-db <path>] [--socket <path>] [--json]\n\
            wright-kerneld graph <index|nhop|refs> [args...] [--workspace <dir>] [--socket <path>] [--json]\n\
            wright-kerneld premise check --path <file> --before <file> --after <file> [--query <sexpr>] [--socket <path>] [--json]"
     );

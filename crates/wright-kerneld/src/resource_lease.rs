@@ -7,7 +7,7 @@
 
 use crate::wire::MsgValue;
 use crate::wright_bus::{BusTopic, WrightBus, clock_monotonic_ns};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 
 pub const THERMAL_CLAMP_C: f64 = 88.0;
 pub const THERMAL_CACHE_TTL_NS: u64 = 250_000_000; // 250 ms
+pub const THERMAL_HISTORY_CAPACITY: usize = 16;
+pub const THERMAL_SAMPLE_MIN_DELTA_NS: u64 = 100_000_000; // 100 ms
+pub const THERMAL_SLOPE_CLAMP_ABS: f64 = 20.0;
 pub const DEFAULT_MAX_COMPUTE_SLOTS: u8 = 2;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -95,6 +98,7 @@ pub struct ResourceLeasesSnapshot {
     pub max_compute_slots: u8,
     pub active_compute_slots: u8,
     pub thermal_temp_c: f64,
+    pub thermal_slope_c_per_s: f64,
     pub thermal_clamped: bool,
     pub mem_avail_kib: u64,
     pub backpressure_total: u64,
@@ -119,7 +123,9 @@ pub struct ResourceLeaseManager {
     bus: Arc<WrightBus>,
     inner: Mutex<LeaseInner>,
     hw_cache: Mutex<HwSnapshot>,
+    thermal_history: Mutex<VecDeque<(u64, f64)>>,
     simulated_temp_c: Mutex<Option<f64>>,
+    simulated_slope_c_per_s: Mutex<Option<f64>>,
     next_lease_id: AtomicU64,
     backpressure_total: AtomicU64,
     deadline_exceeded_total: AtomicU64,
@@ -197,8 +203,11 @@ impl Drop for LeaseGuard {
 
 impl ResourceLeaseManager {
     pub fn new(bus: Arc<WrightBus>) -> Arc<Self> {
+        let now = clock_monotonic_ns();
         let temp_c = probe_hwmon_package_temp_c();
         let mem_avail_bytes = probe_mem_available_bytes();
+        let mut history = VecDeque::with_capacity(THERMAL_HISTORY_CAPACITY);
+        history.push_back((now, temp_c));
         Arc::new(Self {
             bus,
             inner: Mutex::new(LeaseInner {
@@ -207,11 +216,13 @@ impl ResourceLeaseManager {
                 active_mem_reserved_bytes: 0,
             }),
             hw_cache: Mutex::new(HwSnapshot {
-                mono_ns: clock_monotonic_ns(),
+                mono_ns: now,
                 temp_c,
                 mem_avail_bytes,
             }),
+            thermal_history: Mutex::new(history),
             simulated_temp_c: Mutex::new(None),
+            simulated_slope_c_per_s: Mutex::new(None),
             next_lease_id: AtomicU64::new(1),
             backpressure_total: AtomicU64::new(0),
             deadline_exceeded_total: AtomicU64::new(0),
@@ -227,39 +238,114 @@ impl ResourceLeaseManager {
         })
     }
 
+    /// Records a bounded `(mono_ns, temp_c)` sample deduplicated on `>= 100 ms` intervals.
+    pub fn record_thermal_sample(&self, mono_ns: u64, temp_c: f64) {
+        if !temp_c.is_finite() {
+            return;
+        }
+        let mut hist = self.lock_or(&self.thermal_history);
+        if let Some(&(last_ns, _)) = hist.back()
+            && mono_ns.saturating_sub(last_ns) < THERMAL_SAMPLE_MIN_DELTA_NS
+        {
+            return;
+        }
+        if hist.len() >= THERMAL_HISTORY_CAPACITY {
+            hist.pop_front();
+        }
+        hist.push_back((mono_ns, temp_c));
+    }
+
     /// Deterministic test hook to simulate package temperature (e.g. `Some(90.0)` for clamp).
     pub fn set_simulated_temp_c(&self, temp_c: Option<f64>) {
+        let cur_slope = if temp_c.is_none() {
+            None
+        } else {
+            *self.lock_or(&self.simulated_slope_c_per_s)
+        };
+        self.set_simulated_thermal_profile(temp_c, cur_slope);
+    }
+
+    /// Deterministic test hook to simulate both package temperature and thermal velocity (`dT/dt`)
+    /// while keeping Ring 0's hard `>= 88.0 C` clamp authoritative.
+    pub fn set_simulated_thermal_profile(&self, temp_c: Option<f64>, slope_c_per_s: Option<f64>) {
         *self.lock_or(&self.simulated_temp_c) = temp_c;
+        *self.lock_or(&self.simulated_slope_c_per_s) =
+            slope_c_per_s.map(|s| s.clamp(-THERMAL_SLOPE_CLAMP_ABS, THERMAL_SLOPE_CLAMP_ABS));
         if let Some(t) = temp_c {
             let clamped = t >= THERMAL_CLAMP_C;
+            let slope = self.thermal_velocity_c_per_s();
             let _ = self.bus.publish(
                 BusTopic::HardwareTelemetry,
                 "kernel-hwmon",
                 format!(
-                    "thermal={} ({:.1} C, slots={})",
+                    "thermal={} ({:.1} C, dT/dt={:+.2} C/s, slots={})",
                     if clamped { "CLAMP" } else { "OK" },
                     t,
+                    slope,
                     if clamped { 1 } else { DEFAULT_MAX_COMPUTE_SLOTS }
                 ),
                 MsgValue::Map(vec![
                     (MsgValue::Str("temp_c".into()), MsgValue::Str(format!("{t:.1}"))),
+                    (
+                        MsgValue::Str("thermal_slope_c_per_s".into()),
+                        MsgValue::Str(format!("{slope:.2}")),
+                    ),
                     (MsgValue::Str("thermal_clamped".into()), MsgValue::Bool(clamped)),
                 ]),
             );
         }
     }
 
+    /// Computes instantaneous thermal velocity `dT/dt` in deg C / sec via bounded OLS regression,
+    /// clamped to `[-20.0, +20.0]` deg C / sec.
+    pub fn thermal_velocity_c_per_s(&self) -> f64 {
+        if let Some(sim_s) = *self.lock_or(&self.simulated_slope_c_per_s) {
+            return sim_s.clamp(-THERMAL_SLOPE_CLAMP_ABS, THERMAL_SLOPE_CLAMP_ABS);
+        }
+        let hist = self.lock_or(&self.thermal_history);
+        if hist.len() < 2 {
+            return 0.0;
+        }
+        let t0 = hist.front().map_or(0, |&(ns, _)| ns);
+        let n = hist.len() as f64;
+        let mut sum_x = 0.0f64;
+        let mut sum_y = 0.0f64;
+        let mut sum_xx = 0.0f64;
+        let mut sum_xy = 0.0f64;
+        for &(ns, temp) in hist.iter() {
+            let x = (ns.saturating_sub(t0) as f64) / 1_000_000_000.0;
+            sum_x += x;
+            sum_y += temp;
+            sum_xx += x * x;
+            sum_xy += x * temp;
+        }
+        let denom = n * sum_xx - sum_x * sum_x;
+        if denom.abs() < 1e-9 {
+            return 0.0;
+        }
+        let slope = (n * sum_xy - sum_x * sum_y) / denom;
+        if !slope.is_finite() {
+            return 0.0;
+        }
+        slope.clamp(-THERMAL_SLOPE_CLAMP_ABS, THERMAL_SLOPE_CLAMP_ABS)
+    }
+
     fn read_hw_bounds(&self) -> (f64, bool, u8, u64) {
         let now = clock_monotonic_ns();
-        let (live_temp, mem_avail) = {
+        let (live_temp, mem_avail, refreshed) = {
             let mut cache = self.lock_or(&self.hw_cache);
             if now.saturating_sub(cache.mono_ns) >= THERMAL_CACHE_TTL_NS {
                 cache.temp_c = probe_hwmon_package_temp_c();
                 cache.mem_avail_bytes = probe_mem_available_bytes();
                 cache.mono_ns = now;
+                (cache.temp_c, cache.mem_avail_bytes, true)
+            } else {
+                (cache.temp_c, cache.mem_avail_bytes, false)
             }
-            (cache.temp_c, cache.mem_avail_bytes)
         };
+        if refreshed {
+            self.record_thermal_sample(now, live_temp);
+        }
         let eff_temp = self.lock_or(&self.simulated_temp_c).unwrap_or(live_temp);
         let thermal_clamped = eff_temp >= THERMAL_CLAMP_C;
         let max_slots = if thermal_clamped {
@@ -273,6 +359,13 @@ impl ResourceLeaseManager {
     pub fn current_thermal_policy(&self) -> (f64, bool, u8) {
         let (t, clamped, slots, _) = self.read_hw_bounds();
         (t, clamped, slots)
+    }
+
+    /// Returns `(temp_c, thermal_slope_c_per_s, thermal_clamped, max_compute_slots)`.
+    pub fn current_thermal_velocity(&self) -> (f64, f64, bool, u8) {
+        let (t, clamped, slots, _) = self.read_hw_bounds();
+        let slope = self.thermal_velocity_c_per_s();
+        (t, slope, clamped, slots)
     }
 
     /// Acquires an enforceable bare-metal hardware lease with monotonic deadline.
@@ -500,6 +593,7 @@ impl ResourceLeaseManager {
 
     pub fn snapshot(&self) -> ResourceLeasesSnapshot {
         let (temp_c, thermal_clamped, max_compute_slots, mem_avail_bytes) = self.read_hw_bounds();
+        let thermal_slope_c_per_s = self.thermal_velocity_c_per_s();
         let (active_compute_slots, active_leases) = {
             let g = self.lock_or(&self.inner);
             (
@@ -511,6 +605,7 @@ impl ResourceLeaseManager {
             max_compute_slots,
             active_compute_slots,
             thermal_temp_c: temp_c,
+            thermal_slope_c_per_s,
             thermal_clamped,
             mem_avail_kib: mem_avail_bytes / 1024,
             backpressure_total: self.backpressure_total.load(Ordering::Acquire),

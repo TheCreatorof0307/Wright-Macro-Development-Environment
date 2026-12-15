@@ -8,13 +8,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::debugger::DebuggerManager;
 use crate::lsp_mux::LspMultiplexer;
-use crate::rbac::RbacBroker;
+use crate::rbac::{POLICY_BLOCKED, RbacBroker, RdeTier};
 use crate::supervisor::JobSupervisor;
 use crate::wire::MsgValue;
 use crate::wright_bus::{BusTopic, WrightBus};
@@ -88,6 +88,44 @@ impl SurfaceState {
     }
 }
 
+/// Authenticated caller identity used for surface ownership decisions.
+///
+/// Construct this only from the RBAC broker's verified session record (the kernel-side
+/// `SharedKernelContext::caller_identity`); never populate it from a client-supplied actor
+/// string. `session_id` and `root_authority_id` are the authenticated peer identity that
+/// binds a surface to its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceCaller {
+    pub session_id: String,
+    pub actor_id: String,
+    pub root_authority_id: String,
+    pub tier: RdeTier,
+}
+
+impl SurfaceCaller {
+    pub fn new(
+        session_id: impl Into<String>,
+        actor_id: impl Into<String>,
+        root_authority_id: impl Into<String>,
+        tier: RdeTier,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            actor_id: actor_id.into(),
+            root_authority_id: root_authority_id.into(),
+            tier,
+        }
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        !self.session_id.is_empty()
+    }
+
+    pub fn is_privileged(&self) -> bool {
+        self.tier.at_least(RdeTier::Tier3Commit)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SurfaceRecord {
     pub surface_id: String,
@@ -95,6 +133,8 @@ pub struct SurfaceRecord {
     pub window_id: String,
     pub title: String,
     pub owner_actor: String,
+    pub owner_session_id: String,
+    pub owner_root_authority_id: String,
     pub workspace_root: Option<String>,
     pub file_path: Option<String>,
     pub lsp_uri: Option<String>,
@@ -105,12 +145,24 @@ pub struct SurfaceRecord {
     pub opened_epoch_ms: u64,
 }
 
+impl SurfaceRecord {
+    /// True when `caller` is this surface's owning session or shares its root authority
+    /// lineage. A `Tier3Commit` caller bypasses ownership via [`SurfaceCaller::is_privileged`].
+    pub fn is_owned_by(&self, caller: &SurfaceCaller) -> bool {
+        (!caller.session_id.is_empty() && self.owner_session_id == caller.session_id)
+            || (!caller.root_authority_id.is_empty()
+                && self.owner_root_authority_id == caller.root_authority_id)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceOpenSpec {
     pub kind: Option<SurfaceKind>,
     pub window_id: String,
     pub title: String,
     pub owner_actor: String,
+    pub owner_session_id: String,
+    pub owner_root_authority_id: String,
     pub workspace_root: Option<String>,
     pub file_path: Option<String>,
     pub lsp_uri: Option<String>,
@@ -215,10 +267,35 @@ impl SurfaceRegistry {
         })
     }
 
+    /// Confused-deputy gate: a caller may mutate a surface only when it owns the record
+    /// (same session, or same root authority lineage) or explicitly holds `Tier3Commit`.
+    fn authorize_surface_owner(
+        &self,
+        surface_id: &str,
+        caller: &SurfaceCaller,
+        method: &str,
+    ) -> Result<(), String> {
+        let map = self.lock_records();
+        let rec = map
+            .get(surface_id)
+            .ok_or_else(|| format!("surface not found: {surface_id}"))?;
+        if caller.is_privileged() || rec.is_owned_by(caller) {
+            return Ok(());
+        }
+        Err(format!(
+            "{POLICY_BLOCKED}: actor '{}' ({}) cannot operate '{method}' on surface {surface_id} owned by another authority (requires ownership or Tier3Commit)",
+            caller.actor_id,
+            caller.tier.as_str()
+        ))
+    }
+
     pub fn open_surface(&self, spec: SurfaceOpenSpec) -> Result<SurfaceRecord, String> {
         let kind = spec
             .kind
             .ok_or_else(|| "invalid or missing surface kind".to_string())?;
+        if spec.owner_session_id.is_empty() {
+            return Err("surface_open requires an authenticated owner session".to_string());
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
         let surface_id = format!("surf_{seq}");
         let lsp_uri = spec.lsp_uri.or_else(|| {
@@ -245,6 +322,8 @@ impl SurfaceRegistry {
             } else {
                 spec.owner_actor
             },
+            owner_session_id: spec.owner_session_id,
+            owner_root_authority_id: spec.owner_root_authority_id,
             workspace_root: spec.workspace_root,
             file_path: spec.file_path,
             lsp_uri,
@@ -266,14 +345,37 @@ impl SurfaceRegistry {
             bus.publish(
                 BusTopic::SurfaceEvent,
                 &rec.owner_actor,
-                format!("SurfaceOpened {} ({}) {}", rec.surface_id, rec.kind.as_str(), rec.title),
+                format!(
+                    "SurfaceOpened {} ({}) {}",
+                    rec.surface_id,
+                    rec.kind.as_str(),
+                    rec.title
+                ),
                 MsgValue::Map(vec![
-                    (MsgValue::Str("event".into()), MsgValue::Str("SurfaceOpened".into())),
-                    (MsgValue::Str("surface_id".into()), MsgValue::Str(rec.surface_id.clone())),
-                    (MsgValue::Str("kind".into()), MsgValue::Str(rec.kind.as_str().into())),
-                    (MsgValue::Str("title".into()), MsgValue::Str(rec.title.clone())),
-                    (MsgValue::Str("window_id".into()), MsgValue::Str(rec.window_id.clone())),
-                    (MsgValue::Str("state".into()), MsgValue::Str(rec.state.as_str().into())),
+                    (
+                        MsgValue::Str("event".into()),
+                        MsgValue::Str("SurfaceOpened".into()),
+                    ),
+                    (
+                        MsgValue::Str("surface_id".into()),
+                        MsgValue::Str(rec.surface_id.clone()),
+                    ),
+                    (
+                        MsgValue::Str("kind".into()),
+                        MsgValue::Str(rec.kind.as_str().into()),
+                    ),
+                    (
+                        MsgValue::Str("title".into()),
+                        MsgValue::Str(rec.title.clone()),
+                    ),
+                    (
+                        MsgValue::Str("window_id".into()),
+                        MsgValue::Str(rec.window_id.clone()),
+                    ),
+                    (
+                        MsgValue::Str("state".into()),
+                        MsgValue::Str(rec.state.as_str().into()),
+                    ),
                 ]),
             );
         }
@@ -300,7 +402,9 @@ impl SurfaceRegistry {
         &self,
         surface_id: &str,
         patch: SurfaceResourcePatch,
+        caller: &SurfaceCaller,
     ) -> Result<SurfaceRecord, String> {
+        self.authorize_surface_owner(surface_id, caller, "surface_bind_resource")?;
         let mut map = self.lock_records();
         let rec = map
             .get_mut(surface_id)
@@ -410,12 +514,71 @@ impl SurfaceRegistry {
         Some(rec.clone())
     }
 
-    /// Executes full deterministic resource reaping across `JobSupervisor`, `DebuggerManager`,
-    /// `RbacBroker`, and `LspMultiplexer`.
+    /// Kernel-internal teardown entrypoint used by daemon shutdown, where ownership is
+    /// established by the kernel itself. RPC callers must use
+    /// [`Self::close_or_kill_authorized`].
+    #[allow(clippy::too_many_arguments)]
     pub fn close_or_kill<F>(
         &self,
         surface_id: &str,
         force_kill: bool,
+        supervisor: &JobSupervisor,
+        debugger: &DebuggerManager,
+        rbac: &RbacBroker,
+        lsp_mux: &Mutex<LspMultiplexer>,
+        release_shm_slot: F,
+    ) -> Result<SurfaceReapReport, String>
+    where
+        F: FnMut(u16),
+    {
+        self.close_or_kill_inner(
+            surface_id,
+            force_kill,
+            None,
+            supervisor,
+            debugger,
+            rbac,
+            lsp_mux,
+            release_shm_slot,
+        )
+    }
+
+    /// Owner-or-`Tier3Commit` teardown for RPC callers (`surface_close` / `surface_kill`).
+    /// A foreign caller is denied before any session is revoked, listener stopped, or SHM
+    /// slot released.
+    #[allow(clippy::too_many_arguments)]
+    pub fn close_or_kill_authorized<F>(
+        &self,
+        surface_id: &str,
+        force_kill: bool,
+        caller: &SurfaceCaller,
+        supervisor: &JobSupervisor,
+        debugger: &DebuggerManager,
+        rbac: &RbacBroker,
+        lsp_mux: &Mutex<LspMultiplexer>,
+        release_shm_slot: F,
+    ) -> Result<SurfaceReapReport, String>
+    where
+        F: FnMut(u16),
+    {
+        self.close_or_kill_inner(
+            surface_id,
+            force_kill,
+            Some(caller),
+            supervisor,
+            debugger,
+            rbac,
+            lsp_mux,
+            release_shm_slot,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn close_or_kill_inner<F>(
+        &self,
+        surface_id: &str,
+        force_kill: bool,
+        caller: Option<&SurfaceCaller>,
         supervisor: &JobSupervisor,
         debugger: &DebuggerManager,
         rbac: &RbacBroker,
@@ -425,6 +588,14 @@ impl SurfaceRegistry {
     where
         F: FnMut(u16),
     {
+        if let Some(c) = caller {
+            let method = if force_kill {
+                "surface_kill"
+            } else {
+                "surface_close"
+            };
+            self.authorize_surface_owner(surface_id, c, method)?;
+        }
         let snap = self.begin_close(surface_id)?;
         if matches!(snap.state, SurfaceState::Closed | SurfaceState::Killed) {
             return Ok(SurfaceReapReport {
@@ -463,10 +634,7 @@ impl SurfaceRegistry {
             let (changed, slot_opt) = if force_kill {
                 rbac.revoke_session(rsid)
             } else {
-                match rbac.close_session_authorized(rsid, None) {
-                    Ok(pair) => pair,
-                    Err(_) => (false, None),
-                }
+                rbac.close_session_for_teardown(rsid)
             };
             if let Some(slot_id) = slot_opt {
                 release_shm_slot(slot_id);
@@ -492,7 +660,11 @@ impl SurfaceRegistry {
         let _ = self.finish_close(surface_id, force_kill);
 
         if let Some(bus) = self.bus_clone() {
-            let ev_name = if force_kill { "SurfaceKilled" } else { "SurfaceClosed" };
+            let ev_name = if force_kill {
+                "SurfaceKilled"
+            } else {
+                "SurfaceClosed"
+            };
             bus.publish(
                 BusTopic::SurfaceEvent,
                 &snap.owner_actor,
@@ -522,5 +694,233 @@ impl SurfaceRegistry {
             reaped_sessions,
             lsp_closed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caller_for(s: &crate::rbac::ActorSession) -> SurfaceCaller {
+        SurfaceCaller::new(
+            s.session_id.clone(),
+            s.actor_id.clone(),
+            s.root_authority_id.clone(),
+            s.tier,
+        )
+    }
+
+    fn open_owned(
+        reg: &SurfaceRegistry,
+        owner: &SurfaceCaller,
+        rde_session_id: Option<String>,
+    ) -> String {
+        reg.open_surface(SurfaceOpenSpec {
+            kind: Some(SurfaceKind::TerminalPanel),
+            title: "h10-victim-surface".to_string(),
+            owner_actor: owner.actor_id.clone(),
+            owner_session_id: owner.session_id.clone(),
+            owner_root_authority_id: owner.root_authority_id.clone(),
+            rde_session_id,
+            ..Default::default()
+        })
+        .expect("open owned surface")
+        .surface_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn close_as(
+        reg: &SurfaceRegistry,
+        sid: &str,
+        force: bool,
+        caller: &SurfaceCaller,
+        sup: &JobSupervisor,
+        dbg: &DebuggerManager,
+        rbac: &RbacBroker,
+        lsp: &Mutex<LspMultiplexer>,
+        released: &mut Vec<u16>,
+    ) -> Result<SurfaceReapReport, String> {
+        reg.close_or_kill_authorized(sid, force, caller, sup, dbg, rbac, lsp, |slot| {
+            released.push(slot)
+        })
+    }
+
+    fn session_by_id(rbac: &RbacBroker, sid: &str) -> crate::rbac::ActorSession {
+        rbac.list_sessions()
+            .into_iter()
+            .find(|s| s.session_id == sid)
+            .expect("session still recorded")
+    }
+
+    /// H10 regression: a Tier 2 caller must not bind to, close, or release resources of a
+    /// surface owned by a different Tier 2 principal, and the victim session + SHM slot must
+    /// survive the attempt. Fails immediately if the ownership gate is reverted.
+    #[test]
+    fn test_h10_confused_deputy_denied_and_victim_session_slot_survive() {
+        let reg = SurfaceRegistry::new();
+        let rbac = RbacBroker::new();
+        let sup = JobSupervisor::new(
+            std::env::temp_dir().join(format!("wright-h10-surfaces-{}.db", std::process::id())),
+            [9u8; 32],
+        )
+        .expect("job supervisor");
+        let dbg = DebuggerManager::new();
+        let lsp = Mutex::new(LspMultiplexer::new());
+
+        // Two Tier 2 sessions from independent principals (distinct root authorities).
+        let victim = rbac
+            .open_session("victim", "VerifierNode", 2, "h10-victim", false)
+            .expect("victim session");
+        let attacker = rbac
+            .open_session("attacker", "VerifierNode", 2, "h10-attacker", false)
+            .expect("attacker session");
+        assert_ne!(victim.root_authority_id, attacker.root_authority_id);
+        rbac.set_shm_slot(&victim.session_id, Some(3));
+
+        let victim_caller = caller_for(&victim);
+        let attacker_caller = caller_for(&attacker);
+        let sid = open_owned(&reg, &victim_caller, Some(victim.session_id.clone()));
+
+        // 1. Foreign bind_resource is denied and leaves the record untouched.
+        let bind = reg.bind_resource(
+            &sid,
+            SurfaceResourcePatch {
+                title: Some("hijacked".into()),
+                ..Default::default()
+            },
+            &attacker_caller,
+        );
+        assert!(bind.is_err(), "foreign bind must be denied");
+        assert!(bind.unwrap_err().contains(POLICY_BLOCKED));
+        assert_eq!(reg.get(&sid).expect("surface").title, "h10-victim-surface");
+
+        // 2. Foreign non-force close is denied; no SHM slot is released.
+        let mut released = Vec::new();
+        let close = close_as(
+            &reg,
+            &sid,
+            false,
+            &attacker_caller,
+            &sup,
+            &dbg,
+            &rbac,
+            &lsp,
+            &mut released,
+        );
+        assert!(close.is_err(), "foreign close must be denied");
+        assert!(close.unwrap_err().contains(POLICY_BLOCKED));
+        assert!(
+            released.is_empty(),
+            "denied close must not release the victim slot"
+        );
+
+        // 3. Victim session and slot remain alive; the surface is still ACTIVE.
+        let victim_now = session_by_id(&rbac, &victim.session_id);
+        assert!(!victim_now.revoked, "victim session must remain alive");
+        assert_eq!(
+            victim_now.shm_slot,
+            Some(3),
+            "victim SHM slot must remain bound"
+        );
+        assert_eq!(reg.get(&sid).expect("surface").state, SurfaceState::Active);
+        assert!(!session_by_id(&rbac, &attacker.session_id).revoked);
+
+        // 4. Foreign force-kill is denied as well.
+        let mut released_kill = Vec::new();
+        let kill = close_as(
+            &reg,
+            &sid,
+            true,
+            &attacker_caller,
+            &sup,
+            &dbg,
+            &rbac,
+            &lsp,
+            &mut released_kill,
+        );
+        assert!(kill.is_err(), "foreign force-kill must be denied");
+        assert!(released_kill.is_empty());
+        assert!(!session_by_id(&rbac, &victim.session_id).revoked);
+
+        // 5. The owner may bind to its own surface.
+        let owner_bind = reg
+            .bind_resource(
+                &sid,
+                SurfaceResourcePatch {
+                    title: Some("owner-updated".into()),
+                    ..Default::default()
+                },
+                &victim_caller,
+            )
+            .expect("owner bind");
+        assert_eq!(owner_bind.title, "owner-updated");
+
+        // 6. The owner may close its own surface: exactly its session is reaped and slot 3
+        //    is released through the reaper callback.
+        let mut released_owner = Vec::new();
+        let rep = close_as(
+            &reg,
+            &sid,
+            false,
+            &victim_caller,
+            &sup,
+            &dbg,
+            &rbac,
+            &lsp,
+            &mut released_owner,
+        )
+        .expect("owner close");
+        assert_eq!(rep.reaped_sessions, 1);
+        assert_eq!(released_owner, vec![3]);
+        assert!(session_by_id(&rbac, &victim.session_id).revoked);
+
+        sup.shutdown_all();
+    }
+
+    /// Explicit `Tier3Commit` authority remains a deliberate override across principals.
+    #[test]
+    fn test_h10_tier3_commit_may_teardown_foreign_surface() {
+        let reg = SurfaceRegistry::new();
+        let rbac = RbacBroker::new();
+        let sup = JobSupervisor::new(
+            std::env::temp_dir().join(format!("wright-h10-admin-{}.db", std::process::id())),
+            [7u8; 32],
+        )
+        .expect("job supervisor");
+        let dbg = DebuggerManager::new();
+        let lsp = Mutex::new(LspMultiplexer::new());
+
+        let victim = rbac
+            .open_session("victim", "VerifierNode", 2, "h10-victim-t3", false)
+            .expect("victim session");
+        let admin = rbac
+            .open_session("admin", "HumanOperator", 3, "h10-admin", false)
+            .expect("admin session");
+        rbac.set_shm_slot(&victim.session_id, Some(5));
+
+        let victim_caller = caller_for(&victim);
+        let admin_caller = caller_for(&admin);
+        assert_ne!(victim.root_authority_id, admin.root_authority_id);
+        let sid = open_owned(&reg, &victim_caller, Some(victim.session_id.clone()));
+
+        let mut released = Vec::new();
+        let rep = close_as(
+            &reg,
+            &sid,
+            true,
+            &admin_caller,
+            &sup,
+            &dbg,
+            &rbac,
+            &lsp,
+            &mut released,
+        )
+        .expect("Tier3Commit teardown");
+        assert_eq!(rep.final_state, SurfaceState::Killed);
+        assert_eq!(rep.reaped_sessions, 1);
+        assert_eq!(released, vec![5]);
+        assert!(session_by_id(&rbac, &victim.session_id).revoked);
+
+        sup.shutdown_all();
     }
 }

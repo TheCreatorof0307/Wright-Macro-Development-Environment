@@ -81,21 +81,26 @@ namespace {
         "}");
 }
 
+constexpr qint64 kMaxSurfaceFileBytes = 32 * 1024 * 1024;  // 32 MiB cap against OOM DoS
+
 void drawCheckerboard(QPainter& p, const QRect& rect, int cellPx = 12) {
-    const QColor c0(0x13, 0x18, 0x24);
-    const QColor c1(0x1A, 0x21, 0x32);
-    p.fillRect(rect, c0);
-    for (int y = rect.top(); y < rect.bottom(); y += cellPx) {
-        const int rowIdx = (y - rect.top()) / cellPx;
-        for (int x = rect.left(); x < rect.right(); x += cellPx) {
-            const int colIdx = (x - rect.left()) / cellPx;
-            if (((rowIdx + colIdx) & 1) != 0) {
-                p.fillRect(
-                    QRect(x, y, std::min(cellPx, rect.right() - x + 1), std::min(cellPx, rect.bottom() - y + 1)),
-                    c1);
-            }
-        }
+    if (rect.isEmpty() || cellPx <= 0) {
+        return;
     }
+    const int tileSide = std::clamp(cellPx, 4, 64) * 2;
+    const int half = tileSide / 2;
+    QPixmap tile(tileSide, tileSide);
+    tile.fill(QColor(0x13, 0x18, 0x24));
+    {
+        QPainter tp(&tile);
+        const QColor c1(0x1A, 0x21, 0x32);
+        tp.fillRect(half, 0, half, half, c1);
+        tp.fillRect(0, half, half, half, c1);
+    }
+    p.save();
+    p.setBrushOrigin(rect.topLeft());
+    p.fillRect(rect, QBrush(tile));
+    p.restore();
 }
 
 }  // namespace
@@ -748,7 +753,8 @@ bool SvgSurface::loadFile(
     const QString&) {
     QFile f(absPath);
     if (!f.open(QIODevice::ReadOnly)) return false;
-    const QByteArray raw = f.readAll();
+    if (f.size() > kMaxSurfaceFileBytes) return false;
+    const QByteArray raw = f.read(kMaxSurfaceFileBytes);
     const QString text = QString::fromUtf8(raw);
 
     suppressDirty_ = true;
@@ -846,10 +852,12 @@ bool AirGappedDocBrowser::isSafeWorkspacePath(const QUrl& url, QString& resolved
 
     const QString canonRoot = QFileInfo(workspaceRoot_).canonicalFilePath();
     const QString canonTarget = targetInfo.canonicalFilePath();
-    const QString effRoot = canonRoot.isEmpty() ? QDir::cleanPath(workspaceRoot_) : canonRoot;
-    const QString effTarget = canonTarget.isEmpty() ? absTarget : canonTarget;
+    const QString effRoot = QDir::cleanPath(canonRoot.isEmpty() ? workspaceRoot_ : canonRoot);
+    const QString effTarget = QDir::cleanPath(canonTarget.isEmpty() ? absTarget : canonTarget);
+    const QString effRootSlash = effRoot.endsWith(QLatin1Char('/')) ? effRoot : (effRoot + QLatin1Char('/'));
 
-    if (!effTarget.startsWith(effRoot)) {
+    // Require strict path-component containment (prevents /proj-private matching /proj).
+    if (effTarget != effRoot && !effTarget.startsWith(effRootSlash)) {
         return false;
     }
     resolvedAbsOut = effTarget;
@@ -872,7 +880,8 @@ QVariant AirGappedDocBrowser::loadResource(int type, const QUrl& name) {
     if (!f.open(QIODevice::ReadOnly)) {
         return {};
     }
-    return f.readAll();
+    if (f.size() > kMaxSurfaceFileBytes) return {};
+    return f.read(kMaxSurfaceFileBytes);
 }
 
 MarkdownSurface::MarkdownSurface(QString workspaceRoot, QWidget* parent)
@@ -932,7 +941,8 @@ bool MarkdownSurface::loadFile(
     const QString&) {
     QFile f(absPath);
     if (!f.open(QIODevice::ReadOnly)) return false;
-    const QByteArray raw = f.readAll();
+    if (f.size() > kMaxSurfaceFileBytes) return false;
+    const QByteArray raw = f.read(kMaxSurfaceFileBytes);
     const QString text = QString::fromUtf8(raw);
 
     suppressDirty_ = true;
@@ -1049,7 +1059,8 @@ bool HtmlSurface::loadFile(
     const QString&) {
     QFile f(absPath);
     if (!f.open(QIODevice::ReadOnly)) return false;
-    const QByteArray raw = f.readAll();
+    if (f.size() > kMaxSurfaceFileBytes) return false;
+    const QByteArray raw = f.read(kMaxSurfaceFileBytes);
     const QString text = QString::fromUtf8(raw);
 
     suppressDirty_ = true;
@@ -1355,7 +1366,20 @@ void PdfSurface::renderCurrentPage() {
 
 namespace {
 
-void populateJsonItem(QStandardItem* parent, const QString& key, const QJsonValue& val, int& nodeCount) {
+constexpr int kMaxStructuredNodes = 50000;
+constexpr int kMaxStructuredDepth = 64;
+
+void populateJsonItem(
+    QStandardItem* parent,
+    const QString& key,
+    const QJsonValue& val,
+    int& nodeCount,
+    int depth,
+    bool& capped) {
+    if (nodeCount >= kMaxStructuredNodes || depth >= kMaxStructuredDepth) {
+        capped = true;
+        return;
+    }
     ++nodeCount;
     QString typeStr;
     QString valStr;
@@ -1368,7 +1392,11 @@ void populateJsonItem(QStandardItem* parent, const QString& key, const QJsonValu
         auto* vItem = new QStandardItem(valStr);
         parent->appendRow({kItem, tItem, vItem});
         for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
-            populateJsonItem(kItem, it.key(), it.value(), nodeCount);
+            if (nodeCount >= kMaxStructuredNodes) {
+                capped = true;
+                break;
+            }
+            populateJsonItem(kItem, it.key(), it.value(), nodeCount, depth + 1, capped);
         }
         return;
     }
@@ -1381,7 +1409,11 @@ void populateJsonItem(QStandardItem* parent, const QString& key, const QJsonValu
         auto* vItem = new QStandardItem(valStr);
         parent->appendRow({kItem, tItem, vItem});
         for (int i = 0; i < arr.size(); ++i) {
-            populateJsonItem(kItem, QStringLiteral("[%1]").arg(i), arr.at(i), nodeCount);
+            if (nodeCount >= kMaxStructuredNodes) {
+                capped = true;
+                break;
+            }
+            populateJsonItem(kItem, QStringLiteral("[%1]").arg(i), arr.at(i), nodeCount, depth + 1, capped);
         }
         return;
     }
@@ -1426,7 +1458,7 @@ void populateJsonItem(QStandardItem* parent, const QString& key, const QJsonValu
     return line.trimmed();
 }
 
-void populateTomlModel(const QString& text, QStandardItemModel* model, int& nodeCount) {
+void populateTomlModel(const QString& text, QStandardItemModel* model, int& nodeCount, bool& capped) {
     QStandardItem* currentSection = model->invisibleRootItem();
     QHash<QString, QStandardItem*> sections;
 
@@ -1434,7 +1466,13 @@ void populateTomlModel(const QString& text, QStandardItemModel* model, int& node
         const QStringList parts = secPath.split(QLatin1Char('.'), Qt::SkipEmptyParts);
         QStandardItem* cur = model->invisibleRootItem();
         QString accum;
+        int depth = 0;
         for (const QString& p : parts) {
+            if (depth >= kMaxStructuredDepth || nodeCount >= kMaxStructuredNodes) {
+                capped = true;
+                break;
+            }
+            ++depth;
             accum = accum.isEmpty() ? p : (accum + QLatin1Char('.') + p);
             if (auto* found = sections.value(accum, nullptr)) {
                 cur = found;
@@ -1452,12 +1490,20 @@ void populateTomlModel(const QString& text, QStandardItemModel* model, int& node
     };
 
     for (const QString& rawLine : text.split(QLatin1Char('\n'))) {
+        if (nodeCount >= kMaxStructuredNodes) {
+            capped = true;
+            break;
+        }
         const QString line = stripTomlComment(rawLine);
         if (line.isEmpty()) continue;
 
         if (line.startsWith(QStringLiteral("[[")) && line.endsWith(QStringLiteral("]]"))) {
             const QString secName = line.mid(2, line.size() - 4).trimmed();
             QStandardItem* parentSec = getOrCreateSection(secName);
+            if (nodeCount >= kMaxStructuredNodes) {
+                capped = true;
+                break;
+            }
             ++nodeCount;
             auto* k = new QStandardItem(QStringLiteral("[[entry]]"));
             parentSec->appendRow({k, new QStandardItem(QStringLiteral("array-table")), new QStandardItem(secName)});
@@ -1650,7 +1696,8 @@ bool DataSurface::loadFile(
     const QString&) {
     QFile f(absPath);
     if (!f.open(QIODevice::ReadOnly)) return false;
-    const QByteArray raw = f.readAll();
+    if (f.size() > kMaxSurfaceFileBytes) return false;
+    const QByteArray raw = f.read(kMaxSurfaceFileBytes);
     const QString text = QString::fromUtf8(raw);
 
     filePath_ = absPath;
@@ -1701,11 +1748,22 @@ void DataSurface::parseAndPopulate() {
         isDelimited_ = true;
         const QChar delim = (ext == QLatin1String("tsv")) ? QLatin1Char('\t') : QLatin1Char(',');
         const auto rows = parseDelimitedRows(text, delim);
+        bool csvCapped = false;
         if (!rows.empty()) {
-            QStringList headers = rows.front();
-            csvCols_ = headers.size();
+            constexpr int kMaxCsvCols = 256;
+            constexpr size_t kMaxCsvCells = 200000;
+            if (rows.front().size() > kMaxCsvCols) {
+                csvCapped = true;
+            }
+            QStringList headers = rows.front().mid(0, kMaxCsvCols);
+            csvCols_ = static_cast<int>(headers.size());
             tableModel_->setHorizontalHeaderLabels(headers);
+            size_t totalCells = 0;
             for (size_t r = 1; r < rows.size(); ++r) {
+                if (csvCols_ > 0 && totalCells + static_cast<size_t>(csvCols_) > kMaxCsvCells) {
+                    csvCapped = true;
+                    break;
+                }
                 QList<QStandardItem*> items;
                 items.reserve(csvCols_);
                 for (int c = 0; c < csvCols_; ++c) {
@@ -1713,10 +1771,14 @@ void DataSurface::parseAndPopulate() {
                     items.append(new QStandardItem(cell));
                 }
                 tableModel_->appendRow(items);
+                totalCells += static_cast<size_t>(csvCols_);
             }
             csvRows_ = tableModel_->rowCount();
         }
-        statsLabel_->setText(QStringLiteral("%1 rows x %2 cols").arg(csvRows_).arg(csvCols_));
+        statsLabel_->setText(
+            csvCapped
+                ? QStringLiteral("%1 rows x %2 cols (capped)").arg(csvRows_).arg(csvCols_)
+                : QStringLiteral("%1 rows x %2 cols").arg(csvRows_).arg(csvCols_));
         if (structuredBtn_->isChecked()) {
             stack_->setCurrentWidget(tableView_);
         }
@@ -1726,11 +1788,24 @@ void DataSurface::parseAndPopulate() {
     isDelimited_ = false;
     treeModel_->setHorizontalHeaderLabels({QStringLiteral("Key"), QStringLiteral("Type"), QStringLiteral("Value")});
     int nodes = 0;
+    bool treeCapped = false;
 
     if (ext == QLatin1String("toml")) {
-        populateTomlModel(text, treeModel_, nodes);
+        populateTomlModel(text, treeModel_, nodes, treeCapped);
+        if (treeCapped) {
+            treeModel_->invisibleRootItem()->appendRow({
+                new QStandardItem(QStringLiteral("(truncated)")),
+                new QStandardItem(QStringLiteral("info")),
+                new QStandardItem(QStringLiteral("Capped at %1 nodes / depth %2")
+                                      .arg(kMaxStructuredNodes)
+                                      .arg(kMaxStructuredDepth)),
+            });
+        }
         treeView_->expandToDepth(1);
-        statsLabel_->setText(QStringLiteral("TOML · %1 nodes").arg(nodes));
+        statsLabel_->setText(
+            treeCapped
+                ? QStringLiteral("TOML · %1 nodes (capped)").arg(nodes)
+                : QStringLiteral("TOML · %1 nodes").arg(nodes));
     } else {
         QJsonParseError err{};
         const QJsonDocument doc = QJsonDocument::fromJson(text.toUtf8(), &err);
@@ -1745,16 +1820,36 @@ void DataSurface::parseAndPopulate() {
             if (doc.isObject()) {
                 const QJsonObject obj = doc.object();
                 for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
-                    populateJsonItem(treeModel_->invisibleRootItem(), it.key(), it.value(), nodes);
+                    if (nodes >= kMaxStructuredNodes) {
+                        treeCapped = true;
+                        break;
+                    }
+                    populateJsonItem(treeModel_->invisibleRootItem(), it.key(), it.value(), nodes, 0, treeCapped);
                 }
             } else if (doc.isArray()) {
                 const QJsonArray arr = doc.array();
                 for (int i = 0; i < arr.size(); ++i) {
-                    populateJsonItem(treeModel_->invisibleRootItem(), QStringLiteral("[%1]").arg(i), arr.at(i), nodes);
+                    if (nodes >= kMaxStructuredNodes) {
+                        treeCapped = true;
+                        break;
+                    }
+                    populateJsonItem(treeModel_->invisibleRootItem(), QStringLiteral("[%1]").arg(i), arr.at(i), nodes, 0, treeCapped);
                 }
             }
+            if (treeCapped) {
+                treeModel_->invisibleRootItem()->appendRow({
+                    new QStandardItem(QStringLiteral("(truncated)")),
+                    new QStandardItem(QStringLiteral("info")),
+                    new QStandardItem(QStringLiteral("Capped at %1 nodes / depth %2")
+                                          .arg(kMaxStructuredNodes)
+                                          .arg(kMaxStructuredDepth)),
+                });
+            }
             treeView_->expandToDepth(1);
-            statsLabel_->setText(QStringLiteral("JSON · %1 nodes").arg(nodes));
+            statsLabel_->setText(
+                treeCapped
+                    ? QStringLiteral("JSON · %1 nodes (capped)").arg(nodes)
+                    : QStringLiteral("JSON · %1 nodes").arg(nodes));
         }
     }
     treeView_->resizeColumnToContents(0);
@@ -1885,8 +1980,12 @@ public:
             proj.push_back(pt);
         }
 
-        // Painter's Algorithm back-to-front sort (z points toward viewer)
+        // Painter's Algorithm back-to-front sort (z points toward viewer; NaN-safe strict weak order)
         std::sort(proj.begin(), proj.end(), [](const ProjectedTri& a, const ProjectedTri& b) {
+            const bool aNan = std::isnan(a.avgZ);
+            const bool bNan = std::isnan(b.avgZ);
+            if (aNan != bNan) return !aNan;
+            if (aNan) return false;
             return a.avgZ < b.avgZ;
         });
 
@@ -2126,7 +2225,8 @@ bool Mesh3DSurface::loadFile(
     const QString&) {
     QFile f(absPath);
     if (!f.open(QIODevice::ReadOnly)) return false;
-    const QByteArray raw = f.readAll();
+    if (f.size() > kMaxSurfaceFileBytes) return false;
+    const QByteArray raw = f.read(kMaxSurfaceFileBytes);
     const QString ext = QFileInfo(absPath).suffix().toLower();
 
     std::vector<MeshTriangle> tris;
@@ -2384,7 +2484,8 @@ bool BinaryInspectorSurface::loadFile(
     QFile f(absPath);
     if (!f.open(QIODevice::ReadOnly)) return false;
 
-    const uint64_t actualLen = byteLen > 0 ? byteLen : static_cast<uint64_t>(f.size());
+    const uint64_t diskLen = static_cast<uint64_t>(std::max<qint64>(0, f.size()));
+    const uint64_t actualLen = byteLen > 0 ? std::min<uint64_t>(byteLen, diskLen) : diskLen;
     filePath_ = absPath;
     byteLen_ = actualLen;
     sha256_ = sha256;
@@ -2398,7 +2499,7 @@ bool BinaryInspectorSurface::loadFile(
     const QByteArray sample = f.read(std::min<uint64_t>(actualLen, 262144ULL));
     entropyBits_ = computeSampleEntropy(sample);
 
-    if (actualLen >= sizeof(Elf64EhdrRaw) && sample.startsWith("\x7f""ELF")) {
+    if (static_cast<std::size_t>(sample.size()) >= sizeof(Elf64EhdrRaw) && sample.startsWith("\x7f""ELF")) {
         Elf64EhdrRaw ehdr{};
         std::memcpy(&ehdr, sample.constData(), sizeof(Elf64EhdrRaw));
         if (ehdr.e_ident[4] == 2 && ehdr.e_ident[5] == 1 &&
@@ -2420,7 +2521,9 @@ bool BinaryInspectorSurface::loadFile(
             QByteArray shstrtab;
             if (allRead && ehdr.e_shstrndx < shdrs.size()) {
                 const auto& strSec = shdrs[ehdr.e_shstrndx];
-                if (strSec.sh_offset + strSec.sh_size <= actualLen && strSec.sh_size <= 4ULL * 1024ULL * 1024ULL) {
+                if (strSec.sh_size <= 4ULL * 1024ULL * 1024ULL &&
+                    strSec.sh_offset <= actualLen &&
+                    strSec.sh_size <= actualLen - strSec.sh_offset) {
                     if (f.seek(static_cast<qint64>(strSec.sh_offset))) {
                         shstrtab = f.read(static_cast<qint64>(strSec.sh_size));
                     }

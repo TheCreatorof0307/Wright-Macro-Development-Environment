@@ -5,6 +5,7 @@
 #include <QAbstractEventDispatcher>
 #include <QApplication>
 #include <QBrush>
+#include <QClipboard>
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDir>
@@ -36,6 +37,7 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -155,24 +157,122 @@ void LineNumberArea::mousePressEvent(QMouseEvent* event) {
     editor_->lineNumberAreaMousePressEvent(event);
 }
 
+void LineNumberArea::contextMenuEvent(QContextMenuEvent* event) {
+    editor_->lineNumberAreaContextMenuEvent(event);
+}
+
+uint32_t MmapCodeView::lineNumberAtGutterY(int y) const {
+    QTextBlock block = firstVisibleBlock();
+    int blockNumber = block.blockNumber();
+    int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
+    int bottom = top + qRound(blockBoundingRect(block).height());
+    while (block.isValid()) {
+        if (block.isVisible() && y >= top && y < bottom) {
+            return static_cast<uint32_t>(blockNumber + 1);
+        }
+        block = block.next();
+        top = bottom;
+        bottom = top + qRound(blockBoundingRect(block).height());
+        ++blockNumber;
+    }
+    return 0;
+}
+
 void MmapCodeView::lineNumberAreaMousePressEvent(QMouseEvent* event) {
     if (event->button() == Qt::LeftButton && !currentPath_.isEmpty()) {
-        QTextBlock block = firstVisibleBlock();
-        int blockNumber = block.blockNumber();
-        int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
-        int bottom = top + qRound(blockBoundingRect(block).height());
-        const int y = event->pos().y();
-        while (block.isValid()) {
-            if (block.isVisible() && y >= top && y < bottom) {
-                emit breakpointToggleRequested(currentPath_, static_cast<uint32_t>(blockNumber + 1));
-                return;
+        const uint32_t line = lineNumberAtGutterY(event->pos().y());
+        if (line > 0) {
+            emit breakpointToggleRequested(currentPath_, line);
+        }
+    } else if (event->button() == Qt::BackButton || event->button() == Qt::ForwardButton) {
+        event->ignore();
+    }
+}
+
+void MmapCodeView::lineNumberAreaContextMenuEvent(QContextMenuEvent* event) {
+    const uint32_t line = lineNumberAtGutterY(event->pos().y());
+    if (line == 0) {
+        return;
+    }
+
+    const bool hasPath = !currentPath_.isEmpty();
+    const bool hasBp = breakpoints_.count(line) > 0;
+    QMenu menu(this);
+
+    QAction* bpAct = menu.addAction(
+        hasBp ? QStringLiteral("Remove Breakpoint (Line %1)").arg(line)
+              : QStringLiteral("Add Breakpoint (Line %1)").arg(line),
+        this,
+        [this, line]() {
+            if (!currentPath_.isEmpty()) {
+                emit breakpointToggleRequested(currentPath_, line);
             }
-            block = block.next();
-            top = bottom;
-            bottom = top + qRound(blockBoundingRect(block).height());
-            ++blockNumber;
+        });
+    bpAct->setEnabled(hasPath);
+
+    menu.addAction(QStringLiteral("Jump to Line %1").arg(line), this, [this, line]() {
+        jumpToLine(line, 1);
+        setFocus(Qt::MouseFocusReason);
+    });
+    menu.addAction(QStringLiteral("Select Line %1").arg(line), this, [this, line]() {
+        const QTextBlock block = document()->findBlockByNumber(static_cast<int>(line - 1));
+        if (!block.isValid()) return;
+        QTextCursor cur(block);
+        cur.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        setTextCursor(cur);
+        setFocus(Qt::MouseFocusReason);
+    });
+
+    menu.addSeparator();
+    QAction* copyPathLineAct = menu.addAction(
+        QStringLiteral("Copy Path:Line (%1)").arg(line),
+        this,
+        [this, line]() {
+            if (auto* cb = QApplication::clipboard()) {
+                cb->setText(QStringLiteral("%1:%2").arg(currentPath_).arg(line));
+            }
+        });
+    copyPathLineAct->setEnabled(hasPath);
+
+    menu.addAction(QStringLiteral("Copy Line Text"), this, [this, line]() {
+        const QTextBlock block = document()->findBlockByNumber(static_cast<int>(line - 1));
+        if (block.isValid()) {
+            if (auto* cb = QApplication::clipboard()) {
+                cb->setText(block.text());
+            }
+        }
+    });
+
+    if (blameEnabled_) {
+        const auto bit = blameByLine_.find(line);
+        if (bit != blameByLine_.end()) {
+            const ipc::GitBlameItem blame = bit->second;
+            menu.addSeparator();
+            menu.addAction(
+                QStringLiteral("Copy Git Blame Commit (%1)").arg(blame.shortHash.left(7)),
+                this,
+                [hash = blame.shortHash]() {
+                    if (auto* cb = QApplication::clipboard()) {
+                        cb->setText(hash);
+                    }
+                });
+            menu.addAction(
+                QStringLiteral("Copy Git Blame Detail"),
+                this,
+                [blame]() {
+                    if (auto* cb = QApplication::clipboard()) {
+                        cb->setText(QStringLiteral("%1 | %2 | %3 | %4")
+                                        .arg(blame.shortHash, blame.author, blame.date, blame.summary));
+                    }
+                });
         }
     }
+
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Toggle Inline Git Blame"), this, &MmapCodeView::blameToggleRequested);
+
+    menu.exec(event->globalPos());
+    event->accept();
 }
 
 MmapCodeView::MmapCodeView(QWidget* parent)
@@ -665,15 +765,177 @@ void MmapCodeView::moveMultiCursors(QTextCursor::MoveOperation op, bool keepAnch
 }
 
 void MmapCodeView::mousePressEvent(QMouseEvent* event) {
-    if ((event->modifiers() & Qt::AltModifier) && event->button() == Qt::LeftButton) {
+    if (event->button() == Qt::BackButton || event->button() == Qt::ForwardButton) {
+        event->ignore();
+        return;
+    }
+
+    const Qt::KeyboardModifiers mods = event->modifiers() & ~Qt::KeypadModifier;
+    if ((mods & Qt::AltModifier) && event->button() == Qt::LeftButton) {
         toggleExtraCursorAtPos(event->pos());
         event->accept();
         return;
     }
-    if (event->button() == Qt::LeftButton && !extraCursors_.empty() && !(event->modifiers() & Qt::AltModifier)) {
-        collapseExtraCursors();
+    if ((mods & Qt::ControlModifier) && !(mods & Qt::AltModifier) && event->button() == Qt::LeftButton) {
+        if (!extraCursors_.empty()) {
+            collapseExtraCursors();
+        }
+        setTextCursor(cursorForPosition(event->pos()));
+        setFocus(Qt::MouseFocusReason);
+        if (mods & Qt::ShiftModifier) {
+            emit peekDefinitionRequested();
+        } else {
+            emit definitionRequested();
+        }
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::LeftButton) {
+        const uint32_t prevLine = static_cast<uint32_t>(cursorLine());
+        const uint32_t prevCol = static_cast<uint32_t>(cursorColumn());
+        if (!extraCursors_.empty() && !(mods & Qt::AltModifier)) {
+            collapseExtraCursors();
+        }
+        QPlainTextEdit::mousePressEvent(event);
+        const uint32_t nextLine = static_cast<uint32_t>(cursorLine());
+        const uint32_t nextCol = static_cast<uint32_t>(cursorColumn());
+        if (!currentPath_.isEmpty() && std::abs(static_cast<int>(nextLine) - static_cast<int>(prevLine)) >= 12) {
+            emit navigationJumpOccurred(currentPath_, prevLine, prevCol, nextLine, nextCol);
+        }
+        return;
     }
     QPlainTextEdit::mousePressEvent(event);
+}
+
+void MmapCodeView::wheelEvent(QWheelEvent* event) {
+    if (event->modifiers() & Qt::ControlModifier) {
+        const int dy = event->angleDelta().y();
+        if (dy > 0) {
+            adjustZoom(1);
+        } else if (dy < 0) {
+            adjustZoom(-1);
+        }
+        event->accept();
+        return;
+    }
+    QPlainTextEdit::wheelEvent(event);
+}
+
+void MmapCodeView::contextMenuEvent(QContextMenuEvent* event) {
+    if (event->reason() == QContextMenuEvent::Mouse) {
+        const QPoint vpPos = viewport()->mapFromGlobal(event->globalPos());
+        const QTextCursor clicked = cursorForPosition(vpPos);
+        const QTextCursor cur = textCursor();
+        const bool insideSelection =
+            cur.hasSelection() &&
+            clicked.position() >= cur.selectionStart() &&
+            clicked.position() <= cur.selectionEnd();
+        if (!insideSelection) {
+            setTextCursor(clicked);
+        }
+    }
+
+    const bool hasPath = !currentPath_.isEmpty();
+    const uint32_t line = static_cast<uint32_t>(cursorLine());
+    const bool hasSelection = textCursor().hasSelection();
+    const bool editable = !isReadOnly();
+    const bool hasBp = breakpoints_.count(line) > 0;
+
+    QMenu menu(this);
+
+    QAction* gotoAct = menu.addAction(
+        QStringLiteral("Go to Definition (F12 / Ctrl+Click)"),
+        this,
+        &MmapCodeView::definitionRequested);
+    gotoAct->setEnabled(hasPath);
+
+    QAction* peekAct = menu.addAction(
+        QStringLiteral("Peek Definition (Alt+F12 / Ctrl+Shift+Click)"),
+        this,
+        &MmapCodeView::peekDefinitionRequested);
+    peekAct->setEnabled(hasPath);
+
+    QAction* hoverAct = menu.addAction(
+        QStringLiteral("Hover Signature Card (Ctrl+Shift+I)"),
+        this,
+        &MmapCodeView::hoverRequested);
+    hoverAct->setEnabled(hasPath);
+
+    QAction* compAct = menu.addAction(
+        QStringLiteral("Autocomplete (Ctrl+Space)"),
+        this,
+        [this]() { emit completionRequested(QString(), true); });
+    compAct->setEnabled(hasPath);
+
+    QAction* fixAct = menu.addAction(
+        QStringLiteral("Quick Fix (Ctrl+.)"),
+        this,
+        &MmapCodeView::quickFixRequested);
+    fixAct->setEnabled(hasPath);
+
+    menu.addSeparator();
+    QAction* undoAct = menu.addAction(QStringLiteral("Undo (Ctrl+Z)"), this, &QPlainTextEdit::undo);
+    undoAct->setEnabled(editable && document()->isUndoAvailable());
+    QAction* redoAct = menu.addAction(QStringLiteral("Redo (Ctrl+Y)"), this, &QPlainTextEdit::redo);
+    redoAct->setEnabled(editable && document()->isRedoAvailable());
+
+    menu.addSeparator();
+    QAction* cutAct = menu.addAction(QStringLiteral("Cut (Ctrl+X)"), this, &QPlainTextEdit::cut);
+    cutAct->setEnabled(editable && hasSelection);
+    QAction* copyAct = menu.addAction(QStringLiteral("Copy (Ctrl+C)"), this, &QPlainTextEdit::copy);
+    copyAct->setEnabled(hasSelection);
+    QAction* pasteAct = menu.addAction(QStringLiteral("Paste (Ctrl+V)"), this, &QPlainTextEdit::paste);
+    pasteAct->setEnabled(editable && canPaste());
+    menu.addAction(QStringLiteral("Select All (Ctrl+A)"), this, &QPlainTextEdit::selectAll);
+
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Add Next Occurrence (Ctrl+D)"), this, &MmapCodeView::addNextOccurrence);
+    QAction* collapseAct = menu.addAction(
+        extraCursors_.empty()
+            ? QStringLiteral("Collapse Extra Cursors (Esc)")
+            : QStringLiteral("Collapse Extra Cursors (%1)").arg(extraCursors_.size()),
+        this,
+        &MmapCodeView::collapseExtraCursors);
+    collapseAct->setEnabled(!extraCursors_.empty());
+
+    menu.addSeparator();
+    QAction* bpAct = menu.addAction(
+        hasBp ? QStringLiteral("Remove Breakpoint (Line %1)").arg(line)
+              : QStringLiteral("Toggle Breakpoint (Line %1)").arg(line),
+        this,
+        [this, line]() {
+            if (!currentPath_.isEmpty()) {
+                emit breakpointToggleRequested(currentPath_, line);
+            }
+        });
+    bpAct->setEnabled(hasPath);
+
+    QAction* saveAct = menu.addAction(
+        QStringLiteral("Save Verified (Ctrl+S)"),
+        this,
+        &MmapCodeView::saveRequested);
+    saveAct->setEnabled(editable);
+
+    menu.addSeparator();
+    QAction* copyPathAct = menu.addAction(QStringLiteral("Copy File Path"), this, [this]() {
+        if (auto* cb = QApplication::clipboard()) {
+            cb->setText(currentPath_);
+        }
+    });
+    copyPathAct->setEnabled(hasPath);
+
+    QAction* copyPathLineAct = menu.addAction(
+        QStringLiteral("Copy Path:Line (%1)").arg(line),
+        this,
+        [this, line]() {
+            if (auto* cb = QApplication::clipboard()) {
+                cb->setText(QStringLiteral("%1:%2").arg(currentPath_).arg(line));
+            }
+        });
+    copyPathLineAct->setEnabled(hasPath);
+
+    menu.exec(event->globalPos());
+    event->accept();
 }
 
 void MmapCodeView::paintEvent(QPaintEvent* event) {
@@ -969,6 +1231,8 @@ void BreadcrumbBar::setFileInfo(
     bool isBinaryOrMedia,
     bool dirty,
     bool blocked) {
+    absPath_ = absPath;
+    sha256_ = sha256;
     QString rel = absPath;
     if (!workspaceRoot.isEmpty()) {
         const QString cand = QDir(workspaceRoot).relativeFilePath(absPath);
@@ -976,6 +1240,7 @@ void BreadcrumbBar::setFileInfo(
             rel = cand;
         }
     }
+    relPath_ = rel;
     rel.replace(QLatin1Char('/'), QStringLiteral(" › "));
     pathLabel_->setText(rel);
 
@@ -1019,7 +1284,34 @@ void BreadcrumbBar::resizeEvent(QResizeEvent* ev) {
     metaLabel_->setVisible(showMeta);
 }
 
+void BreadcrumbBar::contextMenuEvent(QContextMenuEvent* event) {
+    if (absPath_.isEmpty()) {
+        event->ignore();
+        return;
+    }
+    QMenu menu(this);
+    menu.addAction(QStringLiteral("Copy File Path"), this, [this]() {
+        if (auto* cb = QApplication::clipboard()) cb->setText(absPath_);
+    });
+    if (!relPath_.isEmpty()) {
+        menu.addAction(QStringLiteral("Copy Relative Path"), this, [this]() {
+            if (auto* cb = QApplication::clipboard()) cb->setText(relPath_);
+        });
+    }
+    if (!sha256_.isEmpty()) {
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("Copy File SHA-256"), this, [this]() {
+            if (auto* cb = QApplication::clipboard()) cb->setText(sha256_);
+        });
+    }
+    menu.exec(event->globalPos());
+    event->accept();
+}
+
 void BreadcrumbBar::clearInfo() {
+    absPath_.clear();
+    relPath_.clear();
+    sha256_.clear();
     pathLabel_->setText(QStringLiteral("—"));
     metaLabel_->clear();
     metaLabel_->setVisible(false);
@@ -1092,7 +1384,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT RDE  v2.3.0"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT MDE  v4.0.0"), centerBox);
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: 20px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
@@ -1332,6 +1624,9 @@ ActivityRail::ActivityRail(QWidget* parent)
     gitBtn_ = makeRailBtn(icons::IconId::VcsBranch, QStringLiteral("Git Workbench & Hunk Diff"), true);
     debugBtn_ = makeRailBtn(icons::IconId::ProbePulse, QStringLiteral("Native GDB/MI3 Debugger"), true);
     cicdBtn_ = makeRailBtn(icons::IconId::Check, QStringLiteral("Air-Gapped CI/CD Engine (Ctrl+Shift+B)"), true);
+    artifactsBtn_ = makeRailBtn(icons::IconId::SynthesisSpark, QStringLiteral("Sealed Artifact Plane (ML-DSA-65 Plans & Walkthroughs)"), true);
+    policyBtn_ = makeRailBtn(icons::IconId::ShieldStage, QStringLiteral("Effective Policy-as-Data & Grants Inspector"), true);
+    toolsBtn_ = makeRailBtn(icons::IconId::TerminalPrompt, QStringLiteral("Browsable Capability & Tool Inventory"), true);
     explorerBtn_->setChecked(true);
 
     bottomToggleBtn_ = makeRailBtn(icons::IconId::ToggleBottom, QStringLiteral("Focus Terminal Panel (Ctrl+`)"), true);
@@ -1346,6 +1641,9 @@ ActivityRail::ActivityRail(QWidget* parent)
     col->addWidget(gitBtn_);
     col->addWidget(debugBtn_);
     col->addWidget(cicdBtn_);
+    col->addWidget(artifactsBtn_);
+    col->addWidget(policyBtn_);
+    col->addWidget(toolsBtn_);
     col->addStretch(1);
     col->addWidget(bottomToggleBtn_);
     col->addWidget(rightToggleBtn_);
@@ -1357,6 +1655,9 @@ ActivityRail::ActivityRail(QWidget* parent)
     connect(gitBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(3); });
     connect(debugBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(4); });
     connect(cicdBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(5); });
+    connect(artifactsBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(6); });
+    connect(policyBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(7); });
+    connect(toolsBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(8); });
     connect(bottomToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleBottomRequested);
     connect(rightToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleRightRequested);
     connect(probeBtn_, &QPushButton::clicked, this, &ActivityRail::systemProbeRequested);
@@ -1370,6 +1671,9 @@ void ActivityRail::setActiveLeftIndex(int idx) {
     gitBtn_->setChecked(idx == 3);
     debugBtn_->setChecked(idx == 4);
     if (cicdBtn_) cicdBtn_->setChecked(idx == 5);
+    if (artifactsBtn_) artifactsBtn_->setChecked(idx == 6);
+    if (policyBtn_) policyBtn_->setChecked(idx == 7);
+    if (toolsBtn_) toolsBtn_->setChecked(idx == 8);
     explorerBtn_->setIcon(icons::makeIcon(
         icons::IconId::Explorer, 18, (leftVisible_ && idx == 0) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
     astBtn_->setIcon(icons::makeIcon(
@@ -1383,6 +1687,18 @@ void ActivityRail::setActiveLeftIndex(int idx) {
     if (cicdBtn_) {
         cicdBtn_->setIcon(icons::makeIcon(
             icons::IconId::Check, 18, (idx == 5) ? QColor(0x4a, 0xde, 0x80) : QColor(0x94, 0xa3, 0xb8)));
+    }
+    if (artifactsBtn_) {
+        artifactsBtn_->setIcon(icons::makeIcon(
+            icons::IconId::SynthesisSpark, 18, (idx == 6) ? QColor(0xa7, 0x8b, 0xfa) : QColor(0x94, 0xa3, 0xb8)));
+    }
+    if (policyBtn_) {
+        policyBtn_->setIcon(icons::makeIcon(
+            icons::IconId::ShieldStage, 18, (idx == 7) ? QColor(0x34, 0xd3, 0x99) : QColor(0x94, 0xa3, 0xb8)));
+    }
+    if (toolsBtn_) {
+        toolsBtn_->setIcon(icons::makeIcon(
+            icons::IconId::TerminalPrompt, 18, (idx == 8) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
     }
 }
 
@@ -1417,7 +1733,7 @@ CommandHeader::CommandHeader(QWidget* parent)
     brandMark->setFixedSize(22, 22);
     brandMark->setStyleSheet(QStringLiteral("background: transparent;"));
 
-    auto* brandTitle = new QLabel(QStringLiteral("WRIGHT RDE"), this);
+    auto* brandTitle = new QLabel(QStringLiteral("WRIGHT MDE"), this);
     brandTitle->setTextFormat(Qt::PlainText);
     brandTitle->setObjectName(QStringLiteral("BrandTitle"));
 
@@ -1848,7 +2164,7 @@ WrightMainWindow::WrightMainWindow(
       isSecondaryWindow_(secondaryWindow) {
     static std::atomic<uint64_t> sWindowSeq{1};
     windowId_ = QStringLiteral("win_%1").arg(sWindowSeq.fetch_add(1, std::memory_order_relaxed));
-    setWindowTitle(QStringLiteral("Wright RDE v2.3.0"));
+    setWindowTitle(QStringLiteral("Wright MDE v4.0.0"));
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -1918,6 +2234,45 @@ WrightMainWindow::WrightMainWindow(
     gitPanel_ = new wright::v2::GitWorkbenchPanel(client_, this);
     searchPanel_ = new wright::v2::WorkspaceSearchPanel(client_, this);
     ptyCtrl_ = new TerminalDiagnosticsController(client_, this);
+    rdeSessionsPanel_ = new wright::rde::RdeSessionsPanel(&client_, this);
+    connect(rdeSessionsPanel_, &wright::rde::RdeSessionsPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        statusBar()->showMessage(msg, 5000); Q_UNUSED(err);
+    });
+    mdePanel_ = new wright::mde::WrightMdePanel(&client_, this);
+    connect(mdePanel_, &wright::mde::WrightMdePanel::statusMessage, this, [this](const QString& msg, bool err) {
+        showBanner(msg, err);
+        statusBar()->showMessage(msg, 5000);
+    });
+    cicdPanel_ = new wright::cicd::CiCdPanel(&client_, this);
+    cicdPanel_->setSocketPath(socketPath_);
+    connect(cicdPanel_, &wright::cicd::CiCdPanel::statusNotification, this, [this](const QString& msg, bool err) {
+        showBanner(msg, err);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, err);
+    });
+    artifactsPanel_ = new wright::daily::WrightArtifactsPanel(&client_, this);
+    connect(artifactsPanel_, &wright::daily::WrightArtifactsPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        if (err) showBanner(msg, true);
+        statusBar()->showMessage(msg, 5000);
+    });
+    connect(artifactsPanel_, &wright::daily::WrightArtifactsPanel::openArtifactInEditor, this,
+            [this](const QString& title, const QString& markdown) {
+                (void)openMarkdownPreviewTab(title, markdown);
+            });
+    policyPanel_ = new wright::daily::WrightPolicyPanel(&client_, this);
+    connect(policyPanel_, &wright::daily::WrightPolicyPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        if (err) showBanner(msg, true);
+        statusBar()->showMessage(msg, 5000);
+    });
+    toolsPanel_ = new wright::daily::WrightToolsPanel(&client_, this);
+    connect(toolsPanel_, &wright::daily::WrightToolsPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        if (err) showBanner(msg, true);
+        statusBar()->showMessage(msg, 5000);
+    });
+    connect(toolsPanel_, &wright::daily::WrightToolsPanel::attachToolToPrompt, this, [this](const QString& toolName) {
+        const QString tag = QStringLiteral("@tool:") + toolName;
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(QStringLiteral("Attached %1 to context").arg(tag), false);
+        statusBar()->showMessage(QStringLiteral("Attached %1").arg(tag), 4000);
+    });
 
     buildDefaultBspLayout();
 
@@ -2066,6 +2421,17 @@ WrightMainWindow::WrightMainWindow(
     quickFixAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+.")));
     connect(quickFixAct_, &QAction::triggered, this, [this]() { triggerQuickFix(); });
 
+    editMenu->addSeparator();
+    navBackAct_ = editMenu->addAction(QStringLiteral("Navigate Back"));
+    navBackAct_->setShortcut(QKeySequence(QStringLiteral("Alt+Left")));
+    navBackAct_->setEnabled(false);
+    connect(navBackAct_, &QAction::triggered, this, [this]() { (void)navigateBack(); });
+
+    navForwardAct_ = editMenu->addAction(QStringLiteral("Navigate Forward"));
+    navForwardAct_->setShortcut(QKeySequence(QStringLiteral("Alt+Right")));
+    navForwardAct_->setEnabled(false);
+    connect(navForwardAct_, &QAction::triggered, this, [this]() { (void)navigateForward(); });
+
     addNextOccurAct_ = editMenu->addAction(QStringLiteral("Multi-Cursor: Add Next Occurrence"));
     connect(addNextOccurAct_, &QAction::triggered, this, [this]() {
         if (auto* cv = codeView()) cv->addNextOccurrence();
@@ -2193,17 +2559,26 @@ WrightMainWindow::WrightMainWindow(
         else if (idx == 3) pid = QStringLiteral("panel.git");
         else if (idx == 4) pid = QStringLiteral("panel.debug");
         else if (idx == 5) pid = QStringLiteral("panel.cicd");
+        else if (idx == 6) pid = QStringLiteral("panel.artifacts");
+        else if (idx == 7) pid = QStringLiteral("panel.policy");
+        else if (idx == 8) pid = QStringLiteral("panel.tools");
         if (dock::DockTabGroup* grp = dockHost_->findGroupForPanel(pid)) {
             if (!grp->isVisible()) {
                 grp->setVisible(true);
             }
             (void)dockHost_->focusPanel(pid);
             if (idx <= 1) activityRail_->setLeftVisible(true);
-            else if (idx == 2) activityRail_->setBottomVisible(true);
+            else if (idx == 2 || idx >= 6) activityRail_->setBottomVisible(true);
             else activityRail_->setRightVisible(true);
             activityRail_->setActiveLeftIndex(idx);
             if (idx == 5 && cicdPanel_) {
                 cicdPanel_->refreshAll();
+            } else if (idx == 6 && artifactsPanel_) {
+                artifactsPanel_->refresh();
+            } else if (idx == 7 && policyPanel_) {
+                policyPanel_->refresh();
+            } else if (idx == 8 && toolsPanel_) {
+                toolsPanel_->refresh();
             }
         }
     });
@@ -2213,6 +2588,14 @@ WrightMainWindow::WrightMainWindow(
 
     connect(dockHost_, &dock::DockWorkspaceHost::activePanelChanged, this, [this](dock::DockTabGroup*, const QString&) {
         syncUiToActivePanel();
+        if (!navInProgress_) {
+            if (auto* cv = codeView(); cv && !cv->currentPath().isEmpty()) {
+                recordNavigationPoint(
+                    cv->currentPath(),
+                    static_cast<uint32_t>(cv->cursorLine()),
+                    static_cast<uint32_t>(cv->cursorColumn()));
+            }
+        }
     });
     connect(dockHost_, &dock::DockWorkspaceHost::panelClosed, this, [this](const QString& pid) {
         (void)closeSurfaceAtomic(pid, false);
@@ -2236,6 +2619,13 @@ WrightMainWindow::WrightMainWindow(
 
     connect(astPanel_, &AstProximityPanel::spanActivated, this, [this](uint32_t byteOff) {
         if (auto* cv = codeView()) {
+            const QString curPath = cv->currentPath();
+            if (!curPath.isEmpty()) {
+                recordNavigationPoint(
+                    curPath,
+                    static_cast<uint32_t>(cv->cursorLine()),
+                    static_cast<uint32_t>(cv->cursorColumn()));
+            }
             const QByteArray utf8 = cv->toPlainText().toUtf8();
             const qsizetype clamped = std::min<qsizetype>(static_cast<qsizetype>(byteOff), utf8.size());
             const int charPos = static_cast<int>(QString::fromUtf8(utf8.left(clamped)).size());
@@ -2243,6 +2633,12 @@ WrightMainWindow::WrightMainWindow(
             c.setPosition(charPos);
             cv->setTextCursor(c);
             cv->centerCursor();
+            if (!curPath.isEmpty()) {
+                recordNavigationPoint(
+                    curPath,
+                    static_cast<uint32_t>(cv->cursorLine()),
+                    static_cast<uint32_t>(cv->cursorColumn()));
+            }
         }
     });
 
@@ -2573,6 +2969,10 @@ WrightMainWindow::WrightMainWindow(
         });
     }
 
+    if (auto* app = QCoreApplication::instance()) {
+        app->installEventFilter(this);
+    }
+
     updateStatusBar(0, 0);
     refreshWelcomeDashboard();
 }
@@ -2584,6 +2984,23 @@ void WrightMainWindow::resetStallWatchdog() {
 }
 
 bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (event && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)) {
+        auto* me = static_cast<QMouseEvent*>(event);
+        if (me->button() == Qt::BackButton || me->button() == Qt::ForwardButton) {
+            auto* w = qobject_cast<QWidget*>(watched);
+            if (w && w->window() == this) {
+                if (event->type() == QEvent::MouseButtonPress) {
+                    if (me->button() == Qt::BackButton) {
+                        (void)navigateBack();
+                    } else {
+                        (void)navigateForward();
+                    }
+                }
+                me->accept();
+                return true;
+            }
+        }
+    }
     return QMainWindow::eventFilter(watched, event);
 }
 
@@ -2607,6 +3024,9 @@ void WrightMainWindow::closeEvent(QCloseEvent* event) {
 }
 
 WrightMainWindow::~WrightMainWindow() {
+    if (auto* app = QCoreApplication::instance()) {
+        app->removeEventFilter(this);
+    }
     stoppingOwnedDaemon_ = true;
     hide();
     detachBusWake();
@@ -2745,11 +3165,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             patchPanel_,
         },
         false);
-    // M21 RdeSessionsPanel
-    rdeSessionsPanel_ = new wright::rde::RdeSessionsPanel(&client_, this);
-    connect(rdeSessionsPanel_, &wright::rde::RdeSessionsPanel::statusMessage, this, [this](const QString& msg, bool err) {
-        statusBar()->showMessage(msg, 5000); Q_UNUSED(err);
-    });
+    // M21–M27 RdeSessionsPanel (instantiated once in constructor, reused across layout resets)
     dockHost_->addPanelToGroup(
         rightGrp,
         dock::DockPanel{
@@ -2759,8 +3175,22 @@ void WrightMainWindow::buildDefaultBspLayout() {
             {},
             false,
             dock::DockRole::Inspector,
-            QStringLiteral("M21 Wright RDE: K=16 SHM multiplexer, RdeTier RBAC, BLAKE3 audit ledger"),
+            QStringLiteral("M21-M27 Wright RDE: K=16 SHM mux, RBAC, Process-Isolated Ring 1, Quorum, Modalities, Maia IR & OSS Handoff"),
             rdeSessionsPanel_,
+        },
+        false);
+    // M28 Wright MDE Command Deck (Multi-Org Federation, Digital Twin Simulator & Sovereignty Proofs)
+    dockHost_->addPanelToGroup(
+        rightGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.mde"),
+            QStringLiteral("MDE"),
+            icons::makeIcon(icons::IconId::ShieldStage, 13, QColor(0xA7, 0x8B, 0xFA)),
+            {},
+            false,
+            dock::DockRole::Inspector,
+            QStringLiteral("M28 Wright MDE: Federated Org Provenance, Supply-Chain Digital Twin & Compliance Sovereignty Deck"),
+            mdePanel_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -2802,13 +3232,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             pipelinePanel_,
         },
         false);
-    // M22 Air-Gapped Sovereign CI/CD Panel
-    cicdPanel_ = new wright::cicd::CiCdPanel(&client_, this);
-    cicdPanel_->setSocketPath(socketPath_);
-    connect(cicdPanel_, &wright::cicd::CiCdPanel::statusNotification, this, [this](const QString& msg, bool err) {
-        showBanner(msg, err);
-        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, err);
-    });
+    // M22 Air-Gapped Sovereign CI/CD Panel (instantiated once in constructor, reused across layout resets)
     dockHost_->addPanelToGroup(
         rightGrp,
         dock::DockPanel{
@@ -2862,6 +3286,45 @@ void WrightMainWindow::buildDefaultBspLayout() {
             dock::DockRole::Tool,
             QStringLiteral("Workspace Search & Quarantined Replace (Ctrl+Shift+F)"),
             searchPanel_,
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        bottomGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.artifacts"),
+            QStringLiteral("Artifacts"),
+            icons::makeIcon(icons::IconId::SynthesisSpark, 13, QColor(0xa7, 0x8b, 0xfa)),
+            {},
+            false,
+            dock::DockRole::Tool,
+            QStringLiteral("M29 Sealed Artifact Plane (ML-DSA-65 Plans, Reviews & Walkthroughs)"),
+            artifactsPanel_,
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        bottomGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.policy"),
+            QStringLiteral("Policy"),
+            icons::makeIcon(icons::IconId::ShieldStage, 13, QColor(0x34, 0xd3, 0x99)),
+            {},
+            false,
+            dock::DockRole::Tool,
+            QStringLiteral("M29 Effective Policy-as-Data Resolver & Workspace Overrides"),
+            policyPanel_,
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        bottomGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.tools"),
+            QStringLiteral("Tools"),
+            icons::makeIcon(icons::IconId::TerminalPrompt, 13, QColor(0x38, 0xbd, 0xf8)),
+            {},
+            false,
+            dock::DockRole::Tool,
+            QStringLiteral("M29 Browsable Capability & Tool Inventory with Live Effective Grants"),
+            toolsPanel_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -3148,6 +3611,15 @@ QString WrightMainWindow::openSurfaceAtomic(
             if (cv == codeView()) syncUiToActivePanel();
         });
         connect(cv, &MmapCodeView::saveRequested, this, [this]() { (void)saveCurrentFile(); });
+        connect(cv, &MmapCodeView::cursorLocationChanged, this, [this, cv](int, int) {
+            if (cv == codeView()) {
+                updateStatusBar(transportKernelUs_, transportRttUs_);
+            }
+        });
+        connect(cv, &MmapCodeView::blameToggleRequested, this, [this]() { toggleInlineBlame(); });
+        connect(cv, &MmapCodeView::extraCursorsChanged, this, [this](int) {
+            updateStatusBar(transportKernelUs_, transportRttUs_);
+        });
 
         dock::DockTabGroup* dst = targetGroup ? targetGroup : dockHost_->activeEditorGroup();
         dock::DockTabGroup* inserted = dockHost_->insertPanelTransactional(
@@ -3292,6 +3764,27 @@ QString WrightMainWindow::openSurfaceAtomic(
             if (cicdPanel_) cicdPanel_->refreshAll();
             return QStringLiteral("panel.cicd");
         }
+    }
+    if (kind == QStringLiteral("ArtifactsPanel")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.artifacts"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.artifacts"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(6); }
+        if (artifactsPanel_) artifactsPanel_->refresh();
+        return QStringLiteral("panel.artifacts");
+    }
+    if (kind == QStringLiteral("PolicyPanel")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.policy"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.policy"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(7); }
+        if (policyPanel_) policyPanel_->refresh();
+        return QStringLiteral("panel.policy");
+    }
+    if (kind == QStringLiteral("ToolsPanel")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.tools"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.tools"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(8); }
+        if (toolsPanel_) toolsPanel_->refresh();
+        return QStringLiteral("panel.tools");
     }
     return {};
 }
@@ -3584,8 +4077,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright RDE v2.3.0")
-                : QStringLiteral("Wright RDE v2.3.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright MDE v4.0.0")
+                : QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -3613,7 +4106,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
         pipelinePanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright RDE v2.3.0 (Kernel v%1) — %2%3%4")
+        setWindowTitle(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -3663,7 +4156,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         }
     }
     setWindowTitle(
-        QStringLiteral("Wright RDE v2.3.0 (Kernel v%1) — %2%3%4")
+        QStringLiteral("Wright MDE v4.0.0 (Kernel v%1) — %2%3%4")
             .arg(kernelVersion_,
                  absPath,
                  cv->isDirty() ? QStringLiteral(" •") : QString(),
@@ -3698,8 +4191,14 @@ void WrightMainWindow::sweepStaleDaemonArtifacts() {
         shmPath.replace(QStringLiteral("//"), QStringLiteral("/"));
         QFile::remove(shmPath);
     }
-    if (daemonSpawnByUi_ && !socketPath_.isEmpty() && QFileInfo::exists(socketPath_)) {
-        QFile::remove(socketPath_);
+    if (daemonSpawnByUi_ && !socketPath_.isEmpty()) {
+        if (QFileInfo::exists(socketPath_)) {
+            QFile::remove(socketPath_);
+        }
+        const QString tokPath = socketPath_ + QStringLiteral(".token");
+        if (QFileInfo::exists(tokPath)) {
+            QFile::remove(tokPath);
+        }
     }
 }
 
@@ -3713,6 +4212,7 @@ void WrightMainWindow::stopOwnedDaemon() {
     }
     client_.cancelAllAsyncRpc();
     client_.disconnectFromKernel();
+    client_.setSessionToken(QString());
     if (ownedDaemon_) {
         ownedDaemon_->disconnect(this);
         if (ownedDaemon_->state() != QProcess::NotRunning) {
@@ -3736,6 +4236,7 @@ void WrightMainWindow::scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitSt
     }
     client_.cancelAllAsyncRpc();
     client_.disconnectFromKernel();
+    client_.setSessionToken(QString());
     sweepStaleDaemonArtifacts();
 
     if (daemonRestartAttempts_ >= 3) {
@@ -3903,10 +4404,25 @@ void WrightMainWindow::onBusWakeActivated() {
             }
             if (rdeSessionsPanel_) {
                 rdeSessionsPanel_->applyBusPollResult(poll);
-                if (rdeSessionsPanel_->isVisible() && rdeSessionsPanel_->tabWidget()
-                    && rdeSessionsPanel_->tabWidget()->currentIndex() == 3) {
-                    rdeSessionsPanel_->refreshSuperKernel();
+                if (rdeSessionsPanel_->isVisible() && rdeSessionsPanel_->tabWidget()) {
+                    const int idx = rdeSessionsPanel_->tabWidget()->currentIndex();
+                    if (idx == 3) {
+                        rdeSessionsPanel_->refreshSuperKernel();
+                    } else if (idx == 4) {
+                        rdeSessionsPanel_->refreshQuorumSwarm();
+                    } else if (idx == 5) {
+                        rdeSessionsPanel_->refreshMissionControl();
+                    }
                 }
+            }
+            if (mdePanel_ && mdePanel_->isVisible()) {
+                mdePanel_->refresh();
+            }
+            if (artifactsPanel_ && artifactsPanel_->isVisible()) {
+                artifactsPanel_->refresh();
+            }
+            if (policyPanel_ && policyPanel_->isVisible()) {
+                policyPanel_->refresh();
             }
         }
     } while (busDrainPending_ && !stoppingOwnedDaemon_ && client_.isConnected());
@@ -3931,7 +4447,7 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright RDE v2.3.0 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
         attachBusWake();
@@ -4024,19 +4540,23 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
     }
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+    const QString tokenPath = socketPath_ + QStringLiteral(".token");
     while (std::chrono::steady_clock::now() < deadline) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
-        if (QFileInfo::exists(socketPath_) && connectKernel()) {
-            daemonReconnecting_ = false;
-            daemonRestartAttempts_ = 0;
-            ptyCtrl_->appendKernelEvent(
-                QStringLiteral("Auto-started wright-kerneld v%1 pid=%2 (%3 | %4 tools)")
-                    .arg(kernelVersion_)
-                    .arg(ownedDaemonPid())
-                    .arg(client_.transportLabel())
-                    .arg(indexedTools_));
-            hideBanner();
-            return true;
+        if (QFileInfo::exists(socketPath_) && QFileInfo::exists(tokenPath)) {
+            client_.setSessionToken(QString());
+            if (connectKernel()) {
+                daemonReconnecting_ = false;
+                daemonRestartAttempts_ = 0;
+                ptyCtrl_->appendKernelEvent(
+                    QStringLiteral("Auto-started wright-kerneld v%1 pid=%2 (%3 | %4 tools)")
+                        .arg(kernelVersion_)
+                        .arg(ownedDaemonPid())
+                        .arg(client_.transportLabel())
+                        .arg(indexedTools_));
+                hideBanner();
+                return true;
+            }
         }
         if (!ownedDaemon_ || ownedDaemon_->state() == QProcess::NotRunning) {
             break;
@@ -4115,6 +4635,18 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     if (rdeSessionsPanel_) {
         rdeSessionsPanel_->setWorkspaceRoot(workspaceRoot_);
     }
+    if (mdePanel_) {
+        mdePanel_->setWorkspaceRoot(workspaceRoot_);
+    }
+    if (artifactsPanel_) {
+        artifactsPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
+    if (policyPanel_) {
+        policyPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
+    if (toolsPanel_) {
+        toolsPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
     lastPublishedFocusRel_.clear();
     if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
         (void)client_.setWorkspaceRootOnKernel(workspaceRoot_);
@@ -4125,6 +4657,14 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
 
 bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) {
     const QString absPath = resolveWorkspacePath(path);
+    if (!navInProgress_) {
+        if (auto* curCv = codeView(); curCv && !curCv->currentPath().isEmpty() && curCv->currentPath() != absPath) {
+            recordNavigationPoint(
+                curCv->currentPath(),
+                static_cast<uint32_t>(curCv->cursorLine()),
+                static_cast<uint32_t>(curCv->cursorColumn()));
+        }
+    }
     const QString panelId = QStringLiteral("editor:") + absPath;
     if (dockHost_->findGroupForPanel(panelId)) {
         if (splitRight && openEditorPanelIds().size() >= 2) {
@@ -4133,11 +4673,27 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
             if (curEd && srcEd == curEd && curEd->count() > 1) {
                 (void)dockHost_->movePanel(panelId, curEd, dock::DropZone::Right);
                 syncUiToActivePanel();
+                if (!navInProgress_) {
+                    if (auto* curCv = codeView(); curCv && !curCv->currentPath().isEmpty()) {
+                        recordNavigationPoint(
+                            curCv->currentPath(),
+                            static_cast<uint32_t>(curCv->cursorLine()),
+                            static_cast<uint32_t>(curCv->cursorColumn()));
+                    }
+                }
                 return true;
             }
         }
         (void)dockHost_->focusPanel(panelId);
         syncUiToActivePanel();
+        if (!navInProgress_) {
+            if (auto* curCv = codeView(); curCv && !curCv->currentPath().isEmpty()) {
+                recordNavigationPoint(
+                    curCv->currentPath(),
+                    static_cast<uint32_t>(curCv->cursorLine()),
+                    static_cast<uint32_t>(curCv->cursorColumn()));
+            }
+        }
         return true;
     }
 
@@ -4299,9 +4855,22 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
     connect(cv, &MmapCodeView::breakpointToggleRequested, this, [this](const QString& fpath, uint32_t line) {
         debuggerPanel_->toggleBreakpoint(fpath, line);
     });
+    connect(cv, &MmapCodeView::blameToggleRequested, this, [this]() {
+        toggleInlineBlame();
+    });
     connect(cv, &MmapCodeView::extraCursorsChanged, this, [this](int) {
         updateStatusBar(transportKernelUs_, transportRttUs_);
     });
+    connect(
+        cv,
+        &MmapCodeView::navigationJumpOccurred,
+        this,
+        [this](const QString& fpath, uint32_t fromLine, uint32_t fromCol, uint32_t toLine, uint32_t toCol) {
+            if (!navInProgress_ && !fpath.isEmpty()) {
+                recordNavigationPoint(fpath, fromLine, fromCol);
+                recordNavigationPoint(fpath, toLine, toCol);
+            }
+        });
 
     mountInTargetGroup(dock::DockPanel{
         panelId,
@@ -4359,6 +4928,12 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
     }
     refreshActiveDiagnostics();
     syncUiToActivePanel();
+    if (!navInProgress_) {
+        recordNavigationPoint(
+            absPath,
+            static_cast<uint32_t>(cv->cursorLine()),
+            static_cast<uint32_t>(cv->cursorColumn()));
+    }
     return true;
 }
 
@@ -4515,15 +5090,147 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
 
 bool WrightMainWindow::navigateToLocation(const QString& path, uint32_t line, uint32_t col) {
     const QString absPath = resolveWorkspacePath(path);
+    if (!navInProgress_) {
+        if (auto* curCv = codeView(); curCv && !curCv->currentPath().isEmpty()) {
+            recordNavigationPoint(
+                curCv->currentPath(),
+                static_cast<uint32_t>(curCv->cursorLine()),
+                static_cast<uint32_t>(curCv->cursorColumn()));
+        }
+    }
+    const bool prevNavInProgress = navInProgress_;
+    navInProgress_ = true;
     auto* cv = codeView();
     if (!cv || absPath != cv->currentPath()) {
         if (!openFileInViewport(absPath, false)) {
+            navInProgress_ = prevNavInProgress;
             return false;
         }
         cv = codeView();
     }
-    if (!cv) return false;
+    if (!cv) {
+        navInProgress_ = prevNavInProgress;
+        return false;
+    }
     cv->jumpToLine(line, col);
+    navInProgress_ = prevNavInProgress;
+    if (!navInProgress_) {
+        recordNavigationPoint(absPath, line, col);
+    }
+    return true;
+}
+
+void WrightMainWindow::updateNavigationActions() {
+    if (navBackAct_) navBackAct_->setEnabled(canNavigateBack());
+    if (navForwardAct_) navForwardAct_->setEnabled(canNavigateForward());
+}
+
+void WrightMainWindow::recordNavigationPoint(const QString& path, uint32_t line, uint32_t col) {
+    if (navInProgress_ || path.isEmpty()) {
+        return;
+    }
+    const QString absPath = resolveWorkspacePath(path);
+    const uint32_t normLine = std::max<uint32_t>(1, line);
+    const uint32_t normCol = std::max<uint32_t>(1, col);
+
+    if (navHistoryIdx_ >= 0 && static_cast<std::size_t>(navHistoryIdx_) < navHistory_.size()) {
+        NavLocation& cur = navHistory_[static_cast<std::size_t>(navHistoryIdx_)];
+        if (cur.path == absPath && std::abs(static_cast<int>(cur.line) - static_cast<int>(normLine)) <= 3) {
+            cur.line = normLine;
+            cur.col = normCol;
+            updateNavigationActions();
+            return;
+        }
+        navHistory_.resize(static_cast<std::size_t>(navHistoryIdx_ + 1));
+    }
+
+    navHistory_.push_back(NavLocation{absPath, normLine, normCol});
+    if (navHistory_.size() > kMaxNavHistory) {
+        navHistory_.erase(navHistory_.begin());
+    }
+    navHistoryIdx_ = static_cast<int>(navHistory_.size()) - 1;
+    updateNavigationActions();
+}
+
+bool WrightMainWindow::canNavigateBack() const {
+    return navHistoryIdx_ > 0 && static_cast<std::size_t>(navHistoryIdx_) < navHistory_.size();
+}
+
+bool WrightMainWindow::canNavigateForward() const {
+    return navHistoryIdx_ >= 0 && static_cast<std::size_t>(navHistoryIdx_ + 1) < navHistory_.size();
+}
+
+bool WrightMainWindow::navigateBack() {
+    if (!canNavigateBack()) {
+        return false;
+    }
+    // Save live cursor line in the current history slot before stepping back
+    if (auto* cv = codeView(); cv && !cv->currentPath().isEmpty()) {
+        NavLocation& cur = navHistory_[static_cast<std::size_t>(navHistoryIdx_)];
+        if (cur.path == cv->currentPath()) {
+            cur.line = static_cast<uint32_t>(cv->cursorLine());
+            cur.col = static_cast<uint32_t>(cv->cursorColumn());
+        }
+    }
+
+    int targetIdx = navHistoryIdx_ - 1;
+    while (targetIdx >= 0 && !QFileInfo::exists(navHistory_[static_cast<std::size_t>(targetIdx)].path)) {
+        --targetIdx;
+    }
+    if (targetIdx < 0) {
+        updateNavigationActions();
+        return false;
+    }
+
+    struct NavGuard {
+        bool& flag;
+        explicit NavGuard(bool& f) : flag(f) { flag = true; }
+        ~NavGuard() { flag = false; }
+    } guard(navInProgress_);
+
+    const NavLocation loc = navHistory_[static_cast<std::size_t>(targetIdx)];
+    if (!navigateToLocation(loc.path, loc.line, loc.col)) {
+        return false;
+    }
+    navHistoryIdx_ = targetIdx;
+    updateNavigationActions();
+    return true;
+}
+
+bool WrightMainWindow::navigateForward() {
+    if (!canNavigateForward()) {
+        return false;
+    }
+    if (auto* cv = codeView(); cv && !cv->currentPath().isEmpty()) {
+        NavLocation& cur = navHistory_[static_cast<std::size_t>(navHistoryIdx_)];
+        if (cur.path == cv->currentPath()) {
+            cur.line = static_cast<uint32_t>(cv->cursorLine());
+            cur.col = static_cast<uint32_t>(cv->cursorColumn());
+        }
+    }
+
+    int targetIdx = navHistoryIdx_ + 1;
+    while (static_cast<std::size_t>(targetIdx) < navHistory_.size() &&
+           !QFileInfo::exists(navHistory_[static_cast<std::size_t>(targetIdx)].path)) {
+        ++targetIdx;
+    }
+    if (static_cast<std::size_t>(targetIdx) >= navHistory_.size()) {
+        updateNavigationActions();
+        return false;
+    }
+
+    struct NavGuard {
+        bool& flag;
+        explicit NavGuard(bool& f) : flag(f) { flag = true; }
+        ~NavGuard() { flag = false; }
+    } guard(navInProgress_);
+
+    const NavLocation loc = navHistory_[static_cast<std::size_t>(targetIdx)];
+    if (!navigateToLocation(loc.path, loc.line, loc.col)) {
+        return false;
+    }
+    navHistoryIdx_ = targetIdx;
+    updateNavigationActions();
     return true;
 }
 
@@ -4863,7 +5570,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright RDE v2.3.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -4915,7 +5622,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright RDE v2.3.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
+        QStringLiteral("Wright MDE v4.0.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -4949,6 +5656,21 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
             activityRail_->setActiveLeftIndex(5);
         }
         if (cicdPanel_) cicdPanel_->refreshAll();
+    } else if (actionId == QStringLiteral("panel.artifacts")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.artifacts"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.artifacts"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(6); }
+        if (artifactsPanel_) artifactsPanel_->refresh();
+    } else if (actionId == QStringLiteral("panel.policy")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.policy"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.policy"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(7); }
+        if (policyPanel_) policyPanel_->refresh();
+    } else if (actionId == QStringLiteral("panel.tools")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.tools"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.tools"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(8); }
+        if (toolsPanel_) toolsPanel_->refresh();
     } else if (actionId == QStringLiteral("new_tab")) {
         (void)openSurfaceAtomic(QStringLiteral("EditorTab"));
     } else if (actionId == QStringLiteral("new_terminal")) {
@@ -5092,6 +5814,9 @@ CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
         {QStringLiteral("new_window"), QStringLiteral("Window: Open Detached Secondary Window"), QStringLiteral("Ctrl+Shift+N")},
         {QStringLiteral("force_kill_surface"), QStringLiteral("Surface: Force Kill Active Surface & Process"), QStringLiteral("Ctrl+Alt+K")},
         {QStringLiteral("panel.cicd"), QStringLiteral("CI/CD: Focus Sovereign Air-Gapped CI/CD Engine"), QStringLiteral("Ctrl+Shift+B")},
+        {QStringLiteral("panel.artifacts"), QStringLiteral("Artifacts: Open Sealed Artifact Plane (ML-DSA-65)"), QStringLiteral("")},
+        {QStringLiteral("panel.policy"), QStringLiteral("Policy: Open Effective Policy-as-Data Inspector"), QStringLiteral("")},
+        {QStringLiteral("panel.tools"), QStringLiteral("Tools: Open Browsable Capability & Tool Inventory"), QStringLiteral("")},
         {QStringLiteral("index_workspace"), QStringLiteral("Index Workspace Graph"), QStringLiteral("")},
         {QStringLiteral("inspect_nhop"), QStringLiteral("Inspect N-Hop FFI Neighborhood"), QStringLiteral("")},
         {QStringLiteral("ecc_scrub"), QStringLiteral("Run ECC RS(4,2) Integrity Scrub"), QStringLiteral("")},
@@ -5148,6 +5873,44 @@ QString WrightMainWindow::resolveWorkspacePath(const QString& path) const {
     return QDir(workspaceRoot_).filePath(path);
 }
 
+bool WrightMainWindow::openMarkdownPreviewTab(const QString& title, const QString& markdown) {
+    if (!dockHost_) return false;
+    QString cleanTitle = title.trimmed();
+    if (cleanTitle.isEmpty()) cleanTitle = QStringLiteral("Artifact");
+    cleanTitle.replace(QLatin1Char('_'), QLatin1Char('-'));
+    const QString panelId = QStringLiteral("artifact-preview:") + cleanTitle;
+    if (auto* existingGrp = dockHost_->findGroupForPanel(panelId)) {
+        (void)dockHost_->focusPanel(panelId);
+        if (auto* view = qobject_cast<QPlainTextEdit*>(existingGrp->activeWidget())) {
+            view->setPlainText(markdown);
+        }
+        return true;
+    }
+    auto* view = new QPlainTextEdit(this);
+    view->setReadOnly(true);
+    view->setPlainText(markdown);
+    view->setFont(theme::monoFont(10));
+    view->setStyleSheet(QStringLiteral(
+        "QPlainTextEdit { background: #0B111E; color: #E2E8F0; border: none; padding: 12px; }"));
+    dock::DockTabGroup* edGrp = dockHost_->activeEditorGroup();
+    if (!edGrp) edGrp = dockHost_->rootGroup();
+    dockHost_->addPanelToGroup(
+        edGrp,
+        dock::DockPanel{
+            panelId,
+            cleanTitle.left(28),
+            icons::makeIcon(icons::IconId::SynthesisSpark, 13, QColor(0xa7, 0x8b, 0xfa)),
+            QStringLiteral("PQ"),
+            true,
+            dock::DockRole::Editor,
+            QStringLiteral("Read-only Sealed Artifact Preview: %1").arg(cleanTitle),
+            view,
+        },
+        true);
+    ensureWelcomePanelSync();
+    return true;
+}
+
 }  // namespace wright::ui
 
 // ============================================================================
@@ -5201,7 +5964,8 @@ void writeSandboxFile(const std::filesystem::path& p, const std::string& content
     const std::string s = p.string();
     if (s.rfind("/tmp/wright-m16-", 0) != 0
         && s.rfind("/tmp/wright-m22-", 0) != 0
-        && s.rfind("/tmp/wright-m23-", 0) != 0) {
+        && s.rfind("/tmp/wright-m23-", 0) != 0
+        && s.rfind("/tmp/wright-m24-", 0) != 0) {
         std::abort();
     }
     std::filesystem::create_directories(p.parent_path());
@@ -5440,7 +6204,7 @@ int runRealRepoFalsification(const QString& socketPath) {
 
     // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v2.0.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -6212,8 +6976,8 @@ int runDailyDriverM185Gate(const QString& socketPath) {
     }
 
     // 1. Version parity check: exact v2.0.0 on UI + Kernel
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)"))) {
         std::cerr << "FAIL F13.5: version skew title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -6759,8 +7523,8 @@ int runFlagshipV200Gate(const QString& sockPath) {
         std::cerr << "FAIL F15: connectKernel failed\n";
         return 1;
     }
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)"))) {
         std::cerr << "FAIL F15: v2.0.0 version parity failed: title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -6996,10 +7760,10 @@ int runFlagshipV200Gate(const QString& sockPath) {
     // F16: M21 RdeMuxRbacAndShells
     {
         // version parity
-        if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
-            !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
-            win.kernelVersion() != QStringLiteral("2.3.0")) {
-            std::cerr << "FAIL F16: version parity Wright RDE v2.3.0 (Kernel v2.3.0) not met\n"; return 1;
+        if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+            !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+            win.kernelVersion() != QStringLiteral("4.0.0")) {
+            std::cerr << "FAIL F16: version parity Wright MDE v4.0.0 (Kernel v4.0.0) not met\n"; return 1;
         }
         if (!win.rdePanel()) { std::cerr << "FAIL F16: RdeSessionsPanel missing\n"; return 1; }
         (void)win.dockHost()->focusPanel(QStringLiteral("panel.rde"));
@@ -7033,15 +7797,27 @@ int runFlagshipV200Gate(const QString& sockPath) {
         if (win.ptyPanel()) {
             win.ptyPanel()->setShellProfile(profs.first().id);
         }
-        // revoke a session cleanly decrements active count + frees slot
+        // revoke a non-bootstrap spawned session cleanly decrements active count + frees slot
         QString revokedId;
-        for (const auto& s : sessions) if (!s.revoked) { revokedId = s.sessionId; break; }
+        for (const auto& s : sessions) {
+            if (!s.revoked && s.sessionId != QStringLiteral("bootstrap-operator")) {
+                revokedId = s.sessionId;
+                break;
+            }
+        }
         const int beforeActive = active;
         if (!revokedId.isEmpty()) {
-            kc.rdeSessionRevoke(revokedId);
+            const bool revOk = kc.rdeSessionRevoke(revokedId);
             QList<wright::ipc::WrightKernelClient::RdeSession> after = kc.rdeListSessions();
             int afterActive = 0; for (const auto& s : after) if (!s.revoked) ++afterActive;
-            if (afterActive >= beforeActive) { std::cerr << "FAIL F16: revoke did not decrement active sessions\n"; return 1; }
+            if (!revOk || afterActive >= beforeActive) {
+                std::cerr << "FAIL F16: revoke did not decrement active sessions (revOk=" << revOk
+                          << " sid=" << revokedId.toStdString()
+                          << " before=" << beforeActive
+                          << " after=" << afterActive
+                          << " err=" << kc.lastError().toStdString() << ")\n";
+                return 1;
+            }
         }
         rde->refresh();
         // live Wayland capture
@@ -7052,7 +7828,7 @@ int runFlagshipV200Gate(const QString& sockPath) {
         const QPixmap shot = win.grab();
         if (!shot.save(capPath)) { std::cerr << "FAIL F16: failed saving " << capPath.toStdString() << "\n"; return 1; }
         std::cout << "VISUAL_CAPTURE_M21: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height() << ", " << QFileInfo(capPath).size() << " bytes)\n";
-        std::cout << "PASS F16: M21 RdeMuxRbacAndShells (K=16 SHM + RdeTier RBAC POLICY_BLOCKED + BLAKE3 audit + agnostic shells + Wright RDE v2.3.0) OK\n";
+        std::cout << "PASS F16: M21 RdeMuxRbacAndShells (K=16 SHM + RdeTier RBAC POLICY_BLOCKED + BLAKE3 audit + agnostic shells + Wright RDE v2.4.0) OK\n";
     }
 
     // H3: UI Stall Watchdog, >4 MiB Read-Only Data-Loss Guard & Interactive Shell Preservation
@@ -7234,7 +8010,7 @@ int runFlagshipV200Gate(const QString& sockPath) {
         }
         h5Win.stopOwnedDaemon();
         std::cout << "PASS H5: SIGKILL Daemon Recovery (pid1=" << pid1 << " -> pid2=" << pid2
-                  << ", ping=2.3.0 OK) + Clean Owned-Daemon Shutdown OK\n";
+                  << ", ping=2.4.0 OK) + Clean Owned-Daemon Shutdown OK\n";
     }
     return 0;
 }
@@ -7277,9 +8053,9 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
     QCoreApplication::processEvents();
 
     // 1. Version Parity Check
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
-        win.kernelVersion() != QStringLiteral("2.3.0")) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+        win.kernelVersion() != QStringLiteral("4.0.0")) {
         std::cerr << "FAIL F17: version parity mismatch title=" << win.windowTitle().toStdString()
                   << " status=" << win.statusBarText().toStdString() << "\n";
         return 1;
@@ -7373,7 +8149,7 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
         return 1;
     }
     const auto pingAfterSec = win.kernelClient().ping();
-    if (!pingAfterSec.ok || pingAfterSec.version != QStringLiteral("2.3.0")) {
+    if (!pingAfterSec.ok || pingAfterSec.version != QStringLiteral("4.0.0")) {
         std::cerr << "FAIL F17: closing secondary window disrupted primary daemon!\n";
         return 1;
     }
@@ -7595,7 +8371,7 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
         return 1;
     }
 
-    std::cout << "PASS F17: M22 AtomicSurfacesCrudAndCiCd (Atomic Open/Close/ForceKill 0-orphan + DetachedWindow + Explorer CRUD/OCC/TrashRestore + CiCdPanel DAG/Provenance/Rollback/PremiseBlock + Wright RDE v2.3.0) OK\n";
+    std::cout << "PASS F17: M22 AtomicSurfacesCrudAndCiCd (Atomic Open/Close/ForceKill 0-orphan + DetachedWindow + Explorer CRUD/OCC/TrashRestore + CiCdPanel DAG/Provenance/Rollback/PremiseBlock + Wright RDE v2.4.0) OK\n";
     return 0;
 }
 
@@ -7628,7 +8404,7 @@ int runM23SuperKernelSwarmGate(const QString& socketPath) {
     } box;
 
     // Seed sibling module files so Ring 1 Predictive Pre-Warmer warms real locality
-    std::string baseSwarmSrc = "// Wright RDE v2.3.0 10-Actor Swarm Merkle-AST Fixture\nmod sibling_helper;\n\n";
+    std::string baseSwarmSrc = "// Wright RDE v2.4.0 10-Actor Swarm Merkle-AST Fixture\nmod sibling_helper;\n\n";
     for (int i = 0; i < 10; ++i) {
         baseSwarmSrc += "pub fn lane_fn_" + std::to_string(i) + "(x: f128) -> f128 {\n    x + "
                         + std::to_string(i) + ".0\n}\n\n";
@@ -7647,10 +8423,10 @@ int runM23SuperKernelSwarmGate(const QString& socketPath) {
     }
     QCoreApplication::processEvents();
 
-    // 1. Strict Version Parity: Wright RDE v2.3.0 (Kernel v2.3.0)
-    if (!win.windowTitle().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)")) ||
-        win.kernelVersion() != QStringLiteral("2.3.0")) {
+    // 1. Strict Version Parity: Wright MDE v4.0.0 (Kernel v4.0.0)
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+        win.kernelVersion() != QStringLiteral("4.0.0")) {
         std::cerr << "FAIL F18: version parity mismatch title=" << win.windowTitle().toStdString()
                   << " status=" << win.statusBarText().toStdString() << "\n";
         return 1;
@@ -7848,6 +8624,8 @@ int runM23SuperKernelSwarmGate(const QString& socketPath) {
     if (win.ptyPanel()) {
         (void)win.ptyPanel()->cancelActiveJob(true);
     }
+    win.hide();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
 
     std::cout << "PASS F18: M23 SuperKernelBusLeasesSwarmAndRing1 (Zero-Poll eventfd Bus wakes="
               << win.busWakeCount() << " seq=#" << win.lastBusSeq()
@@ -7856,7 +8634,811 @@ int runM23SuperKernelSwarmGate(const QString& socketPath) {
               << " @" << leases.thermalTempC.toStdString()
               << "C + Ring1 IsolatedPanics=" << r1Stat.isolatedPanics
               << " Warmed=" << r1Stat.cacheWarmedTotal
-              << " + Wright RDE v2.3.0) OK\n";
+              << " + Wright RDE v2.4.0) OK\n";
+    return 0;
+}
+
+int runM24SwarmQuorumOptimizerGate(const QString& socketPath) {
+    using namespace wright::ui;
+    using namespace wright::ipc;
+
+    struct M24UiBox {
+        std::filesystem::path root;
+        M24UiBox() {
+            root = std::filesystem::path("/tmp") /
+                   ("wright-m24-ui-" + std::to_string(static_cast<long>(::getpid())) + "-" +
+                    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            std::filesystem::create_directories(root / "src");
+            std::filesystem::create_directories(root / ".wright");
+        }
+        ~M24UiBox() {
+            const std::string s = root.string();
+            if (s.rfind("/tmp/wright-m24-", 0) == 0) {
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+            }
+        }
+        M24UiBox(const M24UiBox&) = delete;
+        M24UiBox& operator=(const M24UiBox&) = delete;
+        [[nodiscard]] QString qpath(const char* rel = nullptr) const {
+            return rel ? QString::fromStdString((root / rel).string())
+                       : QString::fromStdString(root.string());
+        }
+    } box;
+
+    const std::string baseSrc =
+        "// Wright RDE v2.4.0 SwarmPipeline + M-of-N Quorum Quarantine Fixture\n"
+        "pub fn lane_alpha(x: f128) -> f128 {\n"
+        "    x + 1.0\n"
+        "}\n\n"
+        "pub fn lane_beta(x: f128) -> f128 {\n"
+        "    x + 2.0\n"
+        "}\n\n"
+        "pub fn lane_gamma(x: f128) -> f128 {\n"
+        "    x + 3.0\n"
+        "}\n";
+    writeSandboxFile(box.root / "src" / "swarm_dag_kernel.rs", baseSrc);
+
+    WrightMainWindow win(socketPath, box.qpath());
+    win.resize(1440, 900);
+    win.show();
+    if (!win.ensureKernelConnected(false)) {
+        std::cerr << "FAIL F19: could not connect to test daemon at " << socketPath.toStdString() << "\n";
+        return 1;
+    }
+    QCoreApplication::processEvents();
+
+    // 1. Strict Version Parity: Wright MDE v4.0.0 (Kernel v4.0.0)
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
+        win.kernelVersion() != QStringLiteral("4.0.0")) {
+        std::cerr << "FAIL F19: version parity mismatch title=" << win.windowTitle().toStdString()
+                  << " status=" << win.statusBarText().toStdString() << "\n";
+        return 1;
+    }
+
+    auto& kc = win.kernelClient();
+
+    // 2. Spawn poisoned subordinate NmiWorker + enroll genuinely independent out-of-band VerifierNode principal
+    WrightKernelClient::RdeSession poisonSess;
+    WrightKernelClient::RdeSession verSess;
+    QString sessErr;
+    if (!kc.rdeSessionOpen(QStringLiteral("nmi-poison-f19"), QStringLiteral("NmiWorker"), 1, QStringLiteral("f19 poison"), false, poisonSess, sessErr)) {
+        std::cerr << "FAIL F19: rdeSessionOpen(nmi-poison-f19) failed: " << sessErr.toStdString() << "\n";
+        return 1;
+    }
+    const QString kernelBin = WrightMainWindow::findKernelBinaryPath();
+    const QString principalsDbPath = QFileInfo(socketPath).absolutePath() + QStringLiteral("/principals.db");
+    const QString verSecretPath = box.qpath("verifier_f19.secret");
+    {
+        QProcess enrollProc;
+        enrollProc.start(
+            kernelBin,
+            {QStringLiteral("enroll-principal"),
+             QStringLiteral("--actor"),
+             QStringLiteral("verifier-f19"),
+             QStringLiteral("--role"),
+             QStringLiteral("VerifierNode"),
+             QStringLiteral("--tier"),
+             QStringLiteral("2"),
+             QStringLiteral("--principals-db"),
+             principalsDbPath,
+             QStringLiteral("--secret-out"),
+             verSecretPath});
+        if (!enrollProc.waitForFinished(5000) || enrollProc.exitStatus() != QProcess::NormalExit ||
+            enrollProc.exitCode() != 0) {
+            std::cerr << "FAIL F19: enroll-principal failed: "
+                      << enrollProc.readAllStandardError().toStdString() << "\n";
+            return 1;
+        }
+    }
+    QString verSecret;
+    {
+        QFile sf(verSecretPath);
+        if (!sf.open(QIODevice::ReadOnly)) {
+            std::cerr << "FAIL F19: failed reading verifier secret\n";
+            return 1;
+        }
+        verSecret = QString::fromUtf8(sf.readAll()).trimmed();
+    }
+
+    // 3. Live SwarmPipeline DAG: 2 clean disjoint workers + 1 Premise-poisoned worker -> Auto-Revocation + 2-of-2 QuorumProposal
+    QString editA = QString::fromStdString(baseSrc);
+    editA.replace(QStringLiteral("x + 1.0"), QStringLiteral("x * 3.0 + 10.0"));
+    QString editB = QString::fromStdString(baseSrc);
+    editB.replace(QStringLiteral("x + 2.0"), QStringLiteral("x * 3.0 + 20.0"));
+    QString editPoison = QString::fromStdString(baseSrc);
+    editPoison.replace(QStringLiteral("pub fn lane_gamma(x: f128) -> f128"), QStringLiteral("pub fn lane_gamma(x: f64) -> f64"));
+
+    std::vector<WrightKernelClient::SwarmTaskSpecInput> dagTasks;
+    {
+        WrightKernelClient::SwarmTaskSpecInput t;
+        t.taskId = QStringLiteral("edit_alpha");
+        t.name = QStringLiteral("Clean Lane Alpha");
+        t.actorId = QStringLiteral("nmi-clean-a");
+        t.role = QStringLiteral("NmiWorker");
+        t.kind = QStringLiteral("OverlayEdit");
+        t.relPath = QStringLiteral("src/swarm_dag_kernel.rs");
+        t.content = editA;
+        t.thermalWeight = 2;
+        dagTasks.push_back(std::move(t));
+    }
+    {
+        WrightKernelClient::SwarmTaskSpecInput t;
+        t.taskId = QStringLiteral("edit_beta");
+        t.name = QStringLiteral("Clean Lane Beta");
+        t.actorId = QStringLiteral("nmi-clean-b");
+        t.role = QStringLiteral("NmiWorker");
+        t.kind = QStringLiteral("OverlayEdit");
+        t.relPath = QStringLiteral("src/swarm_dag_kernel.rs");
+        t.content = editB;
+        t.thermalWeight = 2;
+        dagTasks.push_back(std::move(t));
+    }
+    {
+        WrightKernelClient::SwarmTaskSpecInput t;
+        t.taskId = QStringLiteral("poison_gamma");
+        t.name = QStringLiteral("Poisoned f128->f64");
+        t.actorId = QStringLiteral("nmi-poison-f19");
+        t.role = QStringLiteral("NmiWorker");
+        t.kind = QStringLiteral("OverlayEdit");
+        t.relPath = QStringLiteral("src/swarm_dag_kernel.rs");
+        t.content = editPoison;
+        t.thermalWeight = 3;
+        dagTasks.push_back(std::move(t));
+    }
+    {
+        WrightKernelClient::SwarmTaskSpecInput t;
+        t.taskId = QStringLiteral("verify_ast");
+        t.name = QStringLiteral("Premise AST Gate");
+        t.actorId = QStringLiteral("verifier-f19");
+        t.role = QStringLiteral("VerifierNode");
+        t.kind = QStringLiteral("VerifyPremise");
+        t.dependsOn = {QStringLiteral("edit_alpha"), QStringLiteral("edit_beta")};
+        t.thermalWeight = 1;
+        dagTasks.push_back(std::move(t));
+    }
+    {
+        WrightKernelClient::SwarmTaskSpecInput t;
+        t.taskId = QStringLiteral("merge_quorum");
+        t.name = QStringLiteral("Propose 2-of-2 Quorum");
+        t.actorId = QStringLiteral("verifier-f19");
+        t.role = QStringLiteral("VerifierNode");
+        t.kind = QStringLiteral("MergeQuorum");
+        t.dependsOn = {QStringLiteral("verify_ast"), QStringLiteral("poison_gamma")};
+        t.requiredM = 2;
+        t.eligibleN = 2;
+        t.requireHumanSigner = true;
+        t.summary = QStringLiteral("F19 clean 2-actor merge (poisoned worker quarantined)");
+        t.thermalWeight = 1;
+        dagTasks.push_back(std::move(t));
+    }
+
+    const auto runRes = kc.swarmPipelineRun(box.qpath(), QStringLiteral("f19-swarm-dag"), dagTasks, false, 30000);
+    if (!runRes.ok || runRes.quorumProposalId.isEmpty() ||
+        !runRes.containedActors.contains(QStringLiteral("nmi-poison-f19")) ||
+        runRes.revokedSessionsTotal < 1) {
+        std::cerr << "FAIL F19: swarmPipelineRun failed or missed containment: ok=" << runRes.ok
+                  << " status=" << runRes.status.toStdString()
+                  << " quorum=" << runRes.quorumProposalId.toStdString()
+                  << " contained=" << runRes.containedActors.size()
+                  << " err=" << runRes.error.toStdString() << "\n";
+        return 1;
+    }
+    const QString qid = runRes.quorumProposalId;
+
+    // Canonical disk must remain 100% untouched before Quorum commit!
+    if (readSandboxFile(box.root / "src" / "swarm_dag_kernel.rs") != baseSrc) {
+        std::cerr << "FAIL F19: canonical disk mutated before Quorum commit\n";
+        return 1;
+    }
+
+    // 4. Quorum Enforcement: commit BEFORE quorum met must fail QUORUM_NOT_MET (0 disk mutation)
+    const auto earlyCommit = kc.quorumCommit(qid, QStringLiteral("premature commit"));
+    if (earlyCommit.ok || earlyCommit.code != QStringLiteral("QUORUM_NOT_MET")) {
+        std::cerr << "FAIL F19: premature quorumCommit should fail QUORUM_NOT_MET (got ok="
+                  << earlyCommit.ok << " code=" << earlyCommit.code.toStdString() << ")\n";
+        return 1;
+    }
+    if (readSandboxFile(box.root / "src" / "swarm_dag_kernel.rs") != baseSrc) {
+        std::cerr << "FAIL F19: premature quorumCommit mutated disk\n";
+        return 1;
+    }
+
+    // 5. Attest 1/2 via independently enrolled VerifierNode principal (Tier 2) — still OPEN awaiting HumanOperator (Tier 3)
+    {
+        WrightKernelClient verCli;
+        if (!verCli.connectToKernel(socketPath, 3000, false)) {
+            std::cerr << "FAIL F19: verifier client connect failed\n";
+            return 1;
+        }
+        verCli.setSessionToken(QString());
+        if (!verCli.rdePrincipalAuth(verSecret, QStringLiteral("f19 verifier"), verSess, sessErr)) {
+            std::cerr << "FAIL F19: verifier rdePrincipalAuth failed: " << sessErr.toStdString() << "\n";
+            return 1;
+        }
+        verCli.setSessionToken(verSess.sessionToken);
+        const auto vAtt = verCli.quorumAttest(qid, QStringLiteral("APPROVE"), QStringLiteral("AST + Premise PASS"));
+        if (!vAtt.ok || vAtt.state != QStringLiteral("OPEN") || vAtt.approvals != 1) {
+            std::cerr << "FAIL F19: VerifierNode attest failed: state=" << vAtt.state.toStdString()
+                      << " approvals=" << vAtt.approvals << " err=" << vAtt.error.toStdString() << "\n";
+            return 1;
+        }
+        verCli.disconnectFromKernel();
+    }
+
+    // 6. Query Ring 1 Module C Combinatorial Thermal/Load Optimizer (dT/dt)
+    const std::vector<WrightKernelClient::OptimizerTaskHint> optHints{
+        {QStringLiteral("heavy_build"), 800, 3, 4},
+        {QStringLiteral("cool_verify"), 80, 1, 1},
+    };
+    const auto optPlan = kc.rdeOptimizerPlan(optHints);
+    if (!optPlan.ok || optPlan.regime.isEmpty() || optPlan.thermalSlopeCPerS.isEmpty() ||
+        optPlan.predictedTempC.isEmpty() || optPlan.orderedTaskIds.size() != 2) {
+        std::cerr << "FAIL F19: rdeOptimizerPlan failed: err=" << optPlan.error.toStdString() << "\n";
+        return 1;
+    }
+
+    // 7. Focus RdeSessionsPanel -> 5th Sub-Tab (Quorum & Swarm DAG), click [Approve (T3)] & [Commit Quorum]
+    if (!win.rdePanel()) {
+        std::cerr << "FAIL F19: RdeSessionsPanel missing\n";
+        return 1;
+    }
+    if (auto* g = win.dockHost()->findGroupForPanel(QStringLiteral("panel.rde"))) {
+        g->setVisible(true);
+    }
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.rde"));
+    win.rdePanel()->setWorkspaceRoot(box.qpath());
+    win.rdePanel()->selectQuorumSwarmTab();
+    QCoreApplication::processEvents();
+
+    if (!win.rdePanel()->selectQuorumProposal(qid)) {
+        std::cerr << "FAIL F19: proposal " << qid.toStdString() << " not visible in Quorum table\n";
+        return 1;
+    }
+    win.rdePanel()->approveQuorumButton()->click();
+    QCoreApplication::processEvents();
+    const auto afterApprove = kc.quorumGet(qid);
+    if (!afterApprove.ok || afterApprove.state != QStringLiteral("QUORUM_MET") || !afterApprove.humanSigned) {
+        std::cerr << "FAIL F19: [Approve (T3)] button did not transition to QUORUM_MET (state="
+                  << afterApprove.state.toStdString() << ")\n";
+        return 1;
+    }
+
+    (void)win.rdePanel()->selectQuorumProposal(qid);
+    win.rdePanel()->commitQuorumButton()->click();
+    QCoreApplication::processEvents();
+    const auto afterCommit = kc.quorumGet(qid);
+    if (!afterCommit.ok || afterCommit.state != QStringLiteral("COMMITTED") || afterCommit.commitTxHash.isEmpty()) {
+        std::cerr << "FAIL F19: [Commit Quorum] button did not transition to COMMITTED (state="
+                  << afterCommit.state.toStdString() << ")\n";
+        return 1;
+    }
+
+    // Verify canonical disk file contains BOTH merged clean edits & ZERO poisoned f64!
+    const std::string mergedDisk = readSandboxFile(box.root / "src" / "swarm_dag_kernel.rs");
+    if (mergedDisk.find("x * 3.0 + 10.0") == std::string::npos ||
+        mergedDisk.find("x * 3.0 + 20.0") == std::string::npos ||
+        mergedDisk.find("f64") != std::string::npos) {
+        std::cerr << "FAIL F19: merged canonical disk content invalid\n";
+        return 1;
+    }
+
+    // Open committed merged kernel file in main editor + capture live 1440x900 screenshot
+    (void)win.openFileInViewport(box.qpath("src/swarm_dag_kernel.rs"), false);
+    win.rdePanel()->selectQuorumSwarmTab();
+    (void)win.rdePanel()->selectQuorumProposal(qid);
+    win.hideBanner();
+    win.statusBar()->clearMessage();
+    win.resize(1440, 900);
+    for (int i = 0; i < 6; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    QCoreApplication::processEvents();
+
+    const QString qSummary = win.rdePanel()->quorumSummaryText();
+    if (!qSummary.contains(QStringLiteral("Optimizer:")) ||
+        !qSummary.contains(QStringLiteral("dT/dt:")) ||
+        !qSummary.contains(QStringLiteral("T_pred:")) ||
+        !qSummary.contains(QStringLiteral("Contained:"))) {
+        std::cerr << "FAIL F19: Quorum & Swarm DAG summary strip missing fields: " << qSummary.toStdString() << "\n";
+        return 1;
+    }
+    if (win.rdePanel()->quorumRowCount() < 1 || win.rdePanel()->swarmDagRowCount() < 5) {
+        std::cerr << "FAIL F19: Quorum/Swarm tables under-populated (quorum="
+                  << win.rdePanel()->quorumRowCount()
+                  << " swarm=" << win.rdePanel()->swarmDagRowCount() << ")\n";
+        return 1;
+    }
+
+    const QString capPath = QStringLiteral("/mnt/kira1/build/wright-sde/m24_swarm_quorum_optimizer.png");
+    const QPixmap shot = win.grab();
+    if (shot.width() != 1440 || shot.height() != 900 || !shot.save(capPath)) {
+        std::cerr << "FAIL F19: visual capture failed (" << shot.width() << "x" << shot.height() << ")\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M24: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height()
+              << ", " << QFileInfo(capPath).size() << " bytes)\n";
+
+    // Clean teardown of sessions, bus wake notifier & surfaces
+    (void)kc.rdeSessionRevoke(verSess.sessionId);
+    win.detachBusWake();
+    if (win.hasBusWake()) {
+        std::cerr << "FAIL F19: busWakeNotifier_ leaked after detachBusWake()\n";
+        return 1;
+    }
+    win.closeAllOwnedSurfaces(true);
+    if (win.ptyPanel()) {
+        (void)win.ptyPanel()->cancelActiveJob(true);
+    }
+    win.hide();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+
+    std::cout << "PASS F19: M24 SwarmPipelineOptimizerAndQuorum (DAG status=" << runRes.status.toStdString()
+              << " Contained=" << runRes.containedActors.size()
+              << " Revoked=" << runRes.revokedSessionsTotal
+              << " Quorum=" << qid.toStdString() << "[COMMITTED]"
+              << " Optimizer=" << optPlan.regime.toStdString()
+              << " dT/dt=" << optPlan.thermalSlopeCPerS.toStdString()
+              << " T_pred=" << optPlan.predictedTempC.toStdString()
+              << "C + Wright MDE v4.0.0) OK\n";
+    return 0;
+}
+
+/// F20: M25–M28 Frontier Post-Quantum (`ML-DSA-65` + `TLS 1.3 X25519MLKEM768`), Sec/Def,
+/// Air-Gapped PQ-Signed CI/CD, Operational Super System Closed-Loop Handoff & Wright MDE Deck Gate.
+int runM25ToM28FrontierMdePqGate(const QString& socketPath) {
+    M16Sandbox box("m28_frontier_f20");
+    writeSandboxFile(box.root / "flight_fw.bin", "\x7f" "ELF-wright-mde-v4-flight");
+    writeSandboxFile(box.root / "artifact.txt", "wright-frontier-cicd-v4\n");
+    writeSandboxFile(
+        box.root / ".wright" / "ci.json",
+        "{\n"
+        "  \"name\": \"f20-frontier-ci\",\n"
+        "  \"version\": \"4.0.0\",\n"
+        "  \"default_deploy_dir\": \".wright/releases\",\n"
+        "  \"stages\": [\n"
+        "    { \"id\": \"prem\", \"phase\": \"VERIFY_PREMISE\", \"depends_on\": [] },\n"
+        "    { \"id\": \"seccomp_chk\", \"phase\": \"TEST\", \"depends_on\": [\"prem\"], \"command\": \"python3\", "
+        "\"args\": [\"-c\", \"import ctypes, errno, socket\\ntry:\\n socket.socket(socket.AF_INET, socket.SOCK_STREAM)\\n raise SystemExit(2)\\nexcept PermissionError:\\n pass\\nlibc = ctypes.CDLL('libc.so.6', use_errno=True)\\nassert libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM\\nprint('F20_SECCOMP_OK')\\n\"] },\n"
+        "    { \"id\": \"pkg\", \"phase\": \"PACKAGE\", \"depends_on\": [\"seccomp_chk\"], \"artifacts\": [\"artifact.txt\"] },\n"
+        "    { \"id\": \"dep\", \"phase\": \"DEPLOY_LOCAL\", \"depends_on\": [\"pkg\"] }\n"
+        "  ]\n"
+        "}\n");
+
+    WrightMainWindow win(socketPath, box.qpath());
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.ensureKernelConnected(false)) {
+        std::cerr << "FAIL F20: could not connect to test daemon at " << socketPath.toStdString() << "\n";
+        return 1;
+    }
+    if (!win.mdePanel() || !win.rdePanel() || !win.cicdPanel()) {
+        std::cerr << "FAIL F20: required MDE/RDE/CI-CD panels missing\n";
+        return 1;
+    }
+
+    auto& kc = win.kernelClient();
+
+    // 1. Post-Quantum & Sec/Def Posture + ML-DSA-65 Audit Checkpoint Sign & Verify (+ tamper negative)
+    const auto posture = kc.pqPostureStatus();
+    if (!posture.ok || !posture.backendVerified || posture.signatureAlg != QStringLiteral("ML-DSA-65") ||
+        posture.tlsProtocol != QStringLiteral("TLSv1.3") ||
+        posture.tlsHybridGroup != QStringLiteral("X25519MLKEM768") ||
+        !posture.spkiPinning || !posture.zeroRttDisabled || !posture.auditChainValid ||
+        !posture.ring1SeccompEnforced || !posture.cicdAirgapSeccomp) {
+        std::cerr << "FAIL F20: PQ/SecDef posture invalid (alg=" << posture.signatureAlg.toStdString()
+                  << " tls=" << posture.tlsProtocol.toStdString()
+                  << " grp=" << posture.tlsHybridGroup.toStdString()
+                  << " err=" << posture.error.toStdString() << ")\n";
+        return 1;
+    }
+    const auto secProbe = kc.ring1ProbeSeccomp();
+    if (!secProbe.ok || !secProbe.allEperm) {
+        std::cerr << "FAIL F20: Ring 1 seccomp probe failed\n";
+        return 1;
+    }
+    const auto ck = kc.pqSignAuditCheckpoint();
+    if (!ck.ok || ck.alg != QStringLiteral("ML-DSA-65") || ck.signatureHex.size() != 3309 * 2) {
+        std::cerr << "FAIL F20: pqSignAuditCheckpoint failed: " << ck.error.toStdString() << "\n";
+        return 1;
+    }
+    const auto ckOk = kc.pqVerifyReceipt(ck.alg, ck.domain, ck.root, ck.signatureHex, ck.publicPem);
+    const auto ckBad = kc.pqVerifyReceipt(ck.alg, ck.domain, QString(64, QLatin1Char('0')), ck.signatureHex, ck.publicPem);
+    if (!ckOk.ok || !ckOk.valid || !ckBad.ok || ckBad.valid) {
+        std::cerr << "FAIL F20: ML-DSA-65 checkpoint verify positive/negative gate failed\n";
+        return 1;
+    }
+
+    // 2. Frontier CI/CD: Seccomp socket+ptrace EPERM + ML-DSA-65 signed PACKAGE + DEPLOY_LOCAL + cicd_verify_release
+    const auto ciStart = kc.cicdRunStart(box.qpath(), {}, true);
+    if (!ciStart.ok || ciStart.runId.isEmpty()) {
+        std::cerr << "FAIL F20: cicdRunStart failed: " << ciStart.error.toStdString() << "\n";
+        return 1;
+    }
+    QString ciReleaseId;
+    const auto ciDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (std::chrono::steady_clock::now() < ciDeadline) {
+        const auto st = kc.cicdRunStatus(ciStart.runId);
+        if (st.ok && (st.status == QStringLiteral("PASSED") || st.status == QStringLiteral("FAILED"))) {
+            if (st.status != QStringLiteral("PASSED")) {
+                std::cerr << "FAIL F20: Frontier CI/CD run FAILED (run_id=" << ciStart.runId.toStdString() << ")\n";
+                return 1;
+            }
+            ciReleaseId = st.releaseId;
+            break;
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    if (ciReleaseId.isEmpty()) {
+        std::cerr << "FAIL F20: CI/CD run did not produce promoted release_id\n";
+        return 1;
+    }
+    const auto ciVer = kc.cicdVerifyRelease(box.qpath(), ciReleaseId);
+    if (!ciVer.ok || !ciVer.verified || !ciVer.blake3Valid || !ciVer.dbLedgerValid ||
+        !ciVer.pqValid || ciVer.pqAlg != QStringLiteral("ML-DSA-65")) {
+        std::cerr << "FAIL F20: cicdVerifyRelease failed: " << ciVer.detail.toStdString()
+                  << " err=" << ciVer.error.toStdString() << "\n";
+        return 1;
+    }
+
+    // 3. Live PQ-TLS 1.3 Mesh Peering (State A blocked -> State B TLSv1.3|X25519MLKEM768|ML-DSA-65 + batch receipt)
+    const QString peerFp(64, QLatin1Char('7'));
+    if (!kc.syncRegisterPeer(box.qpath(), QStringLiteral("peer-f20"), QStringLiteral("org-alpha"),
+                             peerFp, {QStringLiteral("MerkleAstDelta")}).ok) {
+        std::cerr << "FAIL F20: syncRegisterPeer failed\n";
+        return 1;
+    }
+    if (!kc.syncQueueDelta(box.qpath(), QStringLiteral("peer-f20"), QStringLiteral("MerkleAstDelta"),
+                           QString(64, QLatin1Char('a')), QString(64, QLatin1Char('b')),
+                           QStringLiteral("{\"nodes\":5}")).ok) {
+        std::cerr << "FAIL F20: syncQueueDelta failed\n";
+        return 1;
+    }
+    const auto tlsBlocked = kc.syncMeshTlsExchange(box.qpath(), box.qpath());
+    if (tlsBlocked.ok) {
+        std::cerr << "FAIL F20: syncMeshTlsExchange succeeded while in AirGappedStateA!\n";
+        return 1;
+    }
+    if (!kc.syncSetState(box.qpath(), QStringLiteral("PeeredMeshStateB")).ok) {
+        std::cerr << "FAIL F20: syncSetState(StateB) failed\n";
+        return 1;
+    }
+    const auto tlsOk = kc.syncMeshTlsExchange(box.qpath(), box.qpath());
+    if (!tlsOk.ok || !tlsOk.tlsClientPosture.startsWith(QStringLiteral("TLSv1.3|X25519MLKEM768|ML-DSA-65|")) ||
+        tlsOk.deltasApplied != 1 || tlsOk.pqAlg != QStringLiteral("ML-DSA-65")) {
+        std::cerr << "FAIL F20: State B PQ-TLS 1.3 exchange failed: posture="
+                  << tlsOk.tlsClientPosture.toStdString() << " err=" << tlsOk.error.toStdString() << "\n";
+        return 1;
+    }
+    const auto batchVer = kc.pqVerifyReceipt(
+        tlsOk.pqAlg, tlsOk.pqDomain, tlsOk.pqRoot, tlsOk.pqSignatureHex, tlsOk.pqPublicPem);
+    if (!batchVer.ok || !batchVer.valid) {
+        std::cerr << "FAIL F20: PQ-TLS batch ML-DSA-65 receipt verification failed\n";
+        return 1;
+    }
+    if (!kc.syncSetState(box.qpath(), QStringLiteral("AirGappedStateA")).ok) {
+        std::cerr << "FAIL F20: syncSetState(StateA) restore failed\n";
+        return 1;
+    }
+
+    // 4. Flight Recorder + Modality Switch + MDE Federation (Enrolled Verifier) + Twin Shock + Compliance Cert
+    if (!kc.modalitySwitch(box.qpath(), QStringLiteral("AerospaceCad"), QStringLiteral("f20-frontier")).ok) {
+        std::cerr << "FAIL F20: modalitySwitch(AerospaceCad) failed\n";
+        return 1;
+    }
+    if (!kc.flightRecordEvent(box.qpath(), QStringLiteral("flight-f20-1"), QStringLiteral("verify_and_package"),
+                              QString(64, QLatin1Char('1')), QString(64, QLatin1Char('2')), 0).ok) {
+        std::cerr << "FAIL F20: flightRecordEvent failed\n";
+        return 1;
+    }
+
+    const QString kernelBin = WrightMainWindow::findKernelBinaryPath();
+    const QString principalsDbPath = QFileInfo(socketPath).absolutePath() + QStringLiteral("/principals.db");
+    const QString verSecretPath = box.qpath("verifier_f20.secret");
+    {
+        QProcess enrollProc;
+        enrollProc.start(
+            kernelBin,
+            {QStringLiteral("enroll-principal"), QStringLiteral("--actor"), QStringLiteral("verifier-f20"),
+             QStringLiteral("--role"), QStringLiteral("VerifierNode"), QStringLiteral("--tier"), QStringLiteral("2"),
+             QStringLiteral("--principals-db"), principalsDbPath, QStringLiteral("--secret-out"), verSecretPath});
+        if (!enrollProc.waitForFinished(5000) || enrollProc.exitStatus() != QProcess::NormalExit ||
+            enrollProc.exitCode() != 0) {
+            std::cerr << "FAIL F20: enroll-principal failed\n";
+            return 1;
+        }
+    }
+    QString verSecret;
+    {
+        QFile sf(verSecretPath);
+        if (!sf.open(QIODevice::ReadOnly)) return 1;
+        verSecret = QString::fromUtf8(sf.readAll()).trimmed();
+    }
+    wright::ipc::WrightKernelClient verCli;
+    if (!verCli.connectToKernel(socketPath)) return 1;
+    wright::ipc::WrightKernelClient::RdeSession verSess;
+    QString authErr;
+    if (!verCli.rdePrincipalAuth(verSecret, QStringLiteral("f20-org-alpha"), verSess, authErr) ||
+        verSess.keyFingerprint.size() != 64) {
+        std::cerr << "FAIL F20: verifier rdePrincipalAuth failed: " << authErr.toStdString() << "\n";
+        return 1;
+    }
+    verCli.setSessionToken(verSess.sessionToken);
+
+    if (!kc.mdeFederationEnrollOrg(box.qpath(), QStringLiteral("org-alpha"), QStringLiteral("Alpha Aerospace"),
+                                   QStringLiteral("alpha.local"), verSess.keyFingerprint, 3).ok ||
+        !kc.mdeFederationPropose(box.qpath(), QStringLiteral("oss-f20-v4"), QStringLiteral("flight_fw.bin"),
+                                 QString(64, QLatin1Char('e')), QStringLiteral("org-alpha"), 1).ok) {
+        std::cerr << "FAIL F20: MDE federation enroll/propose failed\n";
+        return 1;
+    }
+    const auto fedAtt = verCli.mdeFederationAttest(
+        box.qpath(), QStringLiteral("oss-f20-v4"), QStringLiteral("org-alpha"), true, QStringLiteral("f20-verified"));
+    if (!fedAtt.ok || fedAtt.state != QStringLiteral("VERIFIED") || fedAtt.pqAlg != QStringLiteral("ML-DSA-65")) {
+        std::cerr << "FAIL F20: MDE federation attest failed (state=" << fedAtt.state.toStdString()
+                  << " err=" << fedAtt.error.toStdString() << ")\n";
+        return 1;
+    }
+    verCli.disconnectFromKernel();
+
+    if (!kc.mdeTwinUpsertNode(box.qpath(), QStringLiteral("sup-ti"), QStringLiteral("org-alpha"),
+                              QStringLiteral("Supplier"), QStringLiteral("Titanium Mill"),
+                              QStringLiteral("100"), QStringLiteral("60"), QStringLiteral("450")).ok ||
+        !kc.mdeTwinUpsertNode(box.qpath(), QStringLiteral("fac-wing"), QStringLiteral("org-alpha"),
+                              QStringLiteral("Factory"), QStringLiteral("Airframe Plant"),
+                              QStringLiteral("80"), QStringLiteral("40"), QStringLiteral("1200")).ok ||
+        !kc.mdeTwinUpsertCorridor(box.qpath(), QStringLiteral("cor-1"), QStringLiteral("sup-ti"),
+                                  QStringLiteral("fac-wing"), 2, QStringLiteral("100"),
+                                  QStringLiteral("1.0"), QStringLiteral("15")).ok) {
+        std::cerr << "FAIL F20: MDE Digital Twin upsert failed\n";
+        return 1;
+    }
+
+    // Commit Human Tier-3 Quorum + Issue PQ-Signed DO-178C Compliance Certificate
+    const auto ov = kc.vcsOverlayOpen(box.qpath(), QStringLiteral("human-m"));
+    if (!ov.ok || !kc.vcsOverlayPut(ov.overlayId, QStringLiteral("handoff_note.txt"), QStringLiteral("v4-frontier\n")).ok) {
+        std::cerr << "FAIL F20: overlay stage failed\n";
+        return 1;
+    }
+    const auto qp = kc.quorumPropose(
+        box.qpath(), QStringLiteral("MultiFilePatch"), {ov.overlayId}, 1, 1, true, QStringLiteral("F20 OSS gate"));
+    if (!qp.ok || !kc.quorumAttest(qp.proposalId, QStringLiteral("APPROVE"), QStringLiteral("human-t3")).ok ||
+        !kc.quorumCommit(qp.proposalId, QStringLiteral("F20 quorum commit")).ok) {
+        std::cerr << "FAIL F20: quorum commit failed\n";
+        return 1;
+    }
+    if (!kc.mdePolicyRegisterRule(box.qpath(), QStringLiteral("do178c-f20"), QStringLiteral("DO-178C"),
+                                  QStringLiteral("AerospaceCad"), QStringLiteral("Human + Airgap + Twin"),
+                                  true, true, 0, QStringLiteral("70.0")).ok) {
+        std::cerr << "FAIL F20: mdePolicyRegisterRule failed\n";
+        return 1;
+    }
+    const auto cert = kc.mdePolicyEvaluate(
+        box.qpath(), QStringLiteral("cert-f20-1"), QStringLiteral("DO-178C"),
+        QStringLiteral("oss-f20-v4"), qp.proposalId);
+    if (!cert.ok || !cert.passed || cert.pqAlg != QStringLiteral("ML-DSA-65")) {
+        std::cerr << "FAIL F20: mdePolicyEvaluate failed (passed=" << cert.passed
+                  << " err=" << cert.error.toStdString() << ")\n";
+        return 1;
+    }
+
+    // 5. Operational Super System Closed-Loop Handoff (Flight + Compliance + Quorum + ML-DSA-65 + TOCTOU)
+    const auto ossSeal = kc.superSystemSealHandoff(
+        box.qpath(), QStringLiteral("oss-f20-v4"), QStringLiteral("flight-ctrl-01"), qp.proposalId,
+        QString(64, QLatin1Char('c')), {{QStringLiteral("firmware"), QStringLiteral("flight_fw.bin")}},
+        QStringLiteral("flight-f20-1"), QStringLiteral("cert-f20-1"));
+    if (!ossSeal.ok || ossSeal.pqAlg != QStringLiteral("ML-DSA-65") ||
+        ossSeal.flightRunId != QStringLiteral("flight-f20-1") ||
+        ossSeal.complianceCertId != QStringLiteral("cert-f20-1")) {
+        std::cerr << "FAIL F20: superSystemSealHandoff failed: " << ossSeal.error.toStdString() << "\n";
+        return 1;
+    }
+    const auto ossVer = kc.superSystemVerifyHandoff(box.qpath(), QStringLiteral("oss-f20-v4"));
+    if (!ossVer.ok || !ossVer.verified || !ossVer.macValid || !ossVer.pqValid) {
+        std::cerr << "FAIL F20: superSystemVerifyHandoff clean check failed: " << ossVer.detail.toStdString() << "\n";
+        return 1;
+    }
+    writeSandboxFile(box.root / "flight_fw.bin", "\x7f" "ELF-TAMPERED");
+    const auto ossDrift = kc.superSystemVerifyHandoff(box.qpath(), QStringLiteral("oss-f20-v4"));
+    if (!ossDrift.ok || ossDrift.verified) {
+        std::cerr << "FAIL F20: superSystemVerifyHandoff missed TOCTOU drift!\n";
+        return 1;
+    }
+    writeSandboxFile(box.root / "flight_fw.bin", "\x7f" "ELF-wright-mde-v4-flight");
+
+    // 6. Exercise WrightMdePanel UI (All 4 Tabs + Shock Sim + PQ Audit Checkpoint + Sovereignty Kill-Switch)
+    if (auto* g = win.dockHost()->findGroupForPanel(QStringLiteral("panel.mde"))) {
+        g->setVisible(true);
+    }
+    (void)win.dockHost()->focusPanel(QStringLiteral("panel.mde"));
+    win.mdePanel()->setWorkspaceRoot(box.qpath());
+    win.mdePanel()->refresh();
+    win.mdePanel()->setShockTarget(QStringLiteral("sup-ti"));
+    win.mdePanel()->runShockSimulation();
+    win.mdePanel()->sealPqAuditCheckpoint();
+    QCoreApplication::processEvents();
+
+    if (win.mdePanel()->orgRowCount() < 1 || win.mdePanel()->twinNodeRowCount() < 2 ||
+        win.mdePanel()->complianceCertRowCount() < 1 ||
+        !win.mdePanel()->pqAuditReceiptText().contains(QStringLiteral("ML-DSA-65 VERIFIED"))) {
+        std::cerr << "FAIL F20: WrightMdePanel tables/PQ receipt under-populated (orgs="
+                  << win.mdePanel()->orgRowCount() << " nodes=" << win.mdePanel()->twinNodeRowCount()
+                  << " certs=" << win.mdePanel()->complianceCertRowCount()
+                  << " ckpt=" << win.mdePanel()->pqAuditReceiptText().toStdString() << ")\n";
+        return 1;
+    }
+
+    // Engage Sovereignty Kill-Switch via UI -> verify CI/CD deploy, rollback & OSS handoff are ALL blocked!
+    win.mdePanel()->toggleSovereigntyKillSwitch();
+    QCoreApplication::processEvents();
+    if (!win.mdePanel()->isKillSwitchActive()) {
+        std::cerr << "FAIL F20: Sovereignty Kill-Switch did not engage\n";
+        return 1;
+    }
+    if (kc.cicdRunStart(box.qpath(), {}, true).ok ||
+        kc.cicdRollback(box.qpath(), ciReleaseId).ok ||
+        kc.superSystemSealHandoff(box.qpath(), QStringLiteral("oss-halted"), QStringLiteral("flight-ctrl-01"),
+                                  qp.proposalId, QString(64, QLatin1Char('c')),
+                                  {{QStringLiteral("firmware"), QStringLiteral("flight_fw.bin")}}).ok) {
+        std::cerr << "FAIL F20: Sovereignty Kill-Switch failed to block CD/rollback/OSS handoff!\n";
+        return 1;
+    }
+    // Disarm kill-switch cleanly
+    win.mdePanel()->toggleSovereigntyKillSwitch();
+    QCoreApplication::processEvents();
+    if (win.mdePanel()->isKillSwitchActive()) {
+        std::cerr << "FAIL F20: Sovereignty Kill-Switch did not disarm\n";
+        return 1;
+    }
+
+    // 7. Capture 1440x900 visual receipt of populated Wright MDE Command Deck (Tab 4 PQ Trust & Sec/Def)
+    win.mdePanel()->selectTab(3);
+    win.hideBanner();
+    win.statusBar()->clearMessage();
+    win.resize(1440, 900);
+    for (int i = 0; i < 4; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+    const QString capPath = QStringLiteral("/mnt/kira1/build/wright-sde/m28_mde_frontier_deck.png");
+    const QPixmap shot = win.grab();
+    if (shot.width() != 1440 || shot.height() != 900 || !shot.save(capPath)) {
+        std::cerr << "FAIL F20: visual capture failed (" << shot.width() << "x" << shot.height() << ")\n";
+        return 1;
+    }
+    std::cout << "VISUAL_CAPTURE_M28: " << capPath.toStdString() << " (" << shot.width() << "x" << shot.height()
+              << ", " << QFileInfo(capPath).size() << " bytes)\n";
+
+    (void)kc.rdeSessionRevoke(verSess.sessionId);
+    win.detachBusWake();
+    win.closeAllOwnedSurfaces(true);
+    win.hide();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+
+    std::cout << "PASS F20: M25-M28 FrontierPqTlsSecDefCiCdMdeAndOss ("
+              << "PQ=" << posture.signatureAlg.toStdString()
+              << " TLS=" << tlsOk.tlsClientPosture.toStdString()
+              << " CiCdPqRelease=" << ciReleaseId.toStdString()
+              << " OssBundle=oss-f20-v4[ML-DSA-65+TOCTOU+Flight+DO-178C]"
+              << " KillSwitchGate=VERIFIED) OK\n";
+    return 0;
+}
+
+int runM29DailyDriverFrontierGate(const QString& socketPath) {
+    M16Sandbox sb("m29");
+    const QString wsRoot = QString::fromStdString(sb.root.string());
+    WrightMainWindow win(socketPath, wsRoot);
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.connectKernel()) {
+        std::cerr << "FAIL F21: connectKernel failed\n";
+        return 1;
+    }
+    win.setWorkspaceRoot(wsRoot);
+
+    // 1. Sealed Artifact Plane: upsert -> PQ ML-DSA-65 verify -> Tier-3 approve -> UI table & preview tab!
+    auto& kc = win.kernelClient();
+    const auto up = kc.artifactUpsert(
+        wsRoot,
+        QStringLiteral("plan-f21"),
+        QStringLiteral("Plan"),
+        QStringLiteral("M29 Daily Driver Plan"),
+        QStringLiteral("run-f21"),
+        QStringLiteral("# M29 Frontier Plan\n- Sealed Artifact Plane\n- Policy-as-Data\n- Tools Inventory\n"),
+        true);
+    if (!up.ok || up.summary.revision != 1 || up.summary.pqAlg != QStringLiteral("ML-DSA-65")) {
+        std::cerr << "FAIL F21: artifact_upsert failed (" << up.error.toStdString() << ")\n";
+        return 1;
+    }
+    const auto ver = kc.artifactVerify(wsRoot, QStringLiteral("plan-f21"));
+    if (!ver.ok || !ver.verified || !ver.macValid || !ver.pqValid) {
+        std::cerr << "FAIL F21: artifact_verify failed (" << ver.error.toStdString() << ")\n";
+        return 1;
+    }
+    const auto staleRev = kc.artifactReview(wsRoot, QStringLiteral("plan-f21"), 99, true, QStringLiteral("stale"));
+    if (staleRev.ok) {
+        std::cerr << "FAIL F21: stale expected_rev approval MUST be rejected\n";
+        return 1;
+    }
+    const auto appr = kc.artifactReview(wsRoot, QStringLiteral("plan-f21"), 1, true, QStringLiteral("Approved by M"));
+    if (!appr.ok || appr.summary.approvalState != QStringLiteral("APPROVED")) {
+        std::cerr << "FAIL F21: artifact_review approve failed (state="
+                  << appr.summary.approvalState.toStdString() << ", err=" << appr.error.toStdString() << ")\n";
+        return 1;
+    }
+    win.activityRail()->artifactsButton()->click();
+    QCoreApplication::processEvents();
+    if (!win.artifactsPanel() || win.artifactsPanel()->artifactRowCount() < 1 ||
+        !win.artifactsPanel()->selectArtifact(QStringLiteral("plan-f21"))) {
+        std::cerr << "FAIL F21: WrightArtifactsPanel did not display sealed artifact\n";
+        return 1;
+    }
+    win.artifactsPanel()->openSelectedInEditor();
+    QCoreApplication::processEvents();
+
+    // 2. Policy-as-Data: Ring 0 .env DENY cannot be relaxed; monotonic tightening works!
+    if (!win.policyPanel()) {
+        std::cerr << "FAIL F21: WrightPolicyPanel missing\n";
+        return 1;
+    }
+    const auto envRes = win.policyPanel()->probeTarget(QStringLiteral("FilePath"), QStringLiteral(".env"));
+    if (!envRes.ok || envRes.decision != QStringLiteral("DENY") ||
+        envRes.winningScope != QStringLiteral("Ring0Invariant")) {
+        std::cerr << "FAIL F21: .env MUST resolve DENY at Ring0Invariant (got "
+                  << envRes.decision.toStdString() << " / " << envRes.winningScope.toStdString() << ")\n";
+        return 1;
+    }
+    const auto illegalAllow = kc.policyMatrixSetOverride(
+        wsRoot, QStringLiteral("bad-relax"), QStringLiteral("FilePath"), QStringLiteral(".env"),
+        QStringLiteral("ALLOW"), QStringLiteral("attempt-relax"));
+    if (illegalAllow.ok) {
+        std::cerr << "FAIL F21: workspace ALLOW override MUST be rejected\n";
+        return 1;
+    }
+    const auto tighten = kc.policyMatrixSetOverride(
+        wsRoot, QStringLiteral("lock-curl"), QStringLiteral("ToolCommand"), QStringLiteral("curl*"),
+        QStringLiteral("DENY"), QStringLiteral("airgap-workspace-tighten"));
+    if (!tighten.ok) {
+        std::cerr << "FAIL F21: monotonic DENY override failed (" << tighten.error.toStdString() << ")\n";
+        return 1;
+    }
+    const auto curlRes = win.policyPanel()->probeTarget(QStringLiteral("ToolCommand"), QStringLiteral("curl"));
+    if (!curlRes.ok || curlRes.decision != QStringLiteral("DENY") ||
+        curlRes.winningScope != QStringLiteral("WorkspaceOverride")) {
+        std::cerr << "FAIL F21: tightened curl override did not resolve DENY\n";
+        return 1;
+    }
+    win.activityRail()->policyButton()->click();
+    QCoreApplication::processEvents();
+    if (!win.policyPanel() || win.policyPanel()->overrideRowCount() < 1 || win.policyPanel()->postureRowCount() < 1) {
+        std::cerr << "FAIL F21: WrightPolicyPanel did not render posture + overrides\n";
+        return 1;
+    }
+
+    // 3. Browsable Tools Inventory + live effective grant column!
+    if (!win.toolsPanel()) {
+        std::cerr << "FAIL F21: WrightToolsPanel missing\n";
+        return 1;
+    }
+    win.activityRail()->toolsButton()->click();
+    win.toolsPanel()->setSearchQueryAndRefresh(QStringLiteral("cargo"));
+    QCoreApplication::processEvents();
+    if (!win.toolsPanel() || win.toolsPanel()->totalIndexedCount() == 0) {
+        std::cerr << "FAIL F21: WrightToolsPanel did not load indexed capabilities\n";
+        return 1;
+    }
+
+    win.detachBusWake();
+    win.closeAllOwnedSurfaces(true);
+    win.hide();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    std::cout << "PASS F21: M29 DailyDriverFrontier (SealedArtifact[ML-DSA-65+OCC+Preview] + "
+              << "MonotonicPolicyMatrix[.env=DENY+curl*=DENY] + ToolsInventory[indexed="
+              << win.toolsPanel()->totalIndexedCount() << "] + ActivityRail) OK\n";
     return 0;
 }
 
@@ -7875,8 +9457,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("2.3.0")) {
-        std::cerr << "FAIL: expected kernel version 2.3.0, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("4.0.0")) {
+        std::cerr << "FAIL: expected kernel version 4.0.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -7898,7 +9480,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright RDE v2.3.0 (Kernel v2.3.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }
@@ -8288,42 +9870,43 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     }
 
     constexpr int kIters = 200;
-    std::vector<uint64_t> pingKernUs, pingRttUs, premKernUs, premRttUs;
-    pingKernUs.reserve(kIters);
-    pingRttUs.reserve(kIters);
-    premKernUs.reserve(kIters);
-    premRttUs.reserve(kIters);
+    std::vector<uint64_t> pingKernNs, pingRttNs, premKernNs, premRttNs;
+    pingKernNs.reserve(kIters);
+    pingRttNs.reserve(kIters);
+    premKernNs.reserve(kIters);
+    premRttNs.reserve(kIters);
 
     for (int i = 0; i < kIters; ++i) {
         const auto pr = cli.ping();
         if (!pr.ok) return 1;
-        pingKernUs.push_back(static_cast<uint64_t>(cli.lastKernelUs()));
-        pingRttUs.push_back(static_cast<uint64_t>(cli.lastRttUs()));
+        pingKernNs.push_back(cli.lastKernelNs());
+        pingRttNs.push_back(static_cast<uint64_t>(cli.lastRttUs() * 1000.0 + 0.5));
     }
     for (int i = 0; i < kIters; ++i) {
         const auto vr = cli.validatePremise(cleanPatch);
         if (!vr.ok) return 1;
-        premKernUs.push_back(static_cast<uint64_t>(cli.lastKernelUs()));
-        premRttUs.push_back(static_cast<uint64_t>(cli.lastRttUs()));
+        premKernNs.push_back(cli.lastKernelNs());
+        premRttNs.push_back(static_cast<uint64_t>(cli.lastRttUs() * 1000.0 + 0.5));
     }
 
-    const uint64_t pk50 = percentile(pingKernUs, 0.50);
-    const uint64_t pk99 = percentile(pingKernUs, 0.99);
-    const uint64_t pr50 = percentile(pingRttUs, 0.50);
-    const uint64_t pr99 = percentile(pingRttUs, 0.99);
-    const uint64_t vk50 = percentile(premKernUs, 0.50);
-    const uint64_t vk99 = percentile(premKernUs, 0.99);
-    const uint64_t vr50 = percentile(premRttUs, 0.50);
-    const uint64_t vr99 = percentile(premRttUs, 0.99);
+    const uint64_t pk50Ns = percentile(pingKernNs, 0.50);
+    const uint64_t pk99Ns = percentile(pingKernNs, 0.99);
+    const uint64_t pr50Ns = percentile(pingRttNs, 0.50);
+    const uint64_t pr99Ns = percentile(pingRttNs, 0.99);
+    const uint64_t vk50Ns = percentile(premKernNs, 0.50);
+    const uint64_t vk99Ns = percentile(premKernNs, 0.99);
+    const uint64_t vr50Ns = percentile(premRttNs, 0.50);
+    const uint64_t vr99Ns = percentile(premRttNs, 0.99);
 
-    win.updateStatusBar(pk50, pr50);
+    win.updateStatusBar(pk50Ns / 1000ULL, pr50Ns / 1000ULL);
     std::cout << "SHM_UI_BENCH (N=" << kIters << "):\n";
-    std::cout << "  ping | kernel_us p50=" << pk50 << " p99=" << pk99
-              << " | rtt_us p50=" << pr50 << " p99=" << pr99 << "\n";
-    std::cout << "  validate_premise | kernel_us p50=" << vk50 << " p99=" << vk99
-              << " | rtt_us p50=" << vr50 << " p99=" << vr99 << "\n";
-    if (!cli.isShmAttached() || pr50 >= 5 || vr50 >= 5) {
-        std::cerr << "FAIL F6 SLA: SHM p50 >= 5 us (ping=" << pr50 << ", premise=" << vr50 << ")\n";
+    std::cout << "  ping | kernel_ns p50=" << pk50Ns << " p99=" << pk99Ns
+              << " | rtt_ns p50=" << pr50Ns << " p99=" << pr99Ns << "\n";
+    std::cout << "  validate_premise | kernel_ns p50=" << vk50Ns << " p99=" << vk99Ns
+              << " | rtt_ns p50=" << vr50Ns << " p99=" << vr99Ns << "\n";
+    if (!cli.isShmAttached() || pr50Ns >= 5000 || vr50Ns >= 5000) {
+        std::cerr << "FAIL F6 SLA: SHM p50 >= 5000 ns (ping=" << pr50Ns
+                  << " ns, premise=" << vr50Ns << " ns)\n";
         return 1;
     }
 
@@ -8376,10 +9959,22 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     if (runM23SuperKernelSwarmGate(win.socketPath()) != 0) {
         return 1;
     }
+    reclaimWindowBuffers();
+    if (runM24SwarmQuorumOptimizerGate(win.socketPath()) != 0) {
+        return 1;
+    }
+    reclaimWindowBuffers();
+    if (runM25ToM28FrontierMdePqGate(win.socketPath()) != 0) {
+        return 1;
+    }
+    reclaimWindowBuffers();
+    if (runM29DailyDriverFrontierGate(win.socketPath()) != 0) {
+        return 1;
+    }
 
     // Flush wl_surface.destroy to Wayland compositor first, allow wl_buffer.release roundtrip, then reclaim arenas before VmRSS gate
     reclaimWindowBuffers();
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
     reclaimWindowBuffers();
 
     const double uiRss = readVmRssMiB(QStringLiteral("/proc/self/status"));
@@ -8426,9 +10021,11 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
 
 int main(int argc, char** argv) {
 #ifdef __GLIBC__
-    // Bound glibc arenas and cap dynamic mmap threshold so >4 MiB buffers munmap immediately.
+    // Bound glibc arenas and direct-mmap >= 32 KiB buffers so temporary QImages,
+    // AST graphs, syntax buffers, and IPC frames munmap straight back to the OS.
     ::mallopt(M_ARENA_MAX, 2);
-    ::mallopt(M_MMAP_THRESHOLD, 512 * 1024);
+    ::mallopt(M_MMAP_THRESHOLD, 32 * 1024);
+    ::mallopt(M_TRIM_THRESHOLD, 32 * 1024);
 #endif
     bool smokeTestArg = false;
     bool interactiveTestArg = false;

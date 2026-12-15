@@ -1805,13 +1805,37 @@ fn run_bounded_native_tool_cancellable(
     let mut cmd = Command::new(tool_name);
     cmd.args(args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .env("LC_ALL", "C")
         .env("WRIGHT_BUILD_JOBS", concurrency_cap.to_string())
         .env("CARGO_BUILD_JOBS", concurrency_cap.to_string())
         .env("CMAKE_BUILD_PARALLEL_LEVEL", concurrency_cap.to_string())
-        .env("NO_PROXY", "*");
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in [
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "LD_LIBRARY_PATH",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "GOPATH",
+        "GOCACHE",
+        "GOMODCACHE",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            cmd.env(k, v);
+        }
+    }
 
     // SAFETY: Async-signal-safe `setpgid(0, 0)` puts child in isolated process group for clean reaping.
     unsafe {

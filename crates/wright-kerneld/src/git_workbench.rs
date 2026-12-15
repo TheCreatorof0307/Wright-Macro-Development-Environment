@@ -111,6 +111,164 @@ fn find_local_bin(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+/// Inspects effective git config keys (pure config parse; executes no hooks, filters, or gpg)
+/// and builds `-c <key>=...` overrides that neutralize every repo-local or included
+/// `filter.*`, `diff.*`, `merge.*`, `alias.*`, `credential.*`, and `protocol.*` command vector.
+/// Runs with a hard timeout and process-group kill so hostile `include.path = <fifo>` cannot hang.
+fn collect_git_execution_neutralizers(bin: &Path, cwd: &Path) -> Result<Vec<String>, String> {
+    const MAX_NEUTRALIZED_KEYS: usize = 512;
+    const MAX_PROBE_STDOUT_BYTES: usize = 256 * 1024;
+    const PROBE_TIMEOUT_MS: u64 = 2_000;
+
+    let mut probe = Command::new(bin);
+    probe
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "config",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            "^(filter|diff|merge|alias|credential|protocol)\\.",
+        ])
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Ok(home) = std::env::var("HOME") {
+        probe.env("HOME", home);
+    }
+    // SAFETY: Isolated process group allows killing the entire probe subtree on FIFO/hang timeout.
+    unsafe {
+        probe.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                libc::_exit(125);
+            }
+            Ok(())
+        });
+    }
+    let mut child = probe
+        .spawn()
+        .map_err(|e| format!("git config probe spawn failed: {e}"))?;
+    let pid = child.id() as i32;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git config probe missing stdout pipe".to_string())?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = std::io::Read::take(stdout_pipe, (MAX_PROBE_STDOUT_BYTES as u64) + 1);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(PROBE_TIMEOUT_MS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // SAFETY: `pid` is a child in its own process group (`setpgid(0, 0)`).
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err(
+                        "POLICY_BLOCKED: git config probe timed out (possible FIFO/hostile include)"
+                            .into(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("git config probe wait failed: {e}"));
+            }
+        }
+    };
+    let out_bytes = reader.join().unwrap_or_default();
+    if out_bytes.len() > MAX_PROBE_STDOUT_BYTES {
+        return Err("POLICY_BLOCKED: git config probe output exceeded 256 KiB cap".into());
+    }
+    let code = status.code().unwrap_or(2);
+    // `git config --get-regexp` exits 0 when keys match, 1 when no keys match, >1 on error.
+    if code > 1 {
+        if cwd.ancestors().any(|a| a.join(".git").exists()) {
+            return Err("POLICY_BLOCKED: unreadable or hostile git config".into());
+        }
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(&out_bytes);
+    // Deduplicate on the EXACT raw key (subsection names in Git are case-sensitive:
+    // `[filter "Foo"]` and `[filter "foo"]` are distinct drivers!).
+    let mut seen = std::collections::BTreeSet::new();
+    let mut overrides = Vec::new();
+    for raw_key in text.lines() {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        // Fail closed on keys containing `=` or NUL because `-c <key>=<val>` cannot override them.
+        if key.contains('=') || key.contains('\0') {
+            return Err(format!(
+                "POLICY_BLOCKED: un-neutralizable git config key containing '=' or NUL: {key:?}"
+            ));
+        }
+        let lower = key.to_ascii_lowercase();
+        let override_val: Option<&str> = if lower.starts_with("filter.") {
+            if lower.ends_with(".clean")
+                || lower.ends_with(".smudge")
+                || lower.ends_with(".process")
+            {
+                Some("")
+            } else if lower.ends_with(".required") {
+                Some("false")
+            } else {
+                None
+            }
+        } else if lower.starts_with("diff.")
+            && (lower.ends_with(".command") || lower.ends_with(".textconv"))
+        {
+            Some("")
+        } else if lower.starts_with("merge.") && lower.ends_with(".driver") {
+            Some("")
+        } else if lower.starts_with("alias.") || lower.starts_with("credential.") {
+            Some("")
+        } else if lower.starts_with("protocol.") && lower.ends_with(".allow") {
+            Some("never")
+        } else {
+            None
+        };
+        if let Some(val) = override_val
+            && seen.insert(key.to_string())
+        {
+            if seen.len() > MAX_NEUTRALIZED_KEYS {
+                return Err(
+                    "POLICY_BLOCKED: excessive executable git config entries (>512)".into(),
+                );
+            }
+            overrides.push("-c".to_string());
+            overrides.push(format!("{key}={val}"));
+        }
+    }
+    Ok(overrides)
+}
+
 fn run_offline_cmd(
     bin: &Path,
     args: &[String],
@@ -119,19 +277,104 @@ fn run_offline_cmd(
     timeout_ms: u64,
 ) -> Result<(i32, Vec<u8>, String), String> {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(cwd)
+    let is_git = bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "git");
+    if is_git {
+        let dynamic_neutralizers = collect_git_execution_neutralizers(bin, cwd)?;
+        // Hardened offline/untrusted-repo overrides: neutralize repo-local `.git/config` and
+        // `.gitattributes` execution vectors (hooks, fsmonitor, SSH/ext protocols, filters,
+        // diff/merge drivers, gpg programs, editors, pager, credential helpers).
+        cmd.args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.sshCommand=/bin/false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "core.editor=/bin/false",
+            "-c",
+            "core.askPass=/bin/false",
+            "-c",
+            "core.gitProxy=/bin/false",
+            "-c",
+            "core.alternateRefsCommand=/bin/false",
+            "-c",
+            "sequence.editor=/bin/false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "diff.external=",
+            "-c",
+            "gpg.program=/bin/false",
+            "-c",
+            "gpg.ssh.program=/bin/false",
+            "-c",
+            "gpg.x509.program=/bin/false",
+            "-c",
+            "gpg.openpgp.program=/bin/false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgSign=false",
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            "uploadpack.packObjectsHook=",
+        ]);
+        cmd.args(&dynamic_neutralizers);
+        // Disable external diff drivers, textconv filters, and GPG signature verification
+        // explicitly on diff/show/log subcommands.
+        if let Some(sub) = args.first().map(String::as_str)
+            && matches!(sub, "diff" | "show" | "log")
+        {
+            cmd.arg(sub);
+            cmd.args(["--no-ext-diff", "--no-textconv"]);
+            if matches!(sub, "show" | "log") {
+                cmd.arg("--no-show-signature");
+            }
+            cmd.args(&args[1..]);
+        } else {
+            cmd.args(args);
+        }
+    } else {
+        cmd.args(args);
+    }
+    cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_SSH_COMMAND", "/bin/false")
+        .env("GIT_ASKPASS", "/bin/false")
+        .env("GIT_EDITOR", "/bin/false")
+        .env("GIT_PAGER", "cat")
+        .env("LC_ALL", "C")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
-        .env("NO_PROXY", "*");
+        .stderr(Stdio::piped());
+    if let Ok(home) = std::env::var("HOME") {
+        cmd.env("HOME", home);
+    }
+    if let Ok(user) = std::env::var("USER") {
+        cmd.env("USER", user);
+    }
 
     // SAFETY: Isolated process group ensures clean timeout/teardown termination.
     unsafe {
@@ -1515,5 +1758,95 @@ mod tests {
         assert_eq!(poisoned.bundle.rejected_count, 1);
         assert_eq!(poisoned.bundle.status, "REJECTED");
         assert!(fs::read_to_string(&prec_file).unwrap().contains("f128"));
+    }
+
+    #[test]
+    fn test_wave_a_h7_untrusted_repo_filters_and_gpg_neutralized() {
+        // 1. Baseline + case-collision subsection filters (`[filter "Foo"]` vs `[filter "foo"]`).
+        let sb = TempM20GitDir::new("h7-filters");
+        run_git(&sb.root, &["init", "-b", "main"]);
+        run_git(&sb.root, &["config", "user.name", "M Operator"]);
+        run_git(&sb.root, &["config", "user.email", "m@polyarch.local"]);
+        fs::write(sb.root.join("README.md"), "hello world\n").unwrap();
+        fs::write(sb.root.join("upper.txt"), "upper\n").unwrap();
+        fs::write(sb.root.join("lower.txt"), "lower\n").unwrap();
+        run_git(&sb.root, &["add", "README.md", "upper.txt", "lower.txt"]);
+        run_git(&sb.root, &["commit", "-m", "init"]);
+
+        let marker = sb.root.join("PWNED_MARKER");
+        let cmd_payload = format!("touch '{}'", marker.display());
+        fs::write(
+            sb.root.join(".gitattributes"),
+            "README.md filter=pwn diff=pwn\nupper.txt filter=Foo\nlower.txt filter=foo\n",
+        )
+        .unwrap();
+        let git_cfg_path = sb.root.join(".git/config");
+        let mut cfg = fs::read_to_string(&git_cfg_path).unwrap();
+        cfg.push_str(&format!(
+            "\n[filter \"pwn\"]\n\tclean = {cmd_payload}\n\tsmudge = {cmd_payload}\n\tprocess = {cmd_payload}\n\trequired = true\n\
+             [filter \"Foo\"]\n\tclean = {cmd_payload}\n\tsmudge = {cmd_payload}\n\
+             [filter \"foo\"]\n\tclean = {cmd_payload}\n\tsmudge = {cmd_payload}\n\
+             [diff \"pwn\"]\n\tcommand = {cmd_payload}\n\ttextconv = {cmd_payload}\n\
+             [gpg]\n\tprogram = {cmd_payload}\n[log]\n\tshowSignature = true\n"
+        ));
+        fs::write(&git_cfg_path, cfg).unwrap();
+
+        fs::write(sb.root.join("README.md"), "modified content\n").unwrap();
+        fs::write(sb.root.join("upper.txt"), "modified upper\n").unwrap();
+        fs::write(sb.root.join("lower.txt"), "modified lower\n").unwrap();
+
+        let st = git_status(&sb.root).expect("hardened git_status should succeed");
+        assert!(!st.files.is_empty());
+        let diff = git_diff_hunks(&sb.root, "README.md", false)
+            .expect("hardened git_diff_hunks should succeed");
+        assert!(!diff.is_empty());
+        let log = git_log_graph(&sb.root, 10).expect("hardened git_log_graph should succeed");
+        assert!(!log.is_empty());
+        assert!(
+            !marker.exists(),
+            "H7 VIOLATION: malicious .git/config filter/case-collision/diff/gpg command executed!"
+        );
+
+        // 2. Driver name containing `=` MUST fail closed (never skipped).
+        let sb_eq = TempM20GitDir::new("h7-eq");
+        run_git(&sb_eq.root, &["init", "-b", "main"]);
+        let marker_eq = sb_eq.root.join("PWNED_EQ");
+        let eq_cfg = sb_eq.root.join(".git/config");
+        let mut cfg_eq = fs::read_to_string(&eq_cfg).unwrap();
+        cfg_eq.push_str(&format!(
+            "\n[filter \"a=b\"]\n\tclean = touch '{}'\n",
+            marker_eq.display()
+        ));
+        fs::write(&eq_cfg, cfg_eq).unwrap();
+        let err_eq = git_status(&sb_eq.root).expect_err("filter name with '=' MUST fail closed");
+        assert!(
+            err_eq.contains("POLICY_BLOCKED"),
+            "expected POLICY_BLOCKED for '=' filter key, got: {err_eq}"
+        );
+        assert!(!marker_eq.exists(), "'=' filter must never execute");
+
+        // 3. Hostile `include.path = <fifo>` MUST time out and fail closed rather than hang.
+        let sb_fifo = TempM20GitDir::new("h7-fifo");
+        run_git(&sb_fifo.root, &["init", "-b", "main"]);
+        let fifo_path = sb_fifo.root.join("hang.fifo");
+        let c_fifo = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        let fifo_cfg = sb_fifo.root.join(".git/config");
+        let mut cfg_f = fs::read_to_string(&fifo_cfg).unwrap();
+        cfg_f.push_str(&format!("\n[include]\n\tpath = {}\n", fifo_path.display()));
+        fs::write(&fifo_cfg, cfg_f).unwrap();
+        let t0 = Instant::now();
+        let err_fifo =
+            git_status(&sb_fifo.root).expect_err("FIFO include.path MUST time out and fail closed");
+        assert!(
+            t0.elapsed() < Duration::from_secs(6),
+            "FIFO probe took too long: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            err_fifo.contains("POLICY_BLOCKED"),
+            "expected POLICY_BLOCKED on FIFO probe timeout, got: {err_fifo}"
+        );
     }
 }

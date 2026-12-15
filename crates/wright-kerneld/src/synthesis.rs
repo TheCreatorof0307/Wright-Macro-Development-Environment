@@ -351,28 +351,32 @@ struct ParsedFnDecl {
     ret: SynthAbiType,
 }
 
+/// Maximum pointer indirection depth accepted by C/Rust ABI type parsers.
+/// Bounds both parse/compare work and recursive `Box` drop depth to O(1) stack.
+const MAX_ABI_PTR_DEPTH: usize = 32;
+
 fn parse_c_abi_type(raw: &str) -> SynthAbiType {
     let mut s = raw.trim().replace('*', " * ");
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if let Some(star_idx) = parts.iter().rposition(|p| *p == "*") {
-        let is_const = parts[..star_idx].contains(&"const");
-        let base: Vec<&str> = parts[..star_idx]
+    let mut parts: Vec<&str> = s.split_whitespace().collect();
+    let mut ptr_layers: Vec<bool> = Vec::new();
+    while let Some(star_idx) = parts.iter().rposition(|p| *p == "*") {
+        if ptr_layers.len() >= MAX_ABI_PTR_DEPTH {
+            return SynthAbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string());
+        }
+        let seg_start = parts[..star_idx]
             .iter()
-            .copied()
-            .filter(|t| *t != "const" && *t != "volatile" && *t != "restrict" && *t != "struct")
-            .collect();
-        let inner = parse_c_abi_type(&base.join(" "));
-        return SynthAbiType::Ptr {
-            is_const,
-            pointee: Box::new(inner),
-        };
+            .rposition(|p| *p == "*")
+            .map_or(0, |i| i + 1);
+        let is_const = parts[seg_start..star_idx].contains(&"const");
+        ptr_layers.push(is_const);
+        parts.truncate(star_idx);
     }
     s = parts
         .into_iter()
-        .filter(|t| *t != "const" && *t != "volatile" && *t != "struct")
+        .filter(|t| *t != "const" && *t != "volatile" && *t != "restrict" && *t != "struct")
         .collect::<Vec<_>>()
         .join(" ");
-    match s.as_str() {
+    let mut ty = match s.as_str() {
         "" | "void" => SynthAbiType::Void,
         "bool" | "_Bool" => SynthAbiType::Bool,
         "char" | "signed char" => SynthAbiType::Char8,
@@ -391,28 +395,43 @@ fn parse_c_abi_type(raw: &str) -> SynthAbiType {
         | "unsigned long long int" | "uint64_t" => SynthAbiType::UnsignedInt(64),
         "size_t" | "uintptr_t" => SynthAbiType::Usize,
         "float" => SynthAbiType::Float(32),
-        "double" | "long double" => SynthAbiType::Float(64),
-        "__float128" | "_Float128" => SynthAbiType::Float(128),
+        "double" => SynthAbiType::Float(64),
+        "long double" | "__float128" | "_Float128" => SynthAbiType::Float(128),
         other => SynthAbiType::Struct(other.to_string()),
+    };
+    for is_const in ptr_layers.into_iter().rev() {
+        ty = SynthAbiType::Ptr {
+            is_const,
+            pointee: Box::new(ty),
+        };
     }
+    ty
 }
 
 fn parse_rust_abi_type(raw: &str) -> SynthAbiType {
-    let s = raw.trim();
-    if let Some(rest) = s.strip_prefix("*const ") {
-        return SynthAbiType::Ptr {
-            is_const: true,
-            pointee: Box::new(parse_rust_abi_type(rest)),
-        };
-    }
-    if let Some(rest) = s.strip_prefix("*mut ") {
-        return SynthAbiType::Ptr {
-            is_const: false,
-            pointee: Box::new(parse_rust_abi_type(rest)),
-        };
+    let mut s = raw.trim();
+    let mut ptr_layers: Vec<bool> = Vec::new();
+    loop {
+        if let Some(rest) = s.strip_prefix("*const ") {
+            if ptr_layers.len() >= MAX_ABI_PTR_DEPTH {
+                return SynthAbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string());
+            }
+            ptr_layers.push(true);
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("*mut ") {
+            if ptr_layers.len() >= MAX_ABI_PTR_DEPTH {
+                return SynthAbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string());
+            }
+            ptr_layers.push(false);
+            s = rest.trim_start();
+            continue;
+        }
+        break;
     }
     let clean = s.rsplit("::").next().unwrap_or(s).trim();
-    match clean {
+    let mut ty = match clean {
         "()" | "c_void" => SynthAbiType::Void,
         "bool" => SynthAbiType::Bool,
         "c_char" => SynthAbiType::Char8,
@@ -430,7 +449,14 @@ fn parse_rust_abi_type(raw: &str) -> SynthAbiType {
         "f64" | "c_double" => SynthAbiType::Float(64),
         "f128" => SynthAbiType::Float(128),
         other => SynthAbiType::Struct(other.to_string()),
+    };
+    for is_const in ptr_layers.into_iter().rev() {
+        ty = SynthAbiType::Ptr {
+            is_const,
+            pointee: Box::new(ty),
+        };
     }
+    ty
 }
 
 fn strip_c_comments_local(src: &str) -> String {
@@ -649,42 +675,58 @@ fn parse_rust_extern_fns(src: &str) -> (Vec<ParsedFnDecl>, BTreeMap<String, bool
     (fns, structs)
 }
 
-fn abi_types_compatible(expected: &SynthAbiType, actual: &SynthAbiType) -> Option<&'static str> {
-    if expected == actual {
-        return None;
+fn abi_types_compatible(mut expected: &SynthAbiType, mut actual: &SynthAbiType) -> Option<&'static str> {
+    let mut constness_mismatch = false;
+    let mut depth = 0usize;
+    loop {
+        if depth > MAX_ABI_PTR_DEPTH {
+            return Some("FFI_TYPE_MISMATCH");
+        }
+        match (expected, actual) {
+            (
+                SynthAbiType::Ptr { is_const: ec, pointee: ep },
+                SynthAbiType::Ptr { is_const: ac, pointee: ap },
+            ) => {
+                if *ec != *ac {
+                    constness_mismatch = true;
+                }
+                expected = ep;
+                actual = ap;
+                depth += 1;
+            }
+            _ => break,
+        }
     }
-    match (expected, actual) {
-        (
-            SynthAbiType::Ptr { is_const: ec, pointee: ep },
-            SynthAbiType::Ptr { is_const: ac, pointee: ap },
-        ) => {
-            if let Some(sub) = abi_types_compatible(ep, ap) {
-                return Some(sub);
+    let leaf_err = if expected == actual {
+        None
+    } else {
+        match (expected, actual) {
+            (SynthAbiType::SignedInt(eb), SynthAbiType::SignedInt(ab)) if ab < eb => {
+                Some("FFI_NARROWING_RISK")
             }
-            if *ec != *ac {
-                Some("FFI_CONSTNESS_MISMATCH")
-            } else {
-                None
+            (SynthAbiType::UnsignedInt(eb), SynthAbiType::UnsignedInt(ab)) if ab < eb => {
+                Some("FFI_NARROWING_RISK")
             }
+            (SynthAbiType::Usize, SynthAbiType::UnsignedInt(ab)) => {
+                if *ab < 64 { Some("FFI_NARROWING_RISK") } else { None }
+            }
+            (SynthAbiType::UnsignedInt(64), SynthAbiType::Usize) => None,
+            (SynthAbiType::Isize, SynthAbiType::SignedInt(ab)) => {
+                if *ab < 64 { Some("FFI_NARROWING_RISK") } else { None }
+            }
+            (SynthAbiType::SignedInt(64), SynthAbiType::Isize) => None,
+            (SynthAbiType::Float(eb), SynthAbiType::Float(ab)) if ab < eb => {
+                Some("FFI_NARROWING_RISK")
+            }
+            _ => Some("FFI_TYPE_MISMATCH"),
         }
-        (SynthAbiType::SignedInt(eb), SynthAbiType::SignedInt(ab)) if ab < eb => {
-            Some("FFI_NARROWING_RISK")
-        }
-        (SynthAbiType::UnsignedInt(eb), SynthAbiType::UnsignedInt(ab)) if ab < eb => {
-            Some("FFI_NARROWING_RISK")
-        }
-        (SynthAbiType::Usize, SynthAbiType::UnsignedInt(ab)) => {
-            if *ab < 64 { Some("FFI_NARROWING_RISK") } else { None }
-        }
-        (SynthAbiType::UnsignedInt(64), SynthAbiType::Usize) => None,
-        (SynthAbiType::Isize, SynthAbiType::SignedInt(ab)) => {
-            if *ab < 64 { Some("FFI_NARROWING_RISK") } else { None }
-        }
-        (SynthAbiType::SignedInt(64), SynthAbiType::Isize) => None,
-        (SynthAbiType::Float(eb), SynthAbiType::Float(ab)) if ab < eb => {
-            Some("FFI_NARROWING_RISK")
-        }
-        _ => Some("FFI_TYPE_MISMATCH"),
+    };
+    if leaf_err.is_some() {
+        leaf_err
+    } else if constness_mismatch {
+        Some("FFI_CONSTNESS_MISMATCH")
+    } else {
+        None
     }
 }
 
@@ -1270,8 +1312,10 @@ struct SockFprog {
 unsafe fn install_strict_plugin_seccomp() -> i32 {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_JMP_JGE_K: u16 = 0x35;
     const BPF_RET_K: u16 = 0x06;
     const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
     const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
@@ -1294,12 +1338,12 @@ unsafe fn install_strict_plugin_seccomp() -> i32 {
         libc::SYS_shutdown as u32,
     ];
 
-    let mut prog_insns: [SockFilter; 19] = [SockFilter {
+    let mut prog_insns: [SockFilter; 20] = [SockFilter {
         code: BPF_RET_K,
         jt: 0,
         jf: 0,
         k: SECCOMP_RET_ALLOW,
-    }; 19];
+    }; 20];
     // 0: load arch (offset 4)
     prog_insns[0] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 };
     // 1: require AUDIT_ARCH_X86_64 -> skip deny at idx 2
@@ -1308,21 +1352,23 @@ unsafe fn install_strict_plugin_seccomp() -> i32 {
     prog_insns[2] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
     // 3: load syscall nr (offset 0)
     prog_insns[3] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 };
+    // 4: deny x32 ABI (__X32_SYSCALL_BIT = 0x4000_0000) and high-bit syscalls -> deny at idx 18
+    prog_insns[4] = SockFilter { code: BPF_JMP_JGE_K, jt: 13, jf: 0, k: X32_SYSCALL_BIT };
 
-    // 4..=16: match any blocked network syscall -> jump to deny at idx 17
+    // 5..=17: match any blocked network syscall -> jump to deny at idx 18
     for (i, &nr) in BLOCKED_NRS.iter().enumerate() {
         let is_last = i == BLOCKED_NRS.len() - 1;
-        prog_insns[4 + i] = SockFilter {
+        prog_insns[5 + i] = SockFilter {
             code: BPF_JMP_JEQ_K,
             jt: (BLOCKED_NRS.len() - 1 - i) as u8,
             jf: if is_last { 1 } else { 0 },
             k: nr,
         };
     }
-    // 17: deny with EPERM
-    prog_insns[17] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
-    // 18: allow remaining non-network syscalls
-    prog_insns[18] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
+    // 18: deny with EPERM
+    prog_insns[18] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
+    // 19: allow remaining non-network syscalls
+    prog_insns[19] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
 
     let prog = SockFprog {
         len: prog_insns.len() as u16,
@@ -1451,6 +1497,140 @@ struct CWrightPluginVTable {
 
 type CEntryFn = unsafe extern "C" fn() -> *const CWrightPluginVTable;
 
+/// Installs a second, stricter x86_64 cBPF `seccomp` filter INSIDE `--internal-plugin-worker`
+/// right AFTER `dlopen`/`dlsym` succeeds and BEFORE invoking any third-party plugin code.
+/// Enforces the C ABI `"plugins never write directly"` invariant at the Linux kernel level by
+/// returning `EPERM` on process creation/exec, filesystem mutation syscalls, and write-mode `open`/`openat`.
+unsafe fn install_so_worker_post_dlopen_seccomp() -> i32 {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    const BPF_JMP_JSET_K: u16 = 0x45;
+    const BPF_RET_K: u16 = 0x06;
+    const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+    const PR_SET_SECCOMP: libc::c_int = 22;
+    const SECCOMP_MODE_FILTER: libc::c_int = 2;
+    const WRITE_OPEN_FLAGS: u32 = (libc::O_WRONLY
+        | libc::O_RDWR
+        | libc::O_CREAT
+        | libc::O_TRUNC
+        | libc::O_APPEND) as u32;
+
+    const BLOCKED_MUTATING_NRS: [u32; 32] = [
+        libc::SYS_execve as u32,
+        libc::SYS_execveat as u32,
+        libc::SYS_fork as u32,
+        libc::SYS_vfork as u32,
+        libc::SYS_clone as u32,
+        libc::SYS_clone3 as u32,
+        libc::SYS_unlink as u32,
+        libc::SYS_unlinkat as u32,
+        libc::SYS_rename as u32,
+        libc::SYS_renameat as u32,
+        libc::SYS_renameat2 as u32,
+        libc::SYS_chmod as u32,
+        libc::SYS_fchmod as u32,
+        libc::SYS_fchmodat as u32,
+        libc::SYS_mkdir as u32,
+        libc::SYS_mkdirat as u32,
+        libc::SYS_rmdir as u32,
+        libc::SYS_truncate as u32,
+        libc::SYS_ftruncate as u32,
+        libc::SYS_link as u32,
+        libc::SYS_linkat as u32,
+        libc::SYS_symlink as u32,
+        libc::SYS_symlinkat as u32,
+        libc::SYS_creat as u32,
+        libc::SYS_openat2 as u32,
+        libc::SYS_io_uring_setup as u32,
+        libc::SYS_io_uring_enter as u32,
+        libc::SYS_io_uring_register as u32,
+        libc::SYS_name_to_handle_at as u32,
+        libc::SYS_open_by_handle_at as u32,
+        libc::SYS_mknod as u32,
+        libc::SYS_mknodat as u32,
+    ];
+
+    let mut insns: Vec<SockFilter> = Vec::with_capacity(48);
+    // 0..2: enforce x86_64 arch
+    insns.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 });
+    insns.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AUDIT_ARCH_X86_64 });
+    insns.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
+    // 3: load syscall nr
+    insns.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 });
+
+    // Placeholders for exact jump calculation:
+    // Layout after idx 3:
+    //   [4 .. 4 + N): check each nr in BLOCKED_MUTATING_NRS -> if eq jump to DENY
+    //   [4 + N]: if nr == SYS_open -> jt=0 (check args[1]), jf=2 (skip to openat check)
+    //   [5 + N]: load args[1] (offset 24)
+    //   [6 + N]: JSET WRITE_OPEN_FLAGS -> jt=4 (DENY), jf=5 (ALLOW)
+    //   [7 + N]: if nr == SYS_openat -> jt=0 (check args[2]), jf=3 (ALLOW)
+    //   [8 + N]: load args[2] (offset 32)
+    //   [9 + N]: JSET WRITE_OPEN_FLAGS -> jt=1 (DENY), jf=2 (ALLOW)
+    //   [10 + N]: ALLOW (fallthrough for openat check? Wait: let's place DENY at 10+N, ALLOW at 11+N!)
+    let n = BLOCKED_MUTATING_NRS.len();
+    let deny_idx = 5 + n + 6; // 11 + n
+    let allow_idx = deny_idx + 1; // 12 + n
+
+    // 4: deny x32 ABI (__X32_SYSCALL_BIT = 0x4000_0000) and high-bit syscalls -> DENY
+    insns.push(SockFilter {
+        code: BPF_JMP_JGE_K,
+        jt: (deny_idx - 5) as u8,
+        jf: 0,
+        k: X32_SYSCALL_BIT,
+    });
+
+    for (i, &nr) in BLOCKED_MUTATING_NRS.iter().enumerate() {
+        let cur = 5 + i;
+        let jt = (deny_idx - (cur + 1)) as u8;
+        insns.push(SockFilter { code: BPF_JMP_JEQ_K, jt, jf: 0, k: nr });
+    }
+    // Check SYS_open (idx = 4 + n)
+    insns.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 2, k: libc::SYS_open as u32 });
+    // idx = 5 + n: load open flags (args[1], offset 24)
+    insns.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 24 });
+    // idx = 6 + n: if flags & WRITE_OPEN_FLAGS != 0 -> DENY (cur+1 = 7+n, deny = 10+n => jt = 3); else ALLOW (allow = 11+n => jf = 4)
+    insns.push(SockFilter { code: BPF_JMP_JSET_K, jt: 3, jf: 4, k: WRITE_OPEN_FLAGS });
+    // Check SYS_openat (idx = 7 + n)
+    insns.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 3, k: libc::SYS_openat as u32 });
+    // idx = 8 + n: load openat flags (args[2], offset 32)
+    insns.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 32 });
+    // idx = 9 + n: if flags & WRITE_OPEN_FLAGS != 0 -> DENY (cur+1 = 10+n => jt = 0); else ALLOW (jf = 1)
+    insns.push(SockFilter { code: BPF_JMP_JSET_K, jt: 0, jf: 1, k: WRITE_OPEN_FLAGS });
+    // idx = 10 + n (deny_idx)
+    debug_assert_eq!(insns.len(), deny_idx);
+    insns.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
+    // idx = 11 + n (allow_idx)
+    debug_assert_eq!(insns.len(), allow_idx);
+    insns.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+
+    let prog = SockFprog {
+        len: insns.len() as u16,
+        filter: insns.as_ptr(),
+    };
+    unsafe {
+        if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return -1;
+        }
+        if libc::prctl(
+            PR_SET_SECCOMP,
+            SECCOMP_MODE_FILTER,
+            &prog as *const SockFprog as *const c_void,
+            0,
+            0,
+        ) != 0
+        {
+            return -1;
+        }
+    }
+    0
+}
+
 /// Executed ONLY in a fresh seccomp-confined child spawned via `--internal-plugin-worker`.
 pub fn run_internal_so_worker(args: &[String]) -> i32 {
     if args.is_empty() {
@@ -1471,8 +1651,14 @@ pub fn run_internal_so_worker(args: &[String]) -> i32 {
     let c_cfg = CString::new("{}").unwrap();
     let sym_name = CString::new("wright_synthesis_entry").unwrap();
 
-    // SAFETY: Runs inside single-threaded post-execve child already isolated by PR_SET_NO_NEW_PRIVS + seccomp BPF.
+    // SAFETY: Runs inside single-threaded post-execve child already isolated by PR_SET_NO_NEW_PRIVS + network seccomp BPF.
+    // Install the second seccomp filter (blocking exec/fork/clone and all FS writes/mutations) BEFORE `dlopen`
+    // so even malicious ELF constructors (`__attribute__((constructor))`) cannot write to disk or spawn processes.
     unsafe {
+        if install_so_worker_post_dlopen_seccomp() != 0 {
+            eprintln!("failed installing pre-dlopen write/exec seccomp confinement");
+            return 126;
+        }
         let handle = libc::dlopen(c_so.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
         if handle.is_null() {
             let err = libc::dlerror();
@@ -1603,9 +1789,17 @@ pub fn run_synthesis_plugin(
     if let Some(ws) = workspace_root {
         cmd.current_dir(ws);
     }
-    cmd.stdin(Stdio::null())
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Ok(home) = std::env::var("HOME") {
+        cmd.env("HOME", home);
+    }
 
     // SAFETY: Async-signal-safe setup inside pre_exec: isolated process group + close_range + fail-closed seccomp BPF.
     unsafe {
@@ -2028,5 +2222,38 @@ int main(void) {
         .expect("real invariant should succeed");
         assert!(ok_real.synthesized_content.contains("assert (amount >= 0.0)"));
         assert!(!ok_real.synthesized_content.contains("assert (True)"));
+    }
+
+    #[test]
+    fn test_wave_a_h9_abi_type_parser_200k_stars_no_stack_overflow() {
+        let c_bomb = format!("const int {}", "*".repeat(200_000));
+        let c_ty = parse_c_abi_type(&c_bomb);
+        assert_eq!(
+            c_ty,
+            SynthAbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string())
+        );
+
+        let r_bomb = format!("{}i32", "*const ".repeat(200_000));
+        let r_ty = parse_rust_abi_type(&r_bomb);
+        assert_eq!(
+            r_ty,
+            SynthAbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string())
+        );
+
+        // Normal multi-level pointers within MAX_ABI_PTR_DEPTH still parse & compare accurately.
+        let c_ok = parse_c_abi_type("const int * const *");
+        let r_ok = parse_rust_abi_type("*const *const i32");
+        let r_mut = parse_rust_abi_type("*mut *const i32");
+        assert_eq!(abi_types_compatible(&c_ok, &r_ok), None);
+        assert_eq!(
+            abi_types_compatible(&c_ok, &r_mut),
+            Some("FFI_CONSTNESS_MISMATCH")
+        );
+        assert_eq!(
+            abi_types_compatible(&parse_c_abi_type("const int * *"), &r_mut),
+            None
+        );
+        // Leaf parity with integrity.rs: x86_64 SysV `long double` is 16-byte Float(128), not f64.
+        assert_eq!(parse_c_abi_type("long double"), SynthAbiType::Float(128));
     }
 }

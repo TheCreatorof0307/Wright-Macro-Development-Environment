@@ -741,7 +741,10 @@ pub fn search_capabilities_ro(
     Ok(out)
 }
 
-fn resolve_executable(db_path: &Path, name_or_path: &str) -> Result<(String, PathBuf, CapabilityTier), RegistryError> {
+fn resolve_executable(
+    db_path: &Path,
+    name_or_path: &str,
+) -> Result<(String, PathBuf, CapabilityTier, Option<String>), RegistryError> {
     if name_or_path.contains('/') {
         let p = PathBuf::from(name_or_path);
         if !p.exists() {
@@ -753,7 +756,21 @@ fn resolve_executable(db_path: &Path, name_or_path: &str) -> Result<(String, Pat
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| name_or_path.to_string());
         let tier = classify_tier(&base);
-        return Ok((base, canon, tier));
+        let mut expected_sha: Option<String> = None;
+        if db_path.exists()
+            && let Ok(conn) = Connection::open_with_flags(
+                db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            && let Ok(sha) = conn.query_row(
+                "SELECT sha256 FROM capabilities WHERE canonical_path = ?1 AND sha256 != '' ORDER BY id ASC LIMIT 1",
+                params![canon.to_string_lossy().as_ref()],
+                |r| r.get::<_, String>(0),
+            )
+        {
+            expected_sha = Some(sha);
+        }
+        return Ok((base, canon, tier, expected_sha));
     }
 
     let base_tier = classify_tier(name_or_path);
@@ -763,18 +780,26 @@ fn resolve_executable(db_path: &Path, name_or_path: &str) -> Result<(String, Pat
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         let res = conn.query_row(
-            "SELECT path, canonical_path, tier FROM capabilities WHERE name = ?1 AND source = 'path' ORDER BY id ASC LIMIT 1",
+            "SELECT path, canonical_path, tier, sha256 FROM capabilities WHERE name = ?1 AND source = 'path' ORDER BY id ASC LIMIT 1",
             params![name_or_path],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
         );
-        if let Ok((_p, canon, t)) = res {
+        if let Ok((_p, canon, t, db_sha)) = res {
             let tier = match t {
                 0 => CapabilityTier::Tier0Read,
                 1 => CapabilityTier::Tier1Build,
                 2 => CapabilityTier::Tier2Debug,
                 _ => CapabilityTier::Tier3Quarantine,
             };
-            return Ok((name_or_path.to_string(), PathBuf::from(canon), tier));
+            let expected_sha = if db_sha.is_empty() { None } else { Some(db_sha) };
+            return Ok((name_or_path.to_string(), PathBuf::from(canon), tier, expected_sha));
         }
     }
 
@@ -786,7 +811,7 @@ fn resolve_executable(db_path: &Path, name_or_path: &str) -> Result<(String, Pat
                 && (meta.permissions().mode() & 0o111) != 0
             {
                 let canon = fs::canonicalize(&cand).unwrap_or(cand);
-                return Ok((name_or_path.to_string(), canon, base_tier));
+                return Ok((name_or_path.to_string(), canon, base_tier, None));
             }
         }
     }
@@ -850,8 +875,16 @@ pub fn exec_capability(
         }
     }
 
-    let (base_name, canon_path, tier) = resolve_executable(db_path, name_or_path)?;
+    let (base_name, canon_path, tier, expected_sha) = resolve_executable(db_path, name_or_path)?;
     validate_args_safety(&base_name, args)?;
+
+    let exec_meta = fs::metadata(&canon_path)?;
+    if !exec_meta.is_file() || (exec_meta.permissions().mode() & 0o022) != 0 {
+        return Err(RegistryError::PolicyDenied(format!(
+            "executable '{}' must be a regular file not writable by group/other",
+            canon_path.display()
+        )));
+    }
 
     if tier == CapabilityTier::Tier3Quarantine {
         if base_name == "rm" || base_name == "sudo" || base_name == "su" || base_name == "doas" {
@@ -871,15 +904,49 @@ pub fn exec_capability(
     }
 
     let sha256 = sha256_file_hex(&canon_path)?;
+    if let Some(ref db_sha) = expected_sha
+        && !constant_time_eq(sha256.as_bytes(), db_sha.as_bytes())
+    {
+        return Err(RegistryError::PolicyDenied(format!(
+            "binary SHA-256 mismatch for '{}': expected {}, actual {}",
+            canon_path.display(),
+            db_sha,
+            sha256
+        )));
+    }
 
     let mut cmd = Command::new(&canon_path);
     cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .env("LC_ALL", "C")
         .env("CARGO_BUILD_JOBS", "2")
         .env("GOMAXPROCS", "2")
-        .env("MAKEFLAGS", "-j2");
+        .env("MAKEFLAGS", "-j2")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in [
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "LD_LIBRARY_PATH",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "GOPATH",
+        "GOCACHE",
+        "GOMODCACHE",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            cmd.env(k, v);
+        }
+    }
 
     if let Some(dir) = cwd {
         cmd.current_dir(dir);

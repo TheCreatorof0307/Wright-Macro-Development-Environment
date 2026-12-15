@@ -117,21 +117,12 @@ impl AstQueryEngine {
             return Err("ts_parser_new failed".into());
         }
         let mut discovered = HashMap::new();
-        let mut dirs = vec![PathBuf::from("/home/kira0/wright-sde/data/grammars")];
-        if let Ok(home) = std::env::var("HOME") {
-            let cache_root = PathBuf::from(&home).join(".cache/tree-sitter-language-pack");
-            if let Ok(rd) = fs::read_dir(&cache_root) {
-                for ver in rd.flatten() {
-                    let libs = ver.path().join("libs");
-                    if libs.is_dir() {
-                        dirs.push(libs);
-                    }
-                }
-            }
-            dirs.push(PathBuf::from(&home).join(".local/lib"));
-        }
-        dirs.push(PathBuf::from("/usr/lib/python3.14/site-packages"));
-        dirs.push(PathBuf::from("/usr/lib"));
+        // Only scan pinned repo grammar directory (verified via SHA256SUMS) and root-owned system `/usr/lib`.
+        let dirs = vec![
+            PathBuf::from("/home/kira0/wright-sde/data/grammars"),
+            PathBuf::from("/usr/lib/python3.14/site-packages"),
+            PathBuf::from("/usr/lib"),
+        ];
 
         for d in dirs {
             if let Ok(rd) = fs::read_dir(&d) {
@@ -169,6 +160,9 @@ impl AstQueryEngine {
             return Some(l.lang);
         }
         let path = self.discovered.get(lang_name)?.clone();
+        if !crate::ffi_arena::verify_grammar_so_integrity(&path) {
+            return None;
+        }
         let path_c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
         let sym_c = CString::new(format!("tree_sitter_{lang_name}").as_bytes()).ok()?;
 
@@ -913,6 +907,7 @@ impl SemanticGraph {
                     false,
                     false,
                     None,
+                    0,
                     defs,
                     refs,
                 );
@@ -1330,7 +1325,16 @@ unsafe fn node_kind_str(node: TSNodeRaw) -> String {
     }
 }
 
-unsafe fn find_decl_name_node(node: TSNodeRaw, bytes: &[u8]) -> Option<(String, u32, u32)> {
+const MAX_AST_RECURSION_DEPTH: usize = 256;
+
+unsafe fn find_decl_name_node(
+    node: TSNodeRaw,
+    bytes: &[u8],
+    depth: usize,
+) -> Option<(String, u32, u32)> {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return None;
+    }
     // SAFETY: Caller ensures `node` belongs to live tree over `bytes`.
     unsafe {
         let count = ts_node_named_child_count(node);
@@ -1352,7 +1356,7 @@ unsafe fn find_decl_name_node(node: TSNodeRaw, bytes: &[u8]) -> Option<(String, 
                 }
             }
             if ckind == "function_declarator" || ckind == "pointer_declarator" || ckind == "type_spec" {
-                if let Some(found) = find_decl_name_node(child, bytes) {
+                if let Some(found) = find_decl_name_node(child, bytes, depth + 1) {
                     return Some(found);
                 }
             }
@@ -1372,9 +1376,13 @@ unsafe fn extract_ast_defs_and_refs(
     in_foreign_mod: bool,
     attr_ffi_hint: bool,
     enclosing_def: Option<usize>,
+    depth: usize,
     defs: &mut Vec<SymbolDef>,
     refs: &mut Vec<RefSite>,
 ) {
+    if depth >= MAX_AST_RECURSION_DEPTH {
+        return;
+    }
     // SAFETY: Caller passes valid `node` belonging to a live tree over `bytes`.
     unsafe {
         if ts_node_is_null(node) {
@@ -1399,7 +1407,7 @@ unsafe fn extract_ast_defs_and_refs(
 
         let mut cur_enclosing = enclosing_def;
         if is_definition_node(&kind, enclosing_def, slice) {
-            let (sym_name, name_st, name_en) = find_decl_name_node(node, bytes)
+            let (sym_name, name_st, name_en) = find_decl_name_node(node, bytes, depth + 1)
                 .unwrap_or_else(|| (extract_symbol_name(lang, &kind, slice, defs.len()), 0, 0));
 
             let sp = ts_node_start_point(node);
@@ -1507,6 +1515,7 @@ unsafe fn extract_ast_defs_and_refs(
                 next_foreign,
                 pending_attr_ffi,
                 cur_enclosing,
+                depth + 1,
                 defs,
                 refs,
             );
@@ -1550,10 +1559,15 @@ fn extract_fallback_defs_and_refs(
     }
 }
 
-unsafe fn collect_ignored_ast_ranges(node: TSNodeRaw, len: usize, out: &mut Vec<(usize, usize)>) {
+unsafe fn collect_ignored_ast_ranges(
+    node: TSNodeRaw,
+    len: usize,
+    depth: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
     // SAFETY: Caller passes valid `node` from a live tree of length `len`.
     unsafe {
-        if ts_node_is_null(node) {
+        if depth >= MAX_AST_RECURSION_DEPTH || ts_node_is_null(node) {
             return;
         }
         let kind = node_kind_str(node);
@@ -1566,7 +1580,7 @@ unsafe fn collect_ignored_ast_ranges(node: TSNodeRaw, len: usize, out: &mut Vec<
         let cnt = ts_node_named_child_count(node);
         for i in 0..cnt {
             let child = ts_node_named_child(node, i);
-            collect_ignored_ast_ranges(child, len, out);
+            collect_ignored_ast_ranges(child, len, depth + 1, out);
         }
     }
 }
@@ -1663,7 +1677,7 @@ fn extract_live_code_projection(
         // SAFETY: `tree.raw` is valid for `source.len()` bytes.
         unsafe {
             let root = ts_tree_root_node(tree.raw);
-            collect_ignored_ast_ranges(root, source.len(), &mut ranges);
+            collect_ignored_ast_ranges(root, source.len(), 0, &mut ranges);
         }
         let mut masked = source.to_vec();
         for (st, en) in ranges {
@@ -2642,5 +2656,48 @@ mod tests {
         let inc_lbl = extract_span_label(c_hdr, "preproc_include", 62, 82);
         assert!(def_lbl.contains("WRIGHT_SYNTHESIS_ABI_H"), "got {def_lbl}");
         assert!(inc_lbl.contains("<stdint.h>"), "got {inc_lbl}");
+    }
+
+    #[test]
+    fn test_wave_a_h8_deep_ast_ignored_ranges_bounded() {
+        // Discriminating direct AST-walker proof: calls `collect_ignored_ast_ranges` directly on
+        // a real tree-sitter parse tree (no lexical fallback). Shallow comment (<256 depth) MUST
+        // be collected; deep comment (>300 depth, past MAX_AST_RECURSION_DEPTH=256) MUST be cut
+        // off by the depth cap (reverting the cap collects it and fails this test).
+        let depth = 300usize;
+        let shallow_marker = "/* SHALLOW_H8 */";
+        let deep_marker = "/* DEEP_H8 */";
+        let mut src = format!("fn deep() -> i32 {{ {shallow_marker} ");
+        for _ in 0..depth {
+            src.push('(');
+        }
+        src.push_str(&format!("1 {deep_marker}"));
+        for _ in 0..depth {
+            src.push(')');
+        }
+        src.push_str(" }\n");
+
+        let shallow_st = src.find(shallow_marker).unwrap();
+        let shallow_en = shallow_st + shallow_marker.len();
+        let deep_st = src.find(deep_marker).unwrap();
+        let deep_en = deep_st + deep_marker.len();
+
+        let mut engine = AstQueryEngine::new().expect("ast engine");
+        let tree = engine
+            .parse("rust", src.as_bytes())
+            .expect("tree-sitter rust grammar must parse directly");
+        let mut ranges = Vec::new();
+        unsafe {
+            let root = ts_tree_root_node(tree.raw);
+            collect_ignored_ast_ranges(root, src.len(), 0, &mut ranges);
+        }
+        assert!(
+            ranges.contains(&(shallow_st, shallow_en)),
+            "shallow comment range ({shallow_st}..{shallow_en}) MUST be collected; got {ranges:?}"
+        );
+        assert!(
+            !ranges.contains(&(deep_st, deep_en)),
+            "deep comment at depth>{MAX_AST_RECURSION_DEPTH} MUST be bounded out by depth cap"
+        );
     }
 }

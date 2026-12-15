@@ -319,7 +319,7 @@ impl ManagedLspChild {
         let fd = self.stdout.as_raw_fd();
 
         loop {
-            if let Some(msg) = try_pop_lsp_frame(&mut self.read_buf) {
+            if let Some(msg) = try_pop_lsp_frame(&mut self.read_buf)? {
                 return Ok(msg);
             }
             let now = Instant::now();
@@ -449,6 +449,7 @@ impl Drop for ManagedLspChild {
 pub struct LspMultiplexer {
     discovered: Vec<(String, String, Option<PathBuf>)>,
     overrides: BTreeMap<String, PathBuf>,
+    trusted_workspaces: BTreeSet<PathBuf>,
     active: BTreeMap<String, ManagedLspChild>,
     pub tier_a_queries: u64,
     pub tier_b_queries: u64,
@@ -483,11 +484,24 @@ impl LspMultiplexer {
         Self {
             discovered,
             overrides: BTreeMap::new(),
+            trusted_workspaces: BTreeSet::new(),
             active: BTreeMap::new(),
             tier_a_queries: 0,
             tier_b_queries: 0,
             tier_b_fallbacks: 0,
         }
+    }
+
+    /// Marks a workspace root as explicitly operator-trusted for Tier B external LSP execution
+    /// (build-executing servers such as `rust-analyzer` and `gopls` will not spawn for untrusted roots).
+    pub fn trust_workspace(&mut self, workspace_root: &Path) {
+        let canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        self.trusted_workspaces.insert(canon);
+    }
+
+    pub fn is_workspace_trusted(&self, workspace_root: &Path) -> bool {
+        let canon = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+        self.trusted_workspaces.iter().any(|root| canon == *root || canon.starts_with(root))
     }
 
     /// Registers a local stdio LSP binary override (primarily for deterministic integration tests).
@@ -590,13 +604,45 @@ impl LspMultiplexer {
             .or_else(|| file_path.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
 
+        // Enforce explicit workspace trust before spawning build-executing external LSP servers.
+        // Test-registered explicit binary overrides are exempt only when explicitly configured.
+        let has_override = self.overrides.contains_key(key);
+        if !has_override && !self.is_workspace_trusted(&ws) {
+            self.tier_b_fallbacks += 1;
+            return Vec::new();
+        }
+
         if !self.active.contains_key(key) {
             let mut cmd = Command::new(&bin_path);
             cmd.current_dir(&ws)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+                .env("LC_ALL", "C")
+                .env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .env("CARGO_NET_OFFLINE", "true")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .env("NO_PROXY", "*");
+                .stderr(Stdio::null());
+            for k in [
+                "HOME",
+                "USER",
+                "TMPDIR",
+                "XDG_RUNTIME_DIR",
+                "LD_LIBRARY_PATH",
+                "VIRTUAL_ENV",
+                "PYTHONPATH",
+                "RUSTUP_HOME",
+                "CARGO_HOME",
+                "CARGO_TARGET_DIR",
+                "GOPATH",
+                "GOCACHE",
+                "GOMODCACHE",
+            ] {
+                if let Ok(v) = env::var(k) {
+                    cmd.env(k, v);
+                }
+            }
             if bin_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1323,23 +1369,50 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn try_pop_lsp_frame(buf: &mut Vec<u8>) -> Option<String> {
-    let sep_pos = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let header_str = std::str::from_utf8(&buf[..sep_pos]).ok()?;
+const MAX_LSP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn try_pop_lsp_frame(buf: &mut Vec<u8>) -> Result<Option<String>, String> {
+    let Some(sep_pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() > MAX_LSP_HEADER_BYTES {
+            buf.clear();
+            return Err("LSP header exceeds 16 KiB cap".into());
+        }
+        return Ok(None);
+    };
+    let header_end = sep_pos + 4;
+    if sep_pos > MAX_LSP_HEADER_BYTES {
+        buf.drain(..header_end);
+        return Err("LSP header exceeds 16 KiB cap".into());
+    }
+    let Ok(header_str) = std::str::from_utf8(&buf[..sep_pos]) else {
+        buf.drain(..header_end);
+        return Err("invalid UTF-8 in LSP header".into());
+    };
     let mut content_len: Option<usize> = None;
     for line in header_str.split("\r\n") {
         if let Some(rest) = line.strip_prefix("Content-Length:") {
             content_len = rest.trim().parse::<usize>().ok();
         }
     }
-    let len = content_len?;
-    let total = sep_pos + 4 + len;
-    if buf.len() < total {
-        return None;
+    let Some(len) = content_len else {
+        buf.drain(..header_end);
+        return Err("missing or invalid LSP Content-Length header".into());
+    };
+    if len > MAX_LSP_FRAME_BYTES {
+        buf.drain(..header_end);
+        return Err(format!("LSP Content-Length {len} exceeds {MAX_LSP_FRAME_BYTES} byte cap"));
     }
-    let body = String::from_utf8_lossy(&buf[sep_pos + 4..total]).into_owned();
+    let Some(total) = header_end.checked_add(len) else {
+        buf.drain(..header_end);
+        return Err("LSP Content-Length arithmetic overflow".into());
+    };
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..total]).into_owned();
     buf.drain(..total);
-    Some(body)
+    Ok(Some(body))
 }
 
 fn parse_lsp_completion_labels(json_msg: &str, binary_name: &str) -> Vec<CompletionItem> {

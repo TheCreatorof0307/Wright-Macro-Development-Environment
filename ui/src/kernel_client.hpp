@@ -1003,6 +1003,7 @@ public:
     struct RdeSession {
         QString sessionId; QString sessionToken; QString actorId; QString role;
         uint8_t tier{0}; QString label; bool revoked{false}; int shmSlot{-1}; bool shmAttached{false}; QString shmName;
+        QString keyFingerprint;
     };
     struct RdeShmSlot {
         uint16_t slotId{0}; QString state; QString actorId; QString sessionId;
@@ -1015,7 +1016,10 @@ public:
     struct ShellProfile { QString id; QString label; QString path; bool isDefault{false}; };
 
     bool rdeSessionOpen(const QString& actorId, const QString& role, uint8_t requestedTier,
-                        const QString& label, bool requestShm, RdeSession& out, QString& err, int timeoutMs = 10000);
+                        const QString& label, bool requestShm, RdeSession& out, QString& err,
+                        int timeoutMs = 10000, bool attachSlotToSelf = true);
+    bool rdePrincipalAuth(const QString& principalSecret, const QString& label,
+                          RdeSession& out, QString& err, int timeoutMs = 5000);
     bool rdeSessionClose(const QString& sessionId, int timeoutMs = 5000);
     bool rdeSessionRevoke(const QString& sessionId, int timeoutMs = 5000);
     QList<RdeSession> rdeListSessions(int timeoutMs = 5000);
@@ -1024,9 +1028,16 @@ public:
     QList<ShellProfile> listShellProfiles(int timeoutMs = 5000);
     bool isPolicyBlockedRpc(const MsgValue& req, int timeoutMs = 5000);
 
-    bool attachShmDirect(const QString& shmName, std::size_t ringBytes = 4 * 1024 * 1024,
-                         uint32_t reqOffset = 4096, uint32_t respOffset = 2 * 1024 * 1024,
-                         uint32_t slotPayloadCap = 2093008, uint64_t nextSeq = 1);
+    static constexpr uint32_t kDefaultShmSlotPayloadCap =
+        2U * 1024U * 1024U - 4096U - 64U; // 2,092,992 bytes (matches daemon SHM_SLOT_PAYLOAD_CAP)
+    static_assert(kDefaultShmSlotPayloadCap == 2092992U, "SHM default slot cap mismatch");
+
+    /// Attach to a sealed anonymous memfd arena received over SCM_RIGHTS. Takes ownership of
+    /// `fd`. There is deliberately no name-based attach path.
+    bool attachShmFd(int fd, std::size_t ringBytes = 4 * 1024 * 1024,
+                     uint32_t reqOffset = 4096, uint32_t respOffset = 2 * 1024 * 1024,
+                     uint32_t slotPayloadCap = kDefaultShmSlotPayloadCap, uint64_t nextSeq = 1,
+                     const QString& macKeyHex = {}, bool slotChannel = false);
     [[nodiscard]] QString transportLabel() const;
     [[nodiscard]] const QString& lastError() const { return lastError_; }
     [[nodiscard]] const QString& connectedSocketPath() const { return socketPath_; }
@@ -1815,6 +1826,10 @@ public:
     struct Ring1StatusResult {
         bool ok{false};
         QString state;
+        QString isolationMode;
+        uint32_t workerPid{0};
+        uint64_t workerRespawns{0};
+        bool seccompEnforced{false};
         uint64_t eventsProcessed{0};
         uint64_t cacheWarmedTotal{0};
         uint64_t cacheEntries{0};
@@ -1823,6 +1838,11 @@ public:
         uint64_t isolatedPanics{0};
         uint64_t lastLatencyUs{0};
         bool recovered{false};
+        QString optimizerRegime;
+        QString thermalSlopeCPerS;
+        QString predictedTempC;
+        uint64_t schedulesComputed{0};
+        uint64_t predictiveThrottlesTotal{0};
         std::vector<Ring1WarmedInfo> recentWarmed;
         std::vector<Ring1AlertInfo> recentAlerts;
         QString error;
@@ -1937,6 +1957,813 @@ public:
         const QString& commitMessage = {},
         int timeoutMs = 20000);
 
+    // ---- M24 v2.4.0: Ring 1 dT/dt Optimizer, M-of-N Quorum Quarantine & SwarmPipeline DAG ----
+    struct OptimizerTaskHint {
+        QString taskId;
+        uint64_t estimatedCostMs{100};
+        uint32_t thermalWeight{2};
+        uint32_t criticalPathDepth{1};
+    };
+    struct OptimizerPlanResult {
+        bool ok{false};
+        QString regime;
+        QString tempC;
+        QString thermalSlopeCPerS;
+        QString predictedTempC;
+        uint32_t recommendedConcurrency{1};
+        QStringList orderedTaskIds;
+        uint64_t schedulesComputed{0};
+        uint64_t predictiveThrottlesTotal{0};
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct QuorumAttestationInfo {
+        uint64_t seq{0};
+        QString actorId;
+        QString role;
+        uint32_t tier{0};
+        QString decision;
+        QString reason;
+        uint64_t epochMs{0};
+        QString attestationHash;
+    };
+    struct QuorumProposalResult {
+        bool ok{false};
+        QString code;
+        QString proposalId;
+        QString workspaceRoot;
+        QString kind;
+        QString proposerActorId;
+        QString summary;
+        QStringList overlayIds;
+        QString releaseRunId;
+        QString payloadBlake3;
+        uint32_t requiredM{1};
+        uint32_t eligibleN{1};
+        uint32_t approvals{0};
+        bool requireHumanSigner{true};
+        bool humanSigned{false};
+        bool premiseVerified{false};
+        bool chainValid{false};
+        QString state;
+        uint64_t deadlineEpochMs{0};
+        uint64_t createdEpochMs{0};
+        QString commitTxHash;
+        bool committed{false};
+        QStringList signers;
+        QStringList writtenFiles;
+        std::vector<QuorumAttestationInfo> attestations;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct QuorumListResult {
+        bool ok{false};
+        std::vector<QuorumProposalResult> proposals;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct SwarmTaskSpecInput {
+        QString taskId;
+        QString name;
+        QString actorId;
+        QString role{QStringLiteral("NmiWorker")};
+        QString kind; // OverlayEdit | VerifyPremise | ShellStage | MergeQuorum
+        QString relPath;
+        QString content;
+        QStringList relPaths;
+        QString command;
+        QStringList args;
+        uint64_t timeoutMs{15000};
+        uint32_t requiredM{2};
+        uint32_t eligibleN{2};
+        bool requireHumanSigner{true};
+        QString summary;
+        QStringList dependsOn;
+        uint64_t estimatedCostMs{100};
+        uint32_t thermalWeight{2};
+        uint32_t maxRetries{0};
+    };
+    struct SwarmTaskRecordInfo {
+        QString taskId;
+        QString name;
+        QString actorId;
+        QString role;
+        QString kind;
+        uint32_t thermalWeight{2};
+        QString state;
+        uint32_t attempts{0};
+        QString overlayId;
+        QString quorumProposalId;
+        QString detail;
+        uint64_t durationMs{0};
+    };
+    struct SwarmPipelineRunResult {
+        bool ok{false};
+        QString code;
+        QString runId;
+        QString workspaceRoot;
+        QString name;
+        QString callerActor;
+        QString status;
+        QString optimizerRegime;
+        uint32_t effectiveConcurrency{1};
+        QStringList dispatchOrder;
+        QString quorumProposalId;
+        QStringList containedActors;
+        uint64_t revokedSessionsTotal{0};
+        uint64_t createdEpochMs{0};
+        uint64_t finishedEpochMs{0};
+        std::vector<SwarmTaskRecordInfo> tasks;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+    struct SwarmPipelineListResult {
+        bool ok{false};
+        std::vector<SwarmPipelineRunResult> runs;
+        QString error;
+        uint64_t kernelUs{0};
+    };
+
+    [[nodiscard]] OptimizerPlanResult rdeOptimizerPlan(
+        const std::vector<OptimizerTaskHint>& tasks = {},
+        int timeoutMs = 3000);
+    [[nodiscard]] QuorumProposalResult quorumPropose(
+        const QString& workspaceRoot,
+        const QString& kind,
+        const QStringList& overlayIds,
+        uint32_t requiredM,
+        uint32_t eligibleN,
+        bool requireHumanSigner,
+        const QString& summary,
+        const QString& releaseRunId = {},
+        int timeoutMs = 15000);
+    [[nodiscard]] QuorumProposalResult quorumAttest(
+        const QString& proposalId,
+        const QString& decision,
+        const QString& reason = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] QuorumProposalResult quorumCommit(
+        const QString& proposalId,
+        const QString& commitMessage = {},
+        int timeoutMs = 20000);
+    [[nodiscard]] QuorumListResult quorumList(
+        const QString& workspaceRoot = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] QuorumProposalResult quorumGet(
+        const QString& proposalId,
+        int timeoutMs = 5000);
+    [[nodiscard]] SwarmPipelineRunResult swarmPipelineRun(
+        const QString& workspaceRoot,
+        const QString& name,
+        const std::vector<SwarmTaskSpecInput>& tasks,
+        bool asyncMode = false,
+        int timeoutMs = 30000);
+    [[nodiscard]] SwarmPipelineRunResult swarmPipelineStatus(
+        const QString& runId,
+        int timeoutMs = 5000);
+    [[nodiscard]] SwarmPipelineListResult swarmPipelineList(
+        const QString& workspaceRoot = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] bool swarmPipelineCancel(
+        const QString& runId,
+        QString& errOut,
+        int timeoutMs = 5000);
+
+    // ---- Wave 1 + M25-M28: Ring 1 Process Isolation, Maia IR, Modalities, Sync, Replay, OSS & Full MDE ----
+    struct Ring1SeccompProbeResult {
+        bool ok{false};
+        bool allEperm{false};
+        int64_t afInetErrno{-1};
+        int64_t afUnixErrno{-1};
+        int64_t x32Errno{-1};
+        int64_t unlinkatErrno{-1};
+        QString error;
+    };
+    struct Ring1RespawnResult {
+        bool ok{false};
+        uint32_t oldPid{0};
+        uint32_t newPid{0};
+        uint64_t workerRespawns{0};
+        QString error;
+    };
+    struct MaiaViolationInfo {
+        QString code;
+        QString severity;
+        QString fromNode;
+        QString toNode;
+        QString detail;
+        QString repairHint;
+    };
+    struct MaiaVerifyResult {
+        bool ok{false};
+        uint64_t nodeCount{0};
+        uint64_t edgeCount{0};
+        QString anchorMac;
+        std::vector<MaiaViolationInfo> violations;
+        QString error;
+    };
+    struct ModalityProfileInfo {
+        QString modality;
+        QString displayName;
+        QString description;
+        QStringList complianceTags;
+        QStringList recommendedSurfaces;
+        QString maxThermalC;
+        bool requireHumanQuorum{true};
+        bool requireAirgap{true};
+    };
+    struct ModalityStatusResult {
+        bool ok{false};
+        ModalityProfileInfo active;
+        QString error;
+    };
+    struct SyncStatusResult {
+        bool ok{false};
+        QString state;
+        uint64_t peerCount{0};
+        uint64_t outboxPending{0};
+        uint64_t inboxApplied{0};
+        uint64_t rejectedRawLeaks{0};
+        QString anchorMac;
+        QString error;
+    };
+    struct FlightRunsResult {
+        bool ok{false};
+        QStringList runIds;
+        QString anchorMac;
+        QString error;
+    };
+    struct HandoffBundleInfo {
+        uint64_t seq{0};
+        QString bundleId;
+        QString targetSystem;
+        QString modality;
+        QString humanApproverId;
+        QString flightRunId;
+        QString complianceCertId;
+        uint64_t artifactCount{0};
+        QString bundleMac;
+        QString pqAlg;
+        QString pqPublicFingerprint;
+    };
+    struct SuperSystemSealResult {
+        bool ok{false};
+        uint64_t seq{0};
+        QString bundleId;
+        QString targetSystem;
+        QString modality;
+        QString flightRunId;
+        QString complianceCertId;
+        uint64_t artifactCount{0};
+        QString bundleMac;
+        QString pqAlg;
+        QString pqRoot;
+        QString pqPublicFingerprint;
+        QString pqSignatureHex;
+        QString pqPublicPem;
+        QString error;
+    };
+    struct SuperSystemVerifyResult {
+        bool ok{false};
+        QString bundleId;
+        bool verified{false};
+        bool macValid{false};
+        bool pqValid{false};
+        QString pqAlg;
+        QString pqPublicFingerprint;
+        uint64_t artifactsChecked{0};
+        QStringList driftedArtifacts;
+        QString detail;
+        QString error;
+    };
+    struct PqPostureResult {
+        bool ok{false};
+        bool backendVerified{false};
+        QString signatureAlg;
+        QString tlsProtocol;
+        QString tlsHybridGroup;
+        QStringList tlsCiphers;
+        bool spkiPinning{false};
+        bool zeroRttDisabled{false};
+        QString publicFingerprint;
+        QString publicPem;
+        uint64_t receiptsSignedTotal{0};
+        uint64_t auditSeq{0};
+        QString auditHead;
+        bool auditChainValid{false};
+        bool ring1SeccompEnforced{false};
+        bool cicdAirgapSeccomp{false};
+        QString shmFrameMac;
+        QString error;
+    };
+    struct PqReceiptResult {
+        bool ok{false};
+        uint64_t auditSeq{0};
+        QString auditHead;
+        QString alg;
+        QString domain;
+        QString root;
+        QString signatureHex;
+        QString publicFingerprint;
+        QString publicPem;
+        QString error;
+    };
+    struct PqVerifyResult {
+        bool ok{false};
+        bool valid{false};
+        QString alg;
+        QString domain;
+        QString root;
+        QString error;
+    };
+    struct CiReleaseVerifyResult {
+        bool ok{false};
+        QString releaseId;
+        bool verified{false};
+        bool blake3Valid{false};
+        bool dbLedgerValid{false};
+        bool pqValid{false};
+        QString pqAlg;
+        QString pqPublicFingerprint;
+        QString bundleHash;
+        uint64_t verifiedArtifacts{0};
+        QString detail;
+        QString error;
+    };
+    struct SyncTlsExchangeResult {
+        bool ok{false};
+        QString tlsClientPosture;
+        QString tlsServerPosture;
+        QString serverSpkiPin;
+        QString clientSpkiPin;
+        uint64_t deltasSent{0};
+        uint64_t deltasApplied{0};
+        QString pqAlg;
+        QString pqDomain;
+        QString pqRoot;
+        QString pqSignatureHex;
+        QString pqPublicFingerprint;
+        QString pqPublicPem;
+        QString error;
+    };
+    struct MdeSimpleResult {
+        bool ok{false};
+        QString id;
+        QString state;
+        QString mac;
+        QString pqAlg;
+        QString pqDomain;
+        QString pqRoot;
+        QString pqPublicFingerprint;
+        QString pqSignatureHex;
+        QString error;
+    };
+    struct MdePolicyEvalResult {
+        bool ok{false};
+        QString certId;
+        bool passed{false};
+        QStringList failedRules;
+        bool killSwitchTripped{false};
+        QString certificateMac;
+        QString pqAlg;
+        QString pqDomain;
+        QString pqRoot;
+        QString pqPublicFingerprint;
+        QString pqSignatureHex;
+        QString error;
+    };
+    struct SuperSystemListResult {
+        bool ok{false};
+        QString anchorMac;
+        std::vector<HandoffBundleInfo> bundles;
+        QString error;
+    };
+    struct MdeOrgInfo {
+        QString orgId;
+        QString displayName;
+        QString trustDomain;
+        QString keyFingerprint;
+        uint32_t maxTier{0};
+        bool suspended{false};
+    };
+    struct MdeProvenanceInfo {
+        QString recordId;
+        QString artifactName;
+        QString originOrgId;
+        uint32_t requiredOrgQuorum{1};
+        uint32_t attestationCount{0};
+        QString state;
+        QString sbomBlake3;
+    };
+    struct MdeFederationListResult {
+        bool ok{false};
+        QString anchorMac;
+        std::vector<MdeOrgInfo> orgs;
+        std::vector<MdeProvenanceInfo> records;
+        QString error;
+    };
+    struct MdeTwinNodeInfo {
+        QString nodeId;
+        QString orgId;
+        QString kind;
+        QString label;
+        QString capacityPerDay;
+        QString inventoryUnits;
+    };
+    struct MdeTwinCorridorInfo {
+        QString corridorId;
+        QString fromNode;
+        QString toNode;
+        uint32_t leadTimeDays{0};
+    };
+    struct MdeTwinListResult {
+        bool ok{false};
+        QString anchorMac;
+        std::vector<MdeTwinNodeInfo> nodes;
+        std::vector<MdeTwinCorridorInfo> corridors;
+        QString error;
+    };
+    struct MdeTwinImpactInfo {
+        QString nodeId;
+        QString orgId;
+        uint32_t hopDistance{0};
+        QString deficitUnits;
+        uint32_t daysStockout{0};
+        bool toleranceBreached{false};
+        QString estimatedCostUsd;
+    };
+    struct MdeTwinSimResult {
+        bool ok{false};
+        QString scenarioId;
+        uint32_t horizonDays{30};
+        QString totalDeficitUnits;
+        QString totalCostImpactUsd;
+        QString minServiceLevelPct;
+        QString resilienceScore;
+        uint64_t toleranceViolations{0};
+        QString simulationBlake3;
+        QString pqAlg;
+        QString pqDomain;
+        QString pqRoot;
+        QString pqPublicFingerprint;
+        QString pqSignatureHex;
+        std::vector<MdeTwinImpactInfo> impacted;
+        QString error;
+    };
+    struct MdePolicyCertInfo {
+        QString certId;
+        QString subjectId;
+        QString framework;
+        bool passed{false};
+        QStringList failedRules;
+        bool killSwitchTripped{false};
+        QString certificateMac;
+    };
+    struct MdeSovereigntyResult {
+        bool ok{false};
+        bool killSwitchActive{false};
+        QString trippedBy;
+        QString reason;
+        QString stateMac;
+        QString error;
+    };
+    struct MdePolicyListResult {
+        bool ok{false};
+        QString anchorMac;
+        uint64_t ruleCount{0};
+        std::vector<MdePolicyCertInfo> certificates;
+        QString error;
+    };
+
+    [[nodiscard]] Ring1SeccompProbeResult ring1ProbeSeccomp(int timeoutMs = 3000);
+    [[nodiscard]] Ring1RespawnResult ring1KillRespawnTest(int timeoutMs = 5000);
+    [[nodiscard]] MaiaVerifyResult maiaIrVerify(const QString& workspaceRoot, int timeoutMs = 5000);
+    [[nodiscard]] ModalityStatusResult modalityStatus(const QString& workspaceRoot, int timeoutMs = 3000);
+    [[nodiscard]] ModalityStatusResult modalitySwitch(
+        const QString& workspaceRoot,
+        const QString& targetModality,
+        const QString& reason = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] SyncStatusResult syncStatus(const QString& workspaceRoot, int timeoutMs = 3000);
+    [[nodiscard]] SyncStatusResult syncSetState(
+        const QString& workspaceRoot,
+        const QString& state,
+        int timeoutMs = 3000);
+    [[nodiscard]] FlightRunsResult flightListRuns(const QString& workspaceRoot, int timeoutMs = 3000);
+    [[nodiscard]] SuperSystemListResult superSystemList(const QString& workspaceRoot, int timeoutMs = 3000);
+    [[nodiscard]] MdeFederationListResult mdeFederationList(const QString& workspaceRoot, int timeoutMs = 4000);
+    [[nodiscard]] MdeTwinListResult mdeTwinList(const QString& workspaceRoot, int timeoutMs = 4000);
+    [[nodiscard]] MdeTwinSimResult mdeTwinSimulate(
+        const QString& workspaceRoot,
+        const QString& scenarioId,
+        uint32_t horizonDays,
+        const QString& targetId,
+        const QString& shockKind,
+        const QString& severityFraction,
+        uint32_t durationDays,
+        int timeoutMs = 6000);
+    [[nodiscard]] MdeSovereigntyResult mdePolicyStatus(const QString& workspaceRoot, int timeoutMs = 3000);
+    [[nodiscard]] MdeSovereigntyResult mdePolicyKillSwitch(
+        const QString& workspaceRoot,
+        bool active,
+        const QString& reason,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdePolicyListResult mdePolicyList(const QString& workspaceRoot, int timeoutMs = 4000);
+    [[nodiscard]] PqPostureResult pqPostureStatus(int timeoutMs = 3000);
+    [[nodiscard]] PqReceiptResult pqSignAuditCheckpoint(int timeoutMs = 4000);
+    [[nodiscard]] PqVerifyResult pqVerifyReceipt(
+        const QString& alg,
+        const QString& domain,
+        const QString& root,
+        const QString& signatureHex,
+        const QString& publicPem = {},
+        int timeoutMs = 3000);
+    [[nodiscard]] CiReleaseVerifyResult cicdVerifyRelease(
+        const QString& workspaceRoot,
+        const QString& releaseId,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult syncRegisterPeer(
+        const QString& workspaceRoot,
+        const QString& peerId,
+        const QString& orgId,
+        const QString& keyFingerprint,
+        const QStringList& allowedKinds,
+        bool revoked = false,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult syncQueueDelta(
+        const QString& workspaceRoot,
+        const QString& peerId,
+        const QString& kind,
+        const QString& baseRootBlake3,
+        const QString& targetRootBlake3,
+        const QString& summaryJson = QStringLiteral("{}"),
+        int timeoutMs = 4000);
+    [[nodiscard]] SyncTlsExchangeResult syncMeshTlsExchange(
+        const QString& sourceWorkspaceRoot,
+        const QString& targetWorkspaceRoot,
+        int timeoutMs = 15000);
+    [[nodiscard]] MdeSimpleResult flightRecordEvent(
+        const QString& workspaceRoot,
+        const QString& runId,
+        const QString& stage,
+        const QString& inputBlake3,
+        const QString& outputBlake3,
+        int exitCode = 0,
+        int timeoutMs = 4000);
+    [[nodiscard]] SuperSystemSealResult superSystemSealHandoff(
+        const QString& workspaceRoot,
+        const QString& bundleId,
+        const QString& targetSystem,
+        const QString& quorumProposalId,
+        const QString& policyDigest,
+        const std::vector<std::pair<QString, QString>>& artifacts,
+        const QString& flightRunId = {},
+        const QString& complianceCertId = {},
+        int timeoutMs = 6000);
+    [[nodiscard]] SuperSystemVerifyResult superSystemVerifyHandoff(
+        const QString& workspaceRoot,
+        const QString& bundleId,
+        int timeoutMs = 5000);
+    [[nodiscard]] MdeSimpleResult mdeFederationEnrollOrg(
+        const QString& workspaceRoot,
+        const QString& orgId,
+        const QString& displayName,
+        const QString& trustDomain,
+        const QString& keyFingerprint,
+        uint32_t maxTier = 3,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult mdeFederationSuspendOrg(
+        const QString& workspaceRoot,
+        const QString& orgId,
+        const QString& reason,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult mdeFederationPropose(
+        const QString& workspaceRoot,
+        const QString& recordId,
+        const QString& artifactName,
+        const QString& sbomBlake3,
+        const QString& originOrgId,
+        uint32_t requiredOrgQuorum = 1,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult mdeFederationAttest(
+        const QString& workspaceRoot,
+        const QString& recordId,
+        const QString& orgId,
+        bool approve,
+        const QString& note = {},
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult mdeTwinUpsertNode(
+        const QString& workspaceRoot,
+        const QString& nodeId,
+        const QString& orgId,
+        const QString& kind,
+        const QString& label,
+        const QString& capacityPerDay,
+        const QString& inventoryUnits,
+        const QString& unitCostUsd,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult mdeTwinUpsertCorridor(
+        const QString& workspaceRoot,
+        const QString& corridorId,
+        const QString& fromNode,
+        const QString& toNode,
+        uint32_t leadTimeDays,
+        const QString& throughputPerDay,
+        const QString& bomRatio,
+        const QString& transportCostPerUnit,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult mdePolicyRegisterRule(
+        const QString& workspaceRoot,
+        const QString& ruleId,
+        const QString& framework,
+        const QString& domainModality,
+        const QString& requirement,
+        bool requiresHumanSignoff,
+        bool requiresAirgap,
+        uint32_t maxUnresolvedMaia,
+        const QString& minResilienceScore,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdePolicyEvalResult mdePolicyEvaluate(
+        const QString& workspaceRoot,
+        const QString& certId,
+        const QString& framework,
+        const QString& subjectId,
+        const QString& quorumProposalId = {},
+        const QString& federatedRecordId = {},
+        int timeoutMs = 5000);
+
+    // ---- M29 Daily-Driver Frontier: Sealed Artifact Plane, Policy-as-Data & Tools Inventory ----
+    struct ArtifactSummaryInfo {
+        QString artifactId;
+        QString kind;
+        QString title;
+        QString sessionId;
+        QString runId;
+        uint64_t revision{0};
+        QString approvalState;
+        QString reviewedBy;
+        QString contentBlake3;
+        QString revisionMac;
+        QString pqAlg;
+        QString pqPublicFingerprint;
+        uint64_t updatedEpochMs{0};
+    };
+    struct ArtifactRecordResult {
+        bool ok{false};
+        ArtifactSummaryInfo summary;
+        QString contentMd;
+        QString reviewNote;
+        QString pqDomain;
+        QString pqRoot;
+        QString pqSignatureHex;
+        QString error;
+    };
+    struct ArtifactListResult {
+        bool ok{false};
+        QString anchorMac;
+        std::vector<ArtifactSummaryInfo> artifacts;
+        QString error;
+    };
+    struct ArtifactVerifyResult {
+        bool ok{false};
+        QString artifactId;
+        uint64_t revision{0};
+        bool verified{false};
+        bool macValid{false};
+        bool pqValid{false};
+        QString contentBlake3;
+        QString pqAlg;
+        QString pqPublicFingerprint;
+        QString error;
+    };
+    struct PolicyTraceStepInfo {
+        QString scope;
+        QString ruleId;
+        QString decision;
+        QString detail;
+    };
+    struct PolicyResolveResult {
+        bool ok{false};
+        QString targetKind;
+        QString target;
+        QString decision;       // ALLOW | ASK_TIER3 | DENY
+        QString winningScope;   // Ring0Invariant | GlobalPosture | WorkspaceOverride | CapabilityRegistry
+        QString winningRuleId;
+        QString reason;
+        std::vector<PolicyTraceStepInfo> trace;
+        QString error;
+    };
+    struct PolicyOverrideInfo {
+        QString ruleId;
+        QString targetKind;
+        QString pattern;
+        QString decision;
+        QString reason;
+        QString createdBy;
+        uint64_t epochMs{0};
+        QString entryMac;
+    };
+    struct PolicyPostureEntryInfo {
+        QString category;
+        QString targetKind;
+        QString sampleTarget;
+        QString decision;
+        QString winningScope;
+        QString reason;
+    };
+    struct PolicyPostureResult {
+        bool ok{false};
+        bool agentsEnabled{false};
+        bool killSwitchActive{false};
+        QString actorRole;
+        uint32_t actorTier{0};
+        QString anchorMac;
+        std::vector<PolicyOverrideInfo> overrides;
+        std::vector<PolicyPostureEntryInfo> entries;
+        QString error;
+    };
+    struct ToolInventoryItemInfo {
+        QString name;
+        QString path;
+        QString canonicalPath;
+        uint32_t tier{0};
+        QString tierLabel;
+        QString sha256;
+        bool shadowed{false};
+        QString source;
+        QString effectiveDecision;
+        QString effectiveScope;
+        QString effectiveReason;
+    };
+    struct ToolsInventoryResult {
+        bool ok{false};
+        uint64_t totalIndexed{0};
+        std::vector<ToolInventoryItemInfo> tools;
+        QString error;
+    };
+
+    [[nodiscard]] ArtifactRecordResult artifactUpsert(
+        const QString& workspaceRoot,
+        const QString& artifactId,
+        const QString& kind,
+        const QString& title,
+        const QString& runId,
+        const QString& contentMd,
+        bool requestReview = false,
+        int timeoutMs = 5000);
+    [[nodiscard]] ArtifactRecordResult artifactGet(
+        const QString& workspaceRoot,
+        const QString& artifactId,
+        int timeoutMs = 4000);
+    [[nodiscard]] ArtifactListResult artifactList(
+        const QString& workspaceRoot,
+        const QString& kindFilter = {},
+        const QString& stateFilter = {},
+        int timeoutMs = 4000);
+    [[nodiscard]] ArtifactRecordResult artifactReview(
+        const QString& workspaceRoot,
+        const QString& artifactId,
+        uint64_t expectedRev,
+        bool approve,
+        const QString& note = {},
+        int timeoutMs = 5000);
+    [[nodiscard]] ArtifactVerifyResult artifactVerify(
+        const QString& workspaceRoot,
+        const QString& artifactId,
+        int timeoutMs = 4000);
+    [[nodiscard]] PolicyResolveResult policyMatrixResolve(
+        const QString& workspaceRoot,
+        const QString& targetKind,
+        const QString& target,
+        const QString& actorRole = {},
+        int actorTier = -1,
+        int timeoutMs = 3000);
+    [[nodiscard]] PolicyPostureResult policyMatrixPosture(
+        const QString& workspaceRoot,
+        const QString& actorRole = {},
+        int actorTier = -1,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult policyMatrixSetOverride(
+        const QString& workspaceRoot,
+        const QString& ruleId,
+        const QString& targetKind,
+        const QString& pattern,
+        const QString& decision,
+        const QString& reason,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult policyMatrixRemoveOverride(
+        const QString& workspaceRoot,
+        const QString& ruleId,
+        int timeoutMs = 4000);
+    [[nodiscard]] ToolsInventoryResult toolsInventorySearch(
+        const QString& workspaceRoot,
+        const QString& query = {},
+        uint32_t maxTier = 3,
+        uint32_t limit = 200,
+        const QString& actorRole = {},
+        int actorTier = -1,
+        int timeoutMs = 4000);
+
 private:
     std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);
     std::optional<MsgValue> callUdsRpc(
@@ -1944,6 +2771,15 @@ private:
         int timeoutMs,
         QString& errOut,
         const std::atomic<bool>* cancelFlag = nullptr);
+    /// Raw-fd variant used for SCM_RIGHTS descriptor handoff (sealed memfd SHM arenas).
+    /// Reads directly from the socket descriptor so ancillary data is never discarded.
+    std::optional<MsgValue> callUdsRpcWithFd(
+        const MsgValue& request,
+        int timeoutMs,
+        QString& errOut,
+        int& receivedFd);
+    /// Fetch a session slot's sealed memfd over SCM_RIGHTS and arm it for slot-bound identity.
+    bool attachShmSlot(uint16_t slotId, const QString& sessionToken, int timeoutMs);
 
     QLocalSocket socket_;
     QString socketPath_;

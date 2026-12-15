@@ -6,8 +6,9 @@
 //! fsyncs, and non-destructive Delete-to-Sovereign-Trash (`.wright/trash/<tombstone_id>/`)
 //! with cryptographic BLAKE3 integrity verification on deterministic restore.
 
-use std::fs::{self, File};
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -317,21 +318,65 @@ fn is_source_code_path(path: &Path, content: &[u8]) -> bool {
     !matches!(lang.as_str(), "plain" | "text" | "unknown" | "")
 }
 
+fn contains_ident_token(haystack: &str, token: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let tb = token.as_bytes();
+    if tb.is_empty() || tb.len() > hb.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + tb.len();
+        let left_ok = idx == 0 || !is_ident(hb[idx - 1]);
+        let right_ok = end == hb.len() || !is_ident(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Checks live-code quad-precision narrowing casts (e.g. `f128` -> `as f64`) on newly created source files,
 /// strictly stripping comments and string literals via simple lexer pass so test/doc strings never false-positive.
 pub fn detect_static_precision_narrowing(path: &Path, content: &str) -> Vec<AstPremiseViolation> {
     if !is_source_code_path(path, content.as_bytes()) {
         return Vec::new();
     }
-    let stripped = strip_comments_and_strings(content);
-    let has_quad = stripped.contains("f128")
-        || stripped.contains("REAL(16)")
-        || stripped.contains("__float128");
-    let has_narrow = stripped.contains("as f64")
-        || stripped.contains("as f32")
-        || stripped.contains("static_cast<double>")
-        || stripped.contains("static_cast<float>")
-        || stripped.contains("DBLE(");
+    let is_rust = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("rs"));
+    let stripped = strip_comments_and_strings(content, is_rust);
+    // Collapse whitespace runs to single ASCII space so `as  f64` / `as\nf64` / `static_cast< double >` cannot bypass.
+    let mut norm = String::with_capacity(stripped.len());
+    let mut prev_ws = false;
+    for ch in stripped.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                norm.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            norm.push(ch);
+            prev_ws = false;
+        }
+    }
+    let compact_upper: String = norm
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let has_quad = contains_ident_token(&norm, "f128")
+        || contains_ident_token(&norm, "__float128")
+        || compact_upper.contains("REAL(16)");
+    let has_narrow = contains_ident_token(&norm, "as f64")
+        || contains_ident_token(&norm, "as f32")
+        || compact_upper.contains("STATIC_CAST<DOUBLE>")
+        || compact_upper.contains("STATIC_CAST<FLOAT>")
+        || compact_upper.contains("DBLE(");
     if has_quad && has_narrow {
         return vec![AstPremiseViolation {
             kind: "QuadPrecisionDowngrade".to_string(),
@@ -341,9 +386,9 @@ pub fn detect_static_precision_narrowing(path: &Path, content: &str) -> Vec<AstP
     Vec::new()
 }
 
-fn strip_comments_and_strings(src: &str) -> String {
+fn strip_comments_and_strings(src: &str, nested_block_comments: bool) -> String {
     let bytes = src.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -352,20 +397,81 @@ fn strip_comments_and_strings(src: &str) -> String {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
-        // Block comment /* ... */
+        // Block comment /* ... */ (nested for Rust, flat for C/C++)
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if nested_block_comments && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i = (i + 2).min(bytes.len());
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
-        // Double-quoted string literal
+        // Rust raw string literal r"..." / r#"..."# / br#"..."#
+        let raw_start = if b == b'r'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            Some(i + 1)
+        } else if b == b'b'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'r'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut k = 0usize;
+                        while k < hashes && j + 1 + k < bytes.len() && bytes[j + 1 + k] == b'#' {
+                            k += 1;
+                        }
+                        if k == hashes {
+                            j += 1 + hashes;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                out.push(b' ');
+                continue;
+            }
+        }
+        // Character literal (e.g. '"' or '\'') so embedded quotes never flip string state.
+        if b == b'\'' && i + 2 < bytes.len() {
+            if bytes[i + 1] == b'\\' && i + 3 < bytes.len() && bytes[i + 3] == b'\'' {
+                i += 4;
+                out.push(b' ');
+                continue;
+            }
+            if bytes[i + 1] != b'\'' && bytes[i + 1] != b'\n' && bytes[i + 2] == b'\'' {
+                i += 3;
+                out.push(b' ');
+                continue;
+            }
+        }
+        // Double-quoted string literal (handles b"..." too since `b` is non-harmful prefix)
         if b == b'"' {
             i += 1;
             while i < bytes.len() {
@@ -379,13 +485,13 @@ fn strip_comments_and_strings(src: &str) -> String {
                 }
                 i += 1;
             }
-            out.push(' ');
+            out.push(b' ');
             continue;
         }
-        out.push(b as char);
+        out.push(b);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn run_crud_premise_check(
@@ -477,6 +583,31 @@ fn collect_tree_hashes(
     Ok(())
 }
 
+/// Cross-process exclusive advisory flock guarding CRUD OCC check-and-mutate sequences.
+fn acquire_crud_flock(canon_root: &Path) -> Result<File, CrudError> {
+    let wright_dir = canon_root.join(".wright");
+    fs::create_dir_all(&wright_dir)
+        .map_err(|e| CrudError::new("IO_ERROR", format!("create .wright dir failed: {e}")))?;
+    let _ = fs::set_permissions(&wright_dir, fs::Permissions::from_mode(0o700));
+    let lock_path = wright_dir.join(".crud.lock");
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|e| CrudError::new("IO_ERROR", format!("open .crud.lock failed: {e}")))?;
+    // SAFETY: `f.as_raw_fd()` is a valid open file descriptor; `flock` blocks until acquired.
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(CrudError::new(
+            "IO_ERROR",
+            format!("flock(.crud.lock) failed: {}", std::io::Error::last_os_error()),
+        ));
+    }
+    Ok(f)
+}
+
 pub fn crud_create(
     workspace_root: &Path,
     rel_path: &str,
@@ -496,7 +627,10 @@ pub fn crud_create(
             ));
         }
     };
-    let (canon_root, clean_rel, abs_path) = validate_crud_target(workspace_root, rel_path, is_dir)?;
+    let canon_root_pre = fs::canonicalize(workspace_root)
+        .map_err(|e| CrudError::policy(format!("POLICY_BLOCKED: invalid workspace root: {e}")))?;
+    let _crud_lock = acquire_crud_flock(&canon_root_pre)?;
+    let (canon_root, clean_rel, abs_path) = validate_crud_target(&canon_root_pre, rel_path, is_dir)?;
     let existed = fs::symlink_metadata(&abs_path).is_ok();
     if existed && !overwrite {
         return Err(CrudError::new(
@@ -611,7 +745,10 @@ pub fn crud_update(
     premise_rules: &[PremiseRule],
     ast_engine: &mut AstQueryEngine,
 ) -> Result<CrudUpdateResult, CrudError> {
-    let (canon_root, clean_rel, abs_path) = validate_crud_target(workspace_root, rel_path, false)?;
+    let canon_root_pre = fs::canonicalize(workspace_root)
+        .map_err(|e| CrudError::policy(format!("POLICY_BLOCKED: invalid workspace root: {e}")))?;
+    let _crud_lock = acquire_crud_flock(&canon_root_pre)?;
+    let (canon_root, clean_rel, abs_path) = validate_crud_target(&canon_root_pre, rel_path, false)?;
     let meta = fs::symlink_metadata(&abs_path)
         .map_err(|_| CrudError::new("NOT_FOUND", format!("NOT_FOUND: '{clean_rel}'")))?;
     if !meta.is_file() || meta.file_type().is_symlink() {
@@ -713,7 +850,10 @@ pub fn crud_rename(
     to_rel: &str,
     overwrite: bool,
 ) -> Result<CrudRenameResult, CrudError> {
-    let (canon_root, clean_from, from_abs) = validate_crud_target(workspace_root, from_rel, false)?;
+    let canon_root_pre = fs::canonicalize(workspace_root)
+        .map_err(|e| CrudError::policy(format!("POLICY_BLOCKED: invalid workspace root: {e}")))?;
+    let _crud_lock = acquire_crud_flock(&canon_root_pre)?;
+    let (canon_root, clean_from, from_abs) = validate_crud_target(&canon_root_pre, from_rel, false)?;
     let from_meta = fs::symlink_metadata(&from_abs)
         .map_err(|_| CrudError::new("NOT_FOUND", format!("NOT_FOUND: '{clean_from}'")))?;
     let is_dir = from_meta.is_dir();
@@ -767,7 +907,10 @@ pub fn crud_delete(
     recursive: bool,
     actor_id: &str,
 ) -> Result<CrudDeleteResult, CrudError> {
-    let (canon_root, clean_rel, abs_path) = validate_crud_target(workspace_root, rel_path, false)?;
+    let canon_root_pre = fs::canonicalize(workspace_root)
+        .map_err(|e| CrudError::policy(format!("POLICY_BLOCKED: invalid workspace root: {e}")))?;
+    let _crud_lock = acquire_crud_flock(&canon_root_pre)?;
+    let (canon_root, clean_rel, abs_path) = validate_crud_target(&canon_root_pre, rel_path, false)?;
     let meta = fs::symlink_metadata(&abs_path)
         .map_err(|_| CrudError::new("NOT_FOUND", format!("NOT_FOUND: '{clean_rel}'")))?;
     let is_dir = meta.is_dir();
@@ -904,6 +1047,7 @@ pub fn crud_restore(workspace_root: &Path, tombstone_id: &str) -> Result<CrudRes
     if !canon_root.is_dir() || is_unbounded_workspace_root(&canon_root) {
         return Err(CrudError::policy("POLICY_BLOCKED: unbounded workspace root"));
     }
+    let _crud_lock = acquire_crud_flock(&canon_root)?;
 
     let trash_root = canon_root.join(".wright").join("trash");
     let tomb_dir = trash_root.join(tombstone_id);
@@ -974,6 +1118,7 @@ pub fn crud_list_trash(workspace_root: &Path) -> Result<Vec<TrashEntry>, CrudErr
     if !canon_root.is_dir() || is_unbounded_workspace_root(&canon_root) {
         return Err(CrudError::policy("POLICY_BLOCKED: unbounded workspace root"));
     }
+    let _crud_lock = acquire_crud_flock(&canon_root)?;
     let trash_root = canon_root.join(".wright").join("trash");
     if !trash_root.is_dir() {
         return Ok(Vec::new());

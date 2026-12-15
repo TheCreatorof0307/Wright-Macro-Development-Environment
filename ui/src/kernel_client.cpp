@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <blake3.h>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -26,8 +27,10 @@
 #include <vector>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -57,9 +60,10 @@ struct alignas(64) ShmSlotHeader {
     uint64_t kernel_ns;
     std::atomic<uint32_t> waiters;
     uint32_t payload_crc32c;
-    uint8_t pad[24];
+    uint8_t frame_mac[24];
 };
 static_assert(sizeof(ShmSlotHeader) == 64);
+static_assert(offsetof(ShmSlotHeader, frame_mac) == 40);
 
 uint32_t crc32cScalar(const uint8_t* data, std::size_t len) {
     static constexpr uint32_t kPoly = 0x82f63b78u;
@@ -101,6 +105,114 @@ uint32_t crc32cHw(const uint8_t* data, std::size_t len) {
     return crc32cScalar(data, len);
 }
 
+// ---------------------------------------------------------------------------
+// H11: SIMD-accelerated BLAKE3 backed by system libblake3 (SSE4.1 / AVX2).
+//
+// Shares the exact audited system libblake3 implementation linked by
+// `wright-kerneld` (pinned via H11-GOLDEN cross-language vector test below),
+// eliminating per-frame scalar compression and 1,728-byte cvStack zeroing on
+// the sub-5 us SHM hot path while computing full keyed MACs in both directions.
+// ---------------------------------------------------------------------------
+namespace b3 {
+
+struct Hasher {
+    blake3_hasher inner;
+
+    explicit Hasher(bool keyed, const uint8_t* keyBytes = nullptr) {
+        if (keyed) {
+            blake3_hasher_init_keyed(&inner, keyBytes);
+        } else {
+            blake3_hasher_init(&inner);
+        }
+    }
+
+    void update(const uint8_t* input, std::size_t inLen) {
+        if (input != nullptr && inLen > 0) {
+            blake3_hasher_update(&inner, input, inLen);
+        }
+    }
+
+    void finalize(uint8_t* out, std::size_t outLen) const {
+        blake3_hasher_finalize(&inner, out, outLen);
+    }
+};
+
+} // namespace b3
+
+constexpr uint8_t kShmMacDomain[16] = {'W', 'R', 'I', 'G', 'H', 'T', '-', 'S',
+                                       'H', 'M', '-', 'M', 'A', 'C', '3', '\0'};
+constexpr uint8_t kShmMacDirReq = 0x01u;
+constexpr uint8_t kShmMacDirResp = 0x02u;
+
+/// 192-bit keyed BLAKE3 frame MAC. Byte-identical to the Rust
+/// `wright_kerneld::shm_simd::compute_shm_frame_mac` over
+/// `DOMAIN || dir || LE64(seq) || LE32(len) || LE64(kernel_ns) || LE32(crc32c) || payload`.
+void computeShmFrameMac(const uint8_t key[32], uint8_t dir, uint64_t seq, uint32_t payloadLen,
+                        uint64_t kernelNs, uint32_t payloadCrc, const uint8_t* payload,
+                        std::size_t payloadSize, uint8_t out[24]) {
+    uint8_t hdr[25];
+    hdr[0] = dir;
+    for (int i = 0; i < 8; ++i) hdr[1 + i] = static_cast<uint8_t>(seq >> (8 * i));
+    for (int i = 0; i < 4; ++i) hdr[9 + i] = static_cast<uint8_t>(payloadLen >> (8 * i));
+    for (int i = 0; i < 8; ++i) hdr[13 + i] = static_cast<uint8_t>(kernelNs >> (8 * i));
+    for (int i = 0; i < 4; ++i) hdr[21 + i] = static_cast<uint8_t>(payloadCrc >> (8 * i));
+
+    b3::Hasher hasher(true, key);
+    constexpr std::size_t kPrefixLen = sizeof(kShmMacDomain) + sizeof(hdr);
+    if (payloadSize <= 1024u - kPrefixLen) {
+        uint8_t singleChunk[1024];
+        std::memcpy(singleChunk, kShmMacDomain, sizeof(kShmMacDomain));
+        std::memcpy(singleChunk + sizeof(kShmMacDomain), hdr, sizeof(hdr));
+        if (payload != nullptr && payloadSize > 0) {
+            std::memcpy(singleChunk + kPrefixLen, payload, payloadSize);
+        }
+        hasher.update(singleChunk, kPrefixLen + payloadSize);
+    } else {
+        hasher.update(kShmMacDomain, sizeof(kShmMacDomain));
+        hasher.update(hdr, sizeof(hdr));
+        if (payload != nullptr && payloadSize > 0) {
+            hasher.update(payload, payloadSize);
+        }
+    }
+    hasher.finalize(out, 24);
+}
+
+bool ctEqual24(const uint8_t a[24], const uint8_t b[24]) {
+    uint8_t diff = 0;
+    for (int i = 0; i < 24; ++i) diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+std::optional<std::array<uint8_t, 32>> parseMacKeyHex(const QString& hex) {
+    if (hex.size() != 64) return std::nullopt;
+    std::array<uint8_t, 32> out{};
+    const QByteArray raw = hex.toLatin1();
+    for (int i = 0; i < 32; ++i) {
+        bool hiOk = false, loOk = false;
+        const uint8_t hi = static_cast<uint8_t>(QString(raw.at(2 * i)).toUInt(&hiOk, 16));
+        const uint8_t lo = static_cast<uint8_t>(QString(raw.at(2 * i + 1)).toUInt(&loOk, 16));
+        if (!hiOk || !loOk) return std::nullopt;
+        out[static_cast<std::size_t>(i)] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return out;
+}
+
+void stripSessionToken(MsgValue& v) {
+    auto* m = std::get_if<MsgMap>(&v.data);
+    if (m == nullptr) return;
+    m->erase(std::remove_if(m->begin(), m->end(),
+                           [](const auto& kv) {
+                               return kv.first.data.index() == 4 &&
+                                      std::get<QString>(kv.first.data) == QStringLiteral("session_token");
+                           }),
+             m->end());
+    for (auto& kv : *m) {
+        if (kv.first.data.index() == 4 && std::get<QString>(kv.first.data) == QStringLiteral("params")) {
+            stripSessionToken(kv.second);
+        }
+    }
+}
+
 struct ShmChannel {
     std::mutex callMutex;
     int fd{-1};
@@ -112,6 +224,10 @@ struct ShmChannel {
     uint64_t nextSeq{1};
     uint64_t lastKernelNs{0};
     uint64_t lastRttNs{0};
+    std::optional<std::array<uint8_t, 32>> macKey;
+    /// True for per-session RDE slot arenas: request payloads omit the bearer
+    /// token because the daemon resolves identity from the slot binding.
+    bool slotChannel{false};
 
     ~ShmChannel() { closeChannel(); }
 
@@ -125,35 +241,70 @@ struct ShmChannel {
         }
         fd = -1;
         bytes = 0;
+        macKey.reset();
+        slotChannel = false;
     }
 
-    bool openShm(const QString& name, std::size_t totalBytes, uint32_t reqOff, uint32_t respOff,
-                 uint32_t cap, uint64_t startSeq) {
+    /// Attach to a sealed anonymous memfd received over SCM_RIGHTS. Takes ownership of `fdIn`.
+    /// There is deliberately no name-based open path.
+    bool attachFd(int fdIn, std::size_t totalBytes, uint32_t reqOff, uint32_t respOff,
+                  uint32_t cap, uint64_t startSeq,
+                  std::optional<std::array<uint8_t, 32>> key, bool isSlotChannel) {
         closeChannel();
-        const QByteArray cname = name.toUtf8();
-        fd = ::shm_open(cname.constData(), O_RDWR, 0600);
-        if (fd < 0) {
+        if (fdIn < 0) return false;
+        int owned = fdIn;
+        auto fail = [&owned]() {
+            if (owned >= 0) ::close(owned);
+            owned = -1;
             return false;
+        };
+        constexpr std::size_t kMaxShmTotalBytes = 64ULL * 1024ULL * 1024ULL;
+        const std::size_t minHeaderBytes = sizeof(ShmGlobalHeader);
+        if (totalBytes < minHeaderBytes || totalBytes > kMaxShmTotalBytes) return fail();
+        if (cap == 0 || cap > kShmMaxPayloadBytes) return fail();
+        // Validate slot offsets and non-overlapping payload bounds with 64-bit overflow safety.
+        const uint64_t slotTotal = static_cast<uint64_t>(sizeof(ShmSlotHeader)) + static_cast<uint64_t>(cap);
+        const uint64_t reqStart = static_cast<uint64_t>(reqOff);
+        const uint64_t respStart = static_cast<uint64_t>(respOff);
+        if (reqStart < minHeaderBytes || respStart < minHeaderBytes) return fail();
+        if ((reqStart % alignof(ShmSlotHeader)) != 0 || (respStart % alignof(ShmSlotHeader)) != 0) return fail();
+        if (reqStart > totalBytes || slotTotal > totalBytes - reqStart) return fail();
+        if (respStart > totalBytes || slotTotal > totalBytes - respStart) return fail();
+        const uint64_t reqEnd = reqStart + slotTotal;
+        const uint64_t respEnd = respStart + slotTotal;
+        if ((reqStart < respEnd) && (respStart < reqEnd)) return fail();
+
+        const int fdFlags = ::fcntl(owned, F_GETFD);
+        if (fdFlags < 0 || (fdFlags & FD_CLOEXEC) == 0) return fail();
+        struct stat st{};
+        if (::fstat(owned, &st) != 0 || st.st_uid != ::geteuid() ||
+            st.st_size != static_cast<off_t>(totalBytes)) {
+            return fail();
         }
-        void* mapped = ::mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (mapped == MAP_FAILED) {
-            ::close(fd);
-            fd = -1;
-            return false;
+        constexpr int kRequiredSeals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        const int seals = ::fcntl(owned, F_GET_SEALS);
+        if (seals < 0 || (seals & kRequiredSeals) != kRequiredSeals || (seals & F_SEAL_WRITE) != 0) {
+            return fail();
         }
+        void* mapped = ::mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, owned, 0);
+        if (mapped == MAP_FAILED) return fail();
         auto* hdr = reinterpret_cast<const ShmGlobalHeader*>(mapped);
-        if (hdr->magic != kShmMagic || hdr->version != kShmVersion) {
+        if (hdr->magic != kShmMagic || hdr->version != kShmVersion ||
+            hdr->slot_payload_cap == 0 || hdr->slot_payload_cap > kShmMaxPayloadBytes ||
+            hdr->req_offset != reqOff || hdr->resp_offset != respOff ||
+            cap > hdr->slot_payload_cap) {
             ::munmap(mapped, totalBytes);
-            ::close(fd);
-            fd = -1;
-            return false;
+            return fail();
         }
+        fd = owned;
         ptr = reinterpret_cast<uint8_t*>(mapped);
         bytes = totalBytes;
         reqOffset = reqOff;
         respOffset = respOff;
         payloadCap = cap;
         nextSeq = std::max<uint64_t>(1, startSeq);
+        macKey = key;
+        slotChannel = isSlotChannel;
         return true;
     }
 
@@ -411,6 +562,49 @@ std::optional<MsgValue> decodeStr(const uint8_t* buf, std::size_t total, std::si
     if (!readBytes(buf, total, pos, n, ptr)) {
         return std::nullopt;
     }
+    const char* cp = reinterpret_cast<const char*>(ptr);
+    // Zero-allocation fast path for hot protocol keys/tokens (shallow QStringLiteral copy).
+    switch (n) {
+        case 2:
+            if (std::memcmp(cp, "ok", 2) == 0) return MsgValue(QStringLiteral("ok"));
+            break;
+        case 4:
+            if (std::memcmp(cp, "code", 4) == 0) return MsgValue(QStringLiteral("code"));
+            break;
+        case 5:
+            if (std::memcmp(cp, "error", 5) == 0) return MsgValue(QStringLiteral("error"));
+            if (std::memcmp(cp, "4.0.0", 5) == 0) return MsgValue(QStringLiteral("4.0.0"));
+            break;
+        case 6:
+            if (std::memcmp(cp, "status", 6) == 0) return MsgValue(QStringLiteral("status"));
+            break;
+        case 7:
+            if (std::memcmp(cp, "version", 7) == 0) return MsgValue(QStringLiteral("version"));
+            break;
+        case 9:
+            if (std::memcmp(cp, "kernel_us", 9) == 0) return MsgValue(QStringLiteral("kernel_us"));
+            if (std::memcmp(cp, "kernel_ns", 9) == 0) return MsgValue(QStringLiteral("kernel_ns"));
+            break;
+        case 10:
+            if (std::memcmp(cp, "violations", 10) == 0) return MsgValue(QStringLiteral("violations"));
+            break;
+        case 13:
+            if (std::memcmp(cp, "indexed_tools", 13) == 0) return MsgValue(QStringLiteral("indexed_tools"));
+            if (std::memcmp(cp, "unique_inodes", 13) == 0) return MsgValue(QStringLiteral("unique_inodes"));
+            if (std::memcmp(cp, "fs_generation", 13) == 0) return MsgValue(QStringLiteral("fs_generation"));
+            break;
+        case 19:
+            if (std::memcmp(cp, "canonical_path_dirs", 19) == 0) return MsgValue(QStringLiteral("canonical_path_dirs"));
+            break;
+        case 24:
+            if (std::memcmp(cp, "raw_path_entries_skipped", 24) == 0) return MsgValue(QStringLiteral("raw_path_entries_skipped"));
+            break;
+        case 27:
+            if (std::memcmp(cp, "duplicate_path_dirs_skipped", 27) == 0) return MsgValue(QStringLiteral("duplicate_path_dirs_skipped"));
+            break;
+        default:
+            break;
+    }
     bool allAscii = true;
     for (std::size_t i = 0; i < n; ++i) {
         if ((ptr[i] & 0x80u) != 0u) {
@@ -418,7 +612,6 @@ std::optional<MsgValue> decodeStr(const uint8_t* buf, std::size_t total, std::si
             break;
         }
     }
-    const char* cp = reinterpret_cast<const char*>(ptr);
     const auto qn = static_cast<qsizetype>(n);
     return MsgValue(allAscii ? QString::fromLatin1(cp, qn) : QString::fromUtf8(cp, qn));
 }
@@ -702,7 +895,15 @@ std::optional<MsgValue> callShmRpcRawImpl(
         errOut = QStringLiteral("SHM channel unmapped");
         return std::nullopt;
     }
-    if (static_cast<std::size_t>(raw.size()) > std::min<std::size_t>(kShmMaxPayloadBytes, shm.payloadCap)) {
+    const std::size_t reqPayloadStart = static_cast<std::size_t>(shm.reqOffset) + sizeof(ShmSlotHeader);
+    const std::size_t respPayloadStart = static_cast<std::size_t>(shm.respOffset) + sizeof(ShmSlotHeader);
+    if (reqPayloadStart > shm.bytes || respPayloadStart > shm.bytes) {
+        errOut = QStringLiteral("SHM channel geometry out of bounds");
+        return std::nullopt;
+    }
+    const std::size_t maxReqAvail = std::min<std::size_t>({kShmMaxPayloadBytes, shm.payloadCap, shm.bytes - reqPayloadStart});
+    const std::size_t maxRespAvail = std::min<std::size_t>({kShmMaxPayloadBytes, shm.payloadCap, shm.bytes - respPayloadStart});
+    if (static_cast<std::size_t>(raw.size()) > maxReqAvail) {
         errOut = QStringLiteral("SHM payload exceeds capacity");
         return std::nullopt;
     }
@@ -724,6 +925,16 @@ std::optional<MsgValue> callShmRpcRawImpl(
     }
     reqSlot->payload_crc32c = reqCrc;
     reqSlot->payload_len = static_cast<uint32_t>(raw.size());
+    if (shm.macKey) {
+        // MAC covers the intact pre-corruption frame so the daemon reports CRC first for the
+        // deliberate bit-flip test, exactly like a genuine transport corruption.
+        computeShmFrameMac(shm.macKey->data(), kShmMacDirReq, seq,
+                           static_cast<uint32_t>(raw.size()), 0, reqCrc,
+                           reinterpret_cast<const uint8_t*>(raw.constData()),
+                           static_cast<std::size_t>(raw.size()), reqSlot->frame_mac);
+    } else {
+        std::memset(reqSlot->frame_mac, 0, sizeof(reqSlot->frame_mac));
+    }
     reqSlot->futex_word.store(static_cast<uint32_t>(seq), std::memory_order_release);
     reqSlot->seq.store(seq, std::memory_order_seq_cst);
     if (reqSlot->waiters.load(std::memory_order_seq_cst) != 0) {
@@ -768,10 +979,19 @@ std::optional<MsgValue> callShmRpcRawImpl(
         respSlot->waiters.store(0, std::memory_order_release);
     }
 
-    const uint32_t respLen = std::min(respSlot->payload_len, shm.payloadCap);
+    const uint32_t rawRespLen = respSlot->payload_len;
+    if (static_cast<std::size_t>(rawRespLen) > maxRespAvail) {
+        respSlot->ack_seq.store(seq, std::memory_order_release);
+        errOut = QStringLiteral("SHM_BOUNDS_ERROR: response length exceeds mapped capacity");
+        return std::nullopt;
+    }
+    const uint32_t respLen = rawRespLen;
     const uint32_t expectedRespCrc = respSlot->payload_crc32c;
+    const uint64_t respKernelNs = respSlot->kernel_ns;
+    uint8_t expectedRespMac[24];
+    std::memcpy(expectedRespMac, respSlot->frame_mac, sizeof(expectedRespMac));
     const uint32_t actualRespCrc = crc32cHw(respPayload, respLen);
-    shm.lastKernelNs = respSlot->kernel_ns;
+    shm.lastKernelNs = respKernelNs;
     if (expectedRespCrc != actualRespCrc) {
         respSlot->ack_seq.store(seq, std::memory_order_release);
         shm.lastRttNs = static_cast<uint64_t>(
@@ -780,6 +1000,20 @@ std::optional<MsgValue> callShmRpcRawImpl(
         lastRttNsOut = shm.lastRttNs;
         errOut = QStringLiteral("SHM_CRC32C_MISMATCH");
         return std::nullopt;
+    }
+    if (shm.macKey) {
+        uint8_t actualRespMac[24];
+        computeShmFrameMac(shm.macKey->data(), kShmMacDirResp, seq, respLen, respKernelNs,
+                           expectedRespCrc, respPayload, respLen, actualRespMac);
+        if (!ctEqual24(expectedRespMac, actualRespMac)) {
+            respSlot->ack_seq.store(seq, std::memory_order_release);
+            shm.lastRttNs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            lastKernelNsOut = shm.lastKernelNs;
+            lastRttNsOut = shm.lastRttNs;
+            errOut = QStringLiteral("SHM_MAC_MISMATCH");
+            return std::nullopt;
+        }
     }
 
     std::size_t pos = 0;
@@ -876,10 +1110,40 @@ struct AsyncRpcTask {
     MsgValue request;
     int timeoutMs{5000};
     std::shared_ptr<std::atomic<bool>> cancelFlag;
+    std::shared_ptr<std::atomic<bool>> receiverAlive;
     QPointer<QObject> receiver;
     std::function<void(std::optional<MsgValue>, QString)> callback;
     std::chrono::steady_clock::time_point enqueuedAt;
 };
+
+static void postAsyncCallbackToMainThread(
+    std::shared_ptr<std::atomic<bool>> receiverAlive,
+    QPointer<QObject> receiver,
+    std::function<void(std::optional<MsgValue>, QString)> callback,
+    std::optional<MsgValue> resp,
+    QString err) {
+    if (!callback || !receiverAlive || !receiverAlive->load(std::memory_order_acquire)) {
+        return;
+    }
+    QCoreApplication* app = QCoreApplication::instance();
+    if (!app) {
+        return;
+    }
+    // Never dereference QPointer::data() from the worker thread; relay through QCoreApplication
+    // and check `receiverAlive` + `receiver` strictly on the main/UI thread.
+    QMetaObject::invokeMethod(
+        app,
+        [receiverAlive = std::move(receiverAlive),
+         rec = std::move(receiver),
+         cb = std::move(callback),
+         resp = std::move(resp),
+         err = std::move(err)]() mutable {
+            if (receiverAlive && receiverAlive->load(std::memory_order_acquire) && rec && cb) {
+                cb(std::move(resp), err);
+            }
+        },
+        Qt::QueuedConnection);
+}
 
 struct WrightKernelClient::AsyncWorkerState {
     std::mutex mu;
@@ -918,32 +1182,24 @@ struct WrightKernelClient::AsyncWorkerState {
                     curTok = sessionToken;
                 }
                 if (task.cancelFlag && task.cancelFlag->load(std::memory_order_acquire)) {
-                    if (task.receiver && task.callback) {
-                        auto cb = std::move(task.callback);
-                        QPointer<QObject> rec = task.receiver;
-                        QMetaObject::invokeMethod(
-                            rec.data(),
-                            [rec, cb = std::move(cb)]() {
-                                if (rec && cb) cb(std::nullopt, QStringLiteral("CANCELLED"));
-                            },
-                            Qt::QueuedConnection);
-                    }
+                    postAsyncCallbackToMainThread(
+                        std::move(task.receiverAlive),
+                        std::move(task.receiver),
+                        std::move(task.callback),
+                        std::nullopt,
+                        QStringLiteral("CANCELLED"));
                     continue;
                 }
                 const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - task.enqueuedAt).count();
                 if (elapsedMs >= task.timeoutMs) {
-                    if (task.receiver && task.callback) {
-                        auto cb = std::move(task.callback);
-                        QPointer<QObject> rec = task.receiver;
-                        const QString msg = QStringLiteral("async RPC queue deadline expired (%1 ms)").arg(task.timeoutMs);
-                        QMetaObject::invokeMethod(
-                            rec.data(),
-                            [rec, cb = std::move(cb), msg]() {
-                                if (rec && cb) cb(std::nullopt, msg);
-                            },
-                            Qt::QueuedConnection);
-                    }
+                    const QString msg = QStringLiteral("async RPC queue deadline expired (%1 ms)").arg(task.timeoutMs);
+                    postAsyncCallbackToMainThread(
+                        std::move(task.receiverAlive),
+                        std::move(task.receiver),
+                        std::move(task.callback),
+                        std::nullopt,
+                        msg);
                     continue;
                 }
                 const int remTimeout = std::max(50, static_cast<int>(task.timeoutMs - elapsedMs));
@@ -980,16 +1236,12 @@ struct WrightKernelClient::AsyncWorkerState {
                     resp.reset();
                     err = QStringLiteral("CANCELLED");
                 }
-                if (task.receiver && task.callback) {
-                    auto cb = std::move(task.callback);
-                    QPointer<QObject> rec = task.receiver;
-                    QMetaObject::invokeMethod(
-                        rec.data(),
-                        [rec, cb = std::move(cb), resp = std::move(resp), err = std::move(err)]() mutable {
-                            if (rec && cb) cb(std::move(resp), err);
-                        },
-                        Qt::QueuedConnection);
-                }
+                postAsyncCallbackToMainThread(
+                    std::move(task.receiverAlive),
+                    std::move(task.receiver),
+                    std::move(task.callback),
+                    std::move(resp),
+                    std::move(err));
             }
             workerClient.disconnectFromKernel();
         }));
@@ -1029,13 +1281,47 @@ QString WrightKernelClient::defaultSocketPath() {
     if (!rt.isEmpty()) {
         return rt + QStringLiteral("/wright-sde.sock");
     }
-    return QStringLiteral("/run/user/1000/wright-sde.sock");
+    return QStringLiteral("/run/user/%1/wright-sde.sock").arg(static_cast<qulonglong>(::getuid()));
 }
+
+namespace {
+QString readBootstrapOperatorToken(const QString& socketPath) {
+    const QString tokenPath = socketPath + QStringLiteral(".token");
+    const QByteArray cpath = tokenPath.toUtf8();
+    // Atomic O_NOFOLLOW open + fstat on the open descriptor eliminates lstat-to-open TOCTOU.
+    const int fd = ::open(cpath.constData(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 ||
+        !S_ISREG(st.st_mode) ||
+        st.st_uid != ::geteuid() ||
+        (st.st_mode & 0077) != 0) {
+        ::close(fd);
+        return {};
+    }
+    char buf[256];
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    ::close(fd);
+    if (n <= 0) {
+        return {};
+    }
+    const QByteArray raw = QByteArray(buf, static_cast<qsizetype>(n)).trimmed();
+    return QString::fromUtf8(raw);
+}
+} // namespace
 
 bool WrightKernelClient::connectToKernel(const QString& socketPath, int timeoutMs, bool negotiateShm) {
     disconnectFromKernel();
     socketPath_ = socketPath;
     lastError_.clear();
+    if (sessionToken_.isEmpty()) {
+        const QString bootTok = readBootstrapOperatorToken(socketPath);
+        if (!bootTok.isEmpty()) {
+            sessionToken_ = bootTok;
+        }
+    }
     socket_.connectToServer(socketPath, QIODevice::ReadWrite);
     if (!socket_.waitForConnected(timeoutMs)) {
         lastError_ = QStringLiteral("connect failed (%1): %2").arg(socketPath, socket_.errorString());
@@ -1043,24 +1329,35 @@ bool WrightKernelClient::connectToKernel(const QString& socketPath, int timeoutM
     }
 
     if (negotiateShm) {
-        // Attempt zero-copy SHM hot-path upgrade over UDS handshake (graceful fallback to UDS on shm_lease_busy).
+        // Zero-copy SHM hot-path upgrade over the authenticated UDS handshake. The sealed
+        // anonymous memfd travels exclusively via SCM_RIGHTS; on `shm_lease_busy` no descriptor
+        // is sent and the client gracefully falls back to UDS.
         QString err;
+        int shmFd = -1;
         const MsgValue negReq(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("negotiate_shm")}});
-        if (const auto negResp = callUdsRpc(negReq, timeoutMs, err)) {
+        const auto negResp = callUdsRpcWithFd(negReq, timeoutMs, err, shmFd);
+        if (negResp) {
             if (const auto* m = std::get_if<MsgMap>(&negResp->data);
                 m && asBool(mapFind(*m, QStringLiteral("ok"))) && asBool(mapFind(*m, QStringLiteral("attached")))) {
-                const QString shmName = asQString(mapFind(*m, QStringLiteral("shm_name")));
                 const std::size_t shmBytes = static_cast<std::size_t>(asUint(mapFind(*m, QStringLiteral("shm_bytes"))));
                 const uint32_t reqOff = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("req_offset"))));
                 const uint32_t respOff = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("resp_offset"))));
                 const uint32_t cap = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("slot_payload_cap"))));
                 const uint64_t nextSeq = asUint(mapFind(*m, QStringLiteral("next_seq")), 1);
+                const auto key = parseMacKeyHex(asQString(mapFind(*m, QStringLiteral("shm_mac_key"))));
                 auto chan = std::make_shared<ShmChannel>();
-                if (chan->openShm(shmName, shmBytes, reqOff, respOff, cap, nextSeq)) {
+                // attachFd always takes ownership of `shmFd` (closing it on failure).
+                const bool attached = shmFd >= 0 &&
+                                      chan->attachFd(shmFd, shmBytes, reqOff, respOff, cap, nextSeq, key, false);
+                shmFd = -1;
+                if (attached) {
                     std::lock_guard<std::mutex> lock(g_shmMutex);
                     g_shmChannels[this] = std::move(chan);
                 }
             }
+        }
+        if (shmFd >= 0) {
+            ::close(shmFd);
         }
     }
     return true;
@@ -1120,7 +1417,8 @@ bool WrightKernelClient::isShmAttached() const {
 }
 
 bool WrightKernelClient::rdeSessionOpen(const QString& actorId, const QString& role, uint8_t requestedTier,
-                                       const QString& label, bool requestShm, RdeSession& out, QString& err, int timeoutMs) {
+                                       const QString& label, bool requestShm, RdeSession& out, QString& err,
+                                       int timeoutMs, bool attachSlotToSelf) {
     QString e;
     const MsgValue req(MsgMap{
         {MsgValue::fromStr("method"), MsgValue::fromStr("rde_session_open")},
@@ -1130,7 +1428,14 @@ bool WrightKernelClient::rdeSessionOpen(const QString& actorId, const QString& r
         {MsgValue::fromStr("label"), MsgValue(label)},
         {MsgValue::fromStr("request_shm"), MsgValue(requestShm)},
     });
-    const auto resp = callRpc(req, timeoutMs, e);
+    // Always over UDS: the slot descriptor is delivered via SCM_RIGHTS and an existing
+    // SHM channel cannot carry file descriptors. Close any unattached SCM_RIGHTS fd cleanly.
+    int recvFd = -1;
+    const auto resp = callUdsRpcWithFd(req, timeoutMs, e, recvFd);
+    if (recvFd >= 0) {
+        ::close(recvFd);
+        recvFd = -1;
+    }
     if (!resp) { err = e; return false; }
     const auto* m = std::get_if<MsgMap>(&resp->data);
     if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) { err = asQString(mapFind(*m, QStringLiteral("error"))); return false; }
@@ -1142,6 +1447,79 @@ bool WrightKernelClient::rdeSessionOpen(const QString& actorId, const QString& r
     out.shmAttached = asBool(mapFind(*m, QStringLiteral("shm_attached")));
     out.shmName = asQString(mapFind(*m, QStringLiteral("shm_name")));
     out.shmSlot = mapFind(*m, QStringLiteral("slot_id")) ? static_cast<int>(asUint(mapFind(*m, QStringLiteral("slot_id")))) : -1;
+    if (attachSlotToSelf && requestShm && out.shmAttached && out.shmSlot >= 0) {
+        // Dedicated worker client: bind this client's SHM channel to the newly opened slot.
+        // Operator UI spawning a subordinate session passes attachSlotToSelf=false so the
+        // operator's Tier-3 SHM channel is never overwritten by a lower-tier subordinate slot.
+        out.shmAttached = attachShmSlot(static_cast<uint16_t>(out.shmSlot), out.sessionToken, timeoutMs);
+        if (!out.shmAttached) err = lastError_;
+    }
+    return true;
+}
+
+bool WrightKernelClient::rdePrincipalAuth(const QString& principalSecret, const QString& label,
+                                          RdeSession& out, QString& err, int timeoutMs) {
+    QString e;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("rde_principal_auth")},
+        {MsgValue::fromStr("principal_secret"), MsgValue(principalSecret)},
+        {MsgValue::fromStr("label"), MsgValue(label)},
+    });
+    const auto resp = callUdsRpc(req, timeoutMs, e);
+    if (!resp) { err = e; return false; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) {
+        err = asQString(mapFind(*m, QStringLiteral("error")));
+        return false;
+    }
+    out.sessionId = asQString(mapFind(*m, QStringLiteral("session_id")));
+    out.sessionToken = asQString(mapFind(*m, QStringLiteral("session_token")));
+    out.actorId = asQString(mapFind(*m, QStringLiteral("actor_id")));
+    out.role = asQString(mapFind(*m, QStringLiteral("role")));
+    out.tier = static_cast<uint8_t>(asUint(mapFind(*m, QStringLiteral("tier"))));
+    out.keyFingerprint = asQString(mapFind(*m, QStringLiteral("key_fingerprint")));
+    out.shmAttached = false;
+    out.shmSlot = -1;
+    return !out.sessionToken.isEmpty();
+}
+
+bool WrightKernelClient::attachShmSlot(uint16_t slotId, const QString& sessionToken, int timeoutMs) {
+    QString err;
+    int shmFd = -1;
+    MsgMap m;
+    m.emplace_back(MsgValue::fromStr("method"), MsgValue::fromStr("negotiate_shm"));
+    m.emplace_back(MsgValue::fromStr("slot_id"), MsgValue(static_cast<uint64_t>(slotId)));
+    if (!sessionToken.isEmpty()) {
+        m.emplace_back(MsgValue::fromStr("session_token"), MsgValue(sessionToken));
+    }
+    const auto resp = callUdsRpcWithFd(MsgValue(std::move(m)), timeoutMs, err, shmFd);
+    if (!resp) {
+        lastError_ = err;
+        if (shmFd >= 0) ::close(shmFd);
+        return false;
+    }
+    const auto* rm = std::get_if<MsgMap>(&resp->data);
+    if (!rm || !asBool(mapFind(*rm, QStringLiteral("ok"))) || !asBool(mapFind(*rm, QStringLiteral("attached")))) {
+        lastError_ = asQString(mapFind(*rm, QStringLiteral("error")));
+        if (shmFd >= 0) ::close(shmFd);
+        return false;
+    }
+    const std::size_t shmBytes = static_cast<std::size_t>(asUint(mapFind(*rm, QStringLiteral("shm_bytes"))));
+    const uint32_t reqOff = static_cast<uint32_t>(asUint(mapFind(*rm, QStringLiteral("req_offset"))));
+    const uint32_t respOff = static_cast<uint32_t>(asUint(mapFind(*rm, QStringLiteral("resp_offset"))));
+    const uint32_t cap = static_cast<uint32_t>(asUint(mapFind(*rm, QStringLiteral("slot_payload_cap"))));
+    const uint64_t nextSeq = asUint(mapFind(*rm, QStringLiteral("next_seq")), 1);
+    const auto key = parseMacKeyHex(asQString(mapFind(*rm, QStringLiteral("shm_mac_key"))));
+    auto chan = std::make_shared<ShmChannel>();
+    const bool attached = shmFd >= 0 &&
+                          chan->attachFd(shmFd, shmBytes, reqOff, respOff, cap, nextSeq, key, true);
+    shmFd = -1;
+    if (!attached) {
+        lastError_ = QStringLiteral("failed to attach sealed memfd slot");
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_shmMutex);
+    g_shmChannels[this] = std::move(chan);
     return true;
 }
 
@@ -1158,7 +1536,21 @@ bool WrightKernelClient::rdeSessionRevoke(const QString& sessionId, int timeoutM
     const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("rde_session_revoke")}, {MsgValue::fromStr("session_id"), MsgValue(sessionId)}});
     const auto resp = callRpc(req, timeoutMs, e);
     const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
-    return m && asBool(mapFind(*m, QStringLiteral("ok")));
+    if (!m) {
+        lastError_ = e.isEmpty() ? QStringLiteral("rde_session_revoke: no response") : e;
+        return false;
+    }
+    const bool ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    const bool revoked = asBool(mapFind(*m, QStringLiteral("revoked")));
+    if (!ok || !revoked) {
+        lastError_ = QStringLiteral("ok=%1 revoked=%2 code=%3 err=%4")
+                         .arg(ok ? 1 : 0)
+                         .arg(revoked ? 1 : 0)
+                         .arg(asQString(mapFind(*m, QStringLiteral("code"))),
+                              asQString(mapFind(*m, QStringLiteral("error"))));
+        return false;
+    }
+    return true;
 }
 
 QList<WrightKernelClient::RdeSession> WrightKernelClient::rdeListSessions(int timeoutMs) {
@@ -1271,11 +1663,20 @@ QList<WrightKernelClient::ShellProfile> WrightKernelClient::listShellProfiles(in
     return out;
 }
 
-bool WrightKernelClient::attachShmDirect(const QString& shmName, std::size_t ringBytes,
-                                         uint32_t reqOffset, uint32_t respOffset, uint32_t slotPayloadCap, uint64_t nextSeq) {
-    if (shmName.isEmpty()) return false;
+bool WrightKernelClient::attachShmFd(int fd, std::size_t ringBytes, uint32_t reqOffset,
+                                     uint32_t respOffset, uint32_t slotPayloadCap, uint64_t nextSeq,
+                                     const QString& macKeyHex, bool slotChannel) {
+    if (fd < 0) return false;
+    std::optional<std::array<uint8_t, 32>> key;
+    if (!macKeyHex.isEmpty()) {
+        key = parseMacKeyHex(macKeyHex);
+        if (!key) {
+            ::close(fd);
+            return false;
+        }
+    }
     auto chan = std::make_shared<ShmChannel>();
-    if (!chan->openShm(shmName, ringBytes, reqOffset, respOffset, slotPayloadCap, nextSeq)) return false;
+    if (!chan->attachFd(fd, ringBytes, reqOffset, respOffset, slotPayloadCap, nextSeq, key, slotChannel)) return false;
     std::lock_guard<std::mutex> lock(g_shmMutex);
     g_shmChannels[this] = std::move(chan);
     return true;
@@ -1441,14 +1842,172 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
     return decoded;
 }
 
+std::optional<MsgValue> WrightKernelClient::callUdsRpcWithFd(
+    const MsgValue& request,
+    int timeoutMs,
+    QString& errOut,
+    int& receivedFd) {
+    receivedFd = -1;
+    if (!isConnected()) {
+        errOut = QStringLiteral("not connected to wright-kerneld socket");
+        return std::nullopt;
+    }
+    MsgValue reqWithToken = request;
+    if (!sessionToken_.isEmpty()) {
+        if (auto* m = std::get_if<MsgMap>(&reqWithToken.data)) {
+            bool hasToken = false;
+            for (const auto& kv : *m) {
+                if (kv.first.data.index() == 4 && std::get<QString>(kv.first.data) == QStringLiteral("session_token")) {
+                    hasToken = true;
+                    break;
+                }
+            }
+            if (!hasToken) m->emplace_back(MsgValue::fromStr("session_token"), MsgValue(sessionToken_));
+        }
+    }
+    const auto framed = encodeFrame(reqWithToken);
+    if (!framed) {
+        errOut = QStringLiteral("failed to encode request frame");
+        return std::nullopt;
+    }
+    const qintptr rawFd = socket_.socketDescriptor();
+    if (rawFd < 0) {
+        errOut = QStringLiteral("socket has no raw descriptor");
+        return std::nullopt;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeoutMs));
+    auto remainingMs = [&deadline]() -> int {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return 0;
+        return static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    };
+
+    qsizetype sent = 0;
+    while (sent < framed->size()) {
+        const ssize_t n = ::send(
+            static_cast<int>(rawFd), framed->constData() + sent,
+            static_cast<std::size_t>(framed->size() - sent), MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            const int rem = remainingMs();
+            if (rem <= 0) {
+                errOut = QStringLiteral("timed out writing RPC frame (%1 ms)").arg(timeoutMs);
+                return std::nullopt;
+            }
+            pollfd pfd{};
+            pfd.fd = static_cast<int>(rawFd);
+            pfd.events = POLLOUT;
+            if (::poll(&pfd, 1, rem) <= 0) {
+                errOut = QStringLiteral("timed out writing RPC frame (%1 ms)").arg(timeoutMs);
+                return std::nullopt;
+            }
+            continue;
+        }
+        errOut = QStringLiteral("socket write failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno)));
+        return std::nullopt;
+    }
+
+    QByteArray rx;
+    rx.reserve(256);
+    uint32_t expectedTotal = 0;
+    uint8_t buf[512];
+    alignas(cmsghdr) uint8_t cbuf[64];
+    auto fail = [&receivedFd, &errOut](const QString& why) -> std::optional<MsgValue> {
+        if (receivedFd >= 0) {
+            ::close(receivedFd);
+            receivedFd = -1;
+        }
+        errOut = why;
+        return std::nullopt;
+    };
+
+    for (;;) {
+        const int rem = remainingMs();
+        if (rem <= 0) {
+            return fail(QStringLiteral("timed out waiting for RPC response (%1 ms)").arg(timeoutMs));
+        }
+        pollfd pfd{};
+        pfd.fd = static_cast<int>(rawFd);
+        pfd.events = POLLIN;
+        const int prc = ::poll(&pfd, 1, rem);
+        if (prc < 0 && errno == EINTR) continue;
+        if (prc <= 0) {
+            return fail(QStringLiteral("timed out waiting for RPC response (%1 ms)").arg(timeoutMs));
+        }
+        iovec iov{};
+        iov.iov_base = buf;
+        iov.iov_len = sizeof(buf);
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        const ssize_t n = ::recvmsg(static_cast<int>(rawFd), &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return fail(QStringLiteral("socket read failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno))));
+        }
+        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+                const std::size_t dataLen =
+                    (cmsg->cmsg_len >= CMSG_LEN(0)) ? (cmsg->cmsg_len - CMSG_LEN(0)) : 0u;
+                const std::size_t fdCount = dataLen / sizeof(int);
+                const auto* fdPtr = reinterpret_cast<const unsigned char*>(CMSG_DATA(cmsg));
+                for (std::size_t i = 0; i < fdCount; ++i) {
+                    int recFd = -1;
+                    std::memcpy(&recFd, fdPtr + i * sizeof(int), sizeof(int));
+                    if (receivedFd < 0 && recFd >= 0) {
+                        receivedFd = recFd;
+                    } else if (recFd >= 0) {
+                        ::close(recFd);
+                    }
+                }
+            }
+        }
+        if (n == 0) {
+            return fail(QStringLiteral("socket closed while reading response"));
+        }
+        rx.append(reinterpret_cast<const char*>(buf), static_cast<qsizetype>(n));
+        if (expectedTotal == 0 && rx.size() >= 4) {
+            const uint32_t bodyLen = readU32BE(reinterpret_cast<const uint8_t*>(rx.constData()));
+            if (bodyLen > kMaxFrameBytes) {
+                return fail(QStringLiteral("response frame exceeds max size"));
+            }
+            expectedTotal = 4u + bodyLen;
+        }
+        if (expectedTotal > 0 && static_cast<uint32_t>(rx.size()) >= expectedTotal) {
+            break;
+        }
+    }
+    auto decoded = decodeFrame(rx.left(static_cast<qsizetype>(expectedTotal)));
+    if (!decoded) {
+        return fail(QStringLiteral("invalid MessagePack response frame"));
+    }
+    if (const auto* m = std::get_if<MsgMap>(&decoded->data)) {
+        lastKernelNs_ = asUint(mapFind(*m, QStringLiteral("kernel_ns")));
+    }
+    return decoded;
+}
+
 std::optional<MsgValue> WrightKernelClient::callRpc(const MsgValue& request, int timeoutMs, QString& errOut) {
+    const auto shm = findShm(this);
     MsgValue reqWithToken = request;
     if (!sessionToken_.isEmpty()) {
         if (auto* m = std::get_if<MsgMap>(&reqWithToken.data)) {
             m->emplace_back(MsgValue::fromStr("session_token"), MsgValue(sessionToken_));
         }
     }
-    if (const auto shm = findShm(this); shm != nullptr && shm->isMapped()) {
+    if (shm != nullptr && shm->isMapped() && shm->slotChannel) {
+        // H11: the sealed-memfd slot binding establishes identity; the bearer token never
+        // traverses the shared arena. Ring 0 injects the slot's bound token before dispatch.
+        stripSessionToken(reqWithToken);
+    }
+    if (shm != nullptr && shm->isMapped()) {
         QByteArray rawPayload;
         if (!encodeValue(reqWithToken, rawPayload)) {
             errOut = QStringLiteral("failed to encode RPC payload");
@@ -1504,11 +2063,19 @@ uint64_t WrightKernelClient::enqueueAsyncRpc(
             }
             return reqId;
         }
+        std::shared_ptr<std::atomic<bool>> alive;
+        if (receiver && callback) {
+            alive = std::make_shared<std::atomic<bool>>(true);
+            QObject::connect(receiver, &QObject::destroyed, receiver, [alive]() {
+                alive->store(false, std::memory_order_release);
+            });
+        }
         AsyncRpcTask task;
         task.requestId = reqId;
         task.request = request;
         task.timeoutMs = std::max(1, timeoutMs);
         task.cancelFlag = std::move(cancelFlag);
+        task.receiverAlive = std::move(alive);
         task.receiver = QPointer<QObject>(receiver);
         task.callback = std::move(callback);
         task.enqueuedAt = std::chrono::steady_clock::now();
@@ -5233,6 +5800,10 @@ static WrightKernelClient::Ring1StatusResult decodeRing1Status(
     res.error = asQString(mapFind(*m, QStringLiteral("error")));
     res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
     res.state = asQString(mapFind(*m, QStringLiteral("state")));
+    res.isolationMode = asQString(mapFind(*m, QStringLiteral("isolation_mode")));
+    res.workerPid = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("worker_pid"))));
+    res.workerRespawns = asUint(mapFind(*m, QStringLiteral("worker_respawns")));
+    res.seccompEnforced = asBool(mapFind(*m, QStringLiteral("seccomp_enforced")));
     res.eventsProcessed = asUint(mapFind(*m, QStringLiteral("events_processed")));
     res.cacheWarmedTotal = asUint(mapFind(*m, QStringLiteral("cache_warmed_total")));
     res.cacheEntries = asUint(mapFind(*m, QStringLiteral("cache_entries")));
@@ -5241,6 +5812,11 @@ static WrightKernelClient::Ring1StatusResult decodeRing1Status(
     res.isolatedPanics = asUint(mapFind(*m, QStringLiteral("isolated_panics")));
     res.lastLatencyUs = asUint(mapFind(*m, QStringLiteral("last_latency_us")));
     res.recovered = asBool(mapFind(*m, QStringLiteral("recovered")));
+    res.optimizerRegime = asQString(mapFind(*m, QStringLiteral("optimizer_regime")));
+    res.thermalSlopeCPerS = asQString(mapFind(*m, QStringLiteral("thermal_slope_c_per_s")));
+    res.predictedTempC = asQString(mapFind(*m, QStringLiteral("predicted_temp_c")));
+    res.schedulesComputed = asUint(mapFind(*m, QStringLiteral("schedules_computed")));
+    res.predictiveThrottlesTotal = asUint(mapFind(*m, QStringLiteral("predictive_throttles_total")));
     if (const auto* wv = mapFind(*m, QStringLiteral("recent_warmed"))) {
         if (const auto* arr = std::get_if<MsgArray>(&wv->data)) {
             res.recentWarmed.reserve(arr->size());
@@ -5524,6 +6100,1924 @@ WrightKernelClient::OverlayMergeResult WrightKernelClient::vcsOverlayMergeNway(
     return res;
 }
 
+static WrightKernelClient::QuorumProposalResult decodeQuorumProposalMap(
+    const MsgMap& m,
+    const QString& fallbackErr) {
+    WrightKernelClient::QuorumProposalResult res;
+    res.ok = asBool(mapFind(m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(m, QStringLiteral("code")));
+    res.error = asQString(mapFind(m, QStringLiteral("error")));
+    if (!res.ok && res.error.isEmpty()) res.error = fallbackErr;
+    res.kernelUs = asUint(mapFind(m, QStringLiteral("kernel_us")));
+    res.proposalId = asQString(mapFind(m, QStringLiteral("proposal_id")));
+    res.workspaceRoot = asQString(mapFind(m, QStringLiteral("workspace_root")));
+    res.kind = asQString(mapFind(m, QStringLiteral("kind")));
+    res.proposerActorId = asQString(mapFind(m, QStringLiteral("proposer_actor_id")));
+    res.summary = asQString(mapFind(m, QStringLiteral("summary")));
+    res.releaseRunId = asQString(mapFind(m, QStringLiteral("release_run_id")));
+    res.payloadBlake3 = asQString(mapFind(m, QStringLiteral("payload_blake3")));
+    res.requiredM = static_cast<uint32_t>(asUint(mapFind(m, QStringLiteral("required_m"))));
+    res.eligibleN = static_cast<uint32_t>(asUint(mapFind(m, QStringLiteral("eligible_n"))));
+    res.approvals = static_cast<uint32_t>(asUint(mapFind(m, QStringLiteral("approvals"))));
+    res.requireHumanSigner = asBool(mapFind(m, QStringLiteral("require_human_signer")));
+    res.humanSigned = asBool(mapFind(m, QStringLiteral("human_signed")));
+    res.premiseVerified = asBool(mapFind(m, QStringLiteral("premise_verified")));
+    res.chainValid = asBool(mapFind(m, QStringLiteral("chain_valid")));
+    res.state = asQString(mapFind(m, QStringLiteral("state")));
+    res.deadlineEpochMs = asUint(mapFind(m, QStringLiteral("deadline_epoch_ms")));
+    res.createdEpochMs = asUint(mapFind(m, QStringLiteral("created_epoch_ms")));
+    res.commitTxHash = asQString(mapFind(m, QStringLiteral("commit_tx_hash")));
+    res.committed = asBool(mapFind(m, QStringLiteral("committed")));
+    if (const auto* ov = mapFind(m, QStringLiteral("overlay_ids"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ov->data)) {
+            for (const auto& item : *arr) {
+                const QString s = asQString(&item);
+                if (!s.isEmpty()) res.overlayIds.push_back(s);
+            }
+        }
+    }
+    if (const auto* sv = mapFind(m, QStringLiteral("signers"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&sv->data)) {
+            for (const auto& item : *arr) {
+                const QString s = asQString(&item);
+                if (!s.isEmpty()) res.signers.push_back(s);
+            }
+        }
+    }
+    if (const auto* wv = mapFind(m, QStringLiteral("written_files"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&wv->data)) {
+            for (const auto& item : *arr) {
+                const QString s = asQString(&item);
+                if (!s.isEmpty()) res.writtenFiles.push_back(s);
+            }
+        }
+    }
+    if (const auto* av = mapFind(m, QStringLiteral("attestations"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&av->data)) {
+            res.attestations.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* am = std::get_if<MsgMap>(&item.data);
+                if (!am) continue;
+                WrightKernelClient::QuorumAttestationInfo ai;
+                ai.seq = asUint(mapFind(*am, QStringLiteral("seq")));
+                ai.actorId = asQString(mapFind(*am, QStringLiteral("actor_id")));
+                ai.role = asQString(mapFind(*am, QStringLiteral("role")));
+                ai.tier = static_cast<uint32_t>(asUint(mapFind(*am, QStringLiteral("tier"))));
+                ai.decision = asQString(mapFind(*am, QStringLiteral("decision")));
+                ai.reason = asQString(mapFind(*am, QStringLiteral("reason")));
+                ai.epochMs = asUint(mapFind(*am, QStringLiteral("epoch_ms")));
+                ai.attestationHash = asQString(mapFind(*am, QStringLiteral("attestation_hash")));
+                res.attestations.push_back(std::move(ai));
+            }
+        }
+    }
+    return res;
+}
+
+static WrightKernelClient::SwarmPipelineRunResult decodeSwarmRunMap(
+    const MsgMap& m,
+    const QString& fallbackErr) {
+    WrightKernelClient::SwarmPipelineRunResult res;
+    res.ok = asBool(mapFind(m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(m, QStringLiteral("code")));
+    res.error = asQString(mapFind(m, QStringLiteral("error")));
+    if (!res.ok && res.error.isEmpty()) res.error = fallbackErr;
+    res.kernelUs = asUint(mapFind(m, QStringLiteral("kernel_us")));
+    res.runId = asQString(mapFind(m, QStringLiteral("run_id")));
+    res.workspaceRoot = asQString(mapFind(m, QStringLiteral("workspace_root")));
+    res.name = asQString(mapFind(m, QStringLiteral("name")));
+    res.callerActor = asQString(mapFind(m, QStringLiteral("caller_actor")));
+    res.status = asQString(mapFind(m, QStringLiteral("status")));
+    res.optimizerRegime = asQString(mapFind(m, QStringLiteral("optimizer_regime")));
+    res.effectiveConcurrency = static_cast<uint32_t>(asUint(mapFind(m, QStringLiteral("effective_concurrency"))));
+    res.quorumProposalId = asQString(mapFind(m, QStringLiteral("quorum_proposal_id")));
+    res.revokedSessionsTotal = asUint(mapFind(m, QStringLiteral("revoked_sessions_total")));
+    res.createdEpochMs = asUint(mapFind(m, QStringLiteral("created_epoch_ms")));
+    res.finishedEpochMs = asUint(mapFind(m, QStringLiteral("finished_epoch_ms")));
+    if (const auto* dv = mapFind(m, QStringLiteral("dispatch_order"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&dv->data)) {
+            for (const auto& item : *arr) {
+                const QString s = asQString(&item);
+                if (!s.isEmpty()) res.dispatchOrder.push_back(s);
+            }
+        }
+    }
+    if (const auto* cv = mapFind(m, QStringLiteral("contained_actors"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&cv->data)) {
+            for (const auto& item : *arr) {
+                const QString s = asQString(&item);
+                if (!s.isEmpty()) res.containedActors.push_back(s);
+            }
+        }
+    }
+    if (const auto* tv = mapFind(m, QStringLiteral("tasks"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&tv->data)) {
+            res.tasks.reserve(arr->size());
+            for (const auto& item : *arr) {
+                const auto* tm = std::get_if<MsgMap>(&item.data);
+                if (!tm) continue;
+                WrightKernelClient::SwarmTaskRecordInfo ti;
+                ti.taskId = asQString(mapFind(*tm, QStringLiteral("task_id")));
+                ti.name = asQString(mapFind(*tm, QStringLiteral("name")));
+                ti.actorId = asQString(mapFind(*tm, QStringLiteral("actor_id")));
+                ti.role = asQString(mapFind(*tm, QStringLiteral("role")));
+                ti.kind = asQString(mapFind(*tm, QStringLiteral("kind")));
+                ti.thermalWeight = static_cast<uint32_t>(asUint(mapFind(*tm, QStringLiteral("thermal_weight"))));
+                ti.state = asQString(mapFind(*tm, QStringLiteral("state")));
+                ti.attempts = static_cast<uint32_t>(asUint(mapFind(*tm, QStringLiteral("attempts"))));
+                ti.overlayId = asQString(mapFind(*tm, QStringLiteral("overlay_id")));
+                ti.quorumProposalId = asQString(mapFind(*tm, QStringLiteral("quorum_proposal_id")));
+                ti.detail = asQString(mapFind(*tm, QStringLiteral("detail")));
+                ti.durationMs = asUint(mapFind(*tm, QStringLiteral("duration_ms")));
+                res.tasks.push_back(std::move(ti));
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::OptimizerPlanResult WrightKernelClient::rdeOptimizerPlan(
+    const std::vector<OptimizerTaskHint>& tasks,
+    int timeoutMs) {
+    QString err;
+    MsgArray taskArr;
+    taskArr.reserve(tasks.size());
+    for (const auto& t : tasks) {
+        taskArr.emplace_back(MsgMap{
+            {MsgValue::fromStr("task_id"), MsgValue(t.taskId)},
+            {MsgValue::fromStr("estimated_cost_ms"), MsgValue(t.estimatedCostMs)},
+            {MsgValue::fromStr("thermal_weight"), MsgValue(static_cast<uint64_t>(t.thermalWeight))},
+            {MsgValue::fromStr("critical_path_depth"), MsgValue(static_cast<uint64_t>(t.criticalPathDepth))},
+        });
+    }
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("rde_optimizer_plan")},
+        {MsgValue::fromStr("tasks"), MsgValue(std::move(taskArr))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    OptimizerPlanResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("rde_optimizer_plan failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed rde_optimizer_plan response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    res.regime = asQString(mapFind(*m, QStringLiteral("regime")));
+    res.tempC = asQString(mapFind(*m, QStringLiteral("temp_c")));
+    res.thermalSlopeCPerS = asQString(mapFind(*m, QStringLiteral("thermal_slope_c_per_s")));
+    res.predictedTempC = asQString(mapFind(*m, QStringLiteral("predicted_temp_c")));
+    res.recommendedConcurrency = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("recommended_concurrency"))));
+    res.schedulesComputed = asUint(mapFind(*m, QStringLiteral("schedules_computed")));
+    res.predictiveThrottlesTotal = asUint(mapFind(*m, QStringLiteral("predictive_throttles_total")));
+    if (const auto* ov = mapFind(*m, QStringLiteral("ordered_task_ids"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ov->data)) {
+            for (const auto& item : *arr) {
+                const QString s = asQString(&item);
+                if (!s.isEmpty()) res.orderedTaskIds.push_back(s);
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::QuorumProposalResult WrightKernelClient::quorumPropose(
+    const QString& workspaceRoot,
+    const QString& kind,
+    const QStringList& overlayIds,
+    uint32_t requiredM,
+    uint32_t eligibleN,
+    bool requireHumanSigner,
+    const QString& summary,
+    const QString& releaseRunId,
+    int timeoutMs) {
+    QString err;
+    MsgArray ovArr;
+    ovArr.reserve(static_cast<std::size_t>(overlayIds.size()));
+    for (const QString& id : overlayIds) ovArr.emplace_back(id);
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("quorum_propose")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("kind"), MsgValue(kind)},
+        {MsgValue::fromStr("overlay_ids"), MsgValue(std::move(ovArr))},
+        {MsgValue::fromStr("required_m"), MsgValue(static_cast<uint64_t>(requiredM))},
+        {MsgValue::fromStr("eligible_n"), MsgValue(static_cast<uint64_t>(eligibleN))},
+        {MsgValue::fromStr("require_human_signer"), MsgValue(requireHumanSigner)},
+        {MsgValue::fromStr("summary"), MsgValue(summary)},
+    };
+    if (!releaseRunId.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("release_run_id"), MsgValue(releaseRunId));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    if (!resp.has_value()) {
+        QuorumProposalResult r;
+        r.error = err.isEmpty() ? QStringLiteral("quorum_propose failed") : err;
+        return r;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        QuorumProposalResult r;
+        r.error = QStringLiteral("malformed quorum_propose response");
+        return r;
+    }
+    return decodeQuorumProposalMap(*m, QStringLiteral("quorum_propose failed"));
+}
+
+WrightKernelClient::QuorumProposalResult WrightKernelClient::quorumAttest(
+    const QString& proposalId,
+    const QString& decision,
+    const QString& reason,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("quorum_attest")},
+        {MsgValue::fromStr("proposal_id"), MsgValue(proposalId)},
+        {MsgValue::fromStr("decision"), MsgValue(decision)},
+        {MsgValue::fromStr("reason"), MsgValue(reason)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        QuorumProposalResult r;
+        r.error = err.isEmpty() ? QStringLiteral("quorum_attest failed") : err;
+        return r;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        QuorumProposalResult r;
+        r.error = QStringLiteral("malformed quorum_attest response");
+        return r;
+    }
+    return decodeQuorumProposalMap(*m, QStringLiteral("quorum_attest failed"));
+}
+
+WrightKernelClient::QuorumProposalResult WrightKernelClient::quorumCommit(
+    const QString& proposalId,
+    const QString& commitMessage,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("quorum_commit")},
+        {MsgValue::fromStr("proposal_id"), MsgValue(proposalId)},
+    };
+    if (!commitMessage.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("commit_message"), MsgValue(commitMessage));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    if (!resp.has_value()) {
+        QuorumProposalResult r;
+        r.error = err.isEmpty() ? QStringLiteral("quorum_commit failed") : err;
+        return r;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        QuorumProposalResult r;
+        r.error = QStringLiteral("malformed quorum_commit response");
+        return r;
+    }
+    return decodeQuorumProposalMap(*m, QStringLiteral("quorum_commit failed"));
+}
+
+WrightKernelClient::QuorumListResult WrightKernelClient::quorumList(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{{MsgValue::fromStr("method"), MsgValue::fromStr("quorum_list")}};
+    if (!workspaceRoot.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    QuorumListResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("quorum_list failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed quorum_list response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (const auto* pv = mapFind(*m, QStringLiteral("proposals"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&pv->data)) {
+            res.proposals.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* pm = std::get_if<MsgMap>(&item.data)) {
+                    res.proposals.push_back(decodeQuorumProposalMap(*pm, {}));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::QuorumProposalResult WrightKernelClient::quorumGet(
+    const QString& proposalId,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("quorum_get")},
+        {MsgValue::fromStr("proposal_id"), MsgValue(proposalId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        QuorumProposalResult r;
+        r.error = err.isEmpty() ? QStringLiteral("quorum_get failed") : err;
+        return r;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        QuorumProposalResult r;
+        r.error = QStringLiteral("malformed quorum_get response");
+        return r;
+    }
+    return decodeQuorumProposalMap(*m, QStringLiteral("quorum_get failed"));
+}
+
+WrightKernelClient::SwarmPipelineRunResult WrightKernelClient::swarmPipelineRun(
+    const QString& workspaceRoot,
+    const QString& name,
+    const std::vector<SwarmTaskSpecInput>& tasks,
+    bool asyncMode,
+    int timeoutMs) {
+    QString err;
+    MsgArray taskArr;
+    taskArr.reserve(tasks.size());
+    for (const auto& t : tasks) {
+        MsgArray deps;
+        for (const QString& d : t.dependsOn) deps.emplace_back(d);
+        MsgMap tm{
+            {MsgValue::fromStr("task_id"), MsgValue(t.taskId)},
+            {MsgValue::fromStr("name"), MsgValue(t.name.isEmpty() ? t.taskId : t.name)},
+            {MsgValue::fromStr("actor_id"), MsgValue(t.actorId)},
+            {MsgValue::fromStr("role"), MsgValue(t.role)},
+            {MsgValue::fromStr("kind"), MsgValue(t.kind)},
+            {MsgValue::fromStr("depends_on"), MsgValue(std::move(deps))},
+            {MsgValue::fromStr("estimated_cost_ms"), MsgValue(t.estimatedCostMs)},
+            {MsgValue::fromStr("thermal_weight"), MsgValue(static_cast<uint64_t>(t.thermalWeight))},
+            {MsgValue::fromStr("max_retries"), MsgValue(static_cast<uint64_t>(t.maxRetries))},
+        };
+        if (t.kind == QStringLiteral("OverlayEdit")) {
+            tm.emplace_back(MsgValue::fromStr("rel_path"), MsgValue(t.relPath));
+            tm.emplace_back(MsgValue::fromStr("content"), MsgValue(t.content));
+        } else if (t.kind == QStringLiteral("VerifyPremise")) {
+            MsgArray rp;
+            for (const QString& r : t.relPaths) rp.emplace_back(r);
+            tm.emplace_back(MsgValue::fromStr("rel_paths"), MsgValue(std::move(rp)));
+        } else if (t.kind == QStringLiteral("ShellStage")) {
+            MsgArray a;
+            for (const QString& arg : t.args) a.emplace_back(arg);
+            tm.emplace_back(MsgValue::fromStr("command"), MsgValue(t.command));
+            tm.emplace_back(MsgValue::fromStr("args"), MsgValue(std::move(a)));
+            tm.emplace_back(MsgValue::fromStr("timeout_ms"), MsgValue(t.timeoutMs));
+        } else if (t.kind == QStringLiteral("MergeQuorum")) {
+            tm.emplace_back(MsgValue::fromStr("required_m"), MsgValue(static_cast<uint64_t>(t.requiredM)));
+            tm.emplace_back(MsgValue::fromStr("eligible_n"), MsgValue(static_cast<uint64_t>(t.eligibleN)));
+            tm.emplace_back(MsgValue::fromStr("require_human_signer"), MsgValue(t.requireHumanSigner));
+            tm.emplace_back(MsgValue::fromStr("summary"), MsgValue(t.summary));
+        }
+        taskArr.emplace_back(std::move(tm));
+    }
+    const MsgValue specVal(MsgMap{
+        {MsgValue::fromStr("name"), MsgValue(name)},
+        {MsgValue::fromStr("tasks"), MsgValue(std::move(taskArr))},
+    });
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("swarm_pipeline_run")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("spec"), specVal},
+        {MsgValue::fromStr("async"), MsgValue(asyncMode)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        SwarmPipelineRunResult r;
+        r.error = err.isEmpty() ? QStringLiteral("swarm_pipeline_run failed") : err;
+        return r;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        SwarmPipelineRunResult r;
+        r.error = QStringLiteral("malformed swarm_pipeline_run response");
+        return r;
+    }
+    return decodeSwarmRunMap(*m, QStringLiteral("swarm_pipeline_run failed"));
+}
+
+WrightKernelClient::SwarmPipelineRunResult WrightKernelClient::swarmPipelineStatus(
+    const QString& runId,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("swarm_pipeline_status")},
+        {MsgValue::fromStr("run_id"), MsgValue(runId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        SwarmPipelineRunResult r;
+        r.error = err.isEmpty() ? QStringLiteral("swarm_pipeline_status failed") : err;
+        return r;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        SwarmPipelineRunResult r;
+        r.error = QStringLiteral("malformed swarm_pipeline_status response");
+        return r;
+    }
+    return decodeSwarmRunMap(*m, QStringLiteral("swarm_pipeline_status failed"));
+}
+
+WrightKernelClient::SwarmPipelineListResult WrightKernelClient::swarmPipelineList(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{{MsgValue::fromStr("method"), MsgValue::fromStr("swarm_pipeline_list")}};
+    if (!workspaceRoot.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
+    }
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    SwarmPipelineListResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("swarm_pipeline_list failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        res.error = QStringLiteral("malformed swarm_pipeline_list response");
+        return res;
+    }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.kernelUs = asUint(mapFind(*m, QStringLiteral("kernel_us")));
+    if (const auto* rv = mapFind(*m, QStringLiteral("runs"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&rv->data)) {
+            res.runs.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* rm = std::get_if<MsgMap>(&item.data)) {
+                    res.runs.push_back(decodeSwarmRunMap(*rm, {}));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+bool WrightKernelClient::swarmPipelineCancel(
+    const QString& runId,
+    QString& errOut,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("swarm_pipeline_cancel")},
+        {MsgValue::fromStr("run_id"), MsgValue(runId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        errOut = err.isEmpty() ? QStringLiteral("swarm_pipeline_cancel failed") : err;
+        return false;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        errOut = QStringLiteral("malformed swarm_pipeline_cancel response");
+        return false;
+    }
+    const bool ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    if (!ok) errOut = asQString(mapFind(*m, QStringLiteral("error")));
+    return ok;
+}
+
+WrightKernelClient::Ring1SeccompProbeResult WrightKernelClient::ring1ProbeSeccomp(int timeoutMs) {
+    Ring1SeccompProbeResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("ring1_probe_seccomp")},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("ring1_probe_seccomp failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed ring1_probe_seccomp response"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.allEperm = asBool(mapFind(*m, QStringLiteral("all_eperm")));
+    res.afInetErrno = asInt(mapFind(*m, QStringLiteral("af_inet_errno")), -1);
+    res.afUnixErrno = asInt(mapFind(*m, QStringLiteral("af_unix_errno")), -1);
+    res.x32Errno = asInt(mapFind(*m, QStringLiteral("x32_errno")), -1);
+    res.unlinkatErrno = asInt(mapFind(*m, QStringLiteral("unlinkat_errno")), -1);
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::Ring1RespawnResult WrightKernelClient::ring1KillRespawnTest(int timeoutMs) {
+    Ring1RespawnResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("ring1_kill_respawn_test")},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("ring1_kill_respawn_test failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed ring1_kill_respawn_test response"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.oldPid = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("old_pid"))));
+    res.newPid = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("new_pid"))));
+    res.workerRespawns = asUint(mapFind(*m, QStringLiteral("worker_respawns")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MaiaVerifyResult WrightKernelClient::maiaIrVerify(
+    const QString& workspaceRoot, int timeoutMs) {
+    MaiaVerifyResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("maia_ir_verify")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? QStringLiteral("maia_ir_verify failed") : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed maia_ir_verify response"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.nodeCount = asUint(mapFind(*m, QStringLiteral("node_count")));
+    res.edgeCount = asUint(mapFind(*m, QStringLiteral("edge_count")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* vv = mapFind(*m, QStringLiteral("violations"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&vv->data)) {
+            for (const auto& item : *arr) {
+                const auto* vm = std::get_if<MsgMap>(&item.data);
+                if (!vm) continue;
+                MaiaViolationInfo vi;
+                vi.code = asQString(mapFind(*vm, QStringLiteral("code")));
+                vi.severity = asQString(mapFind(*vm, QStringLiteral("severity")));
+                vi.fromNode = asQString(mapFind(*vm, QStringLiteral("from_node")));
+                vi.toNode = asQString(mapFind(*vm, QStringLiteral("to_node")));
+                vi.detail = asQString(mapFind(*vm, QStringLiteral("detail")));
+                vi.repairHint = asQString(mapFind(*vm, QStringLiteral("repair_hint")));
+                res.violations.push_back(std::move(vi));
+            }
+        }
+    }
+    return res;
+}
+
+static QStringList asQStringList(const MsgValue* v) {
+    QStringList out;
+    if (!v) return out;
+    if (const auto* arr = std::get_if<MsgArray>(&v->data)) {
+        for (const auto& item : *arr) {
+            out.push_back(asQString(&item));
+        }
+    }
+    return out;
+}
+
+static WrightKernelClient::ModalityStatusResult decodeModalityStatus(
+    const std::optional<MsgValue>& resp, const QString& err, const QString& name) {
+    WrightKernelClient::ModalityStatusResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? (name + QStringLiteral(" failed")) : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed ") + name; return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.active.modality = asQString(mapFind(*m, QStringLiteral("modality")));
+    res.active.displayName = asQString(mapFind(*m, QStringLiteral("display_name")));
+    res.active.description = asQString(mapFind(*m, QStringLiteral("description")));
+    res.active.maxThermalC = asQString(mapFind(*m, QStringLiteral("max_thermal_c")));
+    res.active.requireHumanQuorum = asBool(mapFind(*m, QStringLiteral("require_human_quorum")));
+    res.active.requireAirgap = asBool(mapFind(*m, QStringLiteral("require_airgap")));
+    res.active.complianceTags = asQStringList(mapFind(*m, QStringLiteral("compliance_tags")));
+    res.active.recommendedSurfaces = asQStringList(mapFind(*m, QStringLiteral("recommended_surfaces")));
+    return res;
+}
+
+WrightKernelClient::ModalityStatusResult WrightKernelClient::modalityStatus(
+    const QString& workspaceRoot, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("modality_status")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    return decodeModalityStatus(callRpc(req, timeoutMs, err), err, QStringLiteral("modality_status"));
+}
+
+WrightKernelClient::ModalityStatusResult WrightKernelClient::modalitySwitch(
+    const QString& workspaceRoot, const QString& targetModality, const QString& reason, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("modality_switch")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("modality"), MsgValue(targetModality)},
+        {MsgValue::fromStr("reason"), MsgValue(reason)},
+    });
+    return decodeModalityStatus(callRpc(req, timeoutMs, err), err, QStringLiteral("modality_switch"));
+}
+
+static WrightKernelClient::SyncStatusResult decodeSyncStatus(
+    const std::optional<MsgValue>& resp, const QString& err, const QString& name) {
+    WrightKernelClient::SyncStatusResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? (name + QStringLiteral(" failed")) : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed ") + name; return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.state = asQString(mapFind(*m, QStringLiteral("state")));
+    res.peerCount = asUint(mapFind(*m, QStringLiteral("peer_count")));
+    res.outboxPending = asUint(mapFind(*m, QStringLiteral("outbox_pending")));
+    res.inboxApplied = asUint(mapFind(*m, QStringLiteral("inbox_applied")));
+    res.rejectedRawLeaks = asUint(mapFind(*m, QStringLiteral("rejected_raw_leaks")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::SyncStatusResult WrightKernelClient::syncStatus(
+    const QString& workspaceRoot, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("sync_status")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    return decodeSyncStatus(callRpc(req, timeoutMs, err), err, QStringLiteral("sync_status"));
+}
+
+WrightKernelClient::SyncStatusResult WrightKernelClient::syncSetState(
+    const QString& workspaceRoot, const QString& state, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("sync_set_state")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("state"), MsgValue(state)},
+    });
+    return decodeSyncStatus(callRpc(req, timeoutMs, err), err, QStringLiteral("sync_set_state"));
+}
+
+WrightKernelClient::FlightRunsResult WrightKernelClient::flightListRuns(
+    const QString& workspaceRoot, int timeoutMs) {
+    FlightRunsResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("flight_list_runs")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed flight_list_runs"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.runIds = asQStringList(mapFind(*m, QStringLiteral("runs")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::SuperSystemListResult WrightKernelClient::superSystemList(
+    const QString& workspaceRoot, int timeoutMs) {
+    SuperSystemListResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("super_system_list")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed super_system_list"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* bv = mapFind(*m, QStringLiteral("bundles"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&bv->data)) {
+            for (const auto& item : *arr) {
+                const auto* bm = std::get_if<MsgMap>(&item.data);
+                if (!bm) continue;
+                HandoffBundleInfo bi;
+                bi.seq = asUint(mapFind(*bm, QStringLiteral("seq")));
+                bi.bundleId = asQString(mapFind(*bm, QStringLiteral("bundle_id")));
+                bi.targetSystem = asQString(mapFind(*bm, QStringLiteral("target_system")));
+                bi.modality = asQString(mapFind(*bm, QStringLiteral("modality")));
+                bi.humanApproverId = asQString(mapFind(*bm, QStringLiteral("human_approver_id")));
+                bi.flightRunId = asQString(mapFind(*bm, QStringLiteral("flight_run_id")));
+                bi.complianceCertId = asQString(mapFind(*bm, QStringLiteral("compliance_cert_id")));
+                bi.artifactCount = asUint(mapFind(*bm, QStringLiteral("artifact_count")));
+                bi.bundleMac = asQString(mapFind(*bm, QStringLiteral("bundle_mac")));
+                bi.pqAlg = asQString(mapFind(*bm, QStringLiteral("pq_alg")));
+                bi.pqPublicFingerprint = asQString(mapFind(*bm, QStringLiteral("pq_public_fingerprint")));
+                res.bundles.push_back(std::move(bi));
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::MdeFederationListResult WrightKernelClient::mdeFederationList(
+    const QString& workspaceRoot, int timeoutMs) {
+    MdeFederationListResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_federation_list")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_federation_list"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* ov = mapFind(*m, QStringLiteral("orgs"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ov->data)) {
+            for (const auto& item : *arr) {
+                const auto* om = std::get_if<MsgMap>(&item.data);
+                if (!om) continue;
+                MdeOrgInfo oi;
+                oi.orgId = asQString(mapFind(*om, QStringLiteral("org_id")));
+                oi.displayName = asQString(mapFind(*om, QStringLiteral("display_name")));
+                oi.trustDomain = asQString(mapFind(*om, QStringLiteral("trust_domain")));
+                oi.keyFingerprint = asQString(mapFind(*om, QStringLiteral("key_fingerprint")));
+                oi.maxTier = static_cast<uint32_t>(asUint(mapFind(*om, QStringLiteral("max_tier"))));
+                oi.suspended = asBool(mapFind(*om, QStringLiteral("suspended")));
+                res.orgs.push_back(std::move(oi));
+            }
+        }
+    }
+    if (const auto* rv = mapFind(*m, QStringLiteral("records"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&rv->data)) {
+            for (const auto& item : *arr) {
+                const auto* rm = std::get_if<MsgMap>(&item.data);
+                if (!rm) continue;
+                MdeProvenanceInfo pi;
+                pi.recordId = asQString(mapFind(*rm, QStringLiteral("record_id")));
+                pi.artifactName = asQString(mapFind(*rm, QStringLiteral("artifact_name")));
+                pi.originOrgId = asQString(mapFind(*rm, QStringLiteral("origin_org_id")));
+                pi.requiredOrgQuorum = static_cast<uint32_t>(asUint(mapFind(*rm, QStringLiteral("required_org_quorum"))));
+                pi.attestationCount = static_cast<uint32_t>(asUint(mapFind(*rm, QStringLiteral("attestation_count"))));
+                pi.state = asQString(mapFind(*rm, QStringLiteral("state")));
+                pi.sbomBlake3 = asQString(mapFind(*rm, QStringLiteral("sbom_blake3")));
+                res.records.push_back(std::move(pi));
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::MdeTwinListResult WrightKernelClient::mdeTwinList(
+    const QString& workspaceRoot, int timeoutMs) {
+    MdeTwinListResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_twin_list")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_twin_list"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* nv = mapFind(*m, QStringLiteral("nodes"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&nv->data)) {
+            for (const auto& item : *arr) {
+                const auto* nm = std::get_if<MsgMap>(&item.data);
+                if (!nm) continue;
+                MdeTwinNodeInfo ni;
+                ni.nodeId = asQString(mapFind(*nm, QStringLiteral("node_id")));
+                ni.orgId = asQString(mapFind(*nm, QStringLiteral("org_id")));
+                ni.kind = asQString(mapFind(*nm, QStringLiteral("kind")));
+                ni.label = asQString(mapFind(*nm, QStringLiteral("label")));
+                ni.capacityPerDay = asQString(mapFind(*nm, QStringLiteral("capacity_per_day")));
+                ni.inventoryUnits = asQString(mapFind(*nm, QStringLiteral("inventory_units")));
+                res.nodes.push_back(std::move(ni));
+            }
+        }
+    }
+    if (const auto* cv = mapFind(*m, QStringLiteral("corridors"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&cv->data)) {
+            for (const auto& item : *arr) {
+                const auto* cm = std::get_if<MsgMap>(&item.data);
+                if (!cm) continue;
+                MdeTwinCorridorInfo ci;
+                ci.corridorId = asQString(mapFind(*cm, QStringLiteral("corridor_id")));
+                ci.fromNode = asQString(mapFind(*cm, QStringLiteral("from_node")));
+                ci.toNode = asQString(mapFind(*cm, QStringLiteral("to_node")));
+                ci.leadTimeDays = static_cast<uint32_t>(asUint(mapFind(*cm, QStringLiteral("lead_time_days"))));
+                res.corridors.push_back(std::move(ci));
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::MdeTwinSimResult WrightKernelClient::mdeTwinSimulate(
+    const QString& workspaceRoot,
+    const QString& scenarioId,
+    uint32_t horizonDays,
+    const QString& targetId,
+    const QString& shockKind,
+    const QString& severityFraction,
+    uint32_t durationDays,
+    int timeoutMs) {
+    MdeTwinSimResult res;
+    QString err;
+    MsgArray shocks;
+    if (!targetId.isEmpty()) {
+        shocks.emplace_back(MsgMap{
+            {MsgValue::fromStr("target_id"), MsgValue(targetId)},
+            {MsgValue::fromStr("kind"), MsgValue(shockKind)},
+            {MsgValue::fromStr("severity_fraction"), MsgValue(severityFraction)},
+            {MsgValue::fromStr("start_day"), MsgValue(static_cast<uint64_t>(0))},
+            {MsgValue::fromStr("duration_days"), MsgValue(static_cast<uint64_t>(durationDays))},
+        });
+    }
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_twin_simulate")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("scenario_id"), MsgValue(scenarioId)},
+        {MsgValue::fromStr("horizon_days"), MsgValue(static_cast<uint64_t>(horizonDays))},
+        {MsgValue::fromStr("shocks"), MsgValue(std::move(shocks))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_twin_simulate"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.scenarioId = asQString(mapFind(*m, QStringLiteral("scenario_id")));
+    res.horizonDays = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("horizon_days"))));
+    res.totalDeficitUnits = asQString(mapFind(*m, QStringLiteral("total_deficit_units")));
+    res.totalCostImpactUsd = asQString(mapFind(*m, QStringLiteral("total_cost_impact_usd")));
+    res.minServiceLevelPct = asQString(mapFind(*m, QStringLiteral("min_service_level_pct")));
+    res.resilienceScore = asQString(mapFind(*m, QStringLiteral("resilience_score")));
+    res.toleranceViolations = asUint(mapFind(*m, QStringLiteral("tolerance_violations")));
+    res.simulationBlake3 = asQString(mapFind(*m, QStringLiteral("simulation_blake3")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqDomain = asQString(mapFind(*m, QStringLiteral("pq_domain")));
+    res.pqRoot = asQString(mapFind(*m, QStringLiteral("pq_root")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.pqSignatureHex = asQString(mapFind(*m, QStringLiteral("pq_signature_hex")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* iv = mapFind(*m, QStringLiteral("impacted_nodes"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&iv->data)) {
+            for (const auto& item : *arr) {
+                const auto* im = std::get_if<MsgMap>(&item.data);
+                if (!im) continue;
+                MdeTwinImpactInfo ii;
+                ii.nodeId = asQString(mapFind(*im, QStringLiteral("node_id")));
+                ii.orgId = asQString(mapFind(*im, QStringLiteral("org_id")));
+                ii.hopDistance = static_cast<uint32_t>(asUint(mapFind(*im, QStringLiteral("hop_distance"))));
+                ii.deficitUnits = asQString(mapFind(*im, QStringLiteral("deficit_units")));
+                ii.daysStockout = static_cast<uint32_t>(asUint(mapFind(*im, QStringLiteral("days_stockout"))));
+                ii.toleranceBreached = asBool(mapFind(*im, QStringLiteral("tolerance_breached")));
+                ii.estimatedCostUsd = asQString(mapFind(*im, QStringLiteral("estimated_cost_impact_usd")));
+                res.impacted.push_back(std::move(ii));
+            }
+        }
+    }
+    return res;
+}
+
+static WrightKernelClient::MdeSovereigntyResult decodeSovereignty(
+    const std::optional<MsgValue>& resp, const QString& err, const QString& name) {
+    WrightKernelClient::MdeSovereigntyResult res;
+    if (!resp.has_value()) {
+        res.error = err.isEmpty() ? (name + QStringLiteral(" failed")) : err;
+        return res;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed ") + name; return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.killSwitchActive = asBool(mapFind(*m, QStringLiteral("kill_switch_active")));
+    res.trippedBy = asQString(mapFind(*m, QStringLiteral("tripped_by")));
+    res.reason = asQString(mapFind(*m, QStringLiteral("reason")));
+    res.stateMac = asQString(mapFind(*m, QStringLiteral("state_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSovereigntyResult WrightKernelClient::mdePolicyStatus(
+    const QString& workspaceRoot, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_policy_status")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    return decodeSovereignty(callRpc(req, timeoutMs, err), err, QStringLiteral("mde_policy_status"));
+}
+
+WrightKernelClient::MdeSovereigntyResult WrightKernelClient::mdePolicyKillSwitch(
+    const QString& workspaceRoot, bool active, const QString& reason, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_policy_kill_switch")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("active"), MsgValue(active)},
+        {MsgValue::fromStr("reason"), MsgValue(reason)},
+    });
+    return decodeSovereignty(callRpc(req, timeoutMs, err), err, QStringLiteral("mde_policy_kill_switch"));
+}
+
+WrightKernelClient::MdePolicyListResult WrightKernelClient::mdePolicyList(
+    const QString& workspaceRoot, int timeoutMs) {
+    MdePolicyListResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_policy_list")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_policy_list"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.ruleCount = asUint(mapFind(*m, QStringLiteral("rule_count")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* cv = mapFind(*m, QStringLiteral("certificates"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&cv->data)) {
+            for (const auto& item : *arr) {
+                const auto* cm = std::get_if<MsgMap>(&item.data);
+                if (!cm) continue;
+                MdePolicyCertInfo ci;
+                ci.certId = asQString(mapFind(*cm, QStringLiteral("cert_id")));
+                ci.subjectId = asQString(mapFind(*cm, QStringLiteral("subject_id")));
+                ci.framework = asQString(mapFind(*cm, QStringLiteral("framework")));
+                ci.passed = asBool(mapFind(*cm, QStringLiteral("passed")));
+                ci.failedRules = asQStringList(mapFind(*cm, QStringLiteral("failed_rules")));
+                ci.killSwitchTripped = asBool(mapFind(*cm, QStringLiteral("sovereignty_kill_switch_tripped")));
+                ci.certificateMac = asQString(mapFind(*cm, QStringLiteral("certificate_mac")));
+                res.certificates.push_back(std::move(ci));
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::PqPostureResult WrightKernelClient::pqPostureStatus(int timeoutMs) {
+    PqPostureResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pq_posture_status")},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed pq_posture_status"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.backendVerified = asBool(mapFind(*m, QStringLiteral("backend_verified")));
+    res.signatureAlg = asQString(mapFind(*m, QStringLiteral("signature_alg")));
+    res.tlsProtocol = asQString(mapFind(*m, QStringLiteral("tls_protocol")));
+    res.tlsHybridGroup = asQString(mapFind(*m, QStringLiteral("tls_hybrid_group")));
+    res.tlsCiphers = asQStringList(mapFind(*m, QStringLiteral("tls_ciphers")));
+    res.spkiPinning = asBool(mapFind(*m, QStringLiteral("spki_pinning")));
+    res.zeroRttDisabled = asBool(mapFind(*m, QStringLiteral("zero_rtt_disabled")));
+    res.publicFingerprint = asQString(mapFind(*m, QStringLiteral("public_fingerprint")));
+    res.publicPem = asQString(mapFind(*m, QStringLiteral("public_pem")));
+    res.receiptsSignedTotal = asUint(mapFind(*m, QStringLiteral("receipts_signed_total")));
+    res.auditSeq = asUint(mapFind(*m, QStringLiteral("audit_seq")));
+    res.auditHead = asQString(mapFind(*m, QStringLiteral("audit_head")));
+    res.auditChainValid = asBool(mapFind(*m, QStringLiteral("audit_chain_valid")));
+    res.ring1SeccompEnforced = asBool(mapFind(*m, QStringLiteral("ring1_seccomp_enforced")));
+    res.cicdAirgapSeccomp = asBool(mapFind(*m, QStringLiteral("cicd_airgap_seccomp")));
+    res.shmFrameMac = asQString(mapFind(*m, QStringLiteral("shm_frame_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::PqReceiptResult WrightKernelClient::pqSignAuditCheckpoint(int timeoutMs) {
+    PqReceiptResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pq_sign_audit_checkpoint")},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed pq_sign_audit_checkpoint"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.auditSeq = asUint(mapFind(*m, QStringLiteral("audit_seq")));
+    res.auditHead = asQString(mapFind(*m, QStringLiteral("audit_head")));
+    res.alg = asQString(mapFind(*m, QStringLiteral("alg")));
+    res.domain = asQString(mapFind(*m, QStringLiteral("domain")));
+    res.root = asQString(mapFind(*m, QStringLiteral("root")));
+    res.signatureHex = asQString(mapFind(*m, QStringLiteral("signature_hex")));
+    res.publicFingerprint = asQString(mapFind(*m, QStringLiteral("public_fingerprint")));
+    res.publicPem = asQString(mapFind(*m, QStringLiteral("public_pem")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::PqVerifyResult WrightKernelClient::pqVerifyReceipt(
+    const QString& alg,
+    const QString& domain,
+    const QString& root,
+    const QString& signatureHex,
+    const QString& publicPem,
+    int timeoutMs) {
+    PqVerifyResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("pq_verify_receipt")},
+        {MsgValue::fromStr("alg"), MsgValue(alg)},
+        {MsgValue::fromStr("domain"), MsgValue(domain)},
+        {MsgValue::fromStr("root"), MsgValue(root)},
+        {MsgValue::fromStr("signature_hex"), MsgValue(signatureHex)},
+    };
+    if (!publicPem.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("public_pem"), MsgValue(publicPem));
+    }
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed pq_verify_receipt"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.valid = asBool(mapFind(*m, QStringLiteral("valid")));
+    res.alg = asQString(mapFind(*m, QStringLiteral("alg")));
+    res.domain = asQString(mapFind(*m, QStringLiteral("domain")));
+    res.root = asQString(mapFind(*m, QStringLiteral("root")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::CiReleaseVerifyResult WrightKernelClient::cicdVerifyRelease(
+    const QString& workspaceRoot, const QString& releaseId, int timeoutMs) {
+    CiReleaseVerifyResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("cicd_verify_release")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("release_id"), MsgValue(releaseId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed cicd_verify_release"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.releaseId = asQString(mapFind(*m, QStringLiteral("release_id")));
+    res.verified = asBool(mapFind(*m, QStringLiteral("verified")));
+    res.blake3Valid = asBool(mapFind(*m, QStringLiteral("blake3_valid")));
+    res.dbLedgerValid = asBool(mapFind(*m, QStringLiteral("db_ledger_valid")));
+    res.pqValid = asBool(mapFind(*m, QStringLiteral("pq_valid")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.bundleHash = asQString(mapFind(*m, QStringLiteral("bundle_hash")));
+    res.verifiedArtifacts = asUint(mapFind(*m, QStringLiteral("verified_artifacts")));
+    res.detail = asQString(mapFind(*m, QStringLiteral("detail")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::syncRegisterPeer(
+    const QString& workspaceRoot,
+    const QString& peerId,
+    const QString& orgId,
+    const QString& keyFingerprint,
+    const QStringList& allowedKinds,
+    bool revoked,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    MsgArray kindsArr;
+    for (const QString& k : allowedKinds) {
+        kindsArr.emplace_back(MsgValue(k));
+    }
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("sync_register_peer")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("peer_id"), MsgValue(peerId)},
+        {MsgValue::fromStr("org_id"), MsgValue(orgId)},
+        {MsgValue::fromStr("key_fingerprint"), MsgValue(keyFingerprint)},
+        {MsgValue::fromStr("allowed_kinds"), MsgValue(std::move(kindsArr))},
+        {MsgValue::fromStr("revoked"), MsgValue(revoked)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed sync_register_peer"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("peer_id")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::syncQueueDelta(
+    const QString& workspaceRoot,
+    const QString& peerId,
+    const QString& kind,
+    const QString& baseRootBlake3,
+    const QString& targetRootBlake3,
+    const QString& summaryJson,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("sync_queue_delta")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("peer_id"), MsgValue(peerId)},
+        {MsgValue::fromStr("kind"), MsgValue(kind)},
+        {MsgValue::fromStr("base_root_blake3"), MsgValue(baseRootBlake3)},
+        {MsgValue::fromStr("target_root_blake3"), MsgValue(targetRootBlake3)},
+        {MsgValue::fromStr("summary_json"), MsgValue(summaryJson)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed sync_queue_delta"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("delta_id")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::SyncTlsExchangeResult WrightKernelClient::syncMeshTlsExchange(
+    const QString& sourceWorkspaceRoot, const QString& targetWorkspaceRoot, int timeoutMs) {
+    SyncTlsExchangeResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("sync_mesh_tls_exchange")},
+        {MsgValue::fromStr("source_workspace_root"), MsgValue(sourceWorkspaceRoot)},
+        {MsgValue::fromStr("target_workspace_root"), MsgValue(targetWorkspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed sync_mesh_tls_exchange"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.tlsClientPosture = asQString(mapFind(*m, QStringLiteral("tls_client_posture")));
+    res.tlsServerPosture = asQString(mapFind(*m, QStringLiteral("tls_server_posture")));
+    res.serverSpkiPin = asQString(mapFind(*m, QStringLiteral("server_spki_pin")));
+    res.clientSpkiPin = asQString(mapFind(*m, QStringLiteral("client_spki_pin")));
+    res.deltasSent = asUint(mapFind(*m, QStringLiteral("deltas_sent")));
+    res.deltasApplied = asUint(mapFind(*m, QStringLiteral("deltas_applied")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqDomain = asQString(mapFind(*m, QStringLiteral("pq_domain")));
+    res.pqRoot = asQString(mapFind(*m, QStringLiteral("pq_root")));
+    res.pqSignatureHex = asQString(mapFind(*m, QStringLiteral("pq_signature_hex")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.pqPublicPem = asQString(mapFind(*m, QStringLiteral("pq_public_pem")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::flightRecordEvent(
+    const QString& workspaceRoot,
+    const QString& runId,
+    const QString& stage,
+    const QString& inputBlake3,
+    const QString& outputBlake3,
+    int exitCode,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("flight_record_event")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("run_id"), MsgValue(runId)},
+        {MsgValue::fromStr("stage"), MsgValue(stage)},
+        {MsgValue::fromStr("input_blake3"), MsgValue(inputBlake3)},
+        {MsgValue::fromStr("output_blake3"), MsgValue(outputBlake3)},
+        {MsgValue::fromStr("exit_code"), MsgValue(static_cast<int64_t>(exitCode))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed flight_record_event"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("run_id")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::SuperSystemSealResult WrightKernelClient::superSystemSealHandoff(
+    const QString& workspaceRoot,
+    const QString& bundleId,
+    const QString& targetSystem,
+    const QString& quorumProposalId,
+    const QString& policyDigest,
+    const std::vector<std::pair<QString, QString>>& artifacts,
+    const QString& flightRunId,
+    const QString& complianceCertId,
+    int timeoutMs) {
+    SuperSystemSealResult res;
+    QString err;
+    MsgArray artsArr;
+    for (const auto& [kind, relPath] : artifacts) {
+        artsArr.emplace_back(MsgMap{
+            {MsgValue::fromStr("kind"), MsgValue(kind)},
+            {MsgValue::fromStr("rel_path"), MsgValue(relPath)},
+        });
+    }
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("super_system_seal_handoff")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("bundle_id"), MsgValue(bundleId)},
+        {MsgValue::fromStr("target_system"), MsgValue(targetSystem)},
+        {MsgValue::fromStr("quorum_proposal_id"), MsgValue(quorumProposalId)},
+        {MsgValue::fromStr("policy_digest"), MsgValue(policyDigest)},
+        {MsgValue::fromStr("artifacts"), MsgValue(std::move(artsArr))},
+    };
+    if (!flightRunId.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("flight_run_id"), MsgValue(flightRunId));
+    }
+    if (!complianceCertId.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("compliance_cert_id"), MsgValue(complianceCertId));
+    }
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed super_system_seal_handoff"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.seq = asUint(mapFind(*m, QStringLiteral("seq")));
+    res.bundleId = asQString(mapFind(*m, QStringLiteral("bundle_id")));
+    res.targetSystem = asQString(mapFind(*m, QStringLiteral("target_system")));
+    res.modality = asQString(mapFind(*m, QStringLiteral("modality")));
+    res.flightRunId = asQString(mapFind(*m, QStringLiteral("flight_run_id")));
+    res.complianceCertId = asQString(mapFind(*m, QStringLiteral("compliance_cert_id")));
+    res.artifactCount = asUint(mapFind(*m, QStringLiteral("artifact_count")));
+    res.bundleMac = asQString(mapFind(*m, QStringLiteral("bundle_mac")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqRoot = asQString(mapFind(*m, QStringLiteral("pq_root")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.pqSignatureHex = asQString(mapFind(*m, QStringLiteral("pq_signature_hex")));
+    res.pqPublicPem = asQString(mapFind(*m, QStringLiteral("pq_public_pem")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::SuperSystemVerifyResult WrightKernelClient::superSystemVerifyHandoff(
+    const QString& workspaceRoot, const QString& bundleId, int timeoutMs) {
+    SuperSystemVerifyResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("super_system_verify_handoff")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("bundle_id"), MsgValue(bundleId)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed super_system_verify_handoff"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.bundleId = asQString(mapFind(*m, QStringLiteral("bundle_id")));
+    res.verified = asBool(mapFind(*m, QStringLiteral("verified")));
+    res.macValid = asBool(mapFind(*m, QStringLiteral("mac_valid")));
+    res.pqValid = asBool(mapFind(*m, QStringLiteral("pq_valid")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.artifactsChecked = asUint(mapFind(*m, QStringLiteral("artifacts_checked")));
+    res.driftedArtifacts = asQStringList(mapFind(*m, QStringLiteral("drifted_artifacts")));
+    res.detail = asQString(mapFind(*m, QStringLiteral("detail")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::mdeFederationEnrollOrg(
+    const QString& workspaceRoot,
+    const QString& orgId,
+    const QString& displayName,
+    const QString& trustDomain,
+    const QString& keyFingerprint,
+    uint32_t maxTier,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_federation_enroll_org")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("org_id"), MsgValue(orgId)},
+        {MsgValue::fromStr("display_name"), MsgValue(displayName)},
+        {MsgValue::fromStr("trust_domain"), MsgValue(trustDomain)},
+        {MsgValue::fromStr("key_fingerprint"), MsgValue(keyFingerprint)},
+        {MsgValue::fromStr("max_tier"), MsgValue(static_cast<uint64_t>(maxTier))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_federation_enroll_org"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("org_id")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::mdeFederationSuspendOrg(
+    const QString& workspaceRoot, const QString& orgId, const QString& reason, int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_federation_suspend_org")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("org_id"), MsgValue(orgId)},
+        {MsgValue::fromStr("reason"), MsgValue(reason)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_federation_suspend_org"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("org_id")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::mdeFederationPropose(
+    const QString& workspaceRoot,
+    const QString& recordId,
+    const QString& artifactName,
+    const QString& sbomBlake3,
+    const QString& originOrgId,
+    uint32_t requiredOrgQuorum,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_federation_propose")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("record_id"), MsgValue(recordId)},
+        {MsgValue::fromStr("artifact_name"), MsgValue(artifactName)},
+        {MsgValue::fromStr("sbom_blake3"), MsgValue(sbomBlake3)},
+        {MsgValue::fromStr("origin_org_id"), MsgValue(originOrgId)},
+        {MsgValue::fromStr("required_org_quorum"), MsgValue(static_cast<uint64_t>(requiredOrgQuorum))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_federation_propose"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("record_id")));
+    res.state = asQString(mapFind(*m, QStringLiteral("state")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::mdeFederationAttest(
+    const QString& workspaceRoot,
+    const QString& recordId,
+    const QString& orgId,
+    bool approve,
+    const QString& note,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_federation_attest")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("record_id"), MsgValue(recordId)},
+        {MsgValue::fromStr("org_id"), MsgValue(orgId)},
+        {MsgValue::fromStr("approve"), MsgValue(approve)},
+        {MsgValue::fromStr("note"), MsgValue(note.isEmpty() ? QStringLiteral("verified") : note)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_federation_attest"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("record_id")));
+    res.state = asQString(mapFind(*m, QStringLiteral("state")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqDomain = asQString(mapFind(*m, QStringLiteral("pq_domain")));
+    res.pqRoot = asQString(mapFind(*m, QStringLiteral("pq_root")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.pqSignatureHex = asQString(mapFind(*m, QStringLiteral("pq_signature_hex")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::mdeTwinUpsertNode(
+    const QString& workspaceRoot,
+    const QString& nodeId,
+    const QString& orgId,
+    const QString& kind,
+    const QString& label,
+    const QString& capacityPerDay,
+    const QString& inventoryUnits,
+    const QString& unitCostUsd,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_twin_upsert_node")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("node_id"), MsgValue(nodeId)},
+        {MsgValue::fromStr("org_id"), MsgValue(orgId)},
+        {MsgValue::fromStr("kind"), MsgValue(kind)},
+        {MsgValue::fromStr("label"), MsgValue(label)},
+        {MsgValue::fromStr("capacity_per_day"), MsgValue(capacityPerDay)},
+        {MsgValue::fromStr("inventory_units"), MsgValue(inventoryUnits)},
+        {MsgValue::fromStr("unit_cost_usd"), MsgValue(unitCostUsd)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_twin_upsert_node"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("node_id")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::mdeTwinUpsertCorridor(
+    const QString& workspaceRoot,
+    const QString& corridorId,
+    const QString& fromNode,
+    const QString& toNode,
+    uint32_t leadTimeDays,
+    const QString& throughputPerDay,
+    const QString& bomRatio,
+    const QString& transportCostPerUnit,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_twin_upsert_corridor")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("corridor_id"), MsgValue(corridorId)},
+        {MsgValue::fromStr("from_node"), MsgValue(fromNode)},
+        {MsgValue::fromStr("to_node"), MsgValue(toNode)},
+        {MsgValue::fromStr("lead_time_days"), MsgValue(static_cast<uint64_t>(leadTimeDays))},
+        {MsgValue::fromStr("throughput_per_day"), MsgValue(throughputPerDay)},
+        {MsgValue::fromStr("bom_ratio"), MsgValue(bomRatio)},
+        {MsgValue::fromStr("transport_cost_per_unit"), MsgValue(transportCostPerUnit)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_twin_upsert_corridor"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("corridor_id")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::mdePolicyRegisterRule(
+    const QString& workspaceRoot,
+    const QString& ruleId,
+    const QString& framework,
+    const QString& domainModality,
+    const QString& requirement,
+    bool requiresHumanSignoff,
+    bool requiresAirgap,
+    uint32_t maxUnresolvedMaia,
+    const QString& minResilienceScore,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_policy_register_rule")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rule_id"), MsgValue(ruleId)},
+        {MsgValue::fromStr("framework"), MsgValue(framework)},
+        {MsgValue::fromStr("domain_modality"), MsgValue(domainModality)},
+        {MsgValue::fromStr("requirement"), MsgValue(requirement)},
+        {MsgValue::fromStr("requires_human_signoff"), MsgValue(requiresHumanSignoff)},
+        {MsgValue::fromStr("requires_airgap"), MsgValue(requiresAirgap)},
+        {MsgValue::fromStr("max_unresolved_maia"), MsgValue(static_cast<uint64_t>(maxUnresolvedMaia))},
+        {MsgValue::fromStr("min_resilience_score"), MsgValue(minResilienceScore)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_policy_register_rule"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("rule_id")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdePolicyEvalResult WrightKernelClient::mdePolicyEvaluate(
+    const QString& workspaceRoot,
+    const QString& certId,
+    const QString& framework,
+    const QString& subjectId,
+    const QString& quorumProposalId,
+    const QString& federatedRecordId,
+    int timeoutMs) {
+    MdePolicyEvalResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("mde_policy_evaluate")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("cert_id"), MsgValue(certId)},
+        {MsgValue::fromStr("framework"), MsgValue(framework)},
+        {MsgValue::fromStr("subject_id"), MsgValue(subjectId)},
+    };
+    if (!quorumProposalId.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("quorum_proposal_id"), MsgValue(quorumProposalId));
+    }
+    if (!federatedRecordId.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("federated_record_id"), MsgValue(federatedRecordId));
+    }
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed mde_policy_evaluate"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.certId = asQString(mapFind(*m, QStringLiteral("cert_id")));
+    res.passed = asBool(mapFind(*m, QStringLiteral("passed")));
+    res.failedRules = asQStringList(mapFind(*m, QStringLiteral("failed_rules")));
+    res.killSwitchTripped = asBool(mapFind(*m, QStringLiteral("sovereignty_kill_switch_tripped")));
+    res.certificateMac = asQString(mapFind(*m, QStringLiteral("certificate_mac")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqDomain = asQString(mapFind(*m, QStringLiteral("pq_domain")));
+    res.pqRoot = asQString(mapFind(*m, QStringLiteral("pq_root")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.pqSignatureHex = asQString(mapFind(*m, QStringLiteral("pq_signature_hex")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+static WrightKernelClient::ArtifactSummaryInfo parseArtifactSummaryMap(const MsgMap& m) {
+    WrightKernelClient::ArtifactSummaryInfo s;
+    s.artifactId = asQString(mapFind(m, QStringLiteral("artifact_id")));
+    s.kind = asQString(mapFind(m, QStringLiteral("kind")));
+    s.title = asQString(mapFind(m, QStringLiteral("title")));
+    s.sessionId = asQString(mapFind(m, QStringLiteral("session_id")));
+    s.runId = asQString(mapFind(m, QStringLiteral("run_id")));
+    s.revision = asUint(mapFind(m, QStringLiteral("revision")));
+    s.approvalState = asQString(mapFind(m, QStringLiteral("approval_state")));
+    s.reviewedBy = asQString(mapFind(m, QStringLiteral("reviewed_by")));
+    s.contentBlake3 = asQString(mapFind(m, QStringLiteral("content_blake3")));
+    s.revisionMac = asQString(mapFind(m, QStringLiteral("revision_mac")));
+    s.pqAlg = asQString(mapFind(m, QStringLiteral("pq_alg")));
+    s.pqPublicFingerprint = asQString(mapFind(m, QStringLiteral("pq_public_fingerprint")));
+    s.updatedEpochMs = asUint(mapFind(m, QStringLiteral("updated_epoch_ms")));
+    return s;
+}
+
+static WrightKernelClient::ArtifactRecordResult parseArtifactRecordResp(const MsgMap& m) {
+    WrightKernelClient::ArtifactRecordResult res;
+    res.ok = asBool(mapFind(m, QStringLiteral("ok")));
+    res.summary = parseArtifactSummaryMap(m);
+    res.contentMd = asQString(mapFind(m, QStringLiteral("content_md")));
+    res.reviewNote = asQString(mapFind(m, QStringLiteral("review_note")));
+    res.pqDomain = asQString(mapFind(m, QStringLiteral("pq_domain")));
+    res.pqRoot = asQString(mapFind(m, QStringLiteral("pq_root")));
+    res.pqSignatureHex = asQString(mapFind(m, QStringLiteral("pq_signature_hex")));
+    res.error = asQString(mapFind(m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::ArtifactRecordResult WrightKernelClient::artifactUpsert(
+    const QString& workspaceRoot,
+    const QString& artifactId,
+    const QString& kind,
+    const QString& title,
+    const QString& runId,
+    const QString& contentMd,
+    bool requestReview,
+    int timeoutMs) {
+    ArtifactRecordResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("artifact_upsert")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("artifact_id"), MsgValue(artifactId)},
+        {MsgValue::fromStr("kind"), MsgValue(kind)},
+        {MsgValue::fromStr("title"), MsgValue(title)},
+        {MsgValue::fromStr("run_id"), MsgValue(runId)},
+        {MsgValue::fromStr("content_md"), MsgValue(contentMd)},
+        {MsgValue::fromStr("request_review"), MsgValue(requestReview)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed artifact_upsert"); return res; }
+    return parseArtifactRecordResp(*m);
+}
+
+WrightKernelClient::ArtifactRecordResult WrightKernelClient::artifactGet(
+    const QString& workspaceRoot,
+    const QString& artifactId,
+    int timeoutMs) {
+    ArtifactRecordResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("artifact_get")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("artifact_id"), MsgValue(artifactId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed artifact_get"); return res; }
+    return parseArtifactRecordResp(*m);
+}
+
+WrightKernelClient::ArtifactListResult WrightKernelClient::artifactList(
+    const QString& workspaceRoot,
+    const QString& kindFilter,
+    const QString& stateFilter,
+    int timeoutMs) {
+    ArtifactListResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("artifact_list")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    if (!kindFilter.isEmpty()) req.emplace_back(MsgValue::fromStr("kind_filter"), MsgValue(kindFilter));
+    if (!stateFilter.isEmpty()) req.emplace_back(MsgValue::fromStr("state_filter"), MsgValue(stateFilter));
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed artifact_list"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("artifacts"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            res.artifacts.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* am = std::get_if<MsgMap>(&item.data)) {
+                    res.artifacts.push_back(parseArtifactSummaryMap(*am));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::ArtifactRecordResult WrightKernelClient::artifactReview(
+    const QString& workspaceRoot,
+    const QString& artifactId,
+    uint64_t expectedRev,
+    bool approve,
+    const QString& note,
+    int timeoutMs) {
+    ArtifactRecordResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("artifact_review")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("artifact_id"), MsgValue(artifactId)},
+        {MsgValue::fromStr("expected_rev"), MsgValue(expectedRev)},
+        {MsgValue::fromStr("approve"), MsgValue(approve)},
+        {MsgValue::fromStr("note"), MsgValue(note)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed artifact_review"); return res; }
+    return parseArtifactRecordResp(*m);
+}
+
+WrightKernelClient::ArtifactVerifyResult WrightKernelClient::artifactVerify(
+    const QString& workspaceRoot,
+    const QString& artifactId,
+    int timeoutMs) {
+    ArtifactVerifyResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("artifact_verify")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("artifact_id"), MsgValue(artifactId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed artifact_verify"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.artifactId = asQString(mapFind(*m, QStringLiteral("artifact_id")));
+    res.revision = asUint(mapFind(*m, QStringLiteral("revision")));
+    res.verified = asBool(mapFind(*m, QStringLiteral("verified")));
+    res.macValid = asBool(mapFind(*m, QStringLiteral("mac_valid")));
+    res.pqValid = asBool(mapFind(*m, QStringLiteral("pq_valid")));
+    res.contentBlake3 = asQString(mapFind(*m, QStringLiteral("content_blake3")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::PolicyResolveResult WrightKernelClient::policyMatrixResolve(
+    const QString& workspaceRoot,
+    const QString& targetKind,
+    const QString& target,
+    const QString& actorRole,
+    int actorTier,
+    int timeoutMs) {
+    PolicyResolveResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("policy_matrix_resolve")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("target_kind"), MsgValue(targetKind)},
+        {MsgValue::fromStr("target"), MsgValue(target)},
+    };
+    if (!actorRole.isEmpty()) req.emplace_back(MsgValue::fromStr("actor_role"), MsgValue(actorRole));
+    if (actorTier >= 0) req.emplace_back(MsgValue::fromStr("actor_tier"), MsgValue(static_cast<uint64_t>(actorTier)));
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed policy_matrix_resolve"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.targetKind = asQString(mapFind(*m, QStringLiteral("target_kind")));
+    res.target = asQString(mapFind(*m, QStringLiteral("target")));
+    res.decision = asQString(mapFind(*m, QStringLiteral("decision")));
+    res.winningScope = asQString(mapFind(*m, QStringLiteral("winning_scope")));
+    res.winningRuleId = asQString(mapFind(*m, QStringLiteral("winning_rule_id")));
+    res.reason = asQString(mapFind(*m, QStringLiteral("reason")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("trace"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            res.trace.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* tm = std::get_if<MsgMap>(&item.data)) {
+                    PolicyTraceStepInfo step;
+                    step.scope = asQString(mapFind(*tm, QStringLiteral("scope")));
+                    step.ruleId = asQString(mapFind(*tm, QStringLiteral("rule_id")));
+                    step.decision = asQString(mapFind(*tm, QStringLiteral("decision")));
+                    step.detail = asQString(mapFind(*tm, QStringLiteral("detail")));
+                    res.trace.push_back(std::move(step));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::PolicyPostureResult WrightKernelClient::policyMatrixPosture(
+    const QString& workspaceRoot,
+    const QString& actorRole,
+    int actorTier,
+    int timeoutMs) {
+    PolicyPostureResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("policy_matrix_posture")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    if (!actorRole.isEmpty()) req.emplace_back(MsgValue::fromStr("actor_role"), MsgValue(actorRole));
+    if (actorTier >= 0) req.emplace_back(MsgValue::fromStr("actor_tier"), MsgValue(static_cast<uint64_t>(actorTier)));
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed policy_matrix_posture"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.agentsEnabled = asBool(mapFind(*m, QStringLiteral("agents_enabled")));
+    res.killSwitchActive = asBool(mapFind(*m, QStringLiteral("kill_switch_active")));
+    res.actorRole = asQString(mapFind(*m, QStringLiteral("actor_role")));
+    res.actorTier = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("actor_tier"))));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* ovV = mapFind(*m, QStringLiteral("overrides"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ovV->data)) {
+            res.overrides.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* om = std::get_if<MsgMap>(&item.data)) {
+                    PolicyOverrideInfo ov;
+                    ov.ruleId = asQString(mapFind(*om, QStringLiteral("rule_id")));
+                    ov.targetKind = asQString(mapFind(*om, QStringLiteral("target_kind")));
+                    ov.pattern = asQString(mapFind(*om, QStringLiteral("pattern")));
+                    ov.decision = asQString(mapFind(*om, QStringLiteral("decision")));
+                    ov.reason = asQString(mapFind(*om, QStringLiteral("reason")));
+                    ov.createdBy = asQString(mapFind(*om, QStringLiteral("created_by")));
+                    ov.epochMs = asUint(mapFind(*om, QStringLiteral("epoch_ms")));
+                    ov.entryMac = asQString(mapFind(*om, QStringLiteral("entry_mac")));
+                    res.overrides.push_back(std::move(ov));
+                }
+            }
+        }
+    }
+    if (const auto* enV = mapFind(*m, QStringLiteral("entries"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&enV->data)) {
+            res.entries.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* em = std::get_if<MsgMap>(&item.data)) {
+                    PolicyPostureEntryInfo e;
+                    e.category = asQString(mapFind(*em, QStringLiteral("category")));
+                    e.targetKind = asQString(mapFind(*em, QStringLiteral("target_kind")));
+                    e.sampleTarget = asQString(mapFind(*em, QStringLiteral("sample_target")));
+                    e.decision = asQString(mapFind(*em, QStringLiteral("decision")));
+                    e.winningScope = asQString(mapFind(*em, QStringLiteral("winning_scope")));
+                    e.reason = asQString(mapFind(*em, QStringLiteral("reason")));
+                    res.entries.push_back(std::move(e));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::policyMatrixSetOverride(
+    const QString& workspaceRoot,
+    const QString& ruleId,
+    const QString& targetKind,
+    const QString& pattern,
+    const QString& decision,
+    const QString& reason,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("policy_matrix_set_override")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rule_id"), MsgValue(ruleId)},
+        {MsgValue::fromStr("target_kind"), MsgValue(targetKind)},
+        {MsgValue::fromStr("pattern"), MsgValue(pattern)},
+        {MsgValue::fromStr("decision"), MsgValue(decision)},
+        {MsgValue::fromStr("reason"), MsgValue(reason)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed policy_matrix_set_override"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("rule_id")));
+    res.state = asQString(mapFind(*m, QStringLiteral("decision")));
+    res.mac = asQString(mapFind(*m, QStringLiteral("entry_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::policyMatrixRemoveOverride(
+    const QString& workspaceRoot,
+    const QString& ruleId,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("policy_matrix_remove_override")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("rule_id"), MsgValue(ruleId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed policy_matrix_remove_override"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = ruleId;
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::ToolsInventoryResult WrightKernelClient::toolsInventorySearch(
+    const QString& workspaceRoot,
+    const QString& query,
+    uint32_t maxTier,
+    uint32_t limit,
+    const QString& actorRole,
+    int actorTier,
+    int timeoutMs) {
+    ToolsInventoryResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("tools_inventory_search")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("query"), MsgValue(query)},
+        {MsgValue::fromStr("max_tier"), MsgValue(static_cast<uint64_t>(maxTier))},
+        {MsgValue::fromStr("limit"), MsgValue(static_cast<uint64_t>(limit))},
+    };
+    if (!actorRole.isEmpty()) req.emplace_back(MsgValue::fromStr("actor_role"), MsgValue(actorRole));
+    if (actorTier >= 0) req.emplace_back(MsgValue::fromStr("actor_tier"), MsgValue(static_cast<uint64_t>(actorTier)));
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed tools_inventory_search"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.totalIndexed = asUint(mapFind(*m, QStringLiteral("total_indexed")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("tools"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            res.tools.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* tm = std::get_if<MsgMap>(&item.data)) {
+                    ToolInventoryItemInfo ti;
+                    ti.name = asQString(mapFind(*tm, QStringLiteral("name")));
+                    ti.path = asQString(mapFind(*tm, QStringLiteral("path")));
+                    ti.canonicalPath = asQString(mapFind(*tm, QStringLiteral("canonical_path")));
+                    ti.tier = static_cast<uint32_t>(asUint(mapFind(*tm, QStringLiteral("tier"))));
+                    ti.tierLabel = asQString(mapFind(*tm, QStringLiteral("tier_label")));
+                    ti.sha256 = asQString(mapFind(*tm, QStringLiteral("sha256")));
+                    ti.shadowed = asBool(mapFind(*tm, QStringLiteral("shadowed")));
+                    ti.source = asQString(mapFind(*tm, QStringLiteral("source")));
+                    ti.effectiveDecision = asQString(mapFind(*tm, QStringLiteral("effective_decision")));
+                    ti.effectiveScope = asQString(mapFind(*tm, QStringLiteral("effective_scope")));
+                    ti.effectiveReason = asQString(mapFind(*tm, QStringLiteral("effective_reason")));
+                    res.tools.push_back(std::move(ti));
+                }
+            }
+        }
+    }
+    return res;
+}
+
 }  // namespace wright::ipc
 
 #ifdef WRIGHT_IPC_TEST_MAIN
@@ -5626,6 +8120,141 @@ bool runFalsification1CodecBoundsAndDepth() {
     if (decodeFrame(frameRawPayload(depth33)).has_value()) return false;
 
     std::cout << "PASS F1: C++20 MessagePack codec round-trip + malformed bounds/depth immunity\n";
+    return true;
+}
+
+// H11: cross-language MAC golden vector. The Rust daemon asserts the identical hex
+// constants in `shm_simd::h11_tests::test_h11_golden_vector_mac24`; any drift between
+// the C++ BLAKE3 and libblake3-backed Rust breaks one side.
+bool runH11GoldenVector() {
+    using namespace wright::ipc;
+    uint8_t key[32];
+    for (int i = 0; i < 32; ++i) key[i] = static_cast<uint8_t>(i);
+    auto hex = [](const uint8_t* p, std::size_t n) {
+        static const char* d = "0123456789abcdef";
+        std::string s;
+        s.reserve(2 * n);
+        for (std::size_t i = 0; i < n; ++i) {
+            s.push_back(d[p[i] >> 4]);
+            s.push_back(d[p[i] & 0x0f]);
+        }
+        return s;
+    };
+
+    // Unkeyed BLAKE3 sanity: BLAKE3("") is a published constant.
+    {
+        b3::Hasher h(false);
+        uint8_t out[32];
+        h.finalize(out, sizeof(out));
+        if (hex(out, sizeof(out)) !=
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262") {
+            std::cerr << "FAIL H11: unkeyed BLAKE3 empty-input vector mismatch\n";
+            return false;
+        }
+    }
+
+    const QByteArray payload = QByteArrayLiteral("wright-sde golden shm frame v1");
+    const uint32_t crc =
+        crc32cHw(reinterpret_cast<const uint8_t*>(payload.constData()), static_cast<std::size_t>(payload.size()));
+    if (crc != 0xa6bdca22u) {
+        std::cerr << "FAIL H11: crc32c golden mismatch\n";
+        return false;
+    }
+    uint8_t mac[24];
+    computeShmFrameMac(key, kShmMacDirReq, 7, static_cast<uint32_t>(payload.size()), 123456789u, crc,
+                       reinterpret_cast<const uint8_t*>(payload.constData()),
+                       static_cast<std::size_t>(payload.size()), mac);
+    if (hex(mac, sizeof(mac)) != "2a460c8a7cfde79f5ce55e8d5415730ea10badc276a606da") {
+        std::cerr << "FAIL H11: keyed MAC golden vector mismatch: " << hex(mac, sizeof(mac)) << "\n";
+        return false;
+    }
+    uint8_t emptyMac[24];
+    computeShmFrameMac(key, kShmMacDirResp, 0, 0, 0, 0, nullptr, 0, emptyMac);
+    if (hex(emptyMac, sizeof(emptyMac)) != "2e1c5304338795e77a8bd02252ab2a379b25b3cf0570a305") {
+        std::cerr << "FAIL H11: empty-frame MAC golden vector mismatch\n";
+        return false;
+    }
+
+    // Discriminating negatives: one flipped payload byte or one flipped MAC bit must differ.
+    QByteArray tampered = payload;
+    tampered[0] = static_cast<char>(tampered[0] ^ 0x80);
+    uint8_t tamperedMac[24];
+    computeShmFrameMac(key, kShmMacDirReq, 7, static_cast<uint32_t>(payload.size()), 123456789u, crc,
+                       reinterpret_cast<const uint8_t*>(tampered.constData()),
+                       static_cast<std::size_t>(tampered.size()), tamperedMac);
+    if (ctEqual24(mac, tamperedMac)) {
+        std::cerr << "FAIL H11: MAC collision on tampered payload\n";
+        return false;
+    }
+    uint8_t bitFlipped[24];
+    std::memcpy(bitFlipped, mac, sizeof(bitFlipped));
+    bitFlipped[5] ^= 0x01u;
+    if (ctEqual24(mac, bitFlipped)) {
+        std::cerr << "FAIL H11: constant-time compare accepted flipped MAC bit\n";
+        return false;
+    }
+    std::cout << "PASS H11-GOLDEN: keyed BLAKE3 MAC " << hex(mac, sizeof(mac))
+              << " matches the Rust daemon's asserted vector\n";
+    return true;
+}
+
+// H11: a same-UID process without the SCM_RIGHTS descriptor cannot open/map the arena.
+bool runH11SameUidCannotMapArena() {
+    const QByteArray name =
+        QStringLiteral("/wright-sde-shm-%1").arg(static_cast<qulonglong>(::geteuid())).toUtf8();
+    const pid_t pid = ::fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        const int fd = ::shm_open(name.constData(), O_RDWR, 0600);
+        if (fd >= 0) {
+            ::close(fd);
+            ::_exit(1);
+        }
+        ::_exit(errno == ENOENT ? 0 : 2);
+    }
+    int status = 0;
+    if (::waitpid(pid, &status, 0) != pid) return false;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::cerr << "FAIL H11: same-UID child could resolve a named arena (status=" << status << ")\n";
+        return false;
+    }
+    std::cout << "PASS H11-SAMEUID: forked same-UID process gets ENOENT opening the arena by name\n";
+    return true;
+}
+
+// H11: daemon-side MAC rejection end-to-end (valid CRC, absent MAC) plus ring recovery.
+bool runH11MacRejectionRecovery(wright::ipc::WrightKernelClient& client) {
+    using namespace wright::ipc;
+    const auto shm = findShm(&client);
+    if (!shm || !shm->isMapped() || !shm->macKey) {
+        std::cerr << "FAIL H11: SHM channel without MAC key\n";
+        return false;
+    }
+    const MsgValue pingReq(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("ping")}});
+    QByteArray rawPing;
+    if (!encodeValue(pingReq, rawPing)) return false;
+    QString err;
+    uint64_t kNs = 0, rNs = 0;
+    const auto savedKey = shm->macKey;
+    shm->macKey.reset(); // Request travels without a MAC while the daemon holds the key.
+    const auto rejected = callShmRpcRawImpl(*shm, rawPing, false, 5000, err, kNs, rNs);
+    shm->macKey = savedKey;
+    if (!rejected.has_value()) {
+        std::cerr << "FAIL H11: MAC-less frame returned transport error: " << err.toStdString() << "\n";
+        return false;
+    }
+    const auto* rm = std::get_if<MsgMap>(&rejected->data);
+    if (!rm || asBool(mapFind(*rm, QStringLiteral("ok"))) ||
+        asQString(mapFind(*rm, QStringLiteral("code"))) != QStringLiteral("SHM_MAC_MISMATCH")) {
+        std::cerr << "FAIL H11: expected SHM_MAC_MISMATCH response\n";
+        return false;
+    }
+    const auto recovered = client.ping();
+    if (!recovered.ok) {
+        std::cerr << "FAIL H11: ring wedged after MAC rejection\n";
+        return false;
+    }
+    std::cout << "PASS H11-MAC: forged/absent MAC rejected (SHM_MAC_MISMATCH), ring recovered\n";
     return true;
 }
 
@@ -6398,7 +9027,8 @@ bool runF9Rde(const QString& sockPath) {
         if (s->sess.shmSlot < 0 || s->sess.shmSlot >= 16) { std::cerr << "FAIL F9-RDE: bad slot " << s->sess.shmSlot << "\n"; return false; }
         // 8 distinct leased slots
         for (const auto& o : slotVec) { if (o->sess.shmSlot == s->sess.shmSlot) { std::cerr << "FAIL F9-RDE: duplicate slot\n"; return false; } }
-        if (!s->cli.attachShmDirect(s->sess.shmName)) { std::cerr << "FAIL F9-RDE: attachShmDirect slot " << s->sess.shmSlot << "\n"; return false; }
+        // rdeSessionOpen already received the sealed memfd over SCM_RIGHTS and armed it.
+        if (!s->cli.isShmAttached()) { std::cerr << "FAIL F9-RDE: slot memfd not attached for slot " << s->sess.shmSlot << "\n"; return false; }
         s->cli.setSessionToken(s->sess.sessionToken);
         slotVec.push_back(std::move(s));
     }
@@ -6498,21 +9128,18 @@ bool runF9Rde(const QString& sockPath) {
 
 bool testH4ShmTimeoutNoHang() {
     using namespace wright::ipc;
-    const QString shmName = QStringLiteral("/wright-h21-timeout-%1").arg(static_cast<long>(::getpid()));
-    const QByteArray cname = shmName.toUtf8();
     constexpr std::size_t kRingBytes = 4u * 1024u * 1024u;
-    ::shm_unlink(cname.constData());
-    const int fd = ::shm_open(cname.constData(), O_CREAT | O_RDWR | O_EXCL, 0600);
+    // Sealed anonymous memfd with a valid header but no servicing peer: the futex wait
+    // must time out bounded instead of hanging.
+    const int fd = ::memfd_create("wright-h21-timeout", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return false;
     if (::ftruncate(fd, static_cast<off_t>(kRingBytes)) != 0) {
         ::close(fd);
-        ::shm_unlink(cname.constData());
         return false;
     }
     void* mem = ::mmap(nullptr, kRingBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mem == MAP_FAILED) {
         ::close(fd);
-        ::shm_unlink(cname.constData());
         return false;
     }
     std::memset(mem, 0, sizeof(ShmGlobalHeader) + 4096);
@@ -6523,13 +9150,17 @@ bool testH4ShmTimeoutNoHang() {
     hdr->resp_offset = 2u * 1024u * 1024u;
     hdr->slot_payload_cap = static_cast<uint32_t>(kShmMaxPayloadBytes);
     ::munmap(mem, kRingBytes);
-    ::close(fd);
+    constexpr int kSeals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+    if (::fcntl(fd, F_ADD_SEALS, kSeals) != 0) {
+        ::close(fd);
+        return false;
+    }
 
     ShmChannel ch;
-    const bool opened = ch.openShm(shmName, kRingBytes, 4096u, 2u * 1024u * 1024u,
-                                   static_cast<uint32_t>(kShmMaxPayloadBytes), 1);
-    ::shm_unlink(cname.constData());
-    if (!opened) return false;
+    if (!ch.attachFd(fd, kRingBytes, 4096u, 2u * 1024u * 1024u,
+                     static_cast<uint32_t>(kShmMaxPayloadBytes), 1, std::nullopt, false)) {
+        return false;
+    }
 
     const MsgValue pingReq(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("ping")}});
     QByteArray rawPing;
@@ -6560,6 +9191,12 @@ int main(int argc, char** argv) {
         std::cerr << "FAIL F1\n";
         return 1;
     }
+    if (!runH11GoldenVector()) {
+        return 1;
+    }
+    if (!runH11SameUidCannotMapArena()) {
+        return 1;
+    }
 
     QString sockPath;
     bool benchShm = false;
@@ -6585,9 +9222,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "SHM_ATTACHED: " << (client.isShmAttached() ? "YES" : "NO") << "\n";
+        if (client.isShmAttached() && !runH11MacRejectionRecovery(client)) {
+            return 1;
+        }
 
         const PingResult p = client.ping();
-        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("2.3.0") || p.indexedTools <= 100) {
+        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("4.0.0") || p.indexedTools <= 100) {
             std::cerr << "FAIL: ping version mismatch or low tools (version=" << p.version.toStdString() << ")\n";
             return 1;
         }

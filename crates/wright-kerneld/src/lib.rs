@@ -1,23 +1,40 @@
+pub mod artifacts;
 pub mod cicd;
 pub mod crud;
 pub mod debugger;
 pub mod ffi_arena;
+pub mod flight_recorder;
 pub mod git_workbench;
 pub mod integrity;
 pub mod lsp_mux;
+pub mod maia_ir;
+pub mod mde_federation;
+pub mod mde_policy;
+pub mod mde_twin;
+pub mod mesh_tls;
+pub mod modalities;
 pub mod pipeline;
+pub mod policy_matrix;
+pub mod pq;
+pub mod pq_trust;
+pub mod quorum;
 pub mod rbac;
 pub mod registry;
 pub mod resource_lease;
 pub mod ring1_core;
+pub mod scheduled_tasks;
 pub mod semantic;
 pub mod shm_mux;
 pub mod shm_simd;
+pub mod super_system;
 pub mod supervisor;
 pub mod surfaces;
+pub mod swarm_pipeline;
 pub mod swarm_vcs;
+pub mod sync_mesh;
 pub mod synthesis;
 pub mod vcs;
+pub mod workspace_customizations;
 pub mod workspace_scan;
 pub mod wright_bus;
 
@@ -398,6 +415,7 @@ pub mod wire {
     use super::fmt;
 
     pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+    pub const MAX_MSGPACK_DEPTH: usize = 64;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum MsgValue {
@@ -418,6 +436,7 @@ pub mod wire {
         UnsupportedTag(u8),
         InvalidUtf8,
         TrailingBytes,
+        MaxDepthExceeded,
     }
 
     impl fmt::Display for WireError {
@@ -428,6 +447,7 @@ pub mod wire {
                 Self::UnsupportedTag(t) => write!(f, "unsupported messagepack tag: 0x{t:02x}"),
                 Self::InvalidUtf8 => write!(f, "invalid UTF-8 string in messagepack"),
                 Self::TrailingBytes => write!(f, "trailing bytes after root value"),
+                Self::MaxDepthExceeded => write!(f, "messagepack nesting depth exceeds {MAX_MSGPACK_DEPTH}"),
             }
         }
     }
@@ -444,11 +464,18 @@ pub mod wire {
 
     pub fn encode_raw(val: &MsgValue) -> Result<Vec<u8>, WireError> {
         let mut payload = Vec::with_capacity(512);
-        encode_value(val, &mut payload)?;
-        if payload.len() > MAX_FRAME_BYTES {
-            return Err(WireError::FrameTooLarge(payload.len()));
-        }
+        encode_raw_into(val, &mut payload)?;
         Ok(payload)
+    }
+
+    pub fn encode_raw_into(val: &MsgValue, out: &mut Vec<u8>) -> Result<(), WireError> {
+        out.clear();
+        encode_value(val, out)?;
+        if out.len() > MAX_FRAME_BYTES {
+            out.clear();
+            return Err(WireError::FrameTooLarge(out.len()));
+        }
+        Ok(())
     }
 
     pub fn decode_raw(payload: &[u8]) -> Result<MsgValue, WireError> {
@@ -456,7 +483,7 @@ pub mod wire {
             return Err(WireError::FrameTooLarge(payload.len()));
         }
         let mut pos = 0usize;
-        let val = decode_value(payload, &mut pos)?;
+        let val = decode_value(payload, &mut pos, 0)?;
         if pos != payload.len() {
             return Err(WireError::TrailingBytes);
         }
@@ -584,21 +611,25 @@ pub mod wire {
     }
 
     fn take<'a>(buf: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], WireError> {
-        if *pos + n > buf.len() {
+        let end = pos.checked_add(n).ok_or(WireError::Truncated)?;
+        if end > buf.len() {
             return Err(WireError::Truncated);
         }
-        let s = &buf[*pos..*pos + n];
-        *pos += n;
+        let s = &buf[*pos..end];
+        *pos = end;
         Ok(s)
     }
 
-    fn decode_value(buf: &[u8], pos: &mut usize) -> Result<MsgValue, WireError> {
+    fn decode_value(buf: &[u8], pos: &mut usize, depth: usize) -> Result<MsgValue, WireError> {
+        if depth > MAX_MSGPACK_DEPTH {
+            return Err(WireError::MaxDepthExceeded);
+        }
         let tag = take(buf, pos, 1)?[0];
         match tag {
             0x00..=0x7f => Ok(MsgValue::Uint(tag as u64)),
             0xe0..=0xff => Ok(MsgValue::Int((tag as i8) as i64)),
-            0x80..=0x8f => decode_map(buf, pos, (tag & 0x0f) as usize),
-            0x90..=0x9f => decode_array(buf, pos, (tag & 0x0f) as usize),
+            0x80..=0x8f => decode_map(buf, pos, (tag & 0x0f) as usize, depth + 1),
+            0x90..=0x9f => decode_array(buf, pos, (tag & 0x0f) as usize, depth + 1),
             0xa0..=0xbf => decode_str(buf, pos, (tag & 0x1f) as usize),
             0xc0 => Ok(MsgValue::Nil),
             0xc2 => Ok(MsgValue::Bool(false)),
@@ -660,22 +691,22 @@ pub mod wire {
             0xdc => {
                 let b = take(buf, pos, 2)?;
                 let n = u16::from_be_bytes([b[0], b[1]]) as usize;
-                decode_array(buf, pos, n)
+                decode_array(buf, pos, n, depth + 1)
             }
             0xdd => {
                 let b = take(buf, pos, 4)?;
                 let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
-                decode_array(buf, pos, n)
+                decode_array(buf, pos, n, depth + 1)
             }
             0xde => {
                 let b = take(buf, pos, 2)?;
                 let n = u16::from_be_bytes([b[0], b[1]]) as usize;
-                decode_map(buf, pos, n)
+                decode_map(buf, pos, n, depth + 1)
             }
             0xdf => {
                 let b = take(buf, pos, 4)?;
                 let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
-                decode_map(buf, pos, n)
+                decode_map(buf, pos, n, depth + 1)
             }
             other => Err(WireError::UnsupportedTag(other)),
         }
@@ -687,19 +718,35 @@ pub mod wire {
         Ok(MsgValue::Str(s.to_string()))
     }
 
-    fn decode_array(buf: &[u8], pos: &mut usize, n: usize) -> Result<MsgValue, WireError> {
+    fn decode_array(
+        buf: &[u8],
+        pos: &mut usize,
+        n: usize,
+        depth: usize,
+    ) -> Result<MsgValue, WireError> {
+        if depth > MAX_MSGPACK_DEPTH {
+            return Err(WireError::MaxDepthExceeded);
+        }
         let mut items = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
-            items.push(decode_value(buf, pos)?);
+            items.push(decode_value(buf, pos, depth)?);
         }
         Ok(MsgValue::Array(items))
     }
 
-    fn decode_map(buf: &[u8], pos: &mut usize, n: usize) -> Result<MsgValue, WireError> {
+    fn decode_map(
+        buf: &[u8],
+        pos: &mut usize,
+        n: usize,
+        depth: usize,
+    ) -> Result<MsgValue, WireError> {
+        if depth > MAX_MSGPACK_DEPTH {
+            return Err(WireError::MaxDepthExceeded);
+        }
         let mut entries = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
-            let k = decode_value(buf, pos)?;
-            let v = decode_value(buf, pos)?;
+            let k = decode_value(buf, pos, depth)?;
+            let v = decode_value(buf, pos, depth)?;
             entries.push((k, v));
         }
         Ok(MsgValue::Map(entries))

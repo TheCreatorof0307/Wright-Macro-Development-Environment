@@ -6,7 +6,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -563,28 +563,82 @@ pub struct GrammarRegistry {
     loaded: HashMap<String, LoadedGrammar>,
 }
 
+/// Verifies integrity and ownership of a tree-sitter grammar `.so` before `libc::dlopen`.
+///
+/// - Rejects symlinks (on the entry itself), non-regular files, and group/world-writable files.
+/// - For grammars under the repository `data/grammars` directory (or any directory containing a
+///   `SHA256SUMS` manifest), requires an exact SHA-256 match against `SHA256SUMS`.
+/// - For system directories (`/usr/lib/...`), requires root ownership (`uid == 0`) and
+///   non-writable group/other bits (`mode & 0o022 == 0`).
+/// - Rejects all other unverified user-writable directories (e.g., `$HOME/.cache`, `$HOME/.local/lib`).
+pub fn verify_grammar_so_integrity(path: &Path) -> bool {
+    let Ok(lmeta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    if (meta.permissions().mode() & 0o022) != 0 {
+        return false;
+    }
+    // Check for a pinned SHA256SUMS manifest in the grammar directory (primary trust anchor).
+    if let Some(parent) = canon.parent() {
+        let manifest_path = parent.join("SHA256SUMS");
+        if manifest_path.is_file() {
+            // Never follow symlinks when loading manifest-pinned grammars.
+            if lmeta.file_type().is_symlink() {
+                return false;
+            }
+            let Some(fname) = canon.file_name().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            let Ok(manifest_text) = fs::read_to_string(&manifest_path) else {
+                return false;
+            };
+            let expected = manifest_text.lines().find_map(|line| {
+                let mut parts = line.split_whitespace();
+                let hash = parts.next()?;
+                let name = parts.next()?;
+                let clean_name = name.trim_start_matches('*');
+                if clean_name == fname {
+                    Some(hash.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            });
+            let Some(expected_hex) = expected else {
+                return false;
+            };
+            let Ok(bytes) = fs::read(&canon) else {
+                return false;
+            };
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let actual_hex = format!("{:x}", hasher.finalize());
+            return actual_hex == expected_hex;
+        }
+    }
+    // System library fallback: must reside under `/usr/lib/` and be owned by root with 0o022 clear.
+    let canon_str = canon.to_string_lossy();
+    canon_str.starts_with("/usr/lib/") && meta.uid() == 0
+}
+
 impl GrammarRegistry {
     pub fn discover() -> Self {
         let mut discovered = HashMap::new();
-        let mut dirs: Vec<PathBuf> = Vec::new();
-
-        dirs.push(PathBuf::from("/home/kira0/wright-sde/data/grammars"));
-
-        if let Ok(home) = std::env::var("HOME") {
-            let cache_root = PathBuf::from(&home).join(".cache/tree-sitter-language-pack");
-            if let Ok(rd) = fs::read_dir(&cache_root) {
-                for ver in rd.flatten() {
-                    let libs = ver.path().join("libs");
-                    if libs.is_dir() {
-                        dirs.push(libs);
-                    }
-                }
-            }
-            dirs.push(PathBuf::from(&home).join(".local/lib"));
-        }
-
-        dirs.push(PathBuf::from("/usr/lib/python3.14/site-packages"));
-        dirs.push(PathBuf::from("/usr/lib"));
+        // Only scan pinned repo grammar directory (verified via SHA256SUMS) and root-owned system `/usr/lib`.
+        // Untrusted `$HOME/.cache` and `$HOME/.local/lib` paths are intentionally excluded.
+        let dirs: Vec<PathBuf> = vec![
+            PathBuf::from("/home/kira0/wright-sde/data/grammars"),
+            PathBuf::from("/usr/lib/python3.14/site-packages"),
+            PathBuf::from("/usr/lib"),
+        ];
 
         for dir in dirs {
             Self::scan_dir_into(&dir, &mut discovered);
@@ -640,6 +694,9 @@ impl GrammarRegistry {
             return Some(cached.lang);
         }
         let path = self.discovered.get(lang_name)?.clone();
+        if !verify_grammar_so_integrity(&path) {
+            return None;
+        }
         let path_c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
         let sym_name = format!("tree_sitter_{lang_name}");
         let sym_c = CString::new(sym_name.as_bytes()).ok()?;

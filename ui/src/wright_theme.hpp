@@ -131,6 +131,7 @@ QMenu {
     background: #0F141E;
     color: #E2E8F0;
     border: 1px solid #283548;
+    border-radius: 6px;
     padding: 4px;
 }
 QMenu::item {
@@ -140,6 +141,10 @@ QMenu::item {
 QMenu::item:selected {
     background: #1E293B;
     color: #38BDF8;
+}
+QMenu::item:disabled {
+    color: #475569;
+    background: transparent;
 }
 QMenu::separator {
     height: 1px;

@@ -83,7 +83,7 @@ pub struct DebugInspectResult {
 }
 
 #[derive(Clone, Debug)]
-enum MiVal {
+pub enum MiVal {
     Str(String),
     Tuple(Vec<(String, MiVal)>),
     List(Vec<MiVal>),
@@ -189,7 +189,10 @@ impl<'a> MiParser<'a> {
         out
     }
 
-    fn parse_kv_pairs(&mut self, stop_char: Option<u8>) -> Vec<(String, MiVal)> {
+    fn parse_kv_pairs(&mut self, stop_char: Option<u8>, depth: usize) -> Vec<(String, MiVal)> {
+        if depth >= 64 {
+            return Vec::new();
+        }
         let mut pairs = Vec::new();
         loop {
             self.skip_ws();
@@ -202,6 +205,7 @@ impl<'a> MiParser<'a> {
                 self.pos += 1;
                 break;
             }
+            let before = self.pos;
             let key = self.parse_ident();
             if key.is_empty() {
                 break;
@@ -211,23 +215,28 @@ impl<'a> MiParser<'a> {
                 break;
             }
             self.pos += 1;
-            let val = self.parse_value();
+            let val = self.parse_value(depth + 1);
             pairs.push((key, val));
             self.skip_ws();
             if self.peek() == Some(b',') {
                 self.pos += 1;
+            } else if self.pos == before {
+                break;
             }
         }
         pairs
     }
 
-    fn parse_value(&mut self) -> MiVal {
+    fn parse_value(&mut self, depth: usize) -> MiVal {
+        if depth >= 64 {
+            return MiVal::Str(String::new());
+        }
         self.skip_ws();
         match self.peek() {
             Some(b'"') => MiVal::Str(self.parse_cstr()),
             Some(b'{') => {
                 self.pos += 1;
-                MiVal::Tuple(self.parse_kv_pairs(Some(b'}')))
+                MiVal::Tuple(self.parse_kv_pairs(Some(b'}'), depth + 1))
             }
             Some(b'[') => {
                 self.pos += 1;
@@ -241,21 +250,26 @@ impl<'a> MiParser<'a> {
                         self.pos += 1;
                         break;
                     }
+                    let before = self.pos;
                     // GDB lists can hold raw values or `key=val` entries (e.g. `frame={...}`)
                     let save = self.pos;
                     let maybe_key = self.parse_ident();
                     self.skip_ws();
                     if !maybe_key.is_empty() && self.peek() == Some(b'=') {
                         self.pos += 1;
-                        let val = self.parse_value();
+                        let val = self.parse_value(depth + 1);
                         items.push(MiVal::Tuple(vec![(maybe_key, val)]));
                     } else {
                         self.pos = save;
-                        items.push(self.parse_value());
+                        items.push(self.parse_value(depth + 1));
                     }
                     self.skip_ws();
                     if self.peek() == Some(b',') {
                         self.pos += 1;
+                    }
+                    // Guarantee forward progress on malformed input (e.g. `[}`) so parser never loops.
+                    if self.pos == before {
+                        break;
                     }
                 }
                 MiVal::List(items)
@@ -265,9 +279,9 @@ impl<'a> MiParser<'a> {
     }
 }
 
-fn parse_mi_kv(rest: &str) -> MiVal {
+pub fn parse_mi_kv(rest: &str) -> MiVal {
     let mut p = MiParser::new(rest);
-    MiVal::Tuple(p.parse_kv_pairs(None))
+    MiVal::Tuple(p.parse_kv_pairs(None, 0))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -329,6 +343,10 @@ impl DebugSession {
     }
 
     fn send_cmd(&self, cmd: &str, timeout_ms: u64) -> Result<(String, MiVal), String> {
+        // MI protocol is strictly line-delimited; reject CR/LF/NUL to prevent command injection.
+        if cmd.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+            return Err("GDB/MI command rejected: control character (CR/LF/NUL) forbidden".into());
+        }
         let tok = self.next_tok.fetch_add(1, Ordering::Relaxed);
         let wire = format!("{tok}{cmd}\n");
         {
@@ -607,21 +625,65 @@ impl DebuggerManager {
         ));
 
         let shared_bg = Arc::clone(&shared);
+        const MAX_MI_LINE_BYTES: usize = 1024 * 1024;
         let reader = thread::spawn(move || {
             let mut br = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut raw_buf = Vec::with_capacity(4096);
             loop {
-                line.clear();
-                match br.read_line(&mut line) {
-                    Ok(0) | Err(_) => {
-                        let (lock, cv) = &*shared_bg;
-                        let mut st = lock.lock().expect("mi lock");
-                        st.alive = false;
-                        st.running = false;
-                        cv.notify_all();
+                raw_buf.clear();
+                let mut total_read = 0usize;
+                let mut eof_or_err = false;
+                let mut truncated = false;
+                loop {
+                    let avail = match br.fill_buf() {
+                        Ok([]) => {
+                            eof_or_err = true;
+                            break;
+                        }
+                        Ok(b) => b,
+                        Err(_) => {
+                            eof_or_err = true;
+                            break;
+                        }
+                    };
+                    if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                        let chunk = &avail[..=nl];
+                        let remain = MAX_MI_LINE_BYTES.saturating_sub(raw_buf.len());
+                        if remain > 0 {
+                            raw_buf.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+                        } else {
+                            truncated = true;
+                        }
+                        let consumed = chunk.len();
+                        total_read += consumed;
+                        br.consume(consumed);
                         break;
+                    } else {
+                        let remain = MAX_MI_LINE_BYTES.saturating_sub(raw_buf.len());
+                        if remain > 0 {
+                            raw_buf.extend_from_slice(&avail[..avail.len().min(remain)]);
+                        } else {
+                            truncated = true;
+                        }
+                        let consumed = avail.len();
+                        total_read += consumed;
+                        br.consume(consumed);
                     }
-                    Ok(_) => {
+                }
+                if eof_or_err && total_read == 0 {
+                    let (lock, cv) = &*shared_bg;
+                    let mut st = lock.lock().expect("mi lock");
+                    st.alive = false;
+                    st.running = false;
+                    cv.notify_all();
+                    break;
+                }
+                if truncated {
+                    continue;
+                }
+                let line = String::from_utf8_lossy(&raw_buf);
+                {
+                    {
                         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
                         if trimmed == "(gdb)" {
                             let (lock, cv) = &*shared_bg;
@@ -841,6 +903,9 @@ impl DebuggerManager {
         file: &str,
         line: u32,
     ) -> Result<BreakpointInfo, String> {
+        if file.is_empty() || file.bytes().any(|b| b == b'\n' || b == b'\r' || b == 0) {
+            return Err("invalid breakpoint file path (empty or contains CR/LF/NUL)".into());
+        }
         let escaped_file = file.replace('\\', "\\\\").replace('"', "\\\"");
         let cmd = format!("-break-insert -f \"\\\"{escaped_file}\\\":{line}\"");
         let (class, payload) = session.send_cmd(&cmd, MI_CMD_TIMEOUT_MS)?;

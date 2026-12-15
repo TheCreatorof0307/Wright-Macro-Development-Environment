@@ -6,6 +6,7 @@
 #include <QDateTime>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QMenu>
 #include <QMetaObject>
 #include <QSplitter>
 #include <QTableWidgetItem>
@@ -185,7 +186,32 @@ void CiCdPanel::buildUi() {
     releasesTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     releasesTable_->setSelectionMode(QAbstractItemView::SingleSelection);
     releasesTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    releasesTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     releasesTable_->verticalHeader()->setVisible(false);
+    connect(releasesTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        const QModelIndex idx = releasesTable_->indexAt(pos);
+        if (!idx.isValid() || !client_ || workspaceRoot_.isEmpty()) return;
+        releasesTable_->selectRow(idx.row());
+        auto* idItem = releasesTable_->item(idx.row(), 0);
+        if (!idItem) return;
+        const QString relId = idItem->data(Qt::UserRole).toString();
+        QMenu menu(this);
+        menu.addAction(QStringLiteral("Verify Release (BLAKE3 + ML-DSA-65 PQ)"), this, [this, relId]() {
+            const auto vr = client_->cicdVerifyRelease(workspaceRoot_, relId);
+            if (vr.ok && vr.verified) {
+                emit statusNotification(
+                    QStringLiteral("Release %1 VERIFIED (%2)").arg(relId, vr.detail), false);
+            } else {
+                emit statusNotification(
+                    QStringLiteral("Release %1 FAILED: %2").arg(relId, vr.error.isEmpty() ? vr.detail : vr.error),
+                    true);
+            }
+        });
+        menu.addAction(QStringLiteral("Rollback to Release (T3)"), this, [this, relId]() {
+            (void)rollbackToRelease(relId);
+        });
+        menu.exec(releasesTable_->viewport()->mapToGlobal(pos));
+    });
     releasesTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
     releasesTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     releasesTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);

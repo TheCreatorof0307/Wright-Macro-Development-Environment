@@ -12,7 +12,7 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[path = "vcs_bridge.rs"]
@@ -88,6 +88,7 @@ pub enum VcsError {
     Zstd(String),
     CorruptChunk { expected: String, actual: String },
     EccUncorrectable(String),
+    Integrity(String),
     OpNotFound(String),
     NotInitialized(String),
     InvalidRepo(String),
@@ -103,11 +104,465 @@ impl fmt::Display for VcsError {
                 write!(f, "corrupt CAS chunk: expected blake3 {expected}, got {actual}")
             }
             Self::EccUncorrectable(s) => write!(f, "ECC_UNCORRECTABLE: {s}"),
+            Self::Integrity(s) => write!(f, "VCS_INTEGRITY_ERROR: {s}"),
             Self::OpNotFound(op) => write!(f, "operation not found: {op}"),
             Self::NotInitialized(p) => write!(f, "wright repository not initialized at {p}"),
             Self::InvalidRepo(s) => write!(f, "invalid repository: {s}"),
         }
     }
+}
+
+fn wright_state_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("wright-sde");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".local/share/wright-sde");
+    }
+    // SAFETY: `geteuid` is always safe.
+    let uid = unsafe { libc::geteuid() };
+    std::env::temp_dir().join(format!("wright-sde-state-{uid}"))
+}
+
+/// Loads or generates the persistent `0600` 256-bit machine anchor key used to MAC external
+/// WrightVCS HEAD anchors and `.wright/tx` crash-recovery journals outside repo working trees.
+pub fn load_or_create_machine_anchor_key() -> Result<[u8; 32], VcsError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    static CACHED_KEY: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+    let mu = CACHED_KEY.get_or_init(|| Mutex::new(None));
+    let mut guard = mu.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = *guard {
+        return Ok(k);
+    }
+    let dir = wright_state_data_dir();
+    fs::create_dir_all(&dir)?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    let key_path = dir.join("anchor.key");
+    if let Ok(meta) = fs::symlink_metadata(&key_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(VcsError::Integrity("anchor.key is not a regular file".into()));
+        }
+        let mut raw = Vec::new();
+        fs::File::open(&key_path)?.read_to_end(&mut raw)?;
+        if raw.len() == 32 {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&raw);
+            *guard = Some(k);
+            return Ok(k);
+        }
+    }
+    let mut k = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut k)?;
+    let tmp = dir.join(format!("anchor.key.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&k)?;
+        f.sync_all()?;
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &key_path)?;
+    *guard = Some(k);
+    Ok(k)
+}
+
+fn vcs_anchor_file_path(canon_root: &Path) -> PathBuf {
+    let id = blake3_hex(canon_root.to_string_lossy().as_bytes());
+    wright_state_data_dir()
+        .join("vcs_anchors")
+        .join(format!("{id}.anchor"))
+}
+
+fn compute_vcs_anchor_mac(
+    key: &[u8; 32],
+    canon_root: &Path,
+    seq: i64,
+    op_hash: &str,
+    tree_hash: &str,
+) -> String {
+    let seq_b = seq.to_be_bytes();
+    blake3_hex(&blake3_hash_parts(&[
+        b"wright-vcs-head-anchor-v2",
+        key,
+        canon_root.to_string_lossy().as_bytes(),
+        &seq_b,
+        op_hash.as_bytes(),
+        tree_hash.as_bytes(),
+    ]))
+}
+
+fn vcs_anchor_pending_path(canon_root: &Path) -> PathBuf {
+    let id = blake3_hex(canon_root.to_string_lossy().as_bytes());
+    wright_state_data_dir()
+        .join("vcs_anchors")
+        .join(format!("{id}.anchor.pending"))
+}
+
+fn compute_vcs_pending_mac(
+    key: &[u8; 32],
+    canon_root: &Path,
+    seq: i64,
+    op_hash: &str,
+    tree_hash: &str,
+    parent_op_hash: &str,
+) -> String {
+    let seq_b = seq.to_be_bytes();
+    blake3_hex(&blake3_hash_parts(&[
+        b"wright-vcs-head-pending-v2",
+        key,
+        canon_root.to_string_lossy().as_bytes(),
+        &seq_b,
+        op_hash.as_bytes(),
+        tree_hash.as_bytes(),
+        parent_op_hash.as_bytes(),
+    ]))
+}
+
+/// 2-phase commit Step 1: stage a MAC-authenticated pending anchor BEFORE SQLite `COMMIT`
+/// so a crash between SQLite commit and final anchor rename can be safely reconciled without
+/// bricking verification or weakening fail-closed tamper detection.
+pub(crate) fn stage_vcs_head_anchor_pending(
+    canon_root: &Path,
+    seq: i64,
+    op_hash: &str,
+    tree_hash: &str,
+    parent_op_hash: &str,
+) -> Result<(), VcsError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let key = load_or_create_machine_anchor_key()?;
+    let mac = compute_vcs_pending_mac(&key, canon_root, seq, op_hash, tree_hash, parent_op_hash);
+    let pend_path = vcs_anchor_pending_path(canon_root);
+    if let Some(parent) = pend_path.parent() {
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let tmp = pend_path.with_extension(format!(
+        "ptmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let payload = format!("{seq}\n{op_hash}\n{tree_hash}\n{parent_op_hash}\n{mac}\n");
+    {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &pend_path)?;
+    Ok(())
+}
+
+pub(crate) fn write_vcs_head_anchor(
+    canon_root: &Path,
+    seq: i64,
+    op_hash: &str,
+    tree_hash: &str,
+) -> Result<(), VcsError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let key = load_or_create_machine_anchor_key()?;
+    let mac = compute_vcs_anchor_mac(&key, canon_root, seq, op_hash, tree_hash);
+    let anchor_path = vcs_anchor_file_path(canon_root);
+    if let Some(parent) = anchor_path.parent() {
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let tmp = anchor_path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let payload = format!("{seq}\n{op_hash}\n{tree_hash}\n{mac}\n");
+    {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(payload.as_bytes())?;
+        f.sync_all()?;
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &anchor_path)?;
+    let _ = fs::remove_file(vcs_anchor_pending_path(canon_root));
+    Ok(())
+}
+
+fn verify_vcs_head_anchor(
+    canon_root: &Path,
+    head_seq: i64,
+    head_op_hash: &str,
+    head_tree_hash: &str,
+    head_parent_op_hash: &str,
+) -> Result<(), VcsError> {
+    let anchor_path = vcs_anchor_file_path(canon_root);
+    // Fail closed whenever a non-empty repository lacks its external HEAD anchor.
+    if !anchor_path.exists() {
+        return Err(VcsError::Integrity(format!(
+            "missing external VCS HEAD anchor for '{}'",
+            canon_root.display()
+        )));
+    }
+    let meta = fs::symlink_metadata(&anchor_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(VcsError::Integrity("external VCS anchor is not a regular file".into()));
+    }
+    let text = fs::read_to_string(&anchor_path)?;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 4 {
+        return Err(VcsError::Integrity("malformed external VCS anchor".into()));
+    }
+    let exp_seq: i64 = lines[0]
+        .parse()
+        .map_err(|_| VcsError::Integrity("invalid seq in external VCS anchor".into()))?;
+    let exp_op = lines[1];
+    let exp_tree = lines[2];
+    let stored_mac = lines[3];
+    let key = load_or_create_machine_anchor_key()?;
+    let expect_mac = compute_vcs_anchor_mac(&key, canon_root, exp_seq, exp_op, exp_tree);
+    if expect_mac != stored_mac {
+        return Err(VcsError::Integrity(
+            "external VCS anchor MAC mismatch (anchor tampered)".into(),
+        ));
+    }
+    if head_seq == exp_seq && head_op_hash == exp_op && head_tree_hash == exp_tree {
+        return Ok(());
+    }
+    // 2PC crash recovery: if the process crashed right after SQLite commit and before final anchor
+    // rename, `.anchor.pending` holds a valid MAC-signed intent whose `parent_op_hash` equals the
+    // committed anchor `exp_op` and whose `(seq, op, tree)` matches the live DB head.
+    let pend_path = vcs_anchor_pending_path(canon_root);
+    if let Ok(pmeta) = fs::symlink_metadata(&pend_path)
+        && !pmeta.file_type().is_symlink()
+        && pmeta.is_file()
+        && let Ok(ptext) = fs::read_to_string(&pend_path)
+    {
+        let plines: Vec<&str> = ptext.lines().collect();
+        if plines.len() >= 5
+            && let Ok(pseq) = plines[0].parse::<i64>()
+        {
+            let pop = plines[1];
+            let ptree = plines[2];
+            let pparent = plines[3];
+            let pmac = plines[4];
+            let expect_pmac = compute_vcs_pending_mac(&key, canon_root, pseq, pop, ptree, pparent);
+            if expect_pmac == pmac
+                && pseq == head_seq
+                && pop == head_op_hash
+                && ptree == head_tree_hash
+                && pparent == head_parent_op_hash
+                && pparent == exp_op
+            {
+                write_vcs_head_anchor(canon_root, head_seq, head_op_hash, head_tree_hash)?;
+                return Ok(());
+            }
+        }
+    }
+    Err(VcsError::Integrity(format!(
+        "oplog HEAD mismatch against external anchor: db=({head_seq},{head_op_hash},{head_tree_hash}) vs anchor=({exp_seq},{exp_op},{exp_tree})"
+    )))
+}
+
+/// Cross-process + in-process exclusive lock guard for a repository's `.wright/` state.
+/// Acquires the process-local mutex first, then an exclusive advisory `flock(LOCK_EX)` on
+/// `<canon_root>/.wright/vcs.lock` so concurrent daemon + CLI operations cannot fork `oplog.db`.
+pub(crate) struct WorkspaceVcsGuard {
+    _flock_file: fs::File,
+    _proc_guard: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for WorkspaceVcsGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `self._flock_file` is an open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self._flock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn workspace_vcs_lock_static(canon_root: &Path) -> &'static Mutex<()> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    *guard
+        .entry(canon_root.to_path_buf())
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+}
+
+pub(crate) fn acquire_workspace_vcs_lock(canon_root: &Path) -> Result<WorkspaceVcsGuard, VcsError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+
+    let proc_guard = workspace_vcs_lock_static(canon_root)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let wright_dir = canon_root.join(".wright");
+    fs::create_dir_all(&wright_dir)?;
+    let _ = fs::set_permissions(&wright_dir, fs::Permissions::from_mode(0o700));
+    let lock_path = wright_dir.join("vcs.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .mode(0o600)
+        .open(&lock_path)?;
+    loop {
+        // SAFETY: `file` is a valid open descriptor.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(VcsError::Io(err));
+    }
+    Ok(WorkspaceVcsGuard {
+        _flock_file: file,
+        _proc_guard: proc_guard,
+    })
+}
+
+/// Verifies the repository's current `oplog.db` HEAD against the external MAC-authenticated
+/// anchor BEFORE any mutating operation (`commit`, `snapshot`, `restore`, `vcs_merge`,
+/// `vcs_git_import`), preventing anchor laundering of forged unkeyed operations.
+pub(crate) fn verify_current_head_against_anchor(
+    canon_root: &Path,
+    conn: &Connection,
+) -> Result<Option<OperationRecord>, VcsError> {
+    let cur = latest_op(conn)?;
+    match cur {
+        Some(ref head) => {
+            verify_vcs_head_anchor(
+                canon_root,
+                head.seq,
+                &head.op_hash,
+                &head.tree_hash,
+                &head.parent_op_hash,
+            )?;
+        }
+        None => {
+            if vcs_anchor_file_path(canon_root).exists() {
+                return Err(VcsError::Integrity(format!(
+                    "oplog.db is empty while external VCS HEAD anchor already exists for '{}' (possible DB wipe/replacement)",
+                    canon_root.display()
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Strictly confines a VCS relative path inside `canon_root`, rejecting traversal (`..`),
+/// protected metadata dirs (`.git`/`.wright`), and ANY symlink component along the path.
+pub fn resolve_confined_vcs_dest(canon_root: &Path, rel_path: &str) -> Result<PathBuf, VcsError> {
+    use std::path::Component;
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err(VcsError::Integrity(format!("invalid empty/NUL VCS path: '{rel_path}'")));
+    }
+    let mut clean_parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(s) => clean_parts.push(s.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(VcsError::Integrity(format!(
+                    "path traversal or absolute VCS path rejected: '{rel_path}'"
+                )));
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        return Err(VcsError::Integrity("VCS path resolves to repo root".into()));
+    }
+    let first = clean_parts[0].to_string_lossy();
+    if first == ".git" || first == ".wright" {
+        return Err(VcsError::Integrity(format!(
+            "protected metadata path rejected in VCS materialization: '{rel_path}'"
+        )));
+    }
+    let mut cur = canon_root.to_path_buf();
+    for part in &clean_parts {
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(VcsError::Integrity(format!(
+                "symlink escape component rejected during VCS materialization: '{}' at '{}'",
+                rel_path,
+                cur.display()
+            )));
+        }
+    }
+    Ok(cur)
+}
+
+const MAX_OPLOG_ECC_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap for large oplog.db ECC verification
+
+fn read_oplog_bytes_bounded(db_path: &Path) -> Result<Vec<u8>, VcsError> {
+    let meta = fs::metadata(db_path)?;
+    if !meta.is_file() {
+        return Err(VcsError::Integrity("oplog.db is not a regular file".into()));
+    }
+    if meta.len() > MAX_OPLOG_ECC_BYTES {
+        return Err(VcsError::Integrity(format!(
+            "oplog.db size {} exceeds 512 MiB ECC verification ceiling",
+            meta.len()
+        )));
+    }
+    Ok(fs::read(db_path)?)
+}
+
+pub(crate) fn harden_oplog_and_sidecar(conn: &Connection, wright_dir: &Path) -> Result<(), VcsError> {
+    fs::set_permissions(wright_dir, fs::Permissions::from_mode(0o700))?;
+    let ecc_dir = wright_dir.join("ecc");
+    fs::create_dir_all(&ecc_dir)?;
+    fs::set_permissions(&ecc_dir, fs::Permissions::from_mode(0o700))?;
+    let db_path = wright_dir.join("oplog.db");
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let oplog_bytes = read_oplog_bytes_bounded(&db_path)?;
+    crate::integrity::write_ecc_sidecar(&ecc_dir, "oplog.db", &oplog_bytes)
+        .map_err(|e| VcsError::Integrity(format!("write oplog.db ECC sidecar failed: {e}")))?;
+    Ok(())
+}
+
+pub(crate) fn verify_oplog_ecc_sidecar(conn: &Connection, wright_dir: &Path) -> Result<(), VcsError> {
+    let ecc_dir = wright_dir.join("ecc");
+    let sidecar_path = ecc_dir.join("oplog.db.ecc");
+    if !sidecar_path.is_file() {
+        return Err(VcsError::Integrity(
+            "oplog.db ECC sidecar missing".into(),
+        ));
+    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    let db_path = wright_dir.join("oplog.db");
+    let oplog_bytes = read_oplog_bytes_bounded(&db_path)?;
+    let recovered = crate::integrity::recover_from_ecc_sidecar(&ecc_dir, "oplog.db", &oplog_bytes)
+        .map_err(|e| VcsError::Integrity(format!("oplog.db ECC sidecar verification failed: {e}")))?;
+    if recovered != oplog_bytes {
+        return Err(VcsError::Integrity(format!(
+            "oplog.db ECC sidecar stale or diverged (db={} bytes, sidecar={} bytes)",
+            oplog_bytes.len(),
+            recovered.len()
+        )));
+    }
+    Ok(())
 }
 
 impl std::error::Error for VcsError {}
@@ -429,10 +884,13 @@ impl VcsEngine {
 
     pub fn init_repo(&mut self, repo_root: &Path) -> Result<OperationRecord, VcsError> {
         let root = canonical_repo_root(repo_root, true)?;
+        let _ws_guard = acquire_workspace_vcs_lock(&root)?;
         let wright_dir = root.join(".wright");
         fs::create_dir_all(wright_dir.join("cas/tmp"))?;
+        let _ = fs::set_permissions(&wright_dir, fs::Permissions::from_mode(0o700));
         let db_path = wright_dir.join("oplog.db");
         let conn = open_oplog_db(&db_path)?;
+        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
         let meta = fs::metadata(&db_path)?;
         let mut handle = CachedRepoHandle {
             conn,
@@ -445,6 +903,14 @@ impl VcsEngine {
         let rec = if let Some(op) = existing {
             op
         } else {
+            // Prevent anchor laundering: if an external anchor already exists for `root`,
+            // deleting/emptying `oplog.db` and calling `init_repo` must NEVER overwrite it.
+            if vcs_anchor_file_path(&root).exists() {
+                return Err(VcsError::Integrity(format!(
+                    "refusing init_repo on empty oplog while external VCS HEAD anchor already exists for '{}'",
+                    root.display()
+                )));
+            }
             let empty_tree = compute_tree_hash(&[]);
             let empty_ast = compute_repo_ast_merkle(&[]);
             let ts = now_ns();
@@ -460,6 +926,8 @@ impl VcsEngine {
             )?;
             let seq = tx.last_insert_rowid();
             tx.commit()?;
+            harden_oplog_and_sidecar(&handle.conn, &wright_dir)?;
+            write_vcs_head_anchor(&root, seq, &op_hash, &empty_tree)?;
             OperationRecord {
                 seq,
                 op_hash,
@@ -475,6 +943,185 @@ impl VcsEngine {
 
         self.repos.insert(root, handle);
         Ok(rec)
+    }
+
+    /// Walks EVERY operation in `oplog.db` from genesis to HEAD, recomputing each op's
+    /// BLAKE3 `op_hash`, verifying `parent_op_hash` linkage, recomputing each op's `tree_hash`
+    /// from the `trees` table, and verifying HEAD against the external HMAC-authenticated anchor.
+    pub fn verify_history_chain(&mut self, repo_root: &Path) -> Result<usize, VcsError> {
+        let (root, handle) = self.repo_handle_mut(repo_root)?;
+        let mut stmt = handle.conn.prepare(
+            "SELECT seq, op_hash, parent_op_hash, kind, tree_hash, ast_merkle_hash,
+                    premise_receipt_hash, message, timestamp_ns
+             FROM operations ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_op)?;
+        let mut ops = Vec::new();
+        for r in rows {
+            ops.push(r?);
+        }
+        drop(stmt);
+        if ops.is_empty() {
+            return Err(VcsError::Integrity("oplog contains zero operations".into()));
+        }
+        let mut seen_ops: BTreeSet<String> = BTreeSet::new();
+        for (idx, op) in ops.iter().enumerate() {
+            if idx == 0 {
+                if !op.parent_op_hash.is_empty() {
+                    return Err(VcsError::Integrity(format!(
+                        "genesis op seq={} has non-empty parent '{}'",
+                        op.seq, op.parent_op_hash
+                    )));
+                }
+            } else if op.parent_op_hash.is_empty() || !seen_ops.contains(&op.parent_op_hash) {
+                return Err(VcsError::Integrity(format!(
+                    "op seq={} ({}) references missing/empty/non-ancestor parent '{}'",
+                    op.seq, op.op_hash, op.parent_op_hash
+                )));
+            }
+            let expect_op = compute_op_hash(
+                &op.parent_op_hash,
+                &op.kind,
+                &op.tree_hash,
+                &op.ast_merkle_hash,
+                &op.premise_receipt_hash,
+                &op.message,
+            );
+            if expect_op != op.op_hash {
+                return Err(VcsError::Integrity(format!(
+                    "op hash mismatch at seq={}: stored={} recomputed={expect_op}",
+                    op.seq, op.op_hash
+                )));
+            }
+            let tree_files = load_tree_files(&handle.conn, &op.tree_hash)?;
+            let expect_tree = compute_tree_hash(&tree_files);
+            if expect_tree != op.tree_hash {
+                return Err(VcsError::Integrity(format!(
+                    "tree hash mismatch at seq={} ({}): stored={} recomputed={expect_tree}",
+                    op.seq, op.op_hash, op.tree_hash
+                )));
+            }
+            seen_ops.insert(op.op_hash.clone());
+        }
+        if let Some(head) = ops.last() {
+            verify_vcs_head_anchor(
+                &root,
+                head.seq,
+                &head.op_hash,
+                &head.tree_hash,
+                &head.parent_op_hash,
+            )?;
+            verify_oplog_ecc_sidecar(&handle.conn, &root.join(".wright"))?;
+        }
+        Ok(ops.len())
+    }
+
+    /// Explicit Tier 3 migration / ECC-repair command for repositories whose `oplog.db`
+    /// predates external HEAD anchors or has a stale ECC sidecar.
+    ///
+    /// First verifies EVERY op-hash, parent link, and tree-hash internally, AND if an external
+    /// HEAD anchor already exists on disk, verifies that the oplog HEAD matches that anchor
+    /// (refusing to launder a forged/tampered op into a trusted anchor). Only creates a brand-new
+    /// anchor when none exists yet (legacy migration) or refreshes an already-verified anchor/ECC.
+    pub fn reanchor_repo(&mut self, repo_root: &Path) -> Result<OperationRecord, VcsError> {
+        self.reanchor_repo_inner(repo_root, false)
+    }
+
+    /// Break-glass local-CLI-only re-anchor that intentionally replaces an existing mismatched
+    /// external anchor after full internal chain verification. Never exposed over default RPC.
+    pub fn reanchor_repo_force_break_glass(
+        &mut self,
+        repo_root: &Path,
+    ) -> Result<OperationRecord, VcsError> {
+        self.reanchor_repo_inner(repo_root, true)
+    }
+
+    fn reanchor_repo_inner(
+        &mut self,
+        repo_root: &Path,
+        allow_overwrite_existing_anchor: bool,
+    ) -> Result<OperationRecord, VcsError> {
+        let root_canon = canonical_repo_root(repo_root, false)?;
+        let _ws_guard = acquire_workspace_vcs_lock(&root_canon)?;
+        let (root, handle) = self.repo_handle_mut(&root_canon)?;
+        let mut stmt = handle.conn.prepare(
+            "SELECT seq, op_hash, parent_op_hash, kind, tree_hash, ast_merkle_hash,
+                    premise_receipt_hash, message, timestamp_ns
+             FROM operations ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(OperationRecord {
+                seq: r.get(0)?,
+                op_hash: r.get(1)?,
+                parent_op_hash: r.get(2)?,
+                kind: r.get(3)?,
+                tree_hash: r.get(4)?,
+                ast_merkle_hash: r.get(5)?,
+                premise_receipt_hash: r.get(6)?,
+                message: r.get(7)?,
+                timestamp_ns: r.get(8)?,
+            })
+        })?;
+        let mut ops = Vec::new();
+        for row in rows {
+            ops.push(row?);
+        }
+        drop(stmt);
+        let mut seen_ops = std::collections::HashSet::with_capacity(ops.len());
+        for (idx, op) in ops.iter().enumerate() {
+            if idx == 0 {
+                if !op.parent_op_hash.is_empty() {
+                    return Err(VcsError::Integrity(format!(
+                        "genesis op seq={} has non-empty parent '{}'",
+                        op.seq, op.parent_op_hash
+                    )));
+                }
+            } else if op.parent_op_hash.is_empty() || !seen_ops.contains(&op.parent_op_hash) {
+                return Err(VcsError::Integrity(format!(
+                    "op seq={} ({}) references missing/empty/non-ancestor parent '{}'",
+                    op.seq, op.op_hash, op.parent_op_hash
+                )));
+            }
+            let expect_op = compute_op_hash(
+                &op.parent_op_hash,
+                &op.kind,
+                &op.tree_hash,
+                &op.ast_merkle_hash,
+                &op.premise_receipt_hash,
+                &op.message,
+            );
+            if expect_op != op.op_hash {
+                return Err(VcsError::Integrity(format!(
+                    "cannot reanchor corrupt oplog: op hash mismatch at seq={}",
+                    op.seq
+                )));
+            }
+            let tree_files = load_tree_files(&handle.conn, &op.tree_hash)?;
+            let expect_tree = compute_tree_hash(&tree_files);
+            if expect_tree != op.tree_hash {
+                return Err(VcsError::Integrity(format!(
+                    "cannot reanchor corrupt oplog: tree hash mismatch at seq={}",
+                    op.seq
+                )));
+            }
+            seen_ops.insert(op.op_hash.clone());
+        }
+        let Some(head) = ops.pop() else {
+            return Err(VcsError::InvalidRepo("oplog has no operations to anchor".into()));
+        };
+        if !allow_overwrite_existing_anchor && vcs_anchor_file_path(&root).exists() {
+            verify_vcs_head_anchor(
+                &root,
+                head.seq,
+                &head.op_hash,
+                &head.tree_hash,
+                &head.parent_op_hash,
+            )?;
+        }
+        let wright_dir = root.join(".wright");
+        harden_oplog_and_sidecar(&handle.conn, &wright_dir)?;
+        write_vcs_head_anchor(&root, head.seq, &head.op_hash, &head.tree_hash)?;
+        Ok(head)
     }
 
     pub(crate) fn repo_handle_mut(&mut self, repo_root: &Path) -> Result<(PathBuf, &mut CachedRepoHandle), VcsError> {
@@ -515,7 +1162,9 @@ impl VcsEngine {
         note: &str,
         parser: &mut UniversalParser,
     ) -> Result<SnapshotResult, VcsError> {
-        self.record_tree_op(repo_root, "snapshot", "", note, parser)
+        let root = canonical_repo_root(repo_root, false)?;
+        let _ws_guard = acquire_workspace_vcs_lock(&root)?;
+        self.record_tree_op(repo_root, "snapshot", "", note, parser, None)
     }
 
     pub fn commit(
@@ -526,7 +1175,11 @@ impl VcsEngine {
         rules_sha256_hex: &str,
         parser: &mut UniversalParser,
     ) -> Result<CommitOutcome, VcsError> {
+        let canon_root = canonical_repo_root(repo_root, false)?;
+        let _ws_guard = acquire_workspace_vcs_lock(&canon_root)?;
         let (root, handle) = self.repo_handle_mut(repo_root)?;
+        // Verify existing external HEAD anchor BEFORE appending so forged ops cannot be laundered.
+        let _verified_head = verify_current_head_against_anchor(&root, &handle.conn)?;
         let wright_dir = root.join(".wright");
         let workdir_files = collect_workspace_files(&root)?;
 
@@ -600,8 +1253,15 @@ impl VcsEngine {
             return Ok(CommitOutcome::Rejected(all_violations));
         }
 
-        let _ = live_entries;
-        let res = self.record_tree_op(repo_root, "commit", rules_sha256_hex, message, parser)?;
+        // Commit the EXACT pre-validated `live_entries` snapshot (eliminates disk rescan TOCTOU).
+        let res = self.record_tree_op(
+            repo_root,
+            "commit",
+            rules_sha256_hex,
+            message,
+            parser,
+            Some(&live_entries),
+        )?;
         Ok(CommitOutcome::Committed(res))
     }
 
@@ -716,7 +1376,12 @@ impl VcsEngine {
     }
 
     pub fn restore(&mut self, repo_root: &Path, target_op: &str) -> Result<RestoreResult, VcsError> {
-        let (root, handle) = self.repo_handle_mut(repo_root)?;
+        let canon_root = canonical_repo_root(repo_root, false)?;
+        let _ws_guard = acquire_workspace_vcs_lock(&canon_root)?;
+        // Fail closed if oplog history chain, tree hashes, or external HEAD anchor were tampered.
+        self.verify_history_chain(&canon_root)?;
+
+        let (root, handle) = self.repo_handle_mut(&canon_root)?;
         let wright_dir = root.join(".wright");
         let tmp_dir = wright_dir.join("cas/tmp");
         fs::create_dir_all(&tmp_dir)?;
@@ -726,23 +1391,29 @@ impl VcsEngine {
         let head = latest_op(&handle.conn)?;
         let parent_hash = head.as_ref().map(|h| h.op_hash.clone()).unwrap_or_default();
 
-        // Phase 1: Decompress + BLAKE3-verify EVERY file in memory before mutating workdir!
-        let mut materialized: Vec<(String, u32, Vec<u8>)> = Vec::with_capacity(target_files.len());
+        // Phase 1: Confine every destination path AND decompress + BLAKE3-verify EVERY file in memory!
+        let mut materialized: Vec<(String, PathBuf, u32, Vec<u8>)> = Vec::with_capacity(target_files.len());
         let mut chunks_verified = 0usize;
         for tf in &target_files {
+            let dest = resolve_confined_vcs_dest(&root, &tf.rel_path)?;
             let (bytes, chunk_cnt) =
                 reconstruct_file_from_cas(&handle.conn, &wright_dir, &tf.file_blake3, &tf.lang)?;
             chunks_verified += chunk_cnt;
-            materialized.push((tf.rel_path.clone(), tf.mode, bytes));
+            materialized.push((tf.rel_path.clone(), dest, tf.mode, bytes));
         }
 
         // Phase 2: Atomic write-temp + chmod + rename for target files.
         let mut target_set: HashMap<&str, ()> = HashMap::with_capacity(materialized.len());
-        for (rel_path, mode, bytes) in &materialized {
+        for (rel_path, dest, mode, bytes) in &materialized {
             target_set.insert(rel_path.as_str(), ());
-            let dest = root.join(rel_path);
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&root) {
+                    return Err(VcsError::Integrity(format!(
+                        "restore parent escaped workspace root: '{rel_path}'"
+                    )));
+                }
             }
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_file = tmp_dir.join(format!("restore_{}_{}.tmp", std::process::id(), seq));
@@ -752,7 +1423,7 @@ impl VcsEngine {
             }
             let perm_mode = if (*mode & 0o777) == 0 { 0o644 } else { *mode & 0o777 };
             fs::set_permissions(&tmp_file, fs::Permissions::from_mode(perm_mode))?;
-            fs::rename(&tmp_file, &dest)?;
+            fs::rename(&tmp_file, dest)?;
         }
 
         // Phase 3: Remove extra tracked/untracked workspace files absent in `target_op`.
@@ -794,10 +1465,10 @@ impl VcsEngine {
             ],
         )?;
         let seq = tx.last_insert_rowid();
+        stage_vcs_head_anchor_pending(&root, seq, &new_op_hash, &target.tree_hash, &parent_hash)?;
         tx.commit()?;
-        if let Ok(oplog_bytes) = read_file_safe(&wright_dir.join("oplog.db")) {
-            let _ = crate::integrity::write_ecc_sidecar(&wright_dir.join("ecc"), "oplog.db", &oplog_bytes);
-        }
+        harden_oplog_and_sidecar(&handle.conn, &wright_dir)?;
+        write_vcs_head_anchor(&root, seq, &new_op_hash, &target.tree_hash)?;
 
         Ok(RestoreResult {
             op: OperationRecord {
@@ -825,26 +1496,44 @@ impl VcsEngine {
         rules_sha256_hex: &str,
         message: &str,
         parser: &mut UniversalParser,
+        pre_scanned: Option<&[(String, u32, Vec<u8>, String, String)]>,
     ) -> Result<SnapshotResult, VcsError> {
         let (root, handle) = self.repo_handle_mut(repo_root)?;
+        // Verify existing external HEAD anchor BEFORE appending so forged ops cannot be laundered.
+        let _verified_head = verify_current_head_against_anchor(&root, &handle.conn)?;
         let wright_dir = root.join(".wright");
         let cas_dir = wright_dir.join("cas");
         fs::create_dir_all(cas_dir.join("tmp"))?;
 
-        let files = collect_workspace_files(&root)?;
-        let mut tree_files: Vec<RepoTreeFile> = Vec::with_capacity(files.len());
-        let mut ast_roots: Vec<(String, String)> = Vec::with_capacity(files.len());
+        let owned_scanned: Vec<(String, u32, Vec<u8>, String, String)>;
+        let entries_slice: &[(String, u32, Vec<u8>, String, String)] = match pre_scanned {
+            Some(s) => s,
+            None => {
+                let files = collect_workspace_files(&root)?;
+                let mut tmp = Vec::with_capacity(files.len());
+                for (rel_path, abs_path, mode) in &files {
+                    let bytes = read_file_safe(abs_path)?;
+                    let file_hash = blake3_hex(&bytes);
+                    let lang = detect_language(Path::new(rel_path), &bytes);
+                    tmp.push((rel_path.clone(), *mode, bytes, file_hash, lang));
+                }
+                owned_scanned = tmp;
+                &owned_scanned
+            }
+        };
+
+        let mut tree_files: Vec<RepoTreeFile> = Vec::with_capacity(entries_slice.len());
+        let mut ast_roots: Vec<(String, String)> = Vec::with_capacity(entries_slice.len());
         let mut new_manifests: Vec<(String, String, Arc<CachedFileManifest>)> = Vec::new();
         let mut total_chunks = 0usize;
         let mut new_chunks = 0usize;
         let mut reused_chunks = 0usize;
         let mut bytes_ingested = 0u64;
 
-        for (rel_path, abs_path, mode) in &files {
-            let bytes = read_file_safe(abs_path)?;
+        for (rel_path, mode, bytes, file_hash, lang) in entries_slice {
             bytes_ingested += bytes.len() as u64;
-            let file_hash = blake3_hex(&bytes);
-            let lang = detect_language(Path::new(rel_path), &bytes);
+            let file_hash = file_hash.clone();
+            let lang = lang.clone();
             let mkey = (file_hash.clone(), lang.clone());
 
             let manifest = if let Some(cached) = handle.manifests.get(&mkey) {
@@ -974,10 +1663,11 @@ impl VcsEngine {
             ],
         )?;
         let seq = tx.last_insert_rowid();
+        // 2PC Step 1: persist MAC-signed pending anchor intent before SQLite commit.
+        stage_vcs_head_anchor_pending(&root, seq, &op_hash, &tree_hash, &parent_hash)?;
         tx.commit()?;
-        if let Ok(oplog_bytes) = read_file_safe(&wright_dir.join("oplog.db")) {
-            let _ = crate::integrity::write_ecc_sidecar(&wright_dir.join("ecc"), "oplog.db", &oplog_bytes);
-        }
+        harden_oplog_and_sidecar(&handle.conn, &wright_dir)?;
+        write_vcs_head_anchor(&root, seq, &op_hash, &tree_hash)?;
 
         Ok(SnapshotResult {
             op: OperationRecord {
@@ -1965,7 +2655,7 @@ pub(crate) fn compute_repo_ast_merkle(roots: &[(String, String)]) -> String {
     blake3_hex(&buf)
 }
 
-pub(crate) fn compute_op_hash(
+pub fn compute_op_hash(
     parent_op_hash: &str,
     kind: &str,
     tree_hash: &str,

@@ -6,13 +6,13 @@
 //! Merkle-AST structural merging, Premise AST verification, and structured SemanticConflictTickets.
 
 use crate::ffi_arena::{
-    OwnedBuffer, UniversalParser, detect_language, extract_fallback_proximity,
+    OwnedBuffer, UniversalParser, atomic_write_synced, detect_language, extract_fallback_proximity,
 };
 use crate::resource_lease::{ExecutionLane, ResourceLeaseManager};
 use crate::semantic::{AstQueryEngine, validate_premise_ast};
 use crate::vcs::{
-    blake3_hash_parts, blake3_hex, extract_symbol_name, hex_32, load_cas_blob_chunks,
-    normalize_token_stream, store_cas_blob_chunks,
+    CommitOutcome, VcsEngine, blake3_hash_parts, blake3_hex, extract_symbol_name, hex_32,
+    load_cas_blob_chunks, normalize_token_stream, store_cas_blob_chunks,
 };
 use crate::wire::MsgValue;
 use crate::workspace_scan::{
@@ -25,6 +25,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,6 +114,16 @@ pub struct SwarmMergePlan {
     pub ast_merkle_root: String,
     pub total_auto_merged_symbols: usize,
     pub dry_run: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuorumAppliedMerge {
+    pub transaction_id: String,
+    pub op_hash: String,
+    pub ast_merkle_root: String,
+    pub written_rel_paths: Vec<String>,
+    pub contributing_actors: Vec<String>,
+    pub auto_merged_symbols: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -211,12 +222,14 @@ fn open_overlay_db(canon_root: &Path) -> Result<Connection, SwarmError> {
     let wright_dir = canon_root.join(".wright");
     fs::create_dir_all(&wright_dir)
         .map_err(|e| SwarmError::new("IO_ERROR", format!("create .wright dir failed: {e}")))?;
+    let _ = fs::set_permissions(&wright_dir, fs::Permissions::from_mode(0o700));
     let db_path = wright_dir.join("swarm_overlays.db");
     let conn = Connection::open_with_flags(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
     )
     .map_err(|e| SwarmError::new("IO_ERROR", format!("open swarm_overlays.db failed: {e}")))?;
+    let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
     let _ = conn.busy_timeout(Duration::from_millis(2000));
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
@@ -235,11 +248,49 @@ fn open_overlay_db(canon_root: &Path) -> Result<Connection, SwarmError> {
              blake3_hash TEXT NOT NULL,
              byte_len INTEGER NOT NULL,
              premise_ok INTEGER NOT NULL,
+             chunks_spec TEXT NOT NULL DEFAULT '',
+             base_blake3 TEXT NOT NULL DEFAULT '',
+             base_chunks_spec TEXT NOT NULL DEFAULT '',
              PRIMARY KEY (overlay_id, rel_path)
          );",
     )
     .map_err(|e| SwarmError::new("IO_ERROR", format!("init swarm_overlays.db failed: {e}")))?;
+    let _ = conn.execute("ALTER TABLE swarm_overlay_files ADD COLUMN chunks_spec TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE swarm_overlay_files ADD COLUMN base_blake3 TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE swarm_overlay_files ADD COLUMN base_chunks_spec TEXT NOT NULL DEFAULT ''", []);
     Ok(conn)
+}
+
+fn encode_chunks_spec(chunks: &[(String, u64)]) -> String {
+    chunks
+        .iter()
+        .map(|(h, l)| format!("{h}:{l}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn decode_chunks_spec(raw: &str) -> Vec<(String, u64)> {
+    raw.split(';')
+        .filter_map(|part| {
+            let (h, l) = part.split_once(':')?;
+            let len = l.parse::<u64>().ok()?;
+            Some((h.to_string(), len))
+        })
+        .collect()
+}
+
+fn read_current_vcs_head_hash(canon_root: &Path) -> Option<String> {
+    let db_path = canon_root.join(".wright").join("oplog.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    conn.query_row(
+        "SELECT op_hash FROM operations ORDER BY seq DESC LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
 }
 
 fn persist_overlay_row(canon_root: &Path, ov: &ActorOverlay) {
@@ -263,24 +314,116 @@ fn persist_overlay_row(canon_root: &Path, ov: &ActorOverlay) {
     }
 }
 
-fn persist_overlay_file_row(canon_root: &Path, overlay_id: &str, entry: &OverlayFileEntry) {
+fn persist_overlay_file_row(
+    canon_root: &Path,
+    overlay_id: &str,
+    entry: &OverlayFileEntry,
+    base_hash: &str,
+    base_chunks: &[(String, u64)],
+) {
     if !canon_root.is_dir() {
         return;
     }
     if let Ok(conn) = open_overlay_db(canon_root) {
         let _ = conn.execute(
             "INSERT OR REPLACE INTO swarm_overlay_files
-             (overlay_id, rel_path, blake3_hash, byte_len, premise_ok)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (overlay_id, rel_path, blake3_hash, byte_len, premise_ok, chunks_spec, base_blake3, base_chunks_spec)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 overlay_id,
                 entry.rel_path,
                 entry.blake3_hash,
                 entry.byte_len as i64,
                 i64::from(entry.premise_ok),
+                encode_chunks_spec(&entry.chunks),
+                base_hash,
+                encode_chunks_spec(base_chunks),
             ],
         );
     }
+}
+
+fn load_persisted_overlays(canon_root: &Path) -> Result<Vec<ActorOverlay>, SwarmError> {
+    let db_path = canon_root.join(".wright").join("swarm_overlays.db");
+    if !db_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = open_overlay_db(canon_root)?;
+    let wright_dir = canon_root.join(".wright");
+    let mut stmt = conn
+        .prepare(
+            "SELECT overlay_id, workspace_root, actor_id, base_op_hash, state, created_epoch_ms
+             FROM swarm_overlays",
+        )
+        .map_err(|e| SwarmError::new("IO_ERROR", format!("prepare swarm_overlays select failed: {e}")))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let st_s: String = r.get(4)?;
+            let state = match st_s.as_str() {
+                "MERGED" => OverlayState::Merged,
+                "DISCARDED" => OverlayState::Discarded,
+                _ => OverlayState::Open,
+            };
+            Ok(ActorOverlay {
+                overlay_id: r.get(0)?,
+                workspace_root: r.get(1)?,
+                actor_id: r.get(2)?,
+                base_op_hash: r.get(3)?,
+                base_files: BTreeMap::new(),
+                modified_files: BTreeMap::new(),
+                state,
+                created_epoch_ms: r.get::<_, i64>(5)?.max(0) as u64,
+            })
+        })
+        .map_err(|e| SwarmError::new("IO_ERROR", format!("query swarm_overlays failed: {e}")))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let mut ov = row.map_err(|e| SwarmError::new("IO_ERROR", format!("read overlay row failed: {e}")))?;
+        let mut fstmt = conn
+            .prepare(
+                "SELECT rel_path, blake3_hash, byte_len, premise_ok, chunks_spec, base_blake3, base_chunks_spec
+                 FROM swarm_overlay_files WHERE overlay_id = ?1",
+            )
+            .map_err(|e| SwarmError::new("IO_ERROR", format!("prepare overlay files select failed: {e}")))?;
+        let frows = fstmt
+            .query_map(params![ov.overlay_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(|e| SwarmError::new("IO_ERROR", format!("query overlay files failed: {e}")))?;
+        for fr in frows {
+            let (rel, b3, byte_len, premise_ok, chunks_raw, base_b3, base_chunks_raw) =
+                fr.map_err(|e| SwarmError::new("IO_ERROR", format!("read overlay file failed: {e}")))?;
+            let chunks = decode_chunks_spec(&chunks_raw);
+            let base_chunks = decode_chunks_spec(&base_chunks_raw);
+            let base_bytes = if !base_b3.is_empty() && !base_chunks.is_empty() {
+                load_cas_blob_chunks(&wright_dir, &base_b3, &base_chunks).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            ov.base_files.insert(rel.clone(), base_bytes);
+            ov.modified_files.insert(
+                rel.clone(),
+                OverlayFileEntry {
+                    rel_path: rel,
+                    blake3_hash: b3,
+                    byte_len,
+                    premise_ok,
+                    chunks,
+                },
+            );
+        }
+        out.push(ov);
+    }
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -680,6 +823,24 @@ impl SwarmVcsManager {
         })
     }
 
+    /// Hydrates persisted overlays from `<workspace>/.wright/swarm_overlays.db` into memory (idempotent).
+    pub fn load_workspace(&self, workspace_root: &Path) -> Result<usize, SwarmError> {
+        let canon_root = fs::canonicalize(workspace_root)
+            .map_err(|e| SwarmError::policy(format!("invalid workspace root: {e}")))?;
+        let loaded = load_persisted_overlays(&canon_root)?;
+        let count = loaded.len();
+        let mut guard = self.lock_overlays();
+        for ov in loaded {
+            if let Some(num_str) = ov.overlay_id.strip_prefix("ovl_")
+                && let Ok(n) = num_str.parse::<u64>()
+            {
+                let _ = OVERLAY_SEQ.fetch_max(n.saturating_add(1), Ordering::AcqRel);
+            }
+            guard.entry(ov.overlay_id.clone()).or_insert(ov);
+        }
+        Ok(count)
+    }
+
     pub fn open_overlay(
         &self,
         workspace_root: &Path,
@@ -694,8 +855,9 @@ impl SwarmVcsManager {
         let seq = OVERLAY_SEQ.fetch_add(1, Ordering::AcqRel);
         let overlay_id = format!("ovl_{seq}");
         let resolved_base = base_op_hash
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != "HEAD")
             .map(str::to_string)
+            .or_else(|| read_current_vcs_head_hash(&canon_root))
             .unwrap_or_else(|| "HEAD".to_string());
         let ov = ActorOverlay {
             overlay_id: overlay_id.clone(),
@@ -770,10 +932,16 @@ impl SwarmVcsManager {
             Vec::new()
         };
 
-        // Store content in WrightVCS FastCDC + BLAKE3 + Zstd CAS (zero canonical disk mutation!)
+        // Store both candidate and base content in WrightVCS CAS so SQLite hydration works across restarts!
         let cas_dir = canon_root.join(".wright").join("cas");
         let (file_hash, chunks) = store_cas_blob_chunks(&cas_dir, content.as_bytes())
             .map_err(|e| SwarmError::new("IO_ERROR", format!("CAS store failed: {e}")))?;
+        let (base_hash, base_chunks) = if !base_bytes.is_empty() {
+            store_cas_blob_chunks(&cas_dir, &base_bytes)
+                .map_err(|e| SwarmError::new("IO_ERROR", format!("CAS base store failed: {e}")))?
+        } else {
+            (String::new(), Vec::new())
+        };
 
         // Check Premise AST metadata early so callers get immediate feedback (also re-verified at merge gate)
         let before_str = String::from_utf8_lossy(&base_bytes);
@@ -821,7 +989,7 @@ impl SwarmVcsManager {
             ov.base_files.entry(clean_rel.clone()).or_insert(base_bytes);
             ov.modified_files.insert(clean_rel.clone(), entry.clone());
         }
-        persist_overlay_file_row(&canon_root, overlay_id, &entry);
+        persist_overlay_file_row(&canon_root, overlay_id, &entry, &base_hash, &base_chunks);
         let _ = self.bus.publish(
             BusTopic::SwarmOverlayEvent,
             &actor_id,
@@ -837,6 +1005,11 @@ impl SwarmVcsManager {
     }
 
     pub fn list_overlays(&self, workspace_root: Option<&Path>) -> Vec<OverlaySummary> {
+        if let Some(ws) = workspace_root
+            && ws.is_dir()
+        {
+            let _ = self.load_workspace(ws);
+        }
         let filter_root = workspace_root
             .and_then(|p| fs::canonicalize(p).ok())
             .map(|p| p.to_string_lossy().into_owned());
@@ -923,7 +1096,9 @@ impl SwarmVcsManager {
         }
         let canon_root = fs::canonicalize(workspace_root)
             .map_err(|e| SwarmError::policy(format!("invalid workspace root: {e}")))?;
+        let _ = self.load_workspace(&canon_root);
         let canon_str = canon_root.to_string_lossy().into_owned();
+        let current_head = read_current_vcs_head_hash(&canon_root);
 
         // Acquire bare-metal SwarmOverlay hardware lease + monotonic deadline.
         let lease = self
@@ -960,6 +1135,21 @@ impl SwarmVcsManager {
                         "overlay '{oid}' is not OPEN (state={})",
                         ov.state.as_str()
                     )));
+                }
+                // Bind merge base strictly to `base_op_hash`: reject stale overlays when HEAD moved
+                // so an old overlay can never silently revert another actor's committed change.
+                if let Some(ref head_hash) = current_head
+                    && !ov.base_op_hash.is_empty()
+                    && ov.base_op_hash != "HEAD"
+                    && ov.base_op_hash != *head_hash
+                {
+                    return Err(SwarmError::new(
+                        "STALE_OVERLAY_BASE",
+                        format!(
+                            "overlay '{oid}' base_op_hash '{}' is stale (current HEAD is '{head_hash}'); reopen overlay on current HEAD",
+                            ov.base_op_hash
+                        ),
+                    ));
                 }
                 list.push(ov.clone());
             }
@@ -1130,4 +1320,359 @@ impl SwarmVcsManager {
             dry_run: !apply,
         })
     }
+
+    /// Discards all currently OPEN overlays owned by `actor_id` inside `workspace_root`.
+    /// Used by `SwarmPipeline` runaway/poisoned worker containment so poisoned edits can
+    /// never reach `MergeQuorum` or canonical disk.
+    pub fn discard_open_overlays_for_actor(
+        &self,
+        workspace_root: &Path,
+        actor_id: &str,
+        caller_actor: &str,
+    ) -> Vec<String> {
+        let canon_str = fs::canonicalize(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        let target_ids: Vec<String> = {
+            let guard = self.lock_overlays();
+            guard
+                .values()
+                .filter(|ov| {
+                    ov.state == OverlayState::Open
+                        && ov.actor_id == actor_id
+                        && ov.workspace_root == canon_str
+                })
+                .map(|ov| ov.overlay_id.clone())
+                .collect()
+        };
+        let mut discarded = Vec::with_capacity(target_ids.len());
+        for oid in target_ids {
+            if self.discard_overlay(&oid, caller_actor).is_ok() {
+                discarded.push(oid);
+            }
+        }
+        discarded
+    }
+
+    /// Runs native Ring 0 Premise AST verification across all staged files in `overlay_ids`
+    /// (optionally filtered to `filter_rel_paths`). Never writes to canonical disk.
+    pub fn verify_overlays_premise(
+        &self,
+        workspace_root: &Path,
+        overlay_ids: &[String],
+        filter_rel_paths: Option<&[String]>,
+    ) -> Result<usize, SwarmError> {
+        let canon_root = fs::canonicalize(workspace_root)
+            .map_err(|e| SwarmError::policy(format!("invalid workspace root: {e}")))?;
+        let _ = self.load_workspace(&canon_root);
+        let canon_str = canon_root.to_string_lossy().into_owned();
+        let wright_dir = canon_root.join(".wright");
+        let mut ast_eng = AstQueryEngine::new()
+            .map_err(|e| SwarmError::new("IO_ERROR", format!("init AstQueryEngine failed: {e}")))?;
+
+        let selected: Vec<ActorOverlay> = {
+            let guard = self.lock_overlays();
+            let mut list = Vec::new();
+            for oid in overlay_ids {
+                if let Some(ov) = guard.get(oid)
+                    && ov.state == OverlayState::Open
+                    && ov.workspace_root == canon_str
+                {
+                    list.push(ov.clone());
+                }
+            }
+            list
+        };
+
+        let mut checked = 0usize;
+        for ov in &selected {
+            for (rel, entry) in &ov.modified_files {
+                if let Some(filter) = filter_rel_paths
+                    && !filter.is_empty()
+                    && !filter.iter().any(|f| f == rel)
+                {
+                    continue;
+                }
+                let bytes = load_cas_blob_chunks(&wright_dir, &entry.blake3_hash, &entry.chunks)
+                    .map_err(|e| {
+                        SwarmError::new("IO_ERROR", format!("CAS read failed for '{rel}': {e}"))
+                    })?;
+                let base_bytes = ov.base_files.get(rel).cloned().unwrap_or_default();
+                let before_str = String::from_utf8_lossy(&base_bytes);
+                let after_str = String::from_utf8_lossy(&bytes);
+
+                if let Err(vs) = validate_patch_with_rules(
+                    &self.premise_rules,
+                    Some(rel),
+                    &before_str,
+                    &after_str,
+                    Some(1),
+                    None,
+                ) {
+                    let detail = vs
+                        .into_iter()
+                        .map(|v| format!("{:?}: {}", v.kind, v.detail))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(SwarmError::new(
+                        "PREMISE_BLOCKED",
+                        format!("overlay '{}' file '{}' failed Premise rule check: {detail}", ov.overlay_id, rel),
+                    ));
+                }
+                let ast_res = validate_premise_ast(
+                    &mut ast_eng,
+                    Path::new(rel),
+                    &before_str,
+                    &after_str,
+                    &self.premise_rules,
+                    &[],
+                );
+                if !ast_res.ok {
+                    let detail = ast_res
+                        .violations
+                        .into_iter()
+                        .map(|v| format!("{:?}: {}", v.kind, v.detail))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(SwarmError::new(
+                        "PREMISE_BLOCKED",
+                        format!("overlay '{}' file '{}' failed Premise AST check: {detail}", ov.overlay_id, rel),
+                    ));
+                }
+                checked += 1;
+            }
+        }
+        Ok(checked)
+    }
+
+    /// Quorum proposal pre-flight dry-run: executes full N-way Merkle-AST merge + Premise AST
+    /// validation without mutating a single disk byte. Distinguishes `PREMISE_BLOCKED` cleanly
+    /// from `SEMANTIC_CONFLICT`.
+    pub fn dry_run_merge_for_quorum(
+        &self,
+        workspace_root: &Path,
+        overlay_ids: &[String],
+        caller_actor: &str,
+    ) -> Result<SwarmMergePlan, SwarmError> {
+        let mut parser = UniversalParser::new()
+            .map_err(|e| SwarmError::new("IO_ERROR", format!("init UniversalParser failed: {e}")))?;
+        let mut ast_eng = AstQueryEngine::new()
+            .map_err(|e| SwarmError::new("IO_ERROR", format!("init AstQueryEngine failed: {e}")))?;
+        match self.plan_merge_nway(
+            workspace_root,
+            overlay_ids,
+            false,
+            caller_actor,
+            &mut parser,
+            &mut ast_eng,
+        ) {
+            Ok(plan) => Ok(plan),
+            Err(mut e) => {
+                if e.conflicts.iter().any(|c| c.reason == "PREMISE_BLOCKED") {
+                    e.code = "PREMISE_BLOCKED".to_string();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Cryptographically bound Quorum commit: re-computes the full N-way Merkle-AST merge plan,
+    /// rejects TOCTOU drift (`QUORUM_PAYLOAD_DRIFT`) with 0 disk bytes mutated if `ast_merkle_root`
+    /// differs from `expected_payload_blake3`, applies atomically with pre-image backup rollback,
+    /// records a signed WrightVCS commit carrying all quorum signers, and marks overlays MERGED.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_quorum_verified_merge(
+        &self,
+        workspace_root: &Path,
+        overlay_ids: &[String],
+        expected_payload_blake3: &str,
+        proposal_id: &str,
+        commit_message: &str,
+        quorum_signers: &[String],
+        caller_actor: &str,
+        premise_sha256_hex: &str,
+    ) -> Result<QuorumAppliedMerge, SwarmError> {
+        let mut parser = UniversalParser::new()
+            .map_err(|e| SwarmError::new("IO_ERROR", format!("init UniversalParser failed: {e}")))?;
+        let mut ast_eng = AstQueryEngine::new()
+            .map_err(|e| SwarmError::new("IO_ERROR", format!("init AstQueryEngine failed: {e}")))?;
+        let plan = match self.plan_merge_nway(
+            workspace_root,
+            overlay_ids,
+            true,
+            caller_actor,
+            &mut parser,
+            &mut ast_eng,
+        ) {
+            Ok(p) => p,
+            Err(mut e) => {
+                if e.conflicts.iter().any(|c| c.reason == "PREMISE_BLOCKED") {
+                    e.code = "PREMISE_BLOCKED".to_string();
+                }
+                return Err(e);
+            }
+        };
+
+        if plan.ast_merkle_root != expected_payload_blake3 {
+            return Err(SwarmError::new(
+                "QUORUM_PAYLOAD_DRIFT",
+                format!(
+                    "TOCTOU payload mismatch on proposal '{proposal_id}': expected {expected_payload_blake3}, recomputed {}",
+                    plan.ast_merkle_root
+                ),
+            ));
+        }
+
+        let canon_root = plan.workspace_root.clone();
+        let now_ms = epoch_ms();
+        let seq = OVERLAY_SEQ.fetch_add(1, Ordering::AcqRel);
+        let tx_id = format!("quorum_tx_{now_ms}_{seq}");
+
+        let mut staged: Vec<(String, PathBuf, bool, Vec<u8>, Vec<u8>)> =
+            Vec::with_capacity(plan.merged_files.len());
+        for mf in &plan.merged_files {
+            let (clean_rel, abs_path) = check_overlay_rel_path(&canon_root, &mf.rel_path)?;
+            let existed = abs_path.exists();
+            let before_bytes = if existed {
+                match OwnedBuffer::open_bounded(&abs_path, SWARM_MAX_FILE_BYTES) {
+                    Ok((b, _, false)) => b.as_bytes().to_vec(),
+                    Ok(_) => {
+                        return Err(SwarmError::policy(format!(
+                            "target exceeds {} byte cap: '{clean_rel}'",
+                            SWARM_MAX_FILE_BYTES
+                        )));
+                    }
+                    Err(e) => return Err(SwarmError::new("IO_ERROR", e.to_string())),
+                }
+            } else {
+                Vec::new()
+            };
+            staged.push((clean_rel, abs_path, existed, before_bytes, mf.merged_bytes.clone()));
+        }
+
+        let rollback_staged = |written_count: usize,
+                               items: &[(String, PathBuf, bool, Vec<u8>, Vec<u8>)]| {
+            for (_, abs_path, existed, before_bytes, _) in items.iter().take(written_count).rev() {
+                if *existed {
+                    let _ = atomic_write_synced(abs_path, before_bytes, None);
+                } else {
+                    let _ = fs::remove_file(abs_path);
+                }
+                if let Some(p) = abs_path.parent() {
+                    let _ = fsync_dir_swarm(p);
+                }
+            }
+        };
+
+        let mut written = 0usize;
+        for (_, abs_path, _, _, new_bytes) in &staged {
+            if let Some(parent) = abs_path.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                rollback_staged(written, &staged);
+                return Err(SwarmError::new("IO_ERROR", format!("create parent failed: {e}")));
+            }
+            if let Err(e) = atomic_write_synced(abs_path, new_bytes, None) {
+                rollback_staged(written, &staged);
+                return Err(SwarmError::new(
+                    "IO_ERROR",
+                    format!("quorum atomic write failed (rolled back): {e}"),
+                ));
+            }
+            written += 1;
+            if let Some(parent) = abs_path.parent()
+                && let Err(e) = fsync_dir_swarm(parent)
+            {
+                rollback_staged(written, &staged);
+                return Err(SwarmError::new(
+                    "IO_ERROR",
+                    format!("quorum parent fsync failed (rolled back): {e}"),
+                ));
+            }
+        }
+
+        let mut vcs = VcsEngine::new();
+        if !canon_root.join(".wright").join("oplog.db").exists()
+            && let Err(e) = vcs.init_repo(&canon_root)
+        {
+            rollback_staged(written, &staged);
+            return Err(SwarmError::new(
+                "IO_ERROR",
+                format!("quorum vcs init failed (rolled back): {e}"),
+            ));
+        }
+
+        let signers_csv = quorum_signers.join(",");
+        let provenance_msg = format!(
+            "{commit_message} [quorum={proposal_id} signers={signers_csv} actors={} overlays={} ast_merkle_root={} premise={}]",
+            plan.contributing_actors.join(","),
+            plan.overlay_ids.join(","),
+            &plan.ast_merkle_root[..plan.ast_merkle_root.len().min(16)],
+            &premise_sha256_hex[..premise_sha256_hex.len().min(16)]
+        );
+        let op_hash = match vcs.commit(
+            &canon_root,
+            &provenance_msg,
+            &self.premise_rules,
+            premise_sha256_hex,
+            &mut parser,
+        ) {
+            Ok(CommitOutcome::Committed(res)) => res.op.op_hash,
+            Ok(CommitOutcome::Rejected(vs)) => {
+                rollback_staged(written, &staged);
+                let detail = vs
+                    .into_iter()
+                    .map(|v| format!("{:?}: {}", v.kind, v.detail))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(SwarmError::new(
+                    "PREMISE_BLOCKED",
+                    format!("quorum vcs commit rejected (rolled back): {detail}"),
+                ));
+            }
+            Err(e) => {
+                rollback_staged(written, &staged);
+                return Err(SwarmError::new(
+                    "IO_ERROR",
+                    format!("quorum vcs commit failed (rolled back): {e}"),
+                ));
+            }
+        };
+
+        self.mark_merged(&plan.overlay_ids);
+        let _ = self.bus.publish(
+            BusTopic::SwarmOverlayEvent,
+            caller_actor,
+            format!(
+                "quorum-committed {} overlay(s) via {proposal_id} (signers={signers_csv}, op={})",
+                plan.overlay_ids.len(),
+                &op_hash[..op_hash.len().min(12)]
+            ),
+            MsgValue::Map(vec![
+                (MsgValue::Str("action".into()), MsgValue::Str("quorum_commit".into())),
+                (MsgValue::Str("proposal_id".into()), MsgValue::Str(proposal_id.to_string())),
+                (MsgValue::Str("op_hash".into()), MsgValue::Str(op_hash.clone())),
+                (
+                    MsgValue::Str("ast_merkle_root".into()),
+                    MsgValue::Str(plan.ast_merkle_root.clone()),
+                ),
+            ]),
+        );
+
+        let written_rel_paths = staged.into_iter().map(|(rel, _, _, _, _)| rel).collect();
+        Ok(QuorumAppliedMerge {
+            transaction_id: tx_id,
+            op_hash,
+            ast_merkle_root: plan.ast_merkle_root,
+            written_rel_paths,
+            contributing_actors: plan.contributing_actors,
+            auto_merged_symbols: plan.total_auto_merged_symbols,
+        })
+    }
+}
+
+fn fsync_dir_swarm(dir: &Path) -> std::io::Result<()> {
+    let f = fs::File::open(dir)?;
+    f.sync_all()
 }

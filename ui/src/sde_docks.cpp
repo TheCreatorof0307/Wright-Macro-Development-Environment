@@ -791,9 +791,24 @@ void WorkspacePanel::populateDirectoryTree() {
     applyScannedEntries(expectedGen, workspaceRoot_, converted, files);
 }
 
+WorkspacePanel::~WorkspacePanel() {
+    if (scanCancel_) {
+        scanCancel_->store(true, std::memory_order_release);
+    }
+    if (scanThread_.joinable()) {
+        scanThread_.join();
+    }
+    if (indexCancelFlag_) {
+        indexCancelFlag_->store(true, std::memory_order_release);
+    }
+}
+
 void WorkspacePanel::populateDirectoryTreeAsync() {
     if (scanCancel_) {
         scanCancel_->store(true, std::memory_order_release);
+    }
+    if (scanThread_.joinable()) {
+        scanThread_.join();
     }
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     scanCancel_ = cancel;
@@ -803,7 +818,8 @@ void WorkspacePanel::populateDirectoryTreeAsync() {
         applyScannedEntries(expectedGen, targetRoot, {}, {});
         return;
     }
-    std::thread([this, expectedGen, targetRoot, cancel]() {
+    QPointer<WorkspacePanel> self(this);
+    scanThread_ = std::thread([self, expectedGen, targetRoot, cancel]() {
         auto [raw, files] = collectDirEntriesRaw(targetRoot, cancel);
         if (cancel->load(std::memory_order_acquire)) {
             return;
@@ -821,16 +837,18 @@ void WorkspacePanel::populateDirectoryTreeAsync() {
                 std::get<6>(r),
             });
         }
-        QMetaObject::invokeMethod(
-            this,
-            [this, expectedGen, targetRoot, converted = std::move(converted), files = std::move(files), cancel]() {
-                if (cancel->load(std::memory_order_acquire)) {
-                    return;
-                }
-                applyScannedEntries(expectedGen, targetRoot, converted, files);
-            },
-            Qt::QueuedConnection);
-    }).detach();
+        if (QCoreApplication* app = QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(
+                app,
+                [self, expectedGen, targetRoot, converted = std::move(converted), files = std::move(files), cancel]() {
+                    if (!self || cancel->load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    self->applyScannedEntries(expectedGen, targetRoot, converted, files);
+                },
+                Qt::QueuedConnection);
+        }
+    });
 }
 
 QString WorkspacePanel::selectedRelPath(bool* outIsDir) const {

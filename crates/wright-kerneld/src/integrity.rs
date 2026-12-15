@@ -345,6 +345,869 @@ pub fn rs42_decode(
     Ok(out)
 }
 
+// ============================================================================
+// M26 Generalized Systematic Cauchy Reed-Solomon RS(k, m) over GF(2^8)
+// + Multi-Shard Replication Striping & Idle-Only Scrub Gate
+// ============================================================================
+
+pub const RS_KM_MAX_K: usize = 32;
+pub const RS_KM_MAX_M: usize = 16;
+const RS_KM_MAX_ARTIFACT_ID_LEN: usize = 128;
+const RS_KM_MAX_SHARD_BYTES: u64 = 64 * 1024 * 1024;
+const RS_KM_MAX_MANIFEST_BYTES: u64 = 16 * 1024;
+const RS_KM_MANIFEST_MAC_DOMAIN: &[u8] = b"wright-rs-km-manifest-v2";
+
+unsafe extern "C" {
+    fn wright_blake3_keyed_hash_parts(
+        key32: *const u8,
+        parts: *const *const u8,
+        lens: *const usize,
+        count: usize,
+        out: *mut u8,
+        out_len: usize,
+    );
+}
+
+fn rs_km_keyed_blake3_framed(key: &[u8; 32], domain: &[u8], fields: &[&[u8]]) -> String {
+    let mut buf = Vec::with_capacity(domain.len() + fields.len() * 24 + 16);
+    buf.extend_from_slice(&(domain.len() as u64).to_be_bytes());
+    buf.extend_from_slice(domain);
+    buf.extend_from_slice(&(fields.len() as u64).to_be_bytes());
+    for field in fields {
+        buf.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        buf.extend_from_slice(field);
+    }
+    let ptrs = [buf.as_ptr()];
+    let lens = [buf.len()];
+    let mut out = [0u8; 32];
+    // SAFETY: `key` is 32 bytes, `ptrs`/`lens` reference one live framed slice, `out` is 32 bytes.
+    unsafe {
+        wright_blake3_keyed_hash_parts(
+            key.as_ptr(),
+            ptrs.as_ptr(),
+            lens.as_ptr(),
+            1,
+            out.as_mut_ptr(),
+            out.len(),
+        );
+    }
+    hex_32(&out)
+}
+
+fn rs_km_ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn validate_rs_km_artifact_id(artifact_id: &str) -> Result<(), EccError> {
+    if artifact_id.is_empty()
+        || artifact_id.len() > RS_KM_MAX_ARTIFACT_ID_LEN
+        || artifact_id == "."
+        || artifact_id == ".."
+        || artifact_id.starts_with('.')
+        || artifact_id.contains("..")
+        || !artifact_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(EccError::CorruptParity(format!(
+            "invalid RS(k,m) artifact_id '{artifact_id}'"
+        )));
+    }
+    Ok(())
+}
+
+struct RsKmLockGuard(fs::File);
+
+impl Drop for RsKmLockGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: Releases exclusive flock owned by this guard.
+        unsafe {
+            let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn open_rs_km_stripe_dir(stripe_dir: &Path, create: bool) -> Result<(PathBuf, RsKmLockGuard), EccError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    if let Ok(meta) = fs::symlink_metadata(stripe_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: symlinked RS(k,m) stripe_dir rejected".into(),
+        ));
+    }
+    if create {
+        fs::create_dir_all(stripe_dir)?;
+    }
+    let canon = fs::canonicalize(stripe_dir)?;
+    if !canon.is_dir() || crate::workspace_scan::is_unbounded_workspace_root(&canon) {
+        return Err(EccError::CorruptParity(
+            "POLICY_BLOCKED: unbounded or non-directory RS(k,m) stripe_dir rejected".into(),
+        ));
+    }
+    if let Some(parent) = canon.parent()
+        && parent.file_name().and_then(|n| n.to_str()) == Some(".wright")
+        && let Some(ws) = parent.parent()
+        && crate::workspace_scan::is_unbounded_workspace_root(ws)
+    {
+        return Err(EccError::CorruptParity(
+            "POLICY_BLOCKED: unbounded RS(k,m) workspace root rejected".into(),
+        ));
+    }
+
+    let dir_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(&canon)?;
+    let dir_meta = dir_file.metadata()?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if dir_meta.uid() != euid {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: RS(k,m) stripe_dir owned by foreign uid".into(),
+        ));
+    }
+    if create && dir_meta.mode() & 0o7777 != 0o700 {
+        let _ = dir_file.set_permissions(fs::Permissions::from_mode(0o700));
+    }
+
+    let lock_path = canon.join(".rskm.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    let lock_meta = lock_file.metadata()?;
+    if !lock_meta.is_file() || lock_meta.uid() != euid || lock_meta.nlink() != 1 {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: unsafe RS(k,m) lock file".into(),
+        ));
+    }
+    // SAFETY: Exclusive flock on owned file descriptor.
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(EccError::Io(std::io::Error::last_os_error()));
+    }
+    Ok((canon, RsKmLockGuard(lock_file)))
+}
+
+fn open_rs_km_art_dir_nofollow(canon_stripe_dir: &Path, artifact_id: &str, create: bool) -> Result<PathBuf, EccError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    let art_dir = canon_stripe_dir.join(artifact_id);
+    if create {
+        match fs::DirBuilder::new().mode(0o700).create(&art_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(EccError::Io(e)),
+        }
+    }
+    let lmeta = fs::symlink_metadata(&art_dir).map_err(|_| {
+        EccError::MissingParity(art_dir.join("manifest.rskm").display().to_string())
+    })?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_dir() {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: RS(k,m) artifact directory is a symlink or non-directory".into(),
+        ));
+    }
+    let dir_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(&art_dir)?;
+    let dmeta = dir_fd.metadata()?;
+    // SAFETY: geteuid takes no arguments.
+    let euid = unsafe { libc::geteuid() };
+    if dmeta.uid() != euid || (dmeta.dev(), dmeta.ino()) != (lmeta.dev(), lmeta.ino()) {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: RS(k,m) artifact directory ownership or inode mismatch".into(),
+        ));
+    }
+    if create && dmeta.mode() & 0o7777 != 0o700 {
+        let _ = dir_fd.set_permissions(fs::Permissions::from_mode(0o700));
+    }
+    Ok(art_dir)
+}
+
+fn read_rs_km_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, EccError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                EccError::MissingParity(path.display().to_string())
+            } else {
+                EccError::CorruptParity(format!("INTEGRITY_ERROR: open {}: {e}", path.display()))
+            }
+        })?;
+    let meta = f.metadata()?;
+    // SAFETY: geteuid takes no arguments.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != euid || meta.nlink() != 1 || meta.len() > max_bytes {
+        return Err(EccError::CorruptParity(format!(
+            "INTEGRITY_ERROR: unsafe RS(k,m) file metadata or size cap exceeded: {}",
+            path.display()
+        )));
+    }
+    let mut out = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes + 1).read_to_end(&mut out)?;
+    if (out.len() as u64) > max_bytes {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: RS(k,m) file grew past bounded read limit".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn rs_km_manifest_mac(
+    anchor_key: &[u8; 32],
+    canon_stripe_dir: &Path,
+    artifact_id: &str,
+    k: usize,
+    m: usize,
+    orig_len: usize,
+    shard_len: usize,
+    payload_blake3: &str,
+    crc_csv: &str,
+) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    rs_km_keyed_blake3_framed(
+        anchor_key,
+        RS_KM_MANIFEST_MAC_DOMAIN,
+        &[
+            canon_stripe_dir.as_os_str().as_bytes(),
+            artifact_id.as_bytes(),
+            &(k as u64).to_le_bytes(),
+            &(m as u64).to_le_bytes(),
+            &(orig_len as u64).to_le_bytes(),
+            &(shard_len as u64).to_le_bytes(),
+            payload_blake3.as_bytes(),
+            crc_csv.as_bytes(),
+        ],
+    )
+}
+
+fn cauchy_row_km(k: usize, parity_idx: usize) -> Vec<u8> {
+    // Distinct x_i = parity_idx (0..m), y_j = m + j (m..m+k). Since m+k <= 48 < 256,
+    // x_i ^ y_j != 0 for all i, j, so every k x k submatrix of [I_k; G] is invertible over GF(2^8).
+    let x = parity_idx as u8;
+    let base_y = RS_KM_MAX_M as u8;
+    (0..k)
+        .map(|j| gf_inv_const(x ^ (base_y + (j as u8))))
+        .collect()
+}
+
+fn rs_km_encoding_row(k: usize, m: usize, row_idx: usize) -> Vec<u8> {
+    if row_idx < k {
+        let mut r = vec![0u8; k];
+        r[row_idx] = 1;
+        r
+    } else {
+        debug_assert!(row_idx < k + m);
+        cauchy_row_km(k, row_idx - k)
+    }
+}
+
+fn invert_kxk_gf(mut mat: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, EccError> {
+    let k = mat.len();
+    if k == 0 {
+        return Err(EccError::Uncorrectable("empty RS(k,m) matrix".into()));
+    }
+    let mut inv = vec![vec![0u8; k]; k];
+    for (i, row) in inv.iter_mut().enumerate() {
+        row[i] = 1;
+    }
+    for col in 0..k {
+        let mut pivot = col;
+        while pivot < k && mat[pivot][col] == 0 {
+            pivot += 1;
+        }
+        if pivot == k {
+            return Err(EccError::Uncorrectable(format!(
+                "singular RS({k},m) decode matrix at col {col}"
+            )));
+        }
+        if pivot != col {
+            mat.swap(pivot, col);
+            inv.swap(pivot, col);
+        }
+        let inv_diag = gf_inv_const(mat[col][col]);
+        if inv_diag == 0 {
+            return Err(EccError::Uncorrectable("zero pivot in RS(k,m) decode".into()));
+        }
+        for c in 0..k {
+            mat[col][c] = GF_MUL[mat[col][c] as usize][inv_diag as usize];
+            inv[col][c] = GF_MUL[inv[col][c] as usize][inv_diag as usize];
+        }
+        for row in 0..k {
+            if row == col || mat[row][col] == 0 {
+                continue;
+            }
+            let factor = mat[row][col];
+            for c in 0..k {
+                mat[row][c] ^= GF_MUL[factor as usize][mat[col][c] as usize];
+                inv[row][c] ^= GF_MUL[factor as usize][inv[col][c] as usize];
+            }
+        }
+    }
+    Ok(inv)
+}
+
+/// Systematic Cauchy Reed-Solomon RS(k, m) encoder (`1 <= k <= 32`, `1 <= m <= 16`).
+/// Returns `(all_k_plus_m_shards, shard_len)`.
+pub fn rs_km_encode(blob: &[u8], k: usize, m: usize) -> Result<(Vec<Vec<u8>>, usize), EccError> {
+    if k == 0 || k > RS_KM_MAX_K || m == 0 || m > RS_KM_MAX_M {
+        return Err(EccError::CorruptParity(format!(
+            "invalid RS(k={k}, m={m}) parameters (allowed k=1..={RS_KM_MAX_K}, m=1..={RS_KM_MAX_M})"
+        )));
+    }
+    let shard_len = blob.len().div_ceil(k).max(1);
+    let mut shards = vec![vec![0u8; shard_len]; k + m];
+    for (idx, shard) in shards.iter_mut().take(k).enumerate() {
+        let st = idx * shard_len;
+        if st < blob.len() {
+            let take = (blob.len() - st).min(shard_len);
+            shard[..take].copy_from_slice(&blob[st..st + take]);
+        }
+    }
+    for p in 0..m {
+        let coeff_row = cauchy_row_km(k, p);
+        let mut parity = vec![0u8; shard_len];
+        for (c, &coeff) in coeff_row.iter().enumerate() {
+            mul_add_slice(&mut parity, coeff, &shards[c]);
+        }
+        shards[k + p] = parity;
+    }
+    Ok((shards, shard_len))
+}
+
+/// Systematic Cauchy Reed-Solomon RS(k, m) decoder healing up to `m` lost/corrupted shards.
+/// Fails closed with `EccError::Uncorrectable` when fewer than `k` valid shards remain.
+pub fn rs_km_decode(
+    shards: &[Option<Vec<u8>>],
+    k: usize,
+    m: usize,
+    shard_len: usize,
+    orig_len: usize,
+) -> Result<Vec<u8>, EccError> {
+    if k == 0
+        || k > RS_KM_MAX_K
+        || m == 0
+        || m > RS_KM_MAX_M
+        || shard_len == 0
+        || orig_len > k.saturating_mul(shard_len)
+        || shards.len() != k + m
+    {
+        return Err(EccError::CorruptParity(format!(
+            "invalid RS(k={k}, m={m}) parameters or shard count {}",
+            shards.len()
+        )));
+    }
+    if (0..k).all(|i| shards[i].as_ref().is_some_and(|s| s.len() == shard_len)) {
+        let mut out = Vec::with_capacity(shard_len * k);
+        for s in shards.iter().take(k) {
+            if let Some(bytes) = s {
+                out.extend_from_slice(bytes);
+            }
+        }
+        out.truncate(orig_len);
+        return Ok(out);
+    }
+
+    let mut chosen_rows = Vec::with_capacity(k);
+    for (idx, item) in shards.iter().enumerate() {
+        if let Some(s) = item
+            && s.len() == shard_len
+        {
+            chosen_rows.push(idx);
+            if chosen_rows.len() == k {
+                break;
+            }
+        }
+    }
+    if chosen_rows.len() < k {
+        return Err(EccError::Uncorrectable(format!(
+            "only {}/{} shards valid (need >= {k} for RS({k},{m}))",
+            chosen_rows.len(),
+            k + m
+        )));
+    }
+
+    let sub: Vec<Vec<u8>> = chosen_rows
+        .iter()
+        .map(|&row_idx| rs_km_encoding_row(k, m, row_idx))
+        .collect();
+    let inv = invert_kxk_gf(sub)?;
+
+    let mut out = Vec::with_capacity(shard_len * k);
+    for d_row in 0..k {
+        if let Some(existing) = &shards[d_row]
+            && existing.len() == shard_len
+        {
+            out.extend_from_slice(existing);
+            continue;
+        }
+        let mut recovered = vec![0u8; shard_len];
+        for (c, &src_row) in chosen_rows.iter().enumerate() {
+            let Some(src) = shards[src_row].as_ref() else {
+                return Err(EccError::Uncorrectable("missing selected RS(k,m) shard".into()));
+            };
+            mul_add_slice(&mut recovered, inv[d_row][c], src);
+        }
+        out.extend_from_slice(&recovered);
+    }
+    out.truncate(orig_len);
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+pub struct RsKmStripeReport {
+    pub artifact_id: String,
+    pub k: usize,
+    pub m: usize,
+    pub orig_len: usize,
+    pub shard_len: usize,
+    pub payload_blake3: String,
+    pub shards_healthy: usize,
+    pub shards_healed: usize,
+    pub manifest_mac: String,
+}
+
+/// Persists an artifact striped across `k + m` individual shard files under `<stripe_dir>/<artifact_id>/`
+/// with per-shard CRC32C, BLAKE3 payload digest, and workspace-bound keyed framed BLAKE3 manifest MAC (`0700`/`0600`).
+pub fn write_rs_km_stripe(
+    stripe_dir: &Path,
+    artifact_id: &str,
+    blob: &[u8],
+    k: usize,
+    m: usize,
+) -> Result<RsKmStripeReport, EccError> {
+    validate_rs_km_artifact_id(artifact_id)?;
+    let (shards, shard_len) = rs_km_encode(blob, k, m)?;
+    if (shard_len as u64) > RS_KM_MAX_SHARD_BYTES {
+        return Err(EccError::CorruptParity(
+            "RS(k,m) shard exceeds RS_KM_MAX_SHARD_BYTES".into(),
+        ));
+    }
+    let (canon_stripe_dir, _flock) = open_rs_km_stripe_dir(stripe_dir, true)?;
+    let art_dir = open_rs_km_art_dir_nofollow(&canon_stripe_dir, artifact_id, true)?;
+
+    let payload_blake3 = blake3_hex(blob);
+    let mut crcs = Vec::with_capacity(k + m);
+    for (idx, shard) in shards.iter().enumerate() {
+        let crc = crc32c_hw(shard);
+        crcs.push(crc);
+        let sp = art_dir.join(format!("shard_{idx:02}.bin"));
+        atomic_write_synced(&sp, shard, Some(0o600))
+            .map_err(|e| EccError::ZstdOrHash(e.to_string()))?;
+    }
+
+    let anchor_key = crate::vcs::load_or_create_machine_anchor_key()
+        .map_err(|e| EccError::ZstdOrHash(e.to_string()))?;
+    let crc_csv: String = crcs
+        .iter()
+        .map(|c| format!("{c:08x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let manifest_mac = rs_km_manifest_mac(
+        &anchor_key,
+        &canon_stripe_dir,
+        artifact_id,
+        k,
+        m,
+        blob.len(),
+        shard_len,
+        &payload_blake3,
+        &crc_csv,
+    );
+    let manifest_body = format!(
+        "artifact_id={artifact_id}\nk={k}\nm={m}\norig_len={}\nshard_len={shard_len}\npayload_blake3={payload_blake3}\ncrcs={crc_csv}\nmac={manifest_mac}\n",
+        blob.len()
+    );
+    let mp = art_dir.join("manifest.rskm");
+    atomic_write_synced(&mp, manifest_body.as_bytes(), Some(0o600))
+        .map_err(|e| EccError::ZstdOrHash(e.to_string()))?;
+
+    Ok(RsKmStripeReport {
+        artifact_id: artifact_id.to_string(),
+        k,
+        m,
+        orig_len: blob.len(),
+        shard_len,
+        payload_blake3,
+        shards_healthy: k + m,
+        shards_healed: 0,
+        manifest_mac,
+    })
+}
+
+/// Verifies a striped RS(k,m) artifact, auto-heals up to `m` missing/bit-rotted shards on disk
+/// (re-verifying the recovered payload BLAKE3), and fails closed on manifest MAC tamper or `> m` lost shards.
+pub fn recover_rs_km_stripe(
+    stripe_dir: &Path,
+    artifact_id: &str,
+    heal_disk: bool,
+) -> Result<(Vec<u8>, RsKmStripeReport), EccError> {
+    validate_rs_km_artifact_id(artifact_id)?;
+    let (canon_stripe_dir, _flock) = open_rs_km_stripe_dir(stripe_dir, false)?;
+    let art_dir = open_rs_km_art_dir_nofollow(&canon_stripe_dir, artifact_id, false)?;
+    let mp = art_dir.join("manifest.rskm");
+    let raw = read_rs_km_file_nofollow(&mp, RS_KM_MAX_MANIFEST_BYTES)?;
+    let text = String::from_utf8(raw)
+        .map_err(|_| EccError::CorruptParity("non-utf8 RS(k,m) manifest".into()))?;
+
+    let mut kv = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            kv.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    let stored_id = kv
+        .get("artifact_id")
+        .cloned()
+        .ok_or_else(|| EccError::CorruptParity("missing artifact_id".into()))?;
+    if stored_id != artifact_id {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: RS(k,m) manifest artifact_id mismatch".into(),
+        ));
+    }
+    let k: usize = kv
+        .get("k")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| EccError::CorruptParity("missing k".into()))?;
+    let m: usize = kv
+        .get("m")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| EccError::CorruptParity("missing m".into()))?;
+    let orig_len: usize = kv
+        .get("orig_len")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| EccError::CorruptParity("missing orig_len".into()))?;
+    let shard_len: usize = kv
+        .get("shard_len")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| EccError::CorruptParity("missing shard_len".into()))?;
+    let payload_blake3 = kv
+        .get("payload_blake3")
+        .cloned()
+        .ok_or_else(|| EccError::CorruptParity("missing payload_blake3".into()))?;
+    let crc_csv = kv
+        .get("crcs")
+        .cloned()
+        .ok_or_else(|| EccError::CorruptParity("missing crcs".into()))?;
+    let stored_mac = kv
+        .get("mac")
+        .cloned()
+        .ok_or_else(|| EccError::CorruptParity("missing manifest mac".into()))?;
+
+    let anchor_key = crate::vcs::load_or_create_machine_anchor_key()
+        .map_err(|e| EccError::ZstdOrHash(e.to_string()))?;
+    let expected_mac = rs_km_manifest_mac(
+        &anchor_key,
+        &canon_stripe_dir,
+        artifact_id,
+        k,
+        m,
+        orig_len,
+        shard_len,
+        &payload_blake3,
+        &crc_csv,
+    );
+    if !rs_km_ct_eq(&stored_mac, &expected_mac) {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: RS(k,m) manifest MAC verification failed".into(),
+        ));
+    }
+    if k == 0
+        || k > RS_KM_MAX_K
+        || m == 0
+        || m > RS_KM_MAX_M
+        || shard_len == 0
+        || (shard_len as u64) > RS_KM_MAX_SHARD_BYTES
+        || orig_len > k.saturating_mul(shard_len)
+    {
+        return Err(EccError::CorruptParity(
+            "INTEGRITY_ERROR: RS(k,m) manifest parameters out of bounds".into(),
+        ));
+    }
+
+    let expected_crcs: Vec<u32> = crc_csv
+        .split(',')
+        .map(|h| u32::from_str_radix(h, 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| EccError::CorruptParity("malformed crc list".into()))?;
+    if expected_crcs.len() != k + m {
+        return Err(EccError::CorruptParity("crc count mismatch".into()));
+    }
+
+    let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(k + m);
+    let mut healthy = 0usize;
+    let mut broken_indices = Vec::new();
+    for (idx, &exp_crc) in expected_crcs.iter().enumerate() {
+        let sp = art_dir.join(format!("shard_{idx:02}.bin"));
+        match read_rs_km_file_nofollow(&sp, RS_KM_MAX_SHARD_BYTES) {
+            Ok(bytes) if bytes.len() == shard_len && crc32c_hw(&bytes) == exp_crc => {
+                healthy += 1;
+                shards.push(Some(bytes));
+            }
+            _ => {
+                broken_indices.push(idx);
+                shards.push(None);
+            }
+        }
+    }
+
+    let recovered = rs_km_decode(&shards, k, m, shard_len, orig_len)?;
+    if !rs_km_ct_eq(&blake3_hex(&recovered), &payload_blake3) {
+        return Err(EccError::Uncorrectable(
+            "recovered RS(k,m) payload BLAKE3 digest mismatch".into(),
+        ));
+    }
+
+    let mut healed = 0usize;
+    if heal_disk && !broken_indices.is_empty() {
+        let (rebuilt_shards, _) = rs_km_encode(&recovered, k, m)?;
+        for idx in broken_indices {
+            let sp = art_dir.join(format!("shard_{idx:02}.bin"));
+            atomic_write_synced(&sp, &rebuilt_shards[idx], Some(0o600))
+                .map_err(|e| EccError::ZstdOrHash(e.to_string()))?;
+            healed += 1;
+        }
+    }
+
+    Ok((
+        recovered,
+        RsKmStripeReport {
+            artifact_id: artifact_id.to_string(),
+            k,
+            m,
+            orig_len,
+            shard_len,
+            payload_blake3,
+            shards_healthy: healthy,
+            shards_healed: healed,
+            manifest_mac: expected_mac,
+        },
+    ))
+}
+
+/// Idle-only scrub gate (M26): returns `true` only when host CPU busy ratio is below
+/// `max_busy_pct` and the hottest readable hwmon `temp*_input` sensor is strictly positive
+/// and below `max_temp_c` (fail-closed when thermal telemetry is unavailable or non-finite).
+pub fn is_host_idle_for_scrub(max_busy_pct: f64, max_temp_c: f64) -> (bool, f64, f64) {
+    let mut temp_c = 0.0f64;
+    if let Ok(rd) = fs::read_dir("/sys/class/hwmon") {
+        for ent in rd.flatten() {
+            let Ok(sensors) = fs::read_dir(ent.path()) else {
+                continue;
+            };
+            for sensor in sensors.flatten() {
+                let fname = sensor.file_name();
+                let Some(name) = fname.to_str() else {
+                    continue;
+                };
+                if name.starts_with("temp")
+                    && name.ends_with("_input")
+                    && let Some(t) = read_temp_c_file(&sensor.path())
+                    && t.is_finite()
+                    && t > temp_c
+                {
+                    temp_c = t;
+                }
+            }
+        }
+    }
+    let busy_pct = sample_host_cpu_busy_pct(40).unwrap_or(100.0);
+    let idle = max_busy_pct.is_finite()
+        && max_temp_c.is_finite()
+        && temp_c > 0.0
+        && busy_pct <= max_busy_pct
+        && temp_c <= max_temp_c;
+    (idle, busy_pct, temp_c)
+}
+
+fn read_proc_stat_totals() -> Option<(u64, u64)> {
+    let text = fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?;
+    let mut nums = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok());
+    let user = nums.next()?;
+    let nice = nums.next()?;
+    let sys = nums.next()?;
+    let idle = nums.next()?;
+    let iowait = nums.next().unwrap_or(0);
+    let irq = nums.next().unwrap_or(0);
+    let softirq = nums.next().unwrap_or(0);
+    let steal = nums.next().unwrap_or(0);
+    let idle_all = idle.saturating_add(iowait);
+    let total = user
+        .saturating_add(nice)
+        .saturating_add(sys)
+        .saturating_add(idle_all)
+        .saturating_add(irq)
+        .saturating_add(softirq)
+        .saturating_add(steal);
+    Some((idle_all, total))
+}
+
+fn sample_host_cpu_busy_pct(window_ms: u64) -> Option<f64> {
+    let (i1, t1) = read_proc_stat_totals()?;
+    std::thread::sleep(Duration::from_millis(window_ms));
+    let (i2, t2) = read_proc_stat_totals()?;
+    let dt = t2.saturating_sub(t1);
+    if dt == 0 {
+        return Some(0.0);
+    }
+    let di = i2.saturating_sub(i1);
+    let busy = dt.saturating_sub(di) as f64 / (dt as f64) * 100.0;
+    Some(busy.clamp(0.0, 100.0))
+}
+
+#[cfg(test)]
+mod rs_km_tests {
+    use super::*;
+
+    #[test]
+    fn test_m26_rs_km_heal_up_to_m_shards_fail_closed_m_plus_1_and_manifest_mac() {
+        let mut payload = Vec::with_capacity(65_537);
+        for i in 0..65_537usize {
+            payload.push(((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8);
+        }
+        let dir = PathBuf::from(format!(
+            "/mnt/kira1/build/wright-rskm-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // Stripe RS(6, 3): 6 data + 3 parity shards
+        let rep = write_rs_km_stripe(&dir, "artifact_m26", &payload, 6, 3).expect("write stripe");
+        assert_eq!(rep.shards_healthy, 9);
+
+        // Corrupt 1 data shard, delete 1 data shard, and corrupt 1 parity shard (3 == m failures!)
+        let art_dir = dir.join("artifact_m26");
+        let s0 = art_dir.join("shard_00.bin");
+        let mut b0 = fs::read(&s0).unwrap();
+        b0[17] ^= 0xA5;
+        fs::write(&s0, &b0).unwrap();
+        let _ = fs::remove_file(art_dir.join("shard_03.bin"));
+        let s7 = art_dir.join("shard_07.bin");
+        let mut b7 = fs::read(&s7).unwrap();
+        b7[0] ^= 0xFF;
+        fs::write(&s7, &b7).unwrap();
+
+        let (healed_bytes, heal_rep) =
+            recover_rs_km_stripe(&dir, "artifact_m26", true).expect("RS(6,3) must heal 3 lost shards");
+        assert_eq!(healed_bytes, payload);
+        assert_eq!(heal_rep.shards_healthy, 6);
+        assert_eq!(heal_rep.shards_healed, 3);
+
+        // Re-verify all 9 shards are now healthy on disk.
+        let (clean_bytes, clean_rep) =
+            recover_rs_km_stripe(&dir, "artifact_m26", false).expect("post-heal verify");
+        assert_eq!(clean_bytes, payload);
+        assert_eq!(clean_rep.shards_healthy, 9);
+        assert_eq!(clean_rep.shards_healed, 0);
+
+        // Corrupt 4 == m+1 shards -> MUST fail closed with EccError::Uncorrectable!
+        for idx in [0usize, 1, 2, 6] {
+            let _ = fs::remove_file(art_dir.join(format!("shard_{idx:02}.bin")));
+        }
+        let err = recover_rs_km_stripe(&dir, "artifact_m26", false).unwrap_err();
+        assert!(
+            matches!(err, EccError::Uncorrectable(_)),
+            "expected Uncorrectable on m+1 failures, got: {err}"
+        );
+
+        // Tamper manifest MAC -> MUST fail closed with CorruptParity/INTEGRITY_ERROR!
+        let _ = write_rs_km_stripe(&dir, "artifact_mac", &payload[..1024], 4, 2).unwrap();
+        let mp = dir.join("artifact_mac/manifest.rskm");
+        let tampered = fs::read_to_string(&mp).unwrap().replace("k=4", "k=5");
+        fs::write(&mp, tampered).unwrap();
+        let mac_err = recover_rs_km_stripe(&dir, "artifact_mac", false).unwrap_err();
+        assert!(
+            mac_err.to_string().contains("INTEGRITY_ERROR"),
+            "tampered manifest must fail closed: {mac_err}"
+        );
+
+        // Clean up scratch directory cleanly (single test dir under /mnt/kira1/build via std::fs).
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_m26_rs_km_rejects_dot_artifact_id_symlink_dir_and_cross_dir_transplant() {
+        let dir_a = PathBuf::from(format!(
+            "/mnt/kira1/build/wright-rskm-hardening-a-{}",
+            std::process::id()
+        ));
+        let dir_b = PathBuf::from(format!(
+            "/mnt/kira1/build/wright-rskm-hardening-b-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let long_id = "a".repeat(RS_KM_MAX_ARTIFACT_ID_LEN + 1);
+        for bad_id in [".", "..", ".hidden", "foo..bar", long_id.as_str()] {
+            assert!(
+                write_rs_km_stripe(&dir_a, bad_id, b"payload", 2, 1).is_err(),
+                "write must reject bad artifact_id '{bad_id}'"
+            );
+            assert!(
+                recover_rs_km_stripe(&dir_a, bad_id, false).is_err(),
+                "recover must reject bad artifact_id '{bad_id}'"
+            );
+        }
+
+        // Symlinked artifact directory MUST fail closed.
+        let target_dir = dir_b.join("real_target");
+        fs::create_dir_all(&target_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, dir_a.join("sym_art")).unwrap();
+        let sym_err = write_rs_km_stripe(&dir_a, "sym_art", b"payload", 2, 1).unwrap_err();
+        assert!(
+            sym_err.to_string().contains("INTEGRITY_ERROR"),
+            "symlinked art_dir must fail closed: {sym_err}"
+        );
+
+        // Cross-directory manifest+shard transplant MUST fail closed with INTEGRITY_ERROR.
+        let _ = write_rs_km_stripe(&dir_a, "bound_art", b"bound-payload-bytes", 2, 1).unwrap();
+        let copied = dir_b.join("bound_art");
+        fs::create_dir_all(&copied).unwrap();
+        for name in ["manifest.rskm", "shard_00.bin", "shard_01.bin", "shard_02.bin"] {
+            let dst = copied.join(name);
+            fs::copy(dir_a.join("bound_art").join(name), &dst).unwrap();
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let transplant_err = recover_rs_km_stripe(&dir_b, "bound_art", false).unwrap_err();
+        assert!(
+            transplant_err.to_string().contains("INTEGRITY_ERROR"),
+            "cross-directory transplant must fail closed: {transplant_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+}
+
 fn encode_sidecar_bytes(orig_len: u64, shard_len: u32, data: &[Vec<u8>; 4], parity: &[Vec<u8>; 2]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ECC_HEADER_BYTES + (shard_len as usize) * 2);
     out.extend_from_slice(ECC_MAGIC);
@@ -428,11 +1291,37 @@ pub fn recover_from_ecc_sidecar(
     key_hex: &str,
     corrupted_blob: &[u8],
 ) -> Result<Vec<u8>, EccError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
     let sidecar_path = ecc_dir.join(format!("{key_hex}.ecc"));
-    if !sidecar_path.exists() {
-        return Err(EccError::MissingParity(key_hex.to_string()));
+    const MAX_ECC_SIDECAR_BYTES: u64 = 320 * 1024 * 1024; // covers RS(4,2) sidecars for up to 512 MiB oplog.db
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&sidecar_path)
+        .map_err(|e| EccError::MissingParity(format!("{}: {e}", sidecar_path.display())))?;
+    let sidecar_meta = file
+        .metadata()
+        .map_err(|e| EccError::MissingParity(e.to_string()))?;
+    if !sidecar_meta.is_file() || sidecar_meta.len() > MAX_ECC_SIDECAR_BYTES {
+        return Err(EccError::MissingParity(format!(
+            "sidecar '{}' invalid or exceeds {} byte cap",
+            sidecar_path.display(),
+            MAX_ECC_SIDECAR_BYTES
+        )));
     }
-    let sidecar_raw = read_file_safe(&sidecar_path).map_err(|e| EccError::MissingParity(e.to_string()))?;
+    let mut sidecar_raw = Vec::with_capacity(sidecar_meta.len().min(4 * 1024 * 1024) as usize);
+    file.take(MAX_ECC_SIDECAR_BYTES + 1)
+        .read_to_end(&mut sidecar_raw)
+        .map_err(|e| EccError::MissingParity(e.to_string()))?;
+    if sidecar_raw.len() as u64 > MAX_ECC_SIDECAR_BYTES {
+        return Err(EccError::MissingParity(format!(
+            "sidecar '{}' grew past {} byte cap during read",
+            sidecar_path.display(),
+            MAX_ECC_SIDECAR_BYTES
+        )));
+    }
     let parsed = parse_sidecar(&sidecar_raw)?;
 
     let mut shards: [Option<Vec<u8>>; 6] = [None, None, None, None, parsed.parity[0].clone(), parsed.parity[1].clone()];
@@ -684,31 +1573,34 @@ pub struct TypeEnforceReport {
     pub enforce_us: u64,
 }
 
+const MAX_INTEGRITY_ABI_PTR_DEPTH: usize = 32;
+
 fn parse_c_type(raw: &str) -> AbiType {
-    let s = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if s.is_empty() || s == "void" {
+    let mut s = raw.trim().replace('*', " * ");
+    let mut parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.is_empty() {
         return AbiType::Void;
     }
-    if let Some(base) = s.strip_suffix('*') {
-        let trimmed = base.trim();
-        let is_const = trimmed.split_whitespace().any(|t| t == "const");
-        let inner = trimmed
-            .split_whitespace()
-            .filter(|t| *t != "const" && *t != "volatile" && *t != "restrict")
-            .collect::<Vec<_>>()
-            .join(" ");
-        return AbiType::Ptr {
-            is_const,
-            pointee: Box::new(parse_c_type(&inner)),
-        };
+    let mut ptr_layers: Vec<bool> = Vec::new();
+    while let Some(star_idx) = parts.iter().rposition(|p| *p == "*") {
+        if ptr_layers.len() >= MAX_INTEGRITY_ABI_PTR_DEPTH {
+            return AbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string());
+        }
+        let seg_start = parts[..star_idx]
+            .iter()
+            .rposition(|p| *p == "*")
+            .map_or(0, |i| i + 1);
+        let is_const = parts[seg_start..star_idx].contains(&"const");
+        ptr_layers.push(is_const);
+        parts.truncate(star_idx);
     }
-    let clean = s
-        .split_whitespace()
-        .filter(|t| *t != "const" && *t != "volatile")
+    s = parts
+        .into_iter()
+        .filter(|t| *t != "const" && *t != "volatile" && *t != "restrict")
         .collect::<Vec<_>>()
         .join(" ");
-    match clean.as_str() {
-        "void" => AbiType::Void,
+    let mut ty = match s.as_str() {
+        "" | "void" => AbiType::Void,
         "bool" | "_Bool" => AbiType::Bool,
         "char" | "signed char" => AbiType::Char8,
         "unsigned char" | "uint8_t" => AbiType::UnsignedInt(8),
@@ -717,10 +1609,10 @@ fn parse_c_type(raw: &str) -> AbiType {
         "unsigned short" | "unsigned short int" | "uint16_t" => AbiType::UnsignedInt(16),
         "int" | "signed" | "signed int" | "int32_t" => AbiType::SignedInt(32),
         "unsigned" | "unsigned int" | "uint32_t" => AbiType::UnsignedInt(32),
-        "long" | "long int" | "signed long" | "long long" | "long long int" | "int64_t" | "ssize_t" | "intptr_t" => {
-            AbiType::SignedInt(64)
-        }
-        "unsigned long" | "unsigned long int" | "unsigned long long" | "uint64_t" | "size_t" | "uintptr_t" => {
+        "long" | "long int" | "signed long" | "long long" | "long long int" | "int64_t"
+        | "ssize_t" | "ptrdiff_t" | "intptr_t" => AbiType::SignedInt(64),
+        "unsigned long" | "unsigned long int" | "unsigned long long"
+        | "unsigned long long int" | "uint64_t" | "size_t" | "uintptr_t" => {
             AbiType::UnsignedInt(64)
         }
         "float" => AbiType::Float(32),
@@ -733,29 +1625,44 @@ fn parse_c_type(raw: &str) -> AbiType {
                 AbiType::Struct(other.to_string())
             }
         }
+    };
+    for is_const in ptr_layers.into_iter().rev() {
+        ty = AbiType::Ptr {
+            is_const,
+            pointee: Box::new(ty),
+        };
     }
+    ty
 }
 
 fn parse_rust_type(raw: &str) -> AbiType {
-    let s = raw.trim();
+    let mut s = raw.trim();
     if s.is_empty() || s == "()" {
         return AbiType::Void;
     }
-    if let Some(rest) = s.strip_prefix("*const ") {
-        return AbiType::Ptr {
-            is_const: true,
-            pointee: Box::new(parse_rust_type(rest)),
-        };
-    }
-    if let Some(rest) = s.strip_prefix("*mut ") {
-        return AbiType::Ptr {
-            is_const: false,
-            pointee: Box::new(parse_rust_type(rest)),
-        };
+    let mut ptr_layers: Vec<bool> = Vec::new();
+    loop {
+        if let Some(rest) = s.strip_prefix("*const ") {
+            if ptr_layers.len() >= MAX_INTEGRITY_ABI_PTR_DEPTH {
+                return AbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string());
+            }
+            ptr_layers.push(true);
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("*mut ") {
+            if ptr_layers.len() >= MAX_INTEGRITY_ABI_PTR_DEPTH {
+                return AbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string());
+            }
+            ptr_layers.push(false);
+            s = rest.trim_start();
+            continue;
+        }
+        break;
     }
     let clean = s.rsplit("::").next().unwrap_or(s).trim();
-    match clean {
-        "()" | "c_void" => AbiType::Void,
+    let mut ty = match clean {
+        "" | "()" | "c_void" => AbiType::Void,
         "bool" => AbiType::Bool,
         "c_char" => AbiType::Char8,
         "i8" | "c_schar" => AbiType::SignedInt(8),
@@ -770,7 +1677,14 @@ fn parse_rust_type(raw: &str) -> AbiType {
         "f64" | "c_double" => AbiType::Float(64),
         "f128" => AbiType::Float(128),
         other => AbiType::Struct(other.to_string()),
+    };
+    for is_const in ptr_layers.into_iter().rev() {
+        ty = AbiType::Ptr {
+            is_const,
+            pointee: Box::new(ty),
+        };
     }
+    ty
 }
 
 fn strip_c_comments(src: &str) -> String {
@@ -1002,39 +1916,49 @@ fn extract_rust_ffi_and_structs(
     }
 }
 
-fn abi_types_compatible(c_ty: &AbiType, r_ty: &AbiType) -> Option<&'static str> {
-    if c_ty == r_ty {
-        return None;
-    }
-    match (c_ty, r_ty) {
-        (
-            AbiType::Ptr {
-                is_const: c_const,
-                pointee: cp,
-            },
-            AbiType::Ptr {
-                is_const: r_const,
-                pointee: rp,
-            },
-        ) => {
-            if *c_const && !*r_const {
-                return Some("FFI_CONST_VIOLATION");
-            }
-            if **cp == AbiType::Void || **rp == AbiType::Void {
-                return None;
-            }
-            abi_types_compatible(cp, rp)
+fn abi_types_compatible(mut c_ty: &AbiType, mut r_ty: &AbiType) -> Option<&'static str> {
+    let mut depth = 0usize;
+    loop {
+        if depth > MAX_INTEGRITY_ABI_PTR_DEPTH {
+            return Some("FFI_TYPE_MISMATCH");
         }
-        (AbiType::Char8, AbiType::SignedInt(8))
-        | (AbiType::Char8, AbiType::UnsignedInt(8)) => None,
-        (AbiType::Float(cb), AbiType::Float(rb)) if cb != rb => Some("FFI_NARROWING_RISK"),
-        (AbiType::SignedInt(cb), AbiType::SignedInt(rb))
-        | (AbiType::UnsignedInt(cb), AbiType::UnsignedInt(rb))
-            if cb != rb =>
-        {
-            Some("FFI_NARROWING_RISK")
+        if c_ty == r_ty {
+            return None;
         }
-        _ => Some("FFI_TYPE_MISMATCH"),
+        match (c_ty, r_ty) {
+            (
+                AbiType::Ptr {
+                    is_const: c_const,
+                    pointee: cp,
+                },
+                AbiType::Ptr {
+                    is_const: r_const,
+                    pointee: rp,
+                },
+            ) => {
+                if *c_const && !*r_const {
+                    return Some("FFI_CONST_VIOLATION");
+                }
+                if **cp == AbiType::Void || **rp == AbiType::Void {
+                    return None;
+                }
+                c_ty = cp;
+                r_ty = rp;
+                depth += 1;
+            }
+            (AbiType::Char8, AbiType::SignedInt(8))
+            | (AbiType::Char8, AbiType::UnsignedInt(8)) => return None,
+            (AbiType::Float(cb), AbiType::Float(rb)) if cb != rb => {
+                return Some("FFI_NARROWING_RISK");
+            }
+            (AbiType::SignedInt(cb), AbiType::SignedInt(rb))
+            | (AbiType::UnsignedInt(cb), AbiType::UnsignedInt(rb))
+                if cb != rb =>
+            {
+                return Some("FFI_NARROWING_RISK");
+            }
+            _ => return Some("FFI_TYPE_MISMATCH"),
+        }
     }
 }
 
@@ -1912,7 +2836,9 @@ unsafe fn install_net_seccomp_filter() -> i32 {
     const PR_SET_SECCOMP: libc::c_int = 22;
     const SECCOMP_MODE_FILTER: libc::c_int = 2;
 
-    let prog_insns: [SockFilter; 10] = [
+    const BPF_JMP_JGE_K: u16 = 0x35;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    let prog_insns: [SockFilter; 11] = [
         // 0: load seccomp_data.arch (offset 4)
         SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 },
         // 1: require x86_64
@@ -1921,17 +2847,19 @@ unsafe fn install_net_seccomp_filter() -> i32 {
         SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM },
         // 3: load seccomp_data.nr (offset 0)
         SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
-        // 4: if SYS_socket continue, else allow
+        // 4: deny x32 ABI (__X32_SYSCALL_BIT = 0x4000_0000) -> EPERM at idx 9
+        SockFilter { code: BPF_JMP_JGE_K, jt: 4, jf: 0, k: X32_SYSCALL_BIT },
+        // 5: if SYS_socket continue, else allow (idx 10)
         SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 4, k: libc::SYS_socket as u32 },
-        // 5: load args[0] = domain (offset 16 on LE x86_64)
+        // 6: load args[0] = domain (offset 16 on LE x86_64)
         SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 16 },
-        // 6: block AF_INET (2)
+        // 7: block AF_INET (2) -> deny (idx 9)
         SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: libc::AF_INET as u32 },
-        // 7: block AF_INET6 (10)
+        // 8: block AF_INET6 (10) -> deny (idx 9), else allow (idx 10)
         SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: libc::AF_INET6 as u32 },
-        // 8: deny with EPERM
+        // 9: deny with EPERM
         SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM },
-        // 9: allow
+        // 10: allow
         SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
     ];
     let prog = SockFprog {
@@ -2035,12 +2963,36 @@ pub fn probe_airgap(
         c
     };
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+        .env("LC_ALL", "C")
         .env("CARGO_BUILD_JOBS", "2")
         .env("GOMAXPROCS", "2")
-        .env("MAKEFLAGS", "-j2");
+        .env("MAKEFLAGS", "-j2")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for k in [
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "XDG_RUNTIME_DIR",
+        "LD_LIBRARY_PATH",
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "GOPATH",
+        "GOCACHE",
+        "GOMODCACHE",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            cmd.env(k, v);
+        }
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -2500,5 +3452,33 @@ mod tests {
                 rep.primary_temp_c, rep.primary_crit_c
             );
         }
+    }
+
+    #[test]
+    fn test_wave_a_integrity_abi_parser_depth_and_constness_parity() {
+        let c_bomb = format!("const int {}", "*".repeat(200_000));
+        assert_eq!(
+            parse_c_type(&c_bomb),
+            AbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string())
+        );
+        let r_bomb = format!("{}i32", "*const ".repeat(200_000));
+        assert_eq!(
+            parse_rust_type(&r_bomb),
+            AbiType::Struct("__wright_abi_ptr_depth_exceeded__".to_string())
+        );
+        // ISO C: `const int **` is `*mut *const i32`; `*const *mut i32` permits UB writes to const int.
+        let c_pp = parse_c_type("const int **");
+        assert_eq!(
+            abi_types_compatible(&c_pp, &parse_rust_type("*mut *const i32")),
+            None
+        );
+        assert_eq!(
+            abi_types_compatible(&c_pp, &parse_rust_type("*const *mut i32")),
+            Some("FFI_CONST_VIOLATION")
+        );
+        // Leaf-mapping parity with synthesis.rs (`long double` = 16-byte Float(128), `unsigned long long int`, `ptrdiff_t`).
+        assert_eq!(parse_c_type("long double"), AbiType::Float(128));
+        assert_eq!(parse_c_type("unsigned long long int"), AbiType::UnsignedInt(64));
+        assert_eq!(parse_c_type("ptrdiff_t"), AbiType::SignedInt(64));
     }
 }

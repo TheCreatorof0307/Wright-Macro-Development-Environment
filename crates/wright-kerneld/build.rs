@@ -3,6 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Post-quantum shim: ML-DSA-65 receipts and TLS 1.3 pinned to
+/// X25519MLKEM768 + ML-DSA-65. Kept in its own file because the policy
+/// surface is large enough that inlining it into this script would hide it.
+const PQ_SHIM_C: &str = include_str!("pq_shim.c");
+
 const URING_SHIM_C: &str = r#"
 #define _GNU_SOURCE
 #include <errno.h>
@@ -29,9 +34,9 @@ int wright_uring_read_fd(int fd, void *buf, unsigned int nbytes, uint64_t offset
     }
     io_uring_prep_read(sqe, fd, buf, nbytes, (__u64)offset);
     rc = io_uring_submit(&ring);
-    if (rc < 0) {
+    if (rc <= 0) {
         io_uring_queue_exit(&ring);
-        return rc;
+        return (rc == 0) ? -EIO : rc;
     }
     struct io_uring_cqe *cqe = NULL;
     rc = io_uring_wait_cqe(&ring, &cqe);
@@ -78,6 +83,29 @@ void wright_blake3_hash_parts(const uint8_t *const *parts, const size_t *lens, s
         }
     }
     blake3_hasher_finalize(&hasher, out, BLAKE3_OUT_LEN);
+}
+
+void wright_blake3_keyed_hash_parts(
+    const uint8_t key[32],
+    const uint8_t *const *parts,
+    const size_t *lens,
+    size_t count,
+    uint8_t *out,
+    size_t out_len
+) {
+    if (!key || !out || out_len == 0) {
+        return;
+    }
+    blake3_hasher hasher;
+    blake3_hasher_init_keyed(&hasher, key);
+    if (parts && lens) {
+        for (size_t i = 0; i < count; ++i) {
+            if (parts[i] && lens[i] > 0) {
+                blake3_hasher_update(&hasher, parts[i], lens[i]);
+            }
+        }
+    }
+    blake3_hasher_finalize(&hasher, out, out_len);
 }
 
 size_t wright_zstd_compress_bound(size_t src_size) {
@@ -237,7 +265,7 @@ int wright_git_blob_create(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!h || !h->repo || !out_oid) {
+    if (!h || !h->repo || !out_oid || (!data && len > 0)) {
         return -1;
     }
     git_oid oid;
@@ -259,7 +287,7 @@ int wright_git_tree_write(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!h || !h->repo || !out_tree_oid) {
+    if (!h || !h->repo || !out_tree_oid || (count > 0 && !items)) {
         return -1;
     }
     git_treebuilder *bld = NULL;
@@ -269,6 +297,11 @@ int wright_git_tree_write(
         return rc;
     }
     for (size_t i = 0; i < count; ++i) {
+        if (!items[i].name) {
+            wright_set_err(err_buf, err_cap, "null tree item name");
+            git_treebuilder_free(bld);
+            return -1;
+        }
         git_oid oid;
         memset(&oid, 0, sizeof(oid));
         memcpy(oid.id, items[i].oid, GIT_OID_SHA1_SIZE);
@@ -310,7 +343,7 @@ int wright_git_commit_create(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!h || !h->repo || !branch_name || !message || !tree_oid_raw || !out_commit_oid) {
+    if (!h || !h->repo || !branch_name || !message || !tree_oid_raw || !out_commit_oid || (parent_count > 0 && !parent_oids_flat)) {
         return -1;
     }
     git_oid tree_oid;
@@ -664,7 +697,10 @@ typedef struct {
 } WrightTsCapture;
 
 static char *wright_dup_n(const char *s, size_t n) {
-    char *out = (char *)malloc(n + 1);
+    if (!s) {
+        n = 0;
+    }
+    char *out = (char *)calloc(1, n + 1);
     if (!out) {
         return NULL;
     }
@@ -821,15 +857,161 @@ const PTY_SHIM_C: &str = r#"
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+
+static int wright_install_airgap_seccomp(void) {
+#if defined(__x86_64__)
+    /* Frontier Air-Gap & Process-Defense seccomp filter (x86_64, 50 instructions):
+     * - Disables core dumps (RLIMIT_CORE = 0) so crashed CI jobs never spill secrets/memory.
+     * - Denies wrong arch and x32 ABI (>= 0x40000000) with EPERM.
+     * - Denies ALL socket/network setup syscalls (socket, connect, bind, listen, accept, accept4,
+     *   io_uring_setup) with EPERM so CI stages cannot reach TCP/UDP/D-Bus/kerneld UDS.
+     * - Denies cross-process FD theft, inspection, keyring, and kernel/mount escape syscalls
+     *   (ptrace, process_vm_readv, process_vm_writev, pidfd_getfd, process_madvise, kcmp, bpf,
+     *   perf_event_open, kexec_load, kexec_file_load, userfaultfd, open_by_handle_at, keyctl,
+     *   add_key, request_key, mount, umount2, pivot_root, chroot, unshare, setns, open_tree,
+     *   move_mount, fsopen, fsconfig, fsmount, fspick, mount_setattr) with EPERM.
+     * - Returns ENOSYS for clone3 so libc/runtimes fall back to clone(), where CLONE_NEW*
+     *   namespace flags (0x7e020000U) are denied with EPERM while normal threads/forks work.
+     * - Allows socketpair() ONLY when domain == AF_UNIX (anonymous local IPC for Python/Rust). */
+    struct rlimit core_zero;
+    core_zero.rlim_cur = 0;
+    core_zero.rlim_max = 0;
+    (void)setrlimit(RLIMIT_CORE, &core_zero);
+
+    static const struct sock_filter filter[] = {
+        /* 0: load architecture */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch)),
+        /* 1: require AUDIT_ARCH_X86_64 -> jt=1 skips deny(2) to (3) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+        /* 2: deny wrong arch */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        /* 3: load syscall number */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)),
+        /* 4: block x32 ABI (__X32_SYSCALL_BIT = 0x40000000) -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 43, 0),
+        /* 5: deny ALL socket() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 42, 0),
+        /* 6: deny connect() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_connect, 41, 0),
+        /* 7: deny bind() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_bind, 40, 0),
+        /* 8: deny listen() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_listen, 39, 0),
+        /* 9: deny accept() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_accept, 38, 0),
+        /* 10: deny accept4() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_accept4, 37, 0),
+        /* 11: deny io_uring_setup() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 36, 0),
+        /* 12: deny ptrace() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ptrace, 35, 0),
+        /* 13: deny process_vm_readv() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_vm_readv, 34, 0),
+        /* 14: deny process_vm_writev() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_vm_writev, 33, 0),
+        /* 15: deny pidfd_getfd() (blocks cross-process socket FD theft) -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_pidfd_getfd, 32, 0),
+        /* 16: deny process_madvise() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_madvise, 31, 0),
+        /* 17: deny kcmp() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kcmp, 30, 0),
+        /* 18: deny bpf() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_bpf, 29, 0),
+        /* 19: deny perf_event_open() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_perf_event_open, 28, 0),
+        /* 20: deny kexec_load() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kexec_load, 27, 0),
+        /* 21: deny kexec_file_load() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_kexec_file_load, 26, 0),
+        /* 22: deny userfaultfd() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_userfaultfd, 25, 0),
+        /* 23: deny open_by_handle_at() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_open_by_handle_at, 24, 0),
+        /* 24: deny keyctl() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_keyctl, 23, 0),
+        /* 25: deny add_key() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_add_key, 22, 0),
+        /* 26: deny request_key() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_request_key, 21, 0),
+        /* 27: deny mount() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mount, 20, 0),
+        /* 28: deny umount2() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_umount2, 19, 0),
+        /* 29: deny pivot_root() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_pivot_root, 18, 0),
+        /* 30: deny chroot() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_chroot, 17, 0),
+        /* 31: deny unshare() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_unshare, 16, 0),
+        /* 32: deny setns() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_setns, 15, 0),
+        /* 33: deny open_tree() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_open_tree, 14, 0),
+        /* 34: deny move_mount() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_move_mount, 13, 0),
+        /* 35: deny fsopen() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fsopen, 12, 0),
+        /* 36: deny fsconfig() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fsconfig, 11, 0),
+        /* 37: deny fsmount() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fsmount, 10, 0),
+        /* 38: deny fspick() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fspick, 9, 0),
+        /* 39: deny mount_setattr() -> deny (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mount_setattr, 8, 0),
+        /* 40: if __NR_clone3 -> return ENOSYS (41) so runtimes fall back to clone() */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1),
+        /* 41: return ENOSYS for clone3 */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (ENOSYS & SECCOMP_RET_DATA)),
+        /* 42: if __NR_clone -> inspect flags (43), else check socketpair (45) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 2),
+        /* 43: load clone flags (args[0]) */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, args[0])),
+        /* 44: deny any CLONE_NEW* namespace bit (0x7e020000U) -> deny (48), else allow (49) */
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x7e020000U, 3, 4),
+        /* 45: if __NR_socketpair -> check domain (46), else allow (49) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socketpair, 0, 3),
+        /* 46: load socketpair domain (args[0]) */
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, args[0])),
+        /* 47: allow AF_UNIX (49), deny every other family (48) */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0),
+        /* 48: deny with EPERM */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+        /* 49: allow */
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    _Static_assert(sizeof(filter) / sizeof(filter[0]) == 50, "airgap cBPF instruction count mismatch");
+    struct sock_fprog prog = {
+        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+        .filter = (struct sock_filter *)filter,
+    };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return -1;
+    }
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) != 0) {
+        return -1;
+    }
+    return 0;
+#else
+    return -1;
+#endif
+}
 
 static void wright_close_fds_from_3(void) {
     if (close_range(3U, ~0U, 0) == 0) {
@@ -855,12 +1037,13 @@ static int wright_set_nonblock(int fd) {
     return 0;
 }
 
-int wright_spawn_job(
+int wright_spawn_job_ex(
     const char *exec_path,
     const char *const *argv,
     const char *const *envp,
     const char *cwd,
     int use_pty,
+    int airgap_seccomp,
     uint16_t cols,
     uint16_t rows,
     int *out_pid,
@@ -932,6 +1115,9 @@ int wright_spawn_job(
                     _exit(126);
                 }
             }
+            if (airgap_seccomp != 0 && wright_install_airgap_seccomp() != 0) {
+                _exit(126);
+            }
             execve(exec_path, (char *const *)argv, (char *const *)envp);
             _exit(127);
         }
@@ -980,6 +1166,9 @@ int wright_spawn_job(
                     _exit(126);
                 }
             }
+            if (airgap_seccomp != 0 && wright_install_airgap_seccomp() != 0) {
+                _exit(126);
+            }
             execve(exec_path, (char *const *)argv, (char *const *)envp);
             _exit(127);
         }
@@ -994,6 +1183,33 @@ int wright_spawn_job(
         *out_stdin_fd = in_pipe[1];
         return 0;
     }
+}
+
+int wright_spawn_job(
+    const char *exec_path,
+    const char *const *argv,
+    const char *const *envp,
+    const char *cwd,
+    int use_pty,
+    uint16_t cols,
+    uint16_t rows,
+    int *out_pid,
+    int *out_master_or_stdout_fd,
+    int *out_stdin_fd
+) {
+    return wright_spawn_job_ex(
+        exec_path,
+        argv,
+        envp,
+        cwd,
+        use_pty,
+        0,
+        cols,
+        rows,
+        out_pid,
+        out_master_or_stdout_fd,
+        out_stdin_fd
+    );
 }
 
 int wright_pty_resize(int master_fd, int pgid, uint16_t cols, uint16_t rows) {
@@ -1050,8 +1266,38 @@ int wright_waitpid_nohang(int pid, int *out_exited, int *out_exit_code, int *out
 }
 "#;
 
+fn pinned_tool_path(candidates: &[&str]) -> String {
+    for &p in candidates {
+        if std::path::Path::new(p).is_file() {
+            return p.to_string();
+        }
+    }
+    panic!("required pinned build tool missing from system paths: {candidates:?}");
+}
+
+fn verify_pkg_config_version(pkg: &str, min_major: u32, min_minor: u32) {
+    let pkg_cfg = pinned_tool_path(&["/usr/bin/pkg-config", "/bin/pkg-config"]);
+    let out = Command::new(&pkg_cfg)
+        .args(["--modversion", pkg])
+        .output()
+        .unwrap_or_else(|e| panic!("failed running {pkg_cfg} --modversion {pkg}: {e}"));
+    assert!(
+        out.status.success(),
+        "required system library '{pkg}' not found via pkg-config"
+    );
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let mut parts = ver.split('.');
+    let maj: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let min: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    assert!(
+        (maj, min) >= (min_major, min_minor),
+        "system library '{pkg}' version {ver} is older than required {min_major}.{min_minor}"
+    );
+}
+
 fn compile_c_shim(
-    out_dir: &PathBuf,
+    out_dir: &std::path::Path,
+    cc_bin: &str,
     ar_bin: &str,
     stem: &str,
     source: &str,
@@ -1062,13 +1308,25 @@ fn compile_c_shim(
 
     fs::write(&c_path, source).expect("failed to write C shim");
 
-    let cc_status = Command::new("clang")
-        .args(["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-c"])
+    let cc_status = Command::new(cc_bin)
+        .args([
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fPIC",
+            "-fstack-protector-strong",
+            "-fstack-clash-protection",
+            "-D_FORTIFY_SOURCE=3",
+            "-fcf-protection=full",
+            "-c",
+        ])
         .arg(&c_path)
         .arg("-o")
         .arg(&obj_path)
         .status()
-        .expect("failed to invoke clang");
+        .expect("failed to invoke pinned clang");
     assert!(cc_status.success(), "clang failed compiling {stem}.c");
 
     let ar_status = Command::new(ar_bin)
@@ -1076,34 +1334,43 @@ fn compile_c_shim(
         .arg(&lib_path)
         .arg(&obj_path)
         .status()
-        .expect("failed to invoke archiver");
+        .expect("failed to invoke pinned archiver");
     assert!(ar_status.success(), "archiver failed building lib{stem}.a");
 }
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
-    let ar_bin = if Command::new("llvm-ar").arg("--version").output().is_ok() {
-        "llvm-ar"
-    } else {
-        "ar"
-    };
+    let cc_bin = pinned_tool_path(&["/usr/bin/clang", "/bin/clang"]);
+    let ar_bin = pinned_tool_path(&["/usr/bin/llvm-ar", "/usr/bin/ar", "/bin/ar"]);
 
-    compile_c_shim(&out_dir, ar_bin, "uring_shim", URING_SHIM_C);
-    compile_c_shim(&out_dir, ar_bin, "vcs_shim", VCS_SHIM_C);
-    compile_c_shim(&out_dir, ar_bin, "git2_shim", GIT2_SHIM_C);
-    compile_c_shim(&out_dir, ar_bin, "ts_query_shim", TS_QUERY_SHIM_C);
-    compile_c_shim(&out_dir, ar_bin, "pty_shim", PTY_SHIM_C);
+    verify_pkg_config_version("liburing", 2, 0);
+    verify_pkg_config_version("tree-sitter", 0, 22);
+    verify_pkg_config_version("libblake3", 1, 5);
+    verify_pkg_config_version("libzstd", 1, 5);
+    verify_pkg_config_version("libgit2", 1, 7);
+    verify_pkg_config_version("openssl", 3, 5);
+
+    compile_c_shim(&out_dir, &cc_bin, &ar_bin, "uring_shim", URING_SHIM_C);
+    compile_c_shim(&out_dir, &cc_bin, &ar_bin, "vcs_shim", VCS_SHIM_C);
+    compile_c_shim(&out_dir, &cc_bin, &ar_bin, "git2_shim", GIT2_SHIM_C);
+    compile_c_shim(&out_dir, &cc_bin, &ar_bin, "ts_query_shim", TS_QUERY_SHIM_C);
+    compile_c_shim(&out_dir, &cc_bin, &ar_bin, "pty_shim", PTY_SHIM_C);
+    compile_c_shim(&out_dir, &cc_bin, &ar_bin, "pq_shim", PQ_SHIM_C);
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=pq_shim.c");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=uring_shim");
     println!("cargo:rustc-link-lib=static=vcs_shim");
     println!("cargo:rustc-link-lib=static=git2_shim");
     println!("cargo:rustc-link-lib=static=ts_query_shim");
     println!("cargo:rustc-link-lib=static=pty_shim");
+    println!("cargo:rustc-link-lib=static=pq_shim");
     println!("cargo:rustc-link-lib=uring");
     println!("cargo:rustc-link-lib=tree-sitter");
     println!("cargo:rustc-link-lib=blake3");
     println!("cargo:rustc-link-lib=zstd");
     println!("cargo:rustc-link-lib=git2");
+    println!("cargo:rustc-link-lib=ssl");
+    println!("cargo:rustc-link-lib=crypto");
 }

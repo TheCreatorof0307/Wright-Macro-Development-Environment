@@ -1049,7 +1049,7 @@ void DockWorkspaceHost::replaceWidgetInTree(QWidget* oldWidget, QWidget* newWidg
         const int idx = parentSplit->indexOf(oldWidget);
         const QList<int> prevSizes = parentSplit->sizes();
         parentSplit->replaceWidget(idx, newWidget);
-        if (prevSizes.size() == parentSplit->count() && (prevSizes[0] + prevSizes[1]) > 0) {
+        if (prevSizes.size() >= 2 && prevSizes.size() == parentSplit->count() && (prevSizes[0] + prevSizes[1]) > 0) {
             parentSplit->setSizes(prevSizes);
         }
     }

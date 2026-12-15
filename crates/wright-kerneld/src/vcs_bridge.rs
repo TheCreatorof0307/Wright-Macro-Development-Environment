@@ -1,10 +1,12 @@
 use super::{
     CachedFileManifest, ChunkRef, OperationRecord, RepoTreeFile, TMP_SEQ, VcsEngine, VcsError,
-    blake3_hash_parts, blake3_hex, collect_workspace_files, compute_op_hash,
-    compute_repo_ast_merkle, compute_tree_hash, encode_chunks_blob, encode_symbols_blob,
-    extract_merkle_symbols, extract_symbol_name, fastcdc_chunk, hex_32, latest_op,
-    load_manifest_from_db, load_tree_files, normalize_token_stream, now_ns,
-    reconstruct_file_from_cas, resolve_op, row_to_op, write_cas_chunk,
+    acquire_workspace_vcs_lock, blake3_hash_parts, blake3_hex, collect_workspace_files,
+    compute_op_hash, compute_repo_ast_merkle, compute_tree_hash, encode_chunks_blob,
+    encode_symbols_blob, extract_merkle_symbols, extract_symbol_name, fastcdc_chunk,
+    harden_oplog_and_sidecar, hex_32, latest_op, load_manifest_from_db, load_tree_files,
+    normalize_token_stream, now_ns, reconstruct_file_from_cas, resolve_confined_vcs_dest,
+    resolve_op, row_to_op, stage_vcs_head_anchor_pending, verify_current_head_against_anchor,
+    write_cas_chunk, write_vcs_head_anchor,
 };
 use crate::ffi_arena::{UniversalParser, detect_language, extract_fallback_proximity};
 use crate::{PremiseRule, PremiseViolation, validate_patch_with_rules};
@@ -575,7 +577,11 @@ pub fn vcs_merge(
     rules_sha256_hex: &str,
     parser: &mut UniversalParser,
 ) -> Result<MergeResult, VcsError> {
+    let root_canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let _ws_guard = acquire_workspace_vcs_lock(&root_canon)?;
     let (root, handle) = engine.repo_handle_mut(repo_root)?;
+    // Verify existing external HEAD anchor BEFORE mutating oplog/workspace (prevents anchor laundering).
+    verify_current_head_against_anchor(&root, &handle.conn)?;
     let wright_dir = root.join(".wright");
     let cas_dir = wright_dir.join("cas");
     let tmp_dir = cas_dir.join("tmp");
@@ -874,15 +880,30 @@ pub fn vcs_merge(
         ],
     )?;
     let seq = tx.last_insert_rowid();
+    stage_vcs_head_anchor_pending(&root, seq, &op_hash, &tree_hash, &ours_op.op_hash)?;
     tx.commit()?;
+    harden_oplog_and_sidecar(&handle.conn, &root.join(".wright"))?;
+    write_vcs_head_anchor(&root, seq, &op_hash, &tree_hash)?;
+
+    // Confine all merged target paths BEFORE mutating any workspace file.
+    let mut confined_targets = Vec::with_capacity(merged_files.len());
+    for (rel_path, mode, _, bytes) in &merged_files {
+        let dest = resolve_confined_vcs_dest(&root, rel_path)?;
+        confined_targets.push((rel_path.as_str(), dest, *mode, bytes.as_slice()));
+    }
 
     // Materialize clean merged files into workspace atomically
     let mut keep_paths = BTreeSet::new();
-    for (rel_path, mode, _, bytes) in &merged_files {
-        keep_paths.insert(rel_path.as_str());
-        let dest = root.join(rel_path);
+    for (rel_path, dest, mode, bytes) in &confined_targets {
+        keep_paths.insert(*rel_path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
+            let canon_parent = fs::canonicalize(parent)?;
+            if !canon_parent.starts_with(&root) {
+                return Err(VcsError::Integrity(format!(
+                    "merge target escaped workspace root: '{rel_path}'"
+                )));
+            }
         }
         let s = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_file = tmp_dir.join(format!("merge_{}_{}.tmp", std::process::id(), s));
@@ -892,7 +913,7 @@ pub fn vcs_merge(
         }
         let perm_mode = if (*mode & 0o777) == 0 { 0o644 } else { *mode & 0o777 };
         fs::set_permissions(&tmp_file, fs::Permissions::from_mode(perm_mode))?;
-        fs::rename(&tmp_file, &dest)?;
+        fs::rename(&tmp_file, dest)?;
     }
     for (rel_path, abs_path, _) in collect_workspace_files(&root)? {
         if !keep_paths.contains(rel_path.as_str()) {
@@ -1189,7 +1210,11 @@ pub fn vcs_git_import(
     if !repo_root.join(".wright/oplog.db").exists() {
         engine.init_repo(repo_root)?;
     }
+    let root_canon = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let _ws_guard = acquire_workspace_vcs_lock(&root_canon)?;
     let (root, handle) = engine.repo_handle_mut(repo_root)?;
+    // Verify existing external HEAD anchor BEFORE importing commits (prevents anchor laundering).
+    verify_current_head_against_anchor(&root, &handle.conn)?;
     let wright_dir = root.join(".wright");
     let cas_dir = wright_dir.join("cas");
     let tmp_dir = cas_dir.join("tmp");
@@ -1381,13 +1406,20 @@ pub fn vcs_git_import(
                 )?;
             }
         }
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO operations
              (op_hash, parent_op_hash, kind, tree_hash, ast_merkle_hash, premise_receipt_hash, message, timestamp_ns)
              VALUES (?1, ?2, 'git_import', ?3, ?4, '', ?5, ?6)",
             params![op_hash, parent_op_hash, tree_hash, ast_merkle_hash, msg, ts_ns],
         )?;
-        tx.commit()?;
+        if inserted > 0 {
+            let seq = tx.last_insert_rowid();
+            stage_vcs_head_anchor_pending(&root, seq, &op_hash, &tree_hash, &parent_op_hash)?;
+            tx.commit()?;
+            write_vcs_head_anchor(&root, seq, &op_hash, &tree_hash)?;
+        } else {
+            tx.commit()?;
+        }
 
         git_to_wright.insert(rec.oid, op_hash.clone());
         prev_op_hash = op_hash.clone();
@@ -1399,13 +1431,25 @@ pub fn vcs_git_import(
         }
     }
 
+    // Confine EVERY imported path BEFORE mutating workspace (blocks traversal + symlink escapes).
+    let mut confined_tip = Vec::with_capacity(tip_files.len());
+    for (rel_path, mode, bytes) in &tip_files {
+        let dest = resolve_confined_vcs_dest(&root, rel_path)?;
+        confined_tip.push((rel_path.as_str(), dest, *mode, bytes.as_slice()));
+    }
+
     // Materialize tip tree cleanly to `repo_root`, preserving executable bits (`0755` vs `0644`).
     let mut keep_paths = BTreeSet::new();
-    for (rel_path, mode, bytes) in &tip_files {
-        keep_paths.insert(rel_path.as_str());
-        let dest = root.join(rel_path);
+    for (rel_path, dest, mode, bytes) in &confined_tip {
+        keep_paths.insert(*rel_path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
+            let canon_parent = fs::canonicalize(parent)?;
+            if !canon_parent.starts_with(&root) {
+                return Err(VcsError::Integrity(format!(
+                    "git_import target escaped workspace root: '{rel_path}'"
+                )));
+            }
         }
         let s = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_file = tmp_dir.join(format!("import_{}_{}.tmp", std::process::id(), s));
@@ -1415,7 +1459,10 @@ pub fn vcs_git_import(
         }
         let perm_mode = if (*mode & 0o777) == 0 { 0o644 } else { *mode & 0o777 };
         fs::set_permissions(&tmp_file, fs::Permissions::from_mode(perm_mode))?;
-        fs::rename(&tmp_file, &dest)?;
+        fs::rename(&tmp_file, dest)?;
+    }
+    if latest_op(&handle.conn)?.is_some() {
+        harden_oplog_and_sidecar(&handle.conn, &root.join(".wright"))?;
     }
     for (rel_path, abs_path, _) in collect_workspace_files(&root)? {
         if !keep_paths.contains(rel_path.as_str()) {

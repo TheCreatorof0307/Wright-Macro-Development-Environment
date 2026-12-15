@@ -18,7 +18,7 @@ use wright_kerneld::CapabilityTier;
 use wright_kerneld::cicd::{
     CiCdManager, CiError, CiReleaseRecord, CiRunSnapshot, CiRunSummary, CiSpec,
     emit_cicd_rollback_event, list_persisted_releases, list_persisted_runs, load_ci_spec,
-    rollback_local_release, run_headless_ci_cli,
+    rollback_local_release, run_headless_ci_cli, verify_local_release,
 };
 use wright_kerneld::crud::{
     CrudError, crud_create, crud_delete, crud_list_trash, crud_read, crud_rename, crud_restore,
@@ -26,7 +26,8 @@ use wright_kerneld::crud::{
 };
 use wright_kerneld::debugger::DebuggerManager;
 use wright_kerneld::surfaces::{
-    SurfaceKind, SurfaceOpenSpec, SurfaceRecord, SurfaceRegistry, SurfaceResourcePatch,
+    SurfaceCaller, SurfaceKind, SurfaceOpenSpec, SurfaceRecord, SurfaceRegistry,
+    SurfaceResourcePatch,
 };
 use wright_kerneld::ffi_arena::{
     HopKind, MAX_BUFFER_READ_BYTES, MAX_EDITOR_DISPLAY_BYTES, OwnedBuffer, SyntaxTreeHandle,
@@ -41,6 +42,7 @@ use wright_kerneld::git_workbench::{
 use wright_kerneld::registry::{
     CapabilityRecord, RegistrySummary, compute_confirm_token, count_capabilities_ro,
     exec_capability, index_capabilities, is_index_fresh, read_registry_summary_ro,
+    search_capabilities_ro,
 };
 use wright_kerneld::integrity::{
     crc32c_hw, ecc_scrub_repo, enforce_types, probe_airgap, probe_job, probe_system_with_context,
@@ -58,17 +60,50 @@ use wright_kerneld::semantic::{
     supplement_c_header_spans,
     is_binary_or_media, is_unbounded_workspace_root, validate_premise_ast, verify_and_attest,
 };
-use wright_kerneld::rbac::{AUDIT_RING_CAPACITY, RbacBroker, RdeTier};
+use wright_kerneld::artifacts::{
+    ArtifactApprovalState, ArtifactKind, ArtifactManager, ArtifactRecord, ArtifactSummary,
+};
+use wright_kerneld::flight_recorder::FlightRecorderManager;
+use wright_kerneld::integrity::{is_host_idle_for_scrub, recover_rs_km_stripe, write_rs_km_stripe};
+use wright_kerneld::maia_ir::{
+    MaiaArtifactKind, MaiaEdge, MaiaEdgeKind, MaiaIrManager, MaiaNode, PhysicalUnit, PrecisionClass,
+};
+use wright_kerneld::mde_federation::{FederatedOrg, MdeFederationManager};
+use wright_kerneld::mde_policy::{
+    ComplianceEvaluationInput, CompliancePolicyRule, MdePolicyManager,
+};
+use wright_kerneld::mde_twin::{
+    MdeTwinManager, ShockKind, TwinCorridor, TwinNode, TwinNodeKind, TwinShockSpec,
+};
+use wright_kerneld::modalities::{DomainModality, ModalityManager};
+use wright_kerneld::policy_matrix::{PolicyDecision, PolicyMatrixManager, PolicyTargetKind};
+use wright_kerneld::pq_trust::{
+    PQ_DOMAIN_MDE_COMPLIANCE, PQ_DOMAIN_MDE_FEDERATION, PQ_DOMAIN_MDE_TWIN, PqTrustAuthority,
+    run_mesh_tls_delta_exchange,
+};
+use wright_kerneld::quorum::{
+    QuorumError, QuorumKind, QuorumManager, QuorumProposal,
+};
+use wright_kerneld::super_system::{HandoffSealRequest, SuperSystemBridge};
+use wright_kerneld::sync_mesh::{DeltaKind, SignedDeltaEnvelope, SyncMeshManager, SyncPeerRecord, SyncState};
+use wright_kerneld::rbac::{AUDIT_RING_CAPACITY, ActorRole, PolicyBlocked, RbacBroker, RdeTier};
 use wright_kerneld::resource_lease::{
     ExecutionLane, LeaseError, ResourceLeaseManager, ResourceLeasesSnapshot,
 };
-use wright_kerneld::ring1_core::{Ring1Core, Ring1StatusSnapshot};
+use wright_kerneld::ring1_core::{
+    OptimizerPlan, OptimizerTaskHint, Ring1Core, Ring1StatusSnapshot, run_internal_ring1_worker,
+};
 use wright_kerneld::shm_mux::ShmMux;
 use wright_kerneld::shm_simd::{
-    SHM_ARENA_BYTES, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP, ShmArena, SlotWait,
-    avx2_contains_subslice, avx2_line_offsets, default_shm_name,
+    SHM_ARENA_BYTES, SHM_MAC_DIR_REQ, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP,
+    ShmArena, SlotWait, avx2_contains_subslice, avx2_line_offsets, compute_shm_frame_mac,
+    ct_eq_24, default_shm_name, generate_shm_mac_key, shm_mac_key_to_hex,
 };
 use wright_kerneld::supervisor::{JobSupervisor, SupervisorError, list_shell_profiles};
+use wright_kerneld::swarm_pipeline::{
+    SwarmDagSpec, SwarmPipelineError, SwarmPipelineManager, SwarmPipelineRunSnapshot,
+    SwarmTaskKind, SwarmTaskSpec,
+};
 use wright_kerneld::swarm_vcs::{SemanticConflictTicket, SwarmError, SwarmVcsManager};
 use wright_kerneld::synthesis::{
     QuarantinedPatch, SynthesisError, run_internal_so_worker, run_synthesis_plugin,
@@ -77,8 +112,10 @@ use wright_kerneld::synthesis::{
 use wright_kerneld::vcs::bridge::{MergeStatus, vcs_git_export, vcs_git_import, vcs_merge};
 use wright_kerneld::vcs::{CommitOutcome, OperationRecord, VcsEngine, blake3_hex};
 use wright_kerneld::wire::{
-    MAX_FRAME_BYTES, MsgValue, decode_frame, decode_raw, encode_frame, encode_raw,
+    MAX_FRAME_BYTES, MsgValue, decode_frame, decode_raw, encode_frame, encode_raw_into,
 };
+#[cfg(test)]
+use wright_kerneld::wire::encode_raw;
 use wright_kerneld::workspace_scan::{IgnoreMatcher, resolve_confined_existing_or_target};
 use wright_kerneld::wright_bus::{BusEnvelope, BusTopic, WrightBus};
 use wright_kerneld::{
@@ -467,7 +504,8 @@ struct SharedKernelContext {
     shm_mux: Mutex<ShmMux>,
     shm_slot_listeners: Mutex<std::collections::HashMap<u16, (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>>,
     shm_slot_retired: Mutex<Vec<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>>,
-    rbac: RbacBroker,
+    rbac: Arc<RbacBroker>,
+    agents_enabled: AtomicBool,
     shm_crc_frames_checked: AtomicU64,
     prev_pkg_throttle: AtomicU64,
     prev_core_throttle: AtomicU64,
@@ -480,10 +518,25 @@ struct SharedKernelContext {
     leases: Arc<ResourceLeaseManager>,
     swarm_vcs: Arc<SwarmVcsManager>,
     ring1: Arc<Ring1Core>,
+    quorum: Arc<QuorumManager>,
+    swarm_pipeline: Arc<SwarmPipelineManager>,
+    maia_ir: MaiaIrManager,
+    modalities: ModalityManager,
+    sync_mesh: SyncMeshManager,
+    flight_recorder: FlightRecorderManager,
+    super_system: SuperSystemBridge,
+    mde_federation: MdeFederationManager,
+    mde_policy: MdePolicyManager,
+    mde_twin: MdeTwinManager,
+    artifacts: ArtifactManager,
+    policy_matrix: PolicyMatrixManager,
+    pq_authority: Arc<PqTrustAuthority>,
     pipeline: Mutex<PipelineEngine>,
     pipeline_ctl: PipelineControl,
     lsp_mux: Mutex<LspMultiplexer>,
     debugger: DebuggerManager,
+    job_owners: Mutex<HashMap<u64, (String, String)>>,
+    debug_owners: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl SharedKernelContext {
@@ -501,6 +554,24 @@ impl SharedKernelContext {
             .unwrap_or_else(|_| DEFAULT_PREMISE_CONF.as_bytes().to_vec());
         let premise_sha256_hex = blake3_hex(&premise_bytes);
         let bus = Arc::new(WrightBus::new());
+        let rbac = Arc::new(RbacBroker::new());
+        let principals_path = if db_path.starts_with("/tmp") {
+            db_path.with_file_name("principals.db")
+        } else if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            PathBuf::from(xdg).join("wright-sde/principals.db")
+        } else if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            PathBuf::from(home).join(".local/share/wright-sde/principals.db")
+        } else {
+            db_path.with_file_name("principals.db")
+        };
+        let _ = rbac.attach_principals_db(&principals_path);
+        let pq_authority = PqTrustAuthority::global()
+            .map(Arc::clone)
+            .unwrap_or_else(|_| Arc::new(PqTrustAuthority::ephemeral().expect("ML-DSA-65 PQ backend required")));
         let leases = ResourceLeaseManager::new(Arc::clone(&bus));
         let supervisor = Arc::new(
             JobSupervisor::new(db_path.clone(), confirm_secret)
@@ -521,13 +592,64 @@ impl SharedKernelContext {
             premise_rules.clone(),
         );
         let pipeline_engine = PipelineEngine::new(db_path.clone());
+        let agents_enabled_flag = std::env::var("WRIGHT_ENABLE_AGENTS")
+            .ok()
+            .is_some_and(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                low == "1" || low == "true" || low == "on" || low == "yes"
+            });
         Arc::new_cyclic(|weak_ctx: &std::sync::Weak<Self>| {
             let weak_for_ring1 = weak_ctx.clone();
-            let contain_cb = Arc::new(move |actor_id: &str, reason: &str| -> usize {
+            let contain_cb = Arc::new(move |verified_session_id: &str, reason: &str| -> usize {
                 let Some(ctx) = weak_for_ring1.upgrade() else {
                     return 0;
                 };
-                let revoked = ctx.rbac.contain_nonhuman_actor(actor_id, reason);
+                if let Some((sid, slot_opt)) =
+                    ctx.rbac.contain_nonhuman_session(verified_session_id, reason)
+                {
+                    if let Some(slot_id) = slot_opt {
+                        let _ = ctx.stop_slot_listener(slot_id);
+                        lock_or_recover(&ctx.shm_mux, &ctx.lock_poison_recoveries)
+                            .revoke_slot(slot_id);
+                    }
+                    lock_or_recover(&ctx.shm_mux, &ctx.lock_poison_recoveries)
+                        .release_session(&sid);
+                    1
+                } else {
+                    0
+                }
+            });
+            // Ring 1 never trusts the bus actor string: every PolicyBlocked signal is
+            // re-resolved against the authenticated session table before attribution.
+            let weak_for_identity = weak_ctx.clone();
+            let resolve_identity = Arc::new(
+                move |session_id: &str| -> Option<wright_kerneld::rbac::VerifiedSessionIdentity> {
+                    weak_for_identity
+                        .upgrade()?
+                        .rbac
+                        .resolve_verified_session_identity(session_id)
+                },
+            );
+            let ring1 = Ring1Core::start_with_identity_resolver(
+                Arc::clone(&bus),
+                Arc::clone(&leases),
+                resolve_identity,
+                contain_cb,
+            );
+            let quorum = QuorumManager::new(
+                Arc::clone(&bus),
+                Arc::clone(&swarm_vcs),
+                Arc::clone(&cicd),
+                Arc::clone(&rbac),
+            );
+            let weak_for_swarm = weak_ctx.clone();
+            let swarm_contain_cb = Arc::new(move |actor_id: &str, reason: &str| -> usize {
+                let Some(ctx) = weak_for_swarm.upgrade() else {
+                    return 0;
+                };
+                let revoked = ctx
+                    .rbac
+                    .revoke_nonhuman_sessions_for_actor(actor_id, reason);
                 for (sid, slot_opt) in &revoked {
                     if let Some(slot_id) = slot_opt {
                         let _ = ctx.stop_slot_listener(*slot_id);
@@ -539,10 +661,14 @@ impl SharedKernelContext {
                 }
                 revoked.len()
             });
-            let ring1 = Ring1Core::start(
+            let swarm_pipeline = SwarmPipelineManager::new(
                 Arc::clone(&bus),
                 Arc::clone(&leases),
-                contain_cb,
+                Arc::clone(&ring1),
+                Arc::clone(&swarm_vcs),
+                Arc::clone(&quorum),
+                Arc::clone(&supervisor),
+                swarm_contain_cb,
             );
             Self {
                 db_path,
@@ -568,7 +694,8 @@ impl SharedKernelContext {
                 shm_mux: Mutex::new(ShmMux::new(default_shm_name())),
                 shm_slot_listeners: Mutex::new(std::collections::HashMap::new()),
                 shm_slot_retired: Mutex::new(Vec::new()),
-                rbac: RbacBroker::new(),
+                rbac: Arc::clone(&rbac),
+                agents_enabled: AtomicBool::new(agents_enabled_flag),
                 shm_crc_frames_checked: AtomicU64::new(0),
                 prev_pkg_throttle: AtomicU64::new(u64::MAX),
                 prev_core_throttle: AtomicU64::new(u64::MAX),
@@ -581,24 +708,204 @@ impl SharedKernelContext {
                 leases,
                 swarm_vcs,
                 ring1,
+                quorum,
+                swarm_pipeline,
+                maia_ir: MaiaIrManager::new(),
+                modalities: ModalityManager::new(),
+                sync_mesh: SyncMeshManager::new(),
+                flight_recorder: FlightRecorderManager::new(),
+                super_system: SuperSystemBridge::new(),
+                mde_federation: MdeFederationManager::new(),
+                mde_policy: MdePolicyManager::new(),
+                mde_twin: MdeTwinManager::new(),
+                artifacts: ArtifactManager::new(),
+                policy_matrix: PolicyMatrixManager::new(),
+                pq_authority,
                 pipeline: Mutex::new(pipeline_engine),
                 pipeline_ctl: PipelineControl::new(),
                 lsp_mux: Mutex::new(LspMultiplexer::new()),
                 debugger: DebuggerManager::new(),
+                job_owners: Mutex::new(HashMap::new()),
+                debug_owners: Mutex::new(HashMap::new()),
             }
         })
     }
 
-    fn emit_policy_blocked(&self, actor_id: &str, method: &str, detail: &str) {
+    fn emit_policy_blocked(
+        &self,
+        verified_session_id: Option<&str>,
+        actor_id: &str,
+        method: &str,
+        detail: &str,
+    ) {
+        let mut fields = vec![
+            (MsgValue::Str("method".into()), MsgValue::Str(method.into())),
+            (MsgValue::Str("detail".into()), MsgValue::Str(detail.into())),
+        ];
+        if let Some(sid) = verified_session_id.filter(|s| !s.is_empty()) {
+            fields.push((
+                MsgValue::Str("verified_session_id".into()),
+                MsgValue::Str(sid.into()),
+            ));
+        }
         self.bus.publish(
             BusTopic::PolicyBlocked,
             actor_id,
             format!("POLICY_BLOCKED {method} ({actor_id}): {detail}"),
-            MsgValue::Map(vec![
-                (MsgValue::Str("method".into()), MsgValue::Str(method.into())),
-                (MsgValue::Str("detail".into()), MsgValue::Str(detail.into())),
-            ]),
+            MsgValue::Map(fields),
         );
+    }
+
+    fn emit_policy_blocked_pb(&self, pb: &PolicyBlocked) {
+        let sid_opt = if pb.session_id.is_empty() {
+            None
+        } else {
+            Some(pb.session_id.as_str())
+        };
+        self.emit_policy_blocked(sid_opt, &pb.actor_id, &pb.method, &pb.detail);
+    }
+
+    fn emit_policy_blocked_for_token(
+        &self,
+        session_token: Option<&str>,
+        method: &str,
+        detail: &str,
+    ) {
+        let (sid, actor_id, _, _) = self.rbac.resolve_actor(session_token);
+        let sid_opt = if sid.is_empty() {
+            None
+        } else {
+            Some(sid.as_str())
+        };
+        self.emit_policy_blocked(sid_opt, &actor_id, method, detail);
+    }
+
+    fn caller_identity(
+        &self,
+        session_token: Option<&str>,
+    ) -> (String, String, String, ActorRole, RdeTier) {
+        let (sid, actor_id, role, tier) = self.rbac.resolve_actor(session_token);
+        let root_auth = if sid.is_empty() {
+            String::new()
+        } else {
+            self.rbac.session_root_authority(&sid).unwrap_or_default()
+        };
+        (sid, root_auth, actor_id, role, tier)
+    }
+
+    fn is_same_owner(
+        caller_sid: &str,
+        caller_root: &str,
+        owner_sid: &str,
+        owner_root: &str,
+    ) -> bool {
+        (!caller_sid.is_empty() && !owner_sid.is_empty() && caller_sid == owner_sid)
+            || (!caller_root.is_empty() && !owner_root.is_empty() && caller_root == owner_root)
+    }
+
+    fn record_job_owner(&self, job_id: u64, session_token: Option<&str>) {
+        let (sid, root_auth, _, _, _) = self.caller_identity(session_token);
+        if !sid.is_empty() || !root_auth.is_empty() {
+            lock_or_recover(&self.job_owners, &self.lock_poison_recoveries)
+                .insert(job_id, (sid, root_auth));
+        }
+    }
+
+    fn record_debug_owner(&self, debug_session_id: &str, session_token: Option<&str>) {
+        let (sid, root_auth, _, _, _) = self.caller_identity(session_token);
+        if !sid.is_empty() || !root_auth.is_empty() {
+            lock_or_recover(&self.debug_owners, &self.lock_poison_recoveries)
+                .insert(debug_session_id.to_string(), (sid, root_auth));
+        }
+    }
+
+    fn check_surface_owner_or_admin(
+        &self,
+        session_token: Option<&str>,
+        rec: &SurfaceRecord,
+        method: &str,
+        reason: &str,
+    ) -> Result<(), PolicyBlocked> {
+        let (caller_sid, caller_root, _, _, caller_tier) = self.caller_identity(session_token);
+        if caller_tier.at_least(RdeTier::Tier3Commit)
+            || Self::is_same_owner(
+                &caller_sid,
+                &caller_root,
+                &rec.owner_session_id,
+                &rec.owner_root_authority_id,
+            )
+        {
+            return Ok(());
+        }
+        self.rbac
+            .enforce_min_tier(session_token, method, RdeTier::Tier3Commit, reason)
+            .map(|_| ())
+    }
+
+    fn check_bind_resources_owner_or_admin(
+        &self,
+        session_token: Option<&str>,
+        method: &str,
+        job_id: Option<u64>,
+        debug_session_id: Option<&str>,
+        rde_session_id: Option<&str>,
+    ) -> Result<(), PolicyBlocked> {
+        let (caller_sid, caller_root, _, _, caller_tier) = self.caller_identity(session_token);
+        if caller_tier.at_least(RdeTier::Tier3Commit) {
+            return Ok(());
+        }
+        if let Some(jid) = job_id.filter(|&v| v > 0) {
+            let owned = lock_or_recover(&self.job_owners, &self.lock_poison_recoveries)
+                .get(&jid)
+                .is_some_and(|(osid, oroot)| {
+                    Self::is_same_owner(&caller_sid, &caller_root, osid, oroot)
+                });
+            if !owned {
+                return self
+                    .rbac
+                    .enforce_min_tier(
+                        session_token,
+                        method,
+                        RdeTier::Tier3Commit,
+                        "binding foreign or unowned job_id to surface",
+                    )
+                    .map(|_| ());
+            }
+        }
+        if let Some(dsid) = debug_session_id.filter(|s| !s.is_empty()) {
+            let owned = lock_or_recover(&self.debug_owners, &self.lock_poison_recoveries)
+                .get(dsid)
+                .is_some_and(|(osid, oroot)| {
+                    Self::is_same_owner(&caller_sid, &caller_root, osid, oroot)
+                });
+            if !owned {
+                return self
+                    .rbac
+                    .enforce_min_tier(
+                        session_token,
+                        method,
+                        RdeTier::Tier3Commit,
+                        "binding foreign or unowned debug_session_id to surface",
+                    )
+                    .map(|_| ());
+            }
+        }
+        if let Some(rsid) = rde_session_id.filter(|s| !s.is_empty()) {
+            let target_root = self.rbac.session_root_authority(rsid).unwrap_or_default();
+            let owned = Self::is_same_owner(&caller_sid, &caller_root, rsid, &target_root);
+            if !owned {
+                return self
+                    .rbac
+                    .enforce_min_tier(
+                        session_token,
+                        method,
+                        RdeTier::Tier3Commit,
+                        "binding foreign or unowned rde_session_id to surface",
+                    )
+                    .map(|_| ());
+            }
+        }
+        Ok(())
     }
 
     fn acquire_shm_lease(&self, caller_fd: Option<RawFd>) -> Result<u64, &'static str> {
@@ -622,6 +929,12 @@ impl SharedKernelContext {
         if lease.owner_fd == Some(fd) {
             lease.owner_fd = None;
             if let Some(ref arena) = self.shm {
+                if arena.is_memfd() {
+                    // Cryptographically revoke prior lease holder even if they retain an mmap.
+                    if let Ok(fresh_key) = generate_shm_mac_key() {
+                        arena.set_mac_key(Some(fresh_key));
+                    }
+                }
                 arena.reset_ring();
             }
             true
@@ -1211,6 +1524,87 @@ struct TxJournalFileEntry {
     backup_name: String,
 }
 
+fn validate_tx_backup_name(backup_name: &str) -> Result<(), String> {
+    if backup_name.is_empty() || backup_name.as_bytes().contains(&0) {
+        return Err(format!("unsafe transaction backup name: {backup_name}"));
+    }
+    let backup_rel = Path::new(backup_name);
+    let mut components = backup_rel.components();
+    let valid_backup_name = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+        && backup_name.starts_with("pre_")
+        && backup_name.ends_with(".bak");
+    if !valid_backup_name {
+        return Err(format!("unsafe transaction backup name: {backup_name}"));
+    }
+    Ok(())
+}
+
+fn read_confined_tx_backup_bounded(tx_dir: &Path, backup_name: &str) -> Result<OwnedBuffer, std::io::Error> {
+    validate_tx_backup_name(backup_name)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let bak = tx_dir.join(backup_name);
+    let meta = fs::symlink_metadata(&bak)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("pre-image is not a regular file: {}", bak.display()),
+        ));
+    }
+    if meta.len() > MAX_BUFFER_READ_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("pre-image exceeds transaction cap: {}", bak.display()),
+        ));
+    }
+    let (buf, full_len, truncated) = OwnedBuffer::open_bounded(&bak, MAX_BUFFER_READ_BYTES)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{e}")))?;
+    if truncated || full_len > MAX_BUFFER_READ_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("pre-image exceeds transaction cap: {}", bak.display()),
+        ));
+    }
+    Ok(buf)
+}
+
+fn compute_tx_journal_mac(
+    tx_dir: &Path,
+    tx_id: &str,
+    status: &str,
+    created_epoch_ms: u64,
+    files: &[TxJournalFileEntry],
+) -> Result<String, std::io::Error> {
+    let key = wright_kerneld::vcs::load_or_create_machine_anchor_key()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut material = format!(
+        "wright-tx-journal-mac-v2|{}|{}|{}\n",
+        tx_id, status, created_epoch_ms
+    );
+    for f in files {
+        validate_tx_backup_name(&f.backup_name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let bak_hash = if f.existed {
+            let buf = read_confined_tx_backup_bounded(tx_dir, &f.backup_name)?;
+            blake3_hex(buf.as_bytes())
+        } else {
+            String::new()
+        };
+        material.push_str(&format!(
+            "{}|{}|{}|{}\n",
+            f.abs_path.to_string_lossy(),
+            if f.existed { "1" } else { "0" },
+            f.backup_name,
+            bak_hash
+        ));
+    }
+    Ok(blake3_hex(&wright_kerneld::vcs::blake3_hash_parts(&[
+        b"wright-tx-journal-mac-v2",
+        &key,
+        material.as_bytes(),
+    ])))
+}
+
 fn write_tx_journal(
     tx_dir: &Path,
     tx_id: &str,
@@ -1218,11 +1612,13 @@ fn write_tx_journal(
     created_epoch_ms: u64,
     files: &[TxJournalFileEntry],
 ) -> std::io::Result<()> {
+    let mac = compute_tx_journal_mac(tx_dir, tx_id, status, created_epoch_ms, files)?;
     let mut json = format!(
-        "{{\n  \"transaction_id\": \"{}\",\n  \"status\": \"{}\",\n  \"created_epoch_ms\": {},\n  \"files\": [\n",
+        "{{\n  \"transaction_id\": \"{}\",\n  \"status\": \"{}\",\n  \"created_epoch_ms\": {},\n  \"mac\": \"{}\",\n  \"files\": [\n",
         json_escape_tx(tx_id),
         json_escape_tx(status),
-        created_epoch_ms
+        created_epoch_ms,
+        json_escape_tx(&mac)
     );
     for (idx, f) in files.iter().enumerate() {
         let comma = if idx + 1 < files.len() { "," } else { "" };
@@ -1296,26 +1692,10 @@ fn rollback_tx_dir(tx_dir: &Path, entries: &[TxJournalFileEntry]) -> Result<(), 
         let raw_target = ent.abs_path.to_string_lossy();
         let (_, target) = resolve_confined_path(&repo_root, &raw_target)
             .map_err(|e| format!("unsafe transaction target rejected: {e}"))?;
-        let backup_rel = Path::new(&ent.backup_name);
-        let mut components = backup_rel.components();
-        let valid_backup_name = matches!(components.next(), Some(std::path::Component::Normal(_)))
-            && components.next().is_none()
-            && ent.backup_name.starts_with("pre_")
-            && ent.backup_name.ends_with(".bak");
-        if !valid_backup_name {
-            return Err(format!("unsafe transaction backup name: {}", ent.backup_name));
-        }
+        validate_tx_backup_name(&ent.backup_name)?;
         if ent.existed {
-            let bak = tx_dir.join(&ent.backup_name);
-            let meta = fs::symlink_metadata(&bak).map_err(|e| format!("missing pre-image {}: {e}", bak.display()))?;
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                return Err(format!("pre-image is not a regular file: {}", bak.display()));
-            }
-            let (bytes, full_len, truncated) = OwnedBuffer::open_bounded(&bak, MAX_BUFFER_READ_BYTES)
-                .map_err(|e| format!("failed reading pre-image {}: {e}", bak.display()))?;
-            if truncated || full_len > MAX_BUFFER_READ_BYTES as u64 {
-                return Err(format!("pre-image exceeds transaction cap: {}", bak.display()));
-            }
+            let bytes = read_confined_tx_backup_bounded(tx_dir, &ent.backup_name)
+                .map_err(|e| format!("failed reading pre-image {}: {e}", ent.backup_name))?;
             atomic_write_synced(&target, bytes.as_bytes(), None)
                 .map_err(|e| format!("failed restoring {}: {e}", target.display()))?;
             if let Some(p) = target.parent() {
@@ -1382,10 +1762,20 @@ pub fn recover_incomplete_transactions(repo_root: &Path) -> usize {
             eprintln!("retaining transaction journal with invalid status: {}", jpath.display());
             continue;
         }
+        let mut tx_id_val: Option<String> = None;
+        let mut created_ms_val: Option<u64> = None;
+        let mut stored_mac: Option<String> = None;
         let mut files = Vec::new();
         let mut malformed = false;
         for line in text.lines() {
-            if line.trim_start().starts_with("{\"abs_path\"") {
+            let trimmed = line.trim();
+            if trimmed.starts_with("\"transaction_id\":") {
+                tx_id_val = extract_json_str_field(&trimmed.replace(": \"", ":\""), "transaction_id");
+            } else if let Some(rest) = trimmed.strip_prefix("\"created_epoch_ms\":") {
+                created_ms_val = rest.trim().trim_end_matches(',').parse::<u64>().ok();
+            } else if trimmed.starts_with("\"mac\":") {
+                stored_mac = extract_json_str_field(&trimmed.replace(": \"", ":\""), "mac");
+            } else if line.trim_start().starts_with("{\"abs_path\"") {
                 match (
                     extract_json_str_field(line, "abs_path"),
                     extract_json_str_field(line, "backup"),
@@ -1411,6 +1801,17 @@ pub fn recover_incomplete_transactions(repo_root: &Path) -> usize {
         }
         if malformed || files.is_empty() {
             eprintln!("retaining malformed transaction journal: {}", jpath.display());
+            continue;
+        }
+        let (Some(tx_id_s), Some(created_ms), Some(mac_s)) = (tx_id_val, created_ms_val, stored_mac) else {
+            eprintln!("refusing unauthenticated transaction journal (missing MAC): {}", jpath.display());
+            continue;
+        };
+        let mac_ok = compute_tx_journal_mac(&tx_dir, &tx_id_s, "IN_PROGRESS", created_ms, &files)
+            .map(|expect| expect == mac_s)
+            .unwrap_or(false);
+        if !mac_ok {
+            eprintln!("refusing tampered/untrusted transaction journal (MAC mismatch): {}", jpath.display());
             continue;
         }
         match rollback_tx_dir(&tx_dir, &files) {
@@ -1542,22 +1943,63 @@ fn dispatch_rpc(
         _ => root.as_slice(),
     };
 
-    // M21 RBAC: explicit `session_token` MUST be an active non-revoked session with sufficient RdeTier.
-    // No explicit token -> implicit local primary HumanOperator (Tier3Commit) for backward compatibility.
+    // Pre-auth handshake for out-of-band enrolled independent principals (`wright-kerneld enroll-principal`).
+    // Presents `principal_secret` to open a session bound to the principal's persistent key & root_authority_id.
+    if method == "rde_principal_auth" {
+        let secret = as_str(map_get(params, "principal_secret")).unwrap_or("");
+        let label = as_str(map_get(params, "label")).unwrap_or("principal-auth");
+        return match state.shared.rbac.authenticate_principal(secret, label) {
+            Ok(sess) => {
+                let ns = t0.elapsed().as_nanos() as u64;
+                let mut m = vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("session_id".into()), MsgValue::Str(sess.session_id)),
+                    (MsgValue::Str("session_token".into()), MsgValue::Str(sess.session_token)),
+                    (MsgValue::Str("actor_id".into()), MsgValue::Str(sess.actor_id)),
+                    (MsgValue::Str("role".into()), MsgValue::Str(sess.role.as_str().into())),
+                    (MsgValue::Str("tier".into()), MsgValue::Uint(u64::from(sess.tier.level()))),
+                    (MsgValue::Str("key_fingerprint".into()), MsgValue::Str(sess.key_fingerprint)),
+                    (MsgValue::Str("root_authority_id".into()), MsgValue::Str(sess.root_authority_id)),
+                    (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                ];
+                if let Some(rid) = as_u64(map_get(root, "request_id")) {
+                    m.push((MsgValue::Str("request_id".into()), MsgValue::Uint(rid)));
+                }
+                (MsgValue::Map(m), ns)
+            }
+            Err(_) => {
+                state.shared.emit_policy_blocked(
+                    None,
+                    "unauthenticated",
+                    "rde_principal_auth",
+                    "invalid or revoked principal_secret",
+                );
+                policy_blocked_response(
+                    "POLICY_BLOCKED: invalid or revoked principal_secret",
+                    t0.elapsed().as_nanos() as u64,
+                )
+            }
+        };
+    }
+
+    // Deny-by-default RBAC: EVERY RPC (including `rde_session_open`) requires an active,
+    // non-revoked `session_token` with sufficient `RdeTier` and an explicitly registered method.
     let session_token = as_str(map_get(root, "session_token"))
         .or_else(|| as_str(map_get(params, "session_token")));
-    let caller_tier = if method != "rde_session_open" {
-        match state.shared.rbac.check(session_token, method) {
-            Ok(t) => t,
-            Err(pb) => {
-                state
-                    .shared
-                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
-                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
-            }
-        }
+    #[cfg(test)]
+    let effective_rbac_method = if matches!(method, "__test_panic" | "__test_heavy_block") {
+        "ring1_inject_test_panic"
     } else {
-        RdeTier::Tier0Observe
+        method
+    };
+    #[cfg(not(test))]
+    let effective_rbac_method = method;
+    let caller_tier = match state.shared.rbac.check(session_token, effective_rbac_method) {
+        Ok(t) => t,
+        Err(pb) => {
+            state.shared.emit_policy_blocked_pb(&pb);
+            return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+        }
     };
 
     let resp = match method {
@@ -1577,7 +2019,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("2.3.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("4.0.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -1611,7 +2053,7 @@ fn dispatch_rpc(
                     state
                         .shared
                         .rbac
-                        .record_invalid_tier_request(&actor_id, "missing, signed, negative, or non-integer requested_tier");
+                        .record_invalid_tier_request(session_token, "missing, signed, negative, or non-integer requested_tier");
                     return policy_blocked_response(
                         "POLICY_BLOCKED: requested_tier is required and must be MsgValue::Uint in 0..=3",
                         t0.elapsed().as_nanos() as u64,
@@ -1623,34 +2065,55 @@ fn dispatch_rpc(
             match state
                 .shared
                 .rbac
-                .open_session_u64(&actor_id, &role_str, requested_tier_u64, &label, request_shm)
+                .open_session_authorized(session_token, &actor_id, &role_str, requested_tier_u64, &label, request_shm)
             {
                 Ok(session) => {
                     let mut slot_id: Option<u16> = None;
                     let mut shm_name = String::new();
+                    let mut shm_mac_key_hex = String::new();
+                    let mut shm_transport = "none";
                     let mut shm_ok = false;
                     if request_shm {
                         let pid = std::process::id();
                         let tok_hash = blake3_hex(session.session_token.as_bytes());
-                        let mut mux = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries);
-                        if let Ok(id) = mux.allocate_slot_with_token(
-                            session.session_id.clone(),
-                            session.actor_id.clone(),
-                            Some(tok_hash),
-                            Some(pid),
-                        ) {
-                            slot_id = Some(id);
-                            shm_name = mux.shm_name(id).unwrap_or("").to_string();
-                            shm_ok = true;
-                        }
-                        drop(mux);
-                        if let Some(id) = slot_id {
-                            state.shared.rbac.set_shm_slot(&session.session_id, Some(id));
-                            let arena = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
-                                .arena(id)
-                                .cloned();
-                            if let Some(arena) = arena {
-                                state.shared.spawn_slot_listener(id, arena);
+                        let alloc = {
+                            let mut mux = lock_or_recover(
+                                &state.shared.shm_mux,
+                                &state.shared.lock_poison_recoveries,
+                            );
+                            match mux.allocate_memfd_slot(
+                                session.session_id.clone(),
+                                session.actor_id.clone(),
+                                session.session_token.clone(),
+                                tok_hash,
+                                Some(pid),
+                            ) {
+                                Ok((id, mac_key)) => {
+                                    let arena = mux.arena(id).cloned();
+                                    Ok((id, mac_key, arena))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        if let Ok((id, mac_key, Some(arena))) = alloc {
+                            match arena.dup_fd_cloexec() {
+                                Ok(dup_fd) => {
+                                    state.pending_response_fd = Some(dup_fd);
+                                    slot_id = Some(id);
+                                    shm_name.clear();
+                                    shm_mac_key_hex = shm_mac_key_to_hex(&mac_key);
+                                    shm_transport = "memfd";
+                                    shm_ok = true;
+                                    state.shared.rbac.set_shm_slot(&session.session_id, Some(id));
+                                    state.shared.spawn_slot_listener(id, arena);
+                                }
+                                Err(_) => {
+                                    lock_or_recover(
+                                        &state.shared.shm_mux,
+                                        &state.shared.lock_poison_recoveries,
+                                    )
+                                    .release_slot(id);
+                                }
                             }
                         }
                     }
@@ -1662,6 +2125,8 @@ fn dispatch_rpc(
                         (MsgValue::Str("role".into()), MsgValue::Str(session.role.as_str().into())),
                         (MsgValue::Str("tier".into()), MsgValue::Uint(session.tier.level() as u64)),
                         (MsgValue::Str("shm_attached".into()), MsgValue::Bool(shm_ok)),
+                        (MsgValue::Str("shm_transport".into()), MsgValue::Str(shm_transport.into())),
+                        (MsgValue::Str("shm_mac_key".into()), MsgValue::Str(shm_mac_key_hex)),
                         (MsgValue::Str("slot_id".into()), slot_id.map(|s| MsgValue::Uint(s as u64)).unwrap_or(MsgValue::Nil)),
                         (MsgValue::Str("shm_name".into()), MsgValue::Str(shm_name)),
                     ])
@@ -1670,7 +2135,7 @@ fn dispatch_rpc(
                     let msg = e.to_string();
                     state
                         .shared
-                        .emit_policy_blocked(&actor_id, "rde_session_open", &msg);
+                        .emit_policy_blocked_for_token(session_token, "rde_session_open", &msg);
                     return policy_blocked_response(msg, t0.elapsed().as_nanos() as u64);
                 }
             }
@@ -1699,9 +2164,7 @@ fn dispatch_rpc(
                     ])
                 }
                 Err(pb) => {
-                    state
-                        .shared
-                        .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+                    state.shared.emit_policy_blocked_pb(&pb);
                     return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
                 }
             }
@@ -1721,31 +2184,107 @@ fn dispatch_rpc(
                 (MsgValue::Str("revoked".into()), MsgValue::Bool(revoked)),
             ])
         }
+        "rde_principal_revoke" => {
+            let Some(pid) = as_str(map_get(params, "principal_id")).filter(|s| !s.is_empty()) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'principal_id'", ns), ns);
+            };
+            let reason = as_str(map_get(params, "reason")).unwrap_or("operator revocation");
+            match state.shared.rbac.revoke_principal_detailed(pid, reason) {
+                Ok(revoked_list) => {
+                    for (sid, slot_opt) in &revoked_list {
+                        if let Some(id) = slot_opt {
+                            let _ = state.shared.stop_slot_listener(*id);
+                            lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                                .revoke_slot(*id);
+                        }
+                        lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries)
+                            .release_session(sid);
+                    }
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("principal_id".into()), MsgValue::Str(pid.to_string())),
+                        (MsgValue::Str("revoked_sessions".into()), MsgValue::Uint(revoked_list.len() as u64)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(format!("revoke_principal failed: {e:?}"), ns), ns);
+                }
+            }
+        }
         "rde_list_sessions" => {
+            let (caller_sid, caller_root, _, _, caller_tier) =
+                state.shared.caller_identity(session_token);
+            let is_admin = caller_tier.at_least(RdeTier::Tier3Commit);
             let sessions = state.shared.rbac.list_sessions();
-            let arr = sessions.into_iter().map(|s| MsgValue::Map(vec![
-                (MsgValue::Str("session_id".into()), MsgValue::Str(s.session_id)),
-                (MsgValue::Str("actor_id".into()), MsgValue::Str(s.actor_id)),
-                (MsgValue::Str("role".into()), MsgValue::Str(s.role.as_str().into())),
-                (MsgValue::Str("tier".into()), MsgValue::Uint(s.tier.level() as u64)),
-                (MsgValue::Str("revoked".into()), MsgValue::Bool(s.revoked)),
-                (MsgValue::Str("shm_slot".into()), s.shm_slot.map(|x| MsgValue::Uint(x as u64)).unwrap_or(MsgValue::Nil)),
-            ])).collect();
+            let arr = sessions
+                .into_iter()
+                .filter(|s| {
+                    is_admin
+                        || SharedKernelContext::is_same_owner(
+                            &caller_sid,
+                            &caller_root,
+                            &s.session_id,
+                            &s.root_authority_id,
+                        )
+                })
+                .map(|s| MsgValue::Map(vec![
+                    (MsgValue::Str("session_id".into()), MsgValue::Str(s.session_id)),
+                    (MsgValue::Str("actor_id".into()), MsgValue::Str(s.actor_id)),
+                    (MsgValue::Str("role".into()), MsgValue::Str(s.role.as_str().into())),
+                    (MsgValue::Str("tier".into()), MsgValue::Uint(s.tier.level() as u64)),
+                    (MsgValue::Str("revoked".into()), MsgValue::Bool(s.revoked)),
+                    (MsgValue::Str("shm_slot".into()), s.shm_slot.map(|x| MsgValue::Uint(x as u64)).unwrap_or(MsgValue::Nil)),
+                ]))
+                .collect();
             MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("sessions".into()), MsgValue::Array(arr))])
         }
         "rde_shm_slots" => {
+            let (caller_sid, caller_root, _, _, caller_tier) =
+                state.shared.caller_identity(session_token);
+            let is_admin = caller_tier.at_least(RdeTier::Tier3Commit);
             let mux = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries);
             let slots: Vec<MsgValue> = (0..wright_kerneld::shm_mux::MAX_SHM_SLOTS as u16).map(|id| {
                 let s = mux.slot(id);
+                let visible_owner = is_admin
+                    || s.and_then(|x| x.session_id.as_deref()).is_some_and(|slot_sid| {
+                        let slot_root = state
+                            .shared
+                            .rbac
+                            .session_root_authority(slot_sid)
+                            .unwrap_or_default();
+                        SharedKernelContext::is_same_owner(
+                            &caller_sid,
+                            &caller_root,
+                            slot_sid,
+                            &slot_root,
+                        )
+                    });
                 MsgValue::Map(vec![
                     (MsgValue::Str("slot_id".into()), MsgValue::Uint(id as u64)),
                     (MsgValue::Str("state".into()), MsgValue::Str(s.map(|x| x.state.as_str().to_string()).unwrap_or_else(|| "FREE".into()))),
-                    (MsgValue::Str("actor_id".into()), s.and_then(|x| x.actor_id.clone()).map(MsgValue::Str).unwrap_or(MsgValue::Nil)),
-                    (MsgValue::Str("session_id".into()), s.and_then(|x| x.session_id.clone()).map(MsgValue::Str).unwrap_or(MsgValue::Nil)),
+                    (
+                        MsgValue::Str("actor_id".into()),
+                        if visible_owner {
+                            s.and_then(|x| x.actor_id.clone()).map(MsgValue::Str).unwrap_or(MsgValue::Nil)
+                        } else {
+                            MsgValue::Nil
+                        },
+                    ),
+                    (
+                        MsgValue::Str("session_id".into()),
+                        if visible_owner {
+                            s.and_then(|x| x.session_id.clone()).map(MsgValue::Str).unwrap_or(MsgValue::Nil)
+                        } else {
+                            MsgValue::Nil
+                        },
+                    ),
                     (MsgValue::Str("frames_rx".into()), MsgValue::Uint(s.map(|x| x.telemetry.frames_rx).unwrap_or(0))),
                     (MsgValue::Str("frames_tx".into()), MsgValue::Uint(s.map(|x| x.telemetry.frames_tx).unwrap_or(0))),
                     (MsgValue::Str("crc_frames_checked".into()), MsgValue::Uint(s.map(|x| x.telemetry.crc_frames_checked).unwrap_or(0))),
                     (MsgValue::Str("crc_errors".into()), MsgValue::Uint(s.map(|x| x.telemetry.crc_errors).unwrap_or(0))),
+                    (MsgValue::Str("mac_errors".into()), MsgValue::Uint(s.map(|x| x.telemetry.mac_errors).unwrap_or(0))),
                 ])
             }).collect();
             MsgValue::Map(vec![
@@ -1787,15 +2326,132 @@ fn dispatch_rpc(
             ])).collect();
             MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true)), (MsgValue::Str("profiles".into()), MsgValue::Array(profiles))])
         }
-        "negotiate_shm" => match state.shared.shm {
+        "negotiate_shm" => {
+            if let Some(MsgValue::Uint(raw_slot)) = map_get(params, "slot_id") {
+                if *raw_slot > u16::MAX as u64 {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("invalid slot_id", ns), ns);
+                }
+                let slot_id = *raw_slot as u16;
+                let Some(caller_fd) = caller_fd else {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("SHM descriptor handoff requires a UDS connection", ns), ns);
+                };
+                let Some(token) = session_token.filter(|t| !t.is_empty()) else {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("POLICY_BLOCKED: negotiate_shm requires session_token", ns), ns);
+                };
+                let supplied_hash = blake3_hex(token.as_bytes());
+                let (arena, expected_hash, mac_key) = {
+                    let mux = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries);
+                    (
+                        mux.arena(slot_id).cloned(),
+                        mux.slot_token_hash(slot_id).map(str::to_string),
+                        mux.mac_key(slot_id),
+                    )
+                };
+                let Some(arena) = arena else {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("SHM slot not found", ns), ns);
+                };
+                let mut hash_ok = expected_hash.is_some();
+                if let Some(eh) = expected_hash.as_deref() {
+                    let a = supplied_hash.as_bytes();
+                    let b = eh.as_bytes();
+                    let mut diff = (a.len() != b.len()) as u8;
+                    for i in 0..a.len().min(b.len()) {
+                        diff |= a[i] ^ b[i];
+                    }
+                    hash_ok = std::hint::black_box(diff) == 0;
+                }
+                if !hash_ok {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("POLICY_BLOCKED: session_token does not own SHM slot", ns), ns);
+                }
+                let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+                let mut cred_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+                // SAFETY: `cred`/`cred_len` are valid stack out-params for SO_PEERCRED on the
+                // authenticated UDS descriptor.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        caller_fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_PEERCRED,
+                        (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                        &mut cred_len,
+                    )
+                };
+                if rc != 0 || cred_len as usize != std::mem::size_of::<libc::ucred>() {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("SO_PEERCRED unavailable", ns), ns);
+                }
+                // SAFETY: `geteuid` is always safe to call.
+                let my_uid = unsafe { libc::geteuid() };
+                if cred.uid != my_uid {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("POLICY_BLOCKED: peer uid mismatch", ns), ns);
+                }
+                let Ok(dup_fd) = arena.dup_fd_cloexec() else {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("failed duplicating sealed memfd", ns), ns);
+                };
+                state.pending_response_fd = Some(dup_fd);
+                {
+                    let mut mux = lock_or_recover(&state.shared.shm_mux, &state.shared.lock_poison_recoveries);
+                    mux.bind_peer_identity(slot_id, cred.pid as u32, cred.uid);
+                    mux.mark_client_attached(slot_id);
+                }
+                let next_seq = arena.req_slot().seq.load(Ordering::Acquire) + 1;
+                MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("attached".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("slot_id".into()), MsgValue::Uint(slot_id as u64)),
+                    (MsgValue::Str("shm_transport".into()), MsgValue::Str("memfd".into())),
+                    (
+                        MsgValue::Str("shm_mac_key".into()),
+                        MsgValue::Str(mac_key.map(|k| shm_mac_key_to_hex(&k)).unwrap_or_default()),
+                    ),
+                    (MsgValue::Str("shm_name".into()), MsgValue::Str(String::new())),
+                    (MsgValue::Str("shm_bytes".into()), MsgValue::Uint(SHM_ARENA_BYTES as u64)),
+                    (MsgValue::Str("req_offset".into()), MsgValue::Uint(SHM_REQ_OFFSET as u64)),
+                    (MsgValue::Str("resp_offset".into()), MsgValue::Uint(SHM_RESP_OFFSET as u64)),
+                    (
+                        MsgValue::Str("slot_payload_cap".into()),
+                        MsgValue::Uint(SHM_SLOT_PAYLOAD_CAP as u64),
+                    ),
+                    (MsgValue::Str("next_seq".into()), MsgValue::Uint(next_seq)),
+                ])
+            } else {
+                match state.shared.shm {
             Some(ref arena) => match state.shared.acquire_shm_lease(caller_fd) {
                 Ok(lease_gen) => {
                     let next_seq = arena.req_slot().seq.load(Ordering::Acquire) + 1;
+                    let mut shm_transport = "posix_shm";
+                    let mut shm_mac_key_hex = String::new();
+                    let shm_name_out = arena.name().to_string();
+                    if arena.is_memfd() {
+                        let Ok(fresh_key) = generate_shm_mac_key() else {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response("failed generating SHM MAC key", ns), ns);
+                        };
+                        let Ok(dup_fd) = arena.dup_fd_cloexec() else {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response("failed duplicating sealed memfd", ns), ns);
+                        };
+                        arena.set_mac_key(Some(fresh_key));
+                        state.pending_response_fd = Some(dup_fd);
+                        shm_transport = "memfd";
+                        shm_mac_key_hex = shm_mac_key_to_hex(&fresh_key);
+                        // `shm_name` is an informational label only: the arena is an anonymous
+                        // sealed memfd and clients attach exclusively via the SCM_RIGHTS fd.
+                    }
                     MsgValue::Map(vec![
                         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                         (MsgValue::Str("attached".into()), MsgValue::Bool(true)),
                         (MsgValue::Str("lease_generation".into()), MsgValue::Uint(lease_gen)),
-                        (MsgValue::Str("shm_name".into()), MsgValue::Str(arena.name().to_string())),
+                        (MsgValue::Str("shm_transport".into()), MsgValue::Str(shm_transport.into())),
+                        (MsgValue::Str("shm_mac_key".into()), MsgValue::Str(shm_mac_key_hex)),
+                        (MsgValue::Str("shm_name".into()), MsgValue::Str(shm_name_out)),
                         (MsgValue::Str("shm_bytes".into()), MsgValue::Uint(SHM_ARENA_BYTES as u64)),
                         (MsgValue::Str("req_offset".into()), MsgValue::Uint(SHM_REQ_OFFSET as u64)),
                         (MsgValue::Str("resp_offset".into()), MsgValue::Uint(SHM_RESP_OFFSET as u64)),
@@ -1816,6 +2472,8 @@ fn dispatch_rpc(
             None => {
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("SHM arena disabled on this daemon", ns), ns);
+            }
+                }
             }
         },
         "set_workspace_root" => {
@@ -1844,6 +2502,8 @@ fn dispatch_rpc(
                 {
                     let _ = state.shared.cancel_reindex(Some(&old));
                 }
+                lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries)
+                    .trust_workspace(&canon);
                 MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                     (MsgValue::Str("recovered_transactions".into()), MsgValue::Uint(0)),
@@ -2284,6 +2944,26 @@ fn dispatch_rpc(
                     (MsgValue::Str("op_hash".into()), MsgValue::Str(op.op_hash)),
                     (MsgValue::Str("tree_hash".into()), MsgValue::Str(op.tree_hash)),
                     (MsgValue::Str("ast_merkle_hash".into()), MsgValue::Str(op.ast_merkle_hash)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "vcs_reanchor" => {
+            let Some(repo_root) = as_str(map_get(params, "repo_root"))
+                .or_else(|| as_str(map_get(params, "workspace_root")))
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'repo_root'", ns), ns);
+            };
+            match state.vcs.reanchor_repo(Path::new(repo_root)) {
+                Ok(op) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("op".into()), op_record_to_msg(&op)),
+                    (MsgValue::Str("op_hash".into()), MsgValue::Str(op.op_hash)),
+                    (MsgValue::Str("tree_hash".into()), MsgValue::Str(op.tree_hash)),
                 ]),
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
@@ -3399,15 +4079,18 @@ fn dispatch_rpc(
                 .supervisor
                 .spawn_shell_profile(cwd.as_deref(), cols, rows, shell_profile.as_deref())
             {
-                Ok(info) => MsgValue::Map(vec![
-                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
-                    (MsgValue::Str("job_id".into()), MsgValue::Uint(info.job_id)),
-                    (MsgValue::Str("pid".into()), MsgValue::Int(info.pid as i64)),
-                    (MsgValue::Str("tool".into()), MsgValue::Str(info.tool)),
-                    (MsgValue::Str("tier".into()), MsgValue::Uint(info.tier as u64)),
-                    (MsgValue::Str("sha256".into()), MsgValue::Str(info.sha256)),
-                    (MsgValue::Str("use_pty".into()), MsgValue::Bool(info.use_pty)),
-                ]),
+                Ok(info) => {
+                    state.shared.record_job_owner(info.job_id, session_token);
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("job_id".into()), MsgValue::Uint(info.job_id)),
+                        (MsgValue::Str("pid".into()), MsgValue::Int(info.pid as i64)),
+                        (MsgValue::Str("tool".into()), MsgValue::Str(info.tool)),
+                        (MsgValue::Str("tier".into()), MsgValue::Uint(info.tier as u64)),
+                        (MsgValue::Str("sha256".into()), MsgValue::Str(info.sha256)),
+                        (MsgValue::Str("use_pty".into()), MsgValue::Bool(info.use_pty)),
+                    ])
+                }
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
                     let code = match e {
@@ -3480,15 +4163,18 @@ fn dispatch_rpc(
                 )
             };
             match spawn_res {
-                Ok(info) => MsgValue::Map(vec![
-                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
-                    (MsgValue::Str("job_id".into()), MsgValue::Uint(info.job_id)),
-                    (MsgValue::Str("pid".into()), MsgValue::Int(info.pid as i64)),
-                    (MsgValue::Str("tool".into()), MsgValue::Str(info.tool)),
-                    (MsgValue::Str("tier".into()), MsgValue::Uint(info.tier as u64)),
-                    (MsgValue::Str("sha256".into()), MsgValue::Str(info.sha256)),
-                    (MsgValue::Str("use_pty".into()), MsgValue::Bool(info.use_pty)),
-                ]),
+                Ok(info) => {
+                    state.shared.record_job_owner(info.job_id, session_token);
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("job_id".into()), MsgValue::Uint(info.job_id)),
+                        (MsgValue::Str("pid".into()), MsgValue::Int(info.pid as i64)),
+                        (MsgValue::Str("tool".into()), MsgValue::Str(info.tool)),
+                        (MsgValue::Str("tier".into()), MsgValue::Uint(info.tier as u64)),
+                        (MsgValue::Str("sha256".into()), MsgValue::Str(info.sha256)),
+                        (MsgValue::Str("use_pty".into()), MsgValue::Bool(info.use_pty)),
+                    ])
+                }
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
                     let code = match e {
@@ -3662,11 +4348,26 @@ fn dispatch_rpc(
             }
         }
         "job_list" => {
+            let (caller_sid, caller_root, _, _, caller_tier) =
+                state.shared.caller_identity(session_token);
+            let is_admin = caller_tier.at_least(RdeTier::Tier3Commit);
+            let owners = lock_or_recover(&state.shared.job_owners, &state.shared.lock_poison_recoveries);
             let list: Vec<MsgValue> = state
                 .shared
                 .supervisor
                 .list_jobs()
                 .into_iter()
+                .filter(|j| {
+                    is_admin
+                        || owners.get(&j.job_id).is_some_and(|(osid, oroot)| {
+                            SharedKernelContext::is_same_owner(
+                                &caller_sid,
+                                &caller_root,
+                                osid,
+                                oroot,
+                            )
+                        })
+                })
                 .map(|j| {
                     MsgValue::Map(vec![
                         (MsgValue::Str("job_id".into()), MsgValue::Uint(j.job_id)),
@@ -4056,7 +4757,9 @@ fn dispatch_rpc(
             let ws_root = as_str(map_get(params, "workspace_root")).map(PathBuf::from);
             let target_path = as_str(map_get(params, "target_path"));
             let base_content = as_str(map_get(params, "base_content"));
-            let allow_agents = matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
+            // Both daemon-level policy AND explicit client opt-in are required (fail closed).
+            let allow_agents = state.shared.agents_enabled.load(Ordering::Acquire)
+                && matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
             let timeout_ms = as_u64(map_get(params, "timeout_ms")).unwrap_or(5000);
             match run_synthesis_plugin(
                 plugin_path,
@@ -4116,7 +4819,9 @@ fn dispatch_rpc(
             let recipe_id = as_str(map_get(params, "recipe_id")).unwrap_or("premise_ffi_audit_synth");
             let goal = as_str(map_get(params, "goal")).unwrap_or("");
             let target_path = as_str(map_get(params, "target_path"));
-            let allow_agents = matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
+            let daemon_agents = state.shared.agents_enabled.load(Ordering::Acquire);
+            let allow_agents = daemon_agents
+                && matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
             let use_agent_plugin =
                 matches!(map_get(params, "use_agent_plugin"), Some(MsgValue::Bool(true)));
             let run_all = !matches!(map_get(params, "run_all"), Some(MsgValue::Bool(false)));
@@ -4371,7 +5076,9 @@ fn dispatch_rpc(
                     .collect(),
                 _ => Vec::new(),
             };
-            let allow_agents = matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
+            let daemon_agents = state.shared.agents_enabled.load(Ordering::Acquire);
+            let allow_agents = daemon_agents
+                && matches!(map_get(params, "allow_agents"), Some(MsgValue::Bool(true)));
             let mut eng = lock_or_recover(&state.shared.pipeline, &state.shared.lock_poison_recoveries);
             match eng.attach_agent(agent_name, caps, allow_agents) {
                 Ok(sess) => agent_session_to_msg(Some(&sess)),
@@ -4412,9 +5119,14 @@ fn dispatch_rpc(
                 return (err_response("missing 'workspace_root'", ns), ns);
             };
             let goal = as_str(map_get(params, "goal")).unwrap_or("NMI co-processor proposal");
-            let allow_agents_opt = match map_get(params, "allow_agents") {
-                Some(MsgValue::Bool(b)) => Some(*b),
-                _ => None,
+            let daemon_agents = state.shared.agents_enabled.load(Ordering::Acquire);
+            let allow_agents_opt = if !daemon_agents {
+                Some(false)
+            } else {
+                match map_get(params, "allow_agents") {
+                    Some(MsgValue::Bool(b)) => Some(*b),
+                    _ => None,
+                }
             };
             let Some(MsgValue::Array(raw_patches)) = map_get(params, "patches") else {
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -4801,6 +5513,7 @@ fn dispatch_rpc(
                 &bps,
             ) {
                 Ok(r) => {
+                    state.shared.record_debug_owner(&r.session_id, session_token);
                     let bp_arr: Vec<MsgValue> = r
                         .breakpoints
                         .into_iter()
@@ -5343,12 +6056,25 @@ fn dispatch_rpc(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let staging = matches!(map_get(params, "staging"), Some(MsgValue::Bool(true)));
-            let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
+            if let Err(pb) = state.shared.check_bind_resources_owner_or_admin(
+                session_token,
+                "surface_open",
+                job_id,
+                debug_session_id.as_deref(),
+                rde_session_id.as_deref(),
+            ) {
+                state.shared.emit_policy_blocked_pb(&pb);
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
+            let (caller_sid, caller_root, actor_id, _, _) =
+                state.shared.caller_identity(session_token);
             match state.shared.surfaces.open_surface(SurfaceOpenSpec {
                 kind,
                 window_id,
                 title,
                 owner_actor: actor_id,
+                owner_session_id: caller_sid,
+                owner_root_authority_id: caller_root,
                 workspace_root,
                 file_path,
                 lsp_uri,
@@ -5376,6 +6102,17 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'surface_id'", ns), ns);
             };
+            if let Some(rec) = state.shared.surfaces.get(surface_id)
+                && let Err(pb) = state.shared.check_surface_owner_or_admin(
+                    session_token,
+                    &rec,
+                    "surface_commit",
+                    "committing another actor's surface",
+                )
+            {
+                state.shared.emit_policy_blocked_pb(&pb);
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
             match state.shared.surfaces.commit_surface(surface_id) {
                 Ok(rec) => MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -5396,6 +6133,17 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'surface_id'", ns), ns);
             };
+            if let Some(rec) = state.shared.surfaces.get(surface_id)
+                && let Err(pb) = state.shared.check_surface_owner_or_admin(
+                    session_token,
+                    &rec,
+                    "surface_bind_resource",
+                    "binding resources on another actor's surface",
+                )
+            {
+                state.shared.emit_policy_blocked_pb(&pb);
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
             let patch = SurfaceResourcePatch {
                 title: as_str(map_get(params, "title")).map(str::to_string),
                 workspace_root: as_str(map_get(params, "workspace_root")).map(str::to_string),
@@ -5405,7 +6153,20 @@ fn dispatch_rpc(
                 debug_session_id: as_str(map_get(params, "debug_session_id")).map(str::to_string),
                 rde_session_id: as_str(map_get(params, "rde_session_id")).map(str::to_string),
             };
-            match state.shared.surfaces.bind_resource(surface_id, patch) {
+            if let Err(pb) = state.shared.check_bind_resources_owner_or_admin(
+                session_token,
+                "surface_bind_resource",
+                patch.job_id,
+                patch.debug_session_id.as_deref(),
+                patch.rde_session_id.as_deref(),
+            ) {
+                state.shared.emit_policy_blocked_pb(&pb);
+                return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
+            let (caller_sid, caller_root, caller_actor, _, caller_tier) =
+                state.shared.caller_identity(session_token);
+            let caller = SurfaceCaller::new(caller_sid, caller_actor, caller_root, caller_tier);
+            match state.shared.surfaces.bind_resource(surface_id, patch, &caller) {
                 Ok(rec) => MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                     (MsgValue::Str("surface".into()), surface_record_to_msg(&rec)),
@@ -5423,25 +6184,30 @@ fn dispatch_rpc(
             };
             let force_kill = method == "surface_kill"
                 || matches!(map_get(params, "force"), Some(MsgValue::Bool(true)));
-            if force_kill
-                && let Some(rec) = state.shared.surfaces.get(surface_id)
-            {
-                let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
-                if rec.owner_actor != caller_actor && caller_actor != "local-operator"
-                    && let Err(pb) = state.shared.rbac.enforce_min_tier(
-                        session_token,
-                        "surface_kill",
-                        RdeTier::Tier3Commit,
-                        "killing another actor's surface",
-                    )
-                {
+            if let Some(rec) = state.shared.surfaces.get(surface_id) {
+                let reason = if force_kill {
+                    "killing another actor's surface"
+                } else {
+                    "closing another actor's surface"
+                };
+                if let Err(pb) = state.shared.check_surface_owner_or_admin(
+                    session_token,
+                    &rec,
+                    method,
+                    reason,
+                ) {
+                    state.shared.emit_policy_blocked_pb(&pb);
                     return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
                 }
             }
+            let (caller_sid, caller_root, caller_actor, _, caller_tier) =
+                state.shared.caller_identity(session_token);
+            let caller = SurfaceCaller::new(caller_sid, caller_actor, caller_root, caller_tier);
             let shared_ref = &state.shared;
-            match shared_ref.surfaces.close_or_kill(
+            match shared_ref.surfaces.close_or_kill_authorized(
                 surface_id,
                 force_kill,
+                &caller,
                 &shared_ref.supervisor,
                 &shared_ref.debugger,
                 &shared_ref.rbac,
@@ -5488,12 +6254,28 @@ fn dispatch_rpc(
         "surface_list" => {
             let include_closed =
                 matches!(map_get(params, "include_closed"), Some(MsgValue::Bool(true)));
+            let (caller_sid, caller_root, _, _, caller_tier) =
+                state.shared.caller_identity(session_token);
+            let is_admin = caller_tier.at_least(RdeTier::Tier3Commit);
             let items: Vec<MsgValue> = state
                 .shared
                 .surfaces
                 .list_surfaces(include_closed)
                 .iter()
-                .map(surface_record_to_msg)
+                .map(|rec| {
+                    if is_admin
+                        || SharedKernelContext::is_same_owner(
+                            &caller_sid,
+                            &caller_root,
+                            &rec.owner_session_id,
+                            &rec.owner_root_authority_id,
+                        )
+                    {
+                        surface_record_to_msg(rec)
+                    } else {
+                        surface_record_to_msg_redacted(rec)
+                    }
+                })
                 .collect();
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -5566,14 +6348,13 @@ fn dispatch_rpc(
                 }
                 Err(e) => {
                     if e.code == "POLICY_BLOCKED" {
-                        let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                         state
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_create", &e.message);
                         state
                             .shared
-                            .emit_policy_blocked(&actor_id, "crud_create", &e.message);
+                            .emit_policy_blocked_for_token(session_token, "crud_create", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5696,14 +6477,13 @@ fn dispatch_rpc(
                 }
                 Err(e) => {
                     if e.code == "POLICY_BLOCKED" {
-                        let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                         state
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_update", &e.message);
                         state
                             .shared
-                            .emit_policy_blocked(&actor_id, "crud_update", &e.message);
+                            .emit_policy_blocked_for_token(session_token, "crud_update", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5751,14 +6531,13 @@ fn dispatch_rpc(
                 }
                 Err(e) => {
                     if e.code == "POLICY_BLOCKED" {
-                        let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                         state
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_rename", &e.message);
                         state
                             .shared
-                            .emit_policy_blocked(&actor_id, "crud_rename", &e.message);
+                            .emit_policy_blocked_for_token(session_token, "crud_rename", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5824,7 +6603,7 @@ fn dispatch_rpc(
                             .record_policy_blocked(session_token, "crud_delete", &e.message);
                         state
                             .shared
-                            .emit_policy_blocked(&actor_id, "crud_delete", &e.message);
+                            .emit_policy_blocked_for_token(session_token, "crud_delete", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5878,14 +6657,13 @@ fn dispatch_rpc(
                 }
                 Err(e) => {
                     if e.code == "POLICY_BLOCKED" {
-                        let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
                         state
                             .shared
                             .rbac
                             .record_policy_blocked(session_token, "crud_restore", &e.message);
                         state
                             .shared
-                            .emit_policy_blocked(&actor_id, "crud_restore", &e.message);
+                            .emit_policy_blocked_for_token(session_token, "crud_restore", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (crud_err_to_msg(e, ns), ns);
@@ -5963,10 +6741,32 @@ fn dispatch_rpc(
                     "deploy=true local CD promotion",
                 )
             {
-                state
-                    .shared
-                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+                state.shared.emit_policy_blocked_pb(&pb);
                 return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
+            }
+            if deploy {
+                if let Ok(canon_ws) = fs::canonicalize(Path::new(ws)) {
+                    match state.shared.mde_policy.sovereignty_status(&canon_ws) {
+                        Ok(st) if st.kill_switch_active => {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            let detail = format!(
+                                "Sovereignty Kill-Switch ACTIVE ({}): CD promotion blocked",
+                                st.reason
+                            );
+                            state.shared.rbac.record_policy_blocked(
+                                session_token,
+                                "cicd_run_start",
+                                &detail,
+                            );
+                            return policy_blocked_response(detail, ns);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response(e.to_string(), ns), ns);
+                        }
+                    }
+                }
             }
             let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
             match state
@@ -6071,6 +6871,41 @@ fn dispatch_rpc(
                 }
             }
         }
+        "cicd_verify_release" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(release_id) = as_str(map_get(params, "release_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'release_id'", ns), ns);
+            };
+            match verify_local_release(Path::new(ws), release_id) {
+                Ok(rep) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("release_id".into()), MsgValue::Str(rep.release_id)),
+                    (MsgValue::Str("verified".into()), MsgValue::Bool(rep.verified)),
+                    (MsgValue::Str("blake3_valid".into()), MsgValue::Bool(rep.blake3_valid)),
+                    (MsgValue::Str("db_ledger_valid".into()), MsgValue::Bool(rep.db_ledger_valid)),
+                    (MsgValue::Str("pq_valid".into()), MsgValue::Bool(rep.pq_valid)),
+                    (MsgValue::Str("pq_alg".into()), MsgValue::Str(rep.pq_alg)),
+                    (
+                        MsgValue::Str("pq_public_fingerprint".into()),
+                        MsgValue::Str(rep.pq_public_fingerprint),
+                    ),
+                    (MsgValue::Str("bundle_hash".into()), MsgValue::Str(rep.bundle_hash)),
+                    (
+                        MsgValue::Str("verified_artifacts".into()),
+                        MsgValue::Uint(rep.verified_artifacts as u64),
+                    ),
+                    (MsgValue::Str("detail".into()), MsgValue::Str(rep.detail)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (ci_err_to_msg(e, ns), ns);
+                }
+            }
+        }
         "cicd_rollback" => {
             let Some(ws) = as_str(map_get(params, "workspace_root")) else {
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -6080,6 +6915,28 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'release_id'", ns), ns);
             };
+            if let Ok(canon_ws) = fs::canonicalize(Path::new(ws)) {
+                match state.shared.mde_policy.sovereignty_status(&canon_ws) {
+                    Ok(st) if st.kill_switch_active => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        let detail = format!(
+                            "Sovereignty Kill-Switch ACTIVE ({}): CD rollback blocked",
+                            st.reason
+                        );
+                        state.shared.rbac.record_policy_blocked(
+                            session_token,
+                            "cicd_rollback",
+                            &detail,
+                        );
+                        return policy_blocked_response(detail, ns);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(e.to_string(), ns), ns);
+                    }
+                }
+            }
             match rollback_local_release(Path::new(ws), release_id) {
                 Ok(res) => {
                     let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
@@ -6087,9 +6944,10 @@ fn dispatch_rpc(
                         session_token,
                         "cicd_rollback",
                         &format!(
-                            "release={} verified_artifacts={} bundle={}",
+                            "release={} verified_artifacts={} pq={} bundle={}",
                             res.release_id,
                             res.verified_artifacts,
+                            res.pq_verified,
                             &res.bundle_hash[..res.bundle_hash.len().min(12)]
                         ),
                     );
@@ -6105,6 +6963,11 @@ fn dispatch_rpc(
                         (
                             MsgValue::Str("verified_artifacts".into()),
                             MsgValue::Uint(res.verified_artifacts as u64),
+                        ),
+                        (MsgValue::Str("pq_verified".into()), MsgValue::Bool(res.pq_verified)),
+                        (
+                            MsgValue::Str("pq_public_fingerprint".into()),
+                            MsgValue::Str(res.pq_public_fingerprint),
                         ),
                     ])
                 }
@@ -6191,12 +7054,27 @@ fn dispatch_rpc(
                 topics_opt.as_deref(),
                 sub_id,
             );
+            let evicted_total = state.shared.bus.evicted_total();
+            if let Some(sid) = sub_id
+                && let Some(gap) = state.shared.bus.take_drop_gap(sid)
+            {
+                state.shared.rbac.record_audit_event(
+                    session_token,
+                    "bus_poll_events",
+                    &format!(
+                        "cursor_seq={since_seq} oldest_seq={} dropped_delta={}",
+                        gap.oldest_seq, gap.dropped_delta
+                    ),
+                );
+            }
+            debug_assert!(state.shared.bus.loss_ledger().is_consistent());
             let evs: Vec<MsgValue> = res.events.iter().map(bus_envelope_to_msg).collect();
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("latest_seq".into()), MsgValue::Uint(res.latest_seq)),
                 (MsgValue::Str("oldest_seq".into()), MsgValue::Uint(res.oldest_seq)),
                 (MsgValue::Str("dropped_events".into()), MsgValue::Uint(res.dropped_events)),
+                (MsgValue::Str("evicted_total".into()), MsgValue::Uint(evicted_total)),
                 (
                     MsgValue::Str("active_subscribers".into()),
                     MsgValue::Uint(res.active_subscribers as u64),
@@ -6215,11 +7093,31 @@ fn dispatch_rpc(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'rel_path'", ns), ns);
             };
+            let Ok(canon_ws) = fs::canonicalize(Path::new(ws)) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("invalid workspace_root", ns), ns);
+            };
+            if !canon_ws.is_dir() || is_unbounded_workspace_root(&canon_ws) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response("unbounded workspace_root rejected", ns);
+            }
+            let rel_p = Path::new(rel_path);
+            if rel_path.is_empty()
+                || rel_p.is_absolute()
+                || rel_p.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response("rel_path must be confined inside workspace_root", ns);
+            }
             let (_, actor_id, _, _) = state.shared.rbac.resolve_actor(session_token);
-            let ws_clean = fs::canonicalize(Path::new(ws))
-                .unwrap_or_else(|_| PathBuf::from(ws))
-                .to_string_lossy()
-                .into_owned();
+            let ws_clean = canon_ws.to_string_lossy().into_owned();
             let seq = state.shared.bus.publish(
                 BusTopic::EditorFocus,
                 &actor_id,
@@ -6250,6 +7148,34 @@ fn dispatch_rpc(
             let st = state.shared.ring1.status();
             ring1_status_to_msg(&st, None)
         }
+        "rde_optimizer_plan" => {
+            let mut hints = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "tasks") {
+                for item in arr {
+                    if let MsgValue::Map(m) = item {
+                        let task_id = as_str(map_get(m, "task_id")).unwrap_or("").to_string();
+                        if task_id.is_empty() {
+                            continue;
+                        }
+                        let estimated_cost_ms = as_u64(map_get(m, "estimated_cost_ms")).unwrap_or(100);
+                        let thermal_weight = as_u64(map_get(m, "thermal_weight"))
+                            .unwrap_or(2)
+                            .clamp(1, 3) as u8;
+                        let critical_path_depth = as_u64(map_get(m, "critical_path_depth"))
+                            .unwrap_or(1)
+                            .clamp(1, 1024) as u32;
+                        hints.push(OptimizerTaskHint {
+                            task_id,
+                            estimated_cost_ms,
+                            thermal_weight,
+                            critical_path_depth,
+                        });
+                    }
+                }
+            }
+            let plan = state.shared.ring1.compute_optimizer_plan(&hints, !hints.is_empty());
+            optimizer_plan_to_msg(&plan)
+        }
         "ring1_inject_test_panic" => {
             let before = state.shared.ring1.status().isolated_panics;
             let st = state.shared.ring1.inject_test_panic();
@@ -6263,6 +7189,474 @@ fn dispatch_rpc(
                 ),
             );
             ring1_status_to_msg(&st, Some(recovered))
+        }
+        "ring1_probe_seccomp" => match state.shared.ring1.probe_worker_seccomp() {
+            Ok((e_inet, e_unix, e_x32, e_unlink)) => MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("af_inet_errno".into()), MsgValue::Int(e_inet as i64)),
+                (MsgValue::Str("af_unix_errno".into()), MsgValue::Int(e_unix as i64)),
+                (MsgValue::Str("x32_errno".into()), MsgValue::Int(e_x32 as i64)),
+                (MsgValue::Str("unlinkat_errno".into()), MsgValue::Int(e_unlink as i64)),
+                (
+                    MsgValue::Str("all_eperm".into()),
+                    MsgValue::Bool(
+                        e_inet == libc::EPERM
+                            && e_unix == libc::EPERM
+                            && e_x32 == libc::EPERM
+                            && e_unlink == libc::EPERM,
+                    ),
+                ),
+            ]),
+            Err(e) => {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(e, ns), ns);
+            }
+        },
+        "ring1_kill_respawn_test" => match state.shared.ring1.kill_isolated_worker_for_test() {
+            Ok((old_pid, new_pid, respawns)) => {
+                state.shared.rbac.record_audit_event(
+                    session_token,
+                    "ring1_kill_respawn_test",
+                    &format!("old_pid={old_pid} new_pid={new_pid} respawns={respawns}"),
+                );
+                MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("old_pid".into()), MsgValue::Uint(old_pid as u64)),
+                    (MsgValue::Str("new_pid".into()), MsgValue::Uint(new_pid as u64)),
+                    (MsgValue::Str("worker_respawns".into()), MsgValue::Uint(respawns)),
+                ])
+            }
+            Err(e) => {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(e, ns), ns);
+            }
+        },
+        "ring1_neuro_symbolic_analyze" => {
+            let mut tuples = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "violations") {
+                for item in arr.iter().take(64) {
+                    if let MsgValue::Map(m) = item {
+                        tuples.push((
+                            as_str(map_get(m, "code")).unwrap_or("").to_string(),
+                            as_str(map_get(m, "severity")).unwrap_or("HIGH").to_string(),
+                            as_str(map_get(m, "from_node")).unwrap_or("").to_string(),
+                            as_str(map_get(m, "to_node")).unwrap_or("").to_string(),
+                            as_str(map_get(m, "detail")).unwrap_or("").to_string(),
+                        ));
+                    }
+                }
+            }
+            let proposals = state.shared.ring1.analyze_cross_domain_violations(&tuples);
+            let arr: Vec<MsgValue> = proposals
+                .into_iter()
+                .map(|p| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("violation_code".into()), MsgValue::Str(p.violation_code)),
+                        (MsgValue::Str("target_node".into()), MsgValue::Str(p.target_node)),
+                        (MsgValue::Str("severity".into()), MsgValue::Str(p.severity)),
+                        (MsgValue::Str("proposed_tier".into()), MsgValue::Str(p.proposed_tier)),
+                        (MsgValue::Str("action_summary".into()), MsgValue::Str(p.action_summary)),
+                        (MsgValue::Str("patch_guidance".into()), MsgValue::Str(p.patch_guidance)),
+                        (MsgValue::Str("proof_blake3".into()), MsgValue::Str(p.proof_blake3)),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("count".into()), MsgValue::Uint(arr.len() as u64)),
+                (MsgValue::Str("proposals".into()), MsgValue::Array(arr)),
+            ])
+        }
+
+        // =====================================================================
+        // M24 System 1 — Cryptographic M-of-N Quorum Quarantine Engine
+        // =====================================================================
+        "quorum_propose" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let kind_str = as_str(map_get(params, "kind")).unwrap_or("SwarmOverlayMerge");
+            let Some(kind) = QuorumKind::parse(kind_str) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid quorum kind '{kind_str}'"), ns), ns);
+            };
+            let overlay_ids: Vec<String> = match map_get(params, "overlay_ids") {
+                Some(MsgValue::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| as_str(Some(v)).map(str::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let required_m = as_u64(map_get(params, "required_m")).unwrap_or(2).min(255) as u8;
+            let eligible_n = as_u64(map_get(params, "eligible_n"))
+                .unwrap_or(u64::from(required_m))
+                .min(255) as u8;
+            let require_human_signer = match map_get(params, "require_human_signer") {
+                Some(MsgValue::Bool(b)) => *b,
+                _ => true,
+            };
+            let summary = as_str(map_get(params, "summary")).unwrap_or("");
+            let release_run_id = as_str(map_get(params, "release_run_id"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let deadline_ttl_ms = as_u64(map_get(params, "deadline_ttl_ms"));
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+
+            match state.shared.quorum.propose(
+                Path::new(ws),
+                kind,
+                &caller_actor,
+                overlay_ids,
+                required_m,
+                eligible_n,
+                require_human_signer,
+                summary,
+                release_run_id,
+                deadline_ttl_ms,
+            ) {
+                Ok(prop) => {
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "quorum_propose",
+                        &format!(
+                            "proposal={} kind={} {}-of-{} hash={}",
+                            prop.proposal_id,
+                            prop.kind.as_str(),
+                            prop.required_m,
+                            prop.eligible_n,
+                            &prop.payload_blake3[..prop.payload_blake3.len().min(12)]
+                        ),
+                    );
+                    quorum_proposal_to_msg(&prop)
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" || e.code == "PREMISE_BLOCKED" {
+                        state.shared.rbac.record_policy_blocked(
+                            session_token,
+                            "quorum_propose",
+                            &e.message,
+                        );
+                        state
+                            .shared
+                            .emit_policy_blocked_for_token(session_token, "quorum_propose", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (quorum_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "quorum_attest" => {
+            let Some(proposal_id) = as_str(map_get(params, "proposal_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'proposal_id'", ns), ns);
+            };
+            let Some(decision) = as_str(map_get(params, "decision")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'decision'", ns), ns);
+            };
+            let reason = as_str(map_get(params, "reason")).unwrap_or("");
+            let (_, caller_actor, _, _) =
+                state.shared.rbac.resolve_actor(session_token);
+
+            match state.shared.quorum.attest_with_token(
+                proposal_id,
+                session_token,
+                decision,
+                reason,
+            ) {
+                Ok(prop) => {
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "quorum_attest",
+                        &format!(
+                            "proposal={} actor={} decision={} state={}",
+                            prop.proposal_id,
+                            caller_actor,
+                            decision,
+                            prop.state.as_str()
+                        ),
+                    );
+                    quorum_proposal_to_msg(&prop)
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state.shared.rbac.record_policy_blocked(
+                            session_token,
+                            "quorum_attest",
+                            &e.message,
+                        );
+                        state
+                            .shared
+                            .emit_policy_blocked_for_token(session_token, "quorum_attest", &e.message);
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (quorum_err_to_msg(e, ns), ns);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (quorum_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "quorum_commit" => {
+            let Some(proposal_id) = as_str(map_get(params, "proposal_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'proposal_id'", ns), ns);
+            };
+            let commit_message = as_str(map_get(params, "commit_message")).filter(|s| !s.is_empty());
+            let (_, caller_actor, _, caller_tier) = state.shared.rbac.resolve_actor(session_token);
+
+            // Serialize disk mutation per workspace root via transaction_mutex
+            let prop_preview = state.shared.quorum.get_proposal(proposal_id);
+            if let Some(ref p) = prop_preview
+                && p.kind == QuorumKind::CiCdReleasePromote
+                && let Ok(canon_ws) = fs::canonicalize(Path::new(&p.workspace_root))
+            {
+                match state.shared.mde_policy.sovereignty_status(&canon_ws) {
+                    Ok(st) if st.kill_switch_active => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        let detail = format!(
+                            "Sovereignty Kill-Switch ACTIVE ({}): quorum CI/CD release promotion blocked",
+                            st.reason
+                        );
+                        state.shared.rbac.record_policy_blocked(
+                            session_token,
+                            "quorum_commit",
+                            &detail,
+                        );
+                        return policy_blocked_response(detail, ns);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(e.to_string(), ns), ns);
+                    }
+                }
+            }
+            let ws_lock = prop_preview
+                .map(|p| state.shared.transaction_mutex(Path::new(&p.workspace_root)));
+            let _tx_guard = ws_lock
+                .as_ref()
+                .map(|m| lock_or_recover(m.as_ref(), &state.shared.lock_poison_recoveries));
+
+            match state.shared.quorum.commit(
+                proposal_id,
+                &caller_actor,
+                caller_tier,
+                commit_message,
+                &state.shared.premise_sha256_hex,
+            ) {
+                Ok(outcome) => {
+                    let ws_root = PathBuf::from(&outcome.proposal.workspace_root);
+                    for rel in &outcome.written_rel_paths {
+                        let abs = ws_root.join(rel);
+                        state
+                            .buffer_cache
+                            .remove(&abs.to_string_lossy().into_owned());
+                    }
+                    state.shared.fs_generation.fetch_add(1, Ordering::AcqRel);
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "quorum_commit",
+                        &format!(
+                            "proposal={} tx={} signers={}",
+                            outcome.proposal.proposal_id,
+                            outcome.commit_tx_hash,
+                            outcome.proposal.approver_ids().join(",")
+                        ),
+                    );
+                    let mut m = match quorum_proposal_to_msg(&outcome.proposal) {
+                        MsgValue::Map(v) => v,
+                        _ => Vec::new(),
+                    };
+                    m.push((MsgValue::Str("committed".into()), MsgValue::Bool(true)));
+                    m.push((
+                        MsgValue::Str("written_files".into()),
+                        MsgValue::Array(
+                            outcome
+                                .written_rel_paths
+                                .into_iter()
+                                .map(MsgValue::Str)
+                                .collect(),
+                        ),
+                    ));
+                    if let Some(rel_id) = outcome.release_id {
+                        m.push((MsgValue::Str("release_id".into()), MsgValue::Str(rel_id)));
+                    }
+                    MsgValue::Map(m)
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" || e.code == "PREMISE_BLOCKED" {
+                        state.shared.rbac.record_policy_blocked(
+                            session_token,
+                            "quorum_commit",
+                            &e.message,
+                        );
+                        state
+                            .shared
+                            .emit_policy_blocked_for_token(session_token, "quorum_commit", &e.message);
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (quorum_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "quorum_abort_committing" => {
+            let Some(proposal_id) = as_str(map_get(params, "proposal_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'proposal_id'", ns), ns);
+            };
+            let reason = as_str(map_get(params, "reason")).unwrap_or("operator abort orphaned COMMITTING");
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            match state
+                .shared
+                .quorum
+                .abort_committing(proposal_id, &caller_actor, caller_tier, reason)
+            {
+                Ok(prop) => quorum_proposal_to_msg(&prop),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (quorum_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "quorum_list" => {
+            let ws_filter = as_str(map_get(params, "workspace_root")).filter(|s| !s.is_empty());
+            let list = state.shared.quorum.list_proposals(ws_filter.map(Path::new));
+            let arr: Vec<MsgValue> = list.iter().map(quorum_proposal_to_msg).collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("proposals".into()), MsgValue::Array(arr)),
+            ])
+        }
+        "quorum_get" => {
+            let Some(proposal_id) = as_str(map_get(params, "proposal_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'proposal_id'", ns), ns);
+            };
+            match state.shared.quorum.get_proposal(proposal_id) {
+                Some(prop) => quorum_proposal_to_msg(&prop),
+                None => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        quorum_err_to_msg(
+                            QuorumError::new(
+                                "NOT_FOUND",
+                                format!("quorum proposal not found: {proposal_id}"),
+                            ),
+                            ns,
+                        ),
+                        ns,
+                    );
+                }
+            }
+        }
+
+        // =====================================================================
+        // M24 System 2 — Multi-Actor SwarmPipeline DAG Orchestrator
+        // =====================================================================
+        "swarm_pipeline_run" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let spec_val = map_get(params, "spec").unwrap_or(req);
+            let spec = match parse_swarm_dag_spec(spec_val) {
+                Ok(s) => s,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (swarm_pipeline_err_to_msg(e, ns), ns);
+                }
+            };
+            let async_mode = matches!(map_get(params, "async"), Some(MsgValue::Bool(true)));
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            match state
+                .shared
+                .swarm_pipeline
+                .start_run(Path::new(ws), spec, &caller_actor, async_mode)
+            {
+                Ok(snap) => {
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "swarm_pipeline_run",
+                        &format!(
+                            "run_id={} status={} regime={} contained={}",
+                            snap.run_id,
+                            snap.status,
+                            snap.optimizer_regime,
+                            snap.contained_actors.len()
+                        ),
+                    );
+                    swarm_pipeline_run_to_msg(&snap)
+                }
+                Err(e) => {
+                    if e.code == "POLICY_BLOCKED" {
+                        state.shared.rbac.record_policy_blocked(
+                            session_token,
+                            "swarm_pipeline_run",
+                            &e.message,
+                        );
+                        state.shared.emit_policy_blocked_for_token(
+                            session_token,
+                            "swarm_pipeline_run",
+                            &e.message,
+                        );
+                    }
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (swarm_pipeline_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "swarm_pipeline_status" => {
+            let Some(run_id) = as_str(map_get(params, "run_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'run_id'", ns), ns);
+            };
+            match state.shared.swarm_pipeline.get_status(run_id) {
+                Some(snap) => swarm_pipeline_run_to_msg(&snap),
+                None => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        swarm_pipeline_err_to_msg(
+                            SwarmPipelineError::new(
+                                "NOT_FOUND",
+                                format!("swarm pipeline run not found: {run_id}"),
+                            ),
+                            ns,
+                        ),
+                        ns,
+                    );
+                }
+            }
+        }
+        "swarm_pipeline_list" => {
+            let ws_filter = as_str(map_get(params, "workspace_root")).filter(|s| !s.is_empty());
+            let runs = state
+                .shared
+                .swarm_pipeline
+                .list_runs(ws_filter.map(Path::new));
+            let arr: Vec<MsgValue> = runs.iter().map(swarm_pipeline_run_to_msg).collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("runs".into()), MsgValue::Array(arr)),
+            ])
+        }
+        "swarm_pipeline_cancel" => {
+            let Some(run_id) = as_str(map_get(params, "run_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'run_id'", ns), ns);
+            };
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            match state.shared.swarm_pipeline.cancel_run(run_id, &caller_actor) {
+                Ok(status) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("run_id".into()), MsgValue::Str(run_id.into())),
+                    (MsgValue::Str("status".into()), MsgValue::Str(status)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (swarm_pipeline_err_to_msg(e, ns), ns);
+                }
+            }
         }
 
         // =====================================================================
@@ -6306,7 +7700,7 @@ fn dispatch_rpc(
                             .record_policy_blocked(session_token, "vcs_overlay_open", &e.message);
                         state
                             .shared
-                            .emit_policy_blocked(&caller_actor, "vcs_overlay_open", &e.message);
+                            .emit_policy_blocked_for_token(session_token, "vcs_overlay_open", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (swarm_err_to_msg(e, ns), ns);
@@ -6336,9 +7730,7 @@ fn dispatch_rpc(
                     "write into another actor's overlay",
                 )
             {
-                state
-                    .shared
-                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+                state.shared.emit_policy_blocked_pb(&pb);
                 return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
             }
             match state
@@ -6362,7 +7754,7 @@ fn dispatch_rpc(
                             .record_policy_blocked(session_token, "vcs_overlay_put", &e.message);
                         state
                             .shared
-                            .emit_policy_blocked(&caller_actor, "vcs_overlay_put", &e.message);
+                            .emit_policy_blocked_for_token(session_token, "vcs_overlay_put", &e.message);
                     }
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (swarm_err_to_msg(e, ns), ns);
@@ -6415,9 +7807,7 @@ fn dispatch_rpc(
                     "discard another actor's overlay",
                 )
             {
-                state
-                    .shared
-                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+                state.shared.emit_policy_blocked_pb(&pb);
                 return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
             }
             match state
@@ -6463,9 +7853,7 @@ fn dispatch_rpc(
                     "apply=true canonical swarm merge",
                 )
             {
-                state
-                    .shared
-                    .emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+                state.shared.emit_policy_blocked_pb(&pb);
                 return policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64);
             }
 
@@ -6496,8 +7884,8 @@ fn dispatch_rpc(
                                 "vcs_overlay_merge_nway",
                                 &e.message,
                             );
-                            state.shared.emit_policy_blocked(
-                                &caller_actor,
+                            state.shared.emit_policy_blocked_for_token(
+                                session_token,
                                 "vcs_overlay_merge_nway",
                                 &e.message,
                             );
@@ -6809,6 +8197,3527 @@ fn dispatch_rpc(
                 ])
             }
         }
+        // ====================================================================
+        // M25 Maia Canonical IR & Dynamic Domain Modalities
+        // ====================================================================
+        "maia_ir_register_node" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(node_id) = as_str(map_get(params, "node_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'node_id'", ns), ns);
+            };
+            let workspace_rel = as_str(map_get(params, "workspace_rel")).unwrap_or("").to_string();
+            let symbol = as_str(map_get(params, "symbol")).unwrap_or(node_id).to_string();
+            let artifact_kind = match map_get(params, "artifact_kind") {
+                None => MaiaArtifactKind::Rust,
+                Some(v) => match as_str(Some(v)).and_then(MaiaArtifactKind::parse) {
+                    Some(k) => k,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'artifact_kind'", ns), ns);
+                    }
+                },
+            };
+            let abi_type = as_str(map_get(params, "abi_type")).unwrap_or("opaque").to_string();
+            let unit = match map_get(params, "unit") {
+                None => None,
+                Some(v) => match as_str(Some(v)) {
+                    Some("") => None,
+                    Some(u) => match PhysicalUnit::parse(u) {
+                        Ok(pu) => Some(pu),
+                        Err(e) => {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response(e.to_string(), ns), ns);
+                        }
+                    },
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'unit' type", ns), ns);
+                    }
+                },
+            };
+            let precision = match map_get(params, "precision") {
+                None => PrecisionClass::Opaque,
+                Some(v) => match as_str(Some(v)).and_then(PrecisionClass::parse) {
+                    Some(p) => p,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'precision'", ns), ns);
+                    }
+                },
+            };
+            let tolerance_abs = match map_get(params, "tolerance_abs") {
+                None => None,
+                Some(v) => match as_str(Some(v)).and_then(|s| s.parse::<f64>().ok()) {
+                    Some(t) if t.is_finite() && t >= 0.0 => Some(t),
+                    _ => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'tolerance_abs'", ns), ns);
+                    }
+                },
+            };
+            let metadata_blake3 = as_str(map_get(params, "metadata_blake3"))
+                .unwrap_or("")
+                .to_string();
+            match state.shared.maia_ir.register_node(
+                Path::new(ws),
+                MaiaNode {
+                    node_id: node_id.to_string(),
+                    workspace_rel,
+                    symbol,
+                    artifact_kind,
+                    abi_type,
+                    unit,
+                    precision,
+                    tolerance_abs,
+                    metadata_blake3,
+                },
+            ) {
+                Ok(n) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::MaiaIrUpdated,
+                        &caller_actor,
+                        format!("registered Maia IR node '{}'", n.node_id),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("node_id".into()), MsgValue::Str(n.node_id.clone())),
+                            (
+                                MsgValue::Str("artifact_kind".into()),
+                                MsgValue::Str(n.artifact_kind.as_str().into()),
+                            ),
+                        ]),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("node_id".into()), MsgValue::Str(n.node_id)),
+                        (
+                            MsgValue::Str("metadata_blake3".into()),
+                            MsgValue::Str(n.metadata_blake3),
+                        ),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "maia_ir_register_edge" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(from_node), Some(to_node)) = (
+                as_str(map_get(params, "from_node")),
+                as_str(map_get(params, "to_node")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing from_node/to_node", ns), ns);
+            };
+            let kind = match map_get(params, "kind") {
+                None => MaiaEdgeKind::FfiBinds,
+                Some(v) => match as_str(Some(v)).and_then(MaiaEdgeKind::parse) {
+                    Some(k) => k,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid Maia edge 'kind'", ns), ns);
+                    }
+                },
+            };
+            let contract_note = as_str(map_get(params, "contract_note")).unwrap_or("").to_string();
+            match state.shared.maia_ir.register_edge(
+                Path::new(ws),
+                MaiaEdge {
+                    from_node: from_node.to_string(),
+                    to_node: to_node.to_string(),
+                    kind,
+                    contract_note,
+                },
+            ) {
+                Ok(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("from_node".into()), MsgValue::Str(e.from_node)),
+                    (MsgValue::Str("to_node".into()), MsgValue::Str(e.to_node)),
+                    (MsgValue::Str("kind".into()), MsgValue::Str(e.kind.as_str().into())),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "maia_ir_verify" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (nodes_cnt, edges_cnt, anchor_mac) = match state.shared.maia_ir.list_graph(Path::new(ws)) {
+                Ok((n, e, a)) => (n.len(), e.len(), a),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            match state.shared.maia_ir.verify_cross_domain(Path::new(ws)) {
+                Ok(violations) => {
+                    let varr: Vec<MsgValue> = violations
+                        .iter()
+                        .map(|v| {
+                            let hint = state.shared.maia_ir.propose_repair_hint(v);
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("code".into()), MsgValue::Str(v.code.clone())),
+                                (MsgValue::Str("severity".into()), MsgValue::Str(v.severity.clone())),
+                                (MsgValue::Str("from_node".into()), MsgValue::Str(v.from_node.clone())),
+                                (MsgValue::Str("to_node".into()), MsgValue::Str(v.to_node.clone())),
+                                (MsgValue::Str("detail".into()), MsgValue::Str(v.detail.clone())),
+                                (MsgValue::Str("repair_hint".into()), MsgValue::Str(hint)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("node_count".into()), MsgValue::Uint(nodes_cnt as u64)),
+                        (MsgValue::Str("edge_count".into()), MsgValue::Uint(edges_cnt as u64)),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor_mac)),
+                        (MsgValue::Str("violation_count".into()), MsgValue::Uint(varr.len() as u64)),
+                        (MsgValue::Str("violations".into()), MsgValue::Array(varr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "maia_ir_blast_radius" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(root_node) = as_str(map_get(params, "root_node")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'root_node'", ns), ns);
+            };
+            let max_hops = as_u64(map_get(params, "max_hops")).unwrap_or(4) as usize;
+            match state
+                .shared
+                .maia_ir
+                .blast_radius(Path::new(ws), root_node, max_hops)
+            {
+                Ok(br) => {
+                    let imp: Vec<MsgValue> = br
+                        .impacted_nodes
+                        .into_iter()
+                        .map(|(nid, hops, kind)| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("node_id".into()), MsgValue::Str(nid)),
+                                (MsgValue::Str("hops".into()), MsgValue::Uint(hops as u64)),
+                                (MsgValue::Str("artifact_kind".into()), MsgValue::Str(kind)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("root_node".into()), MsgValue::Str(br.root_node)),
+                        (MsgValue::Str("max_hops".into()), MsgValue::Uint(br.max_hops as u64)),
+                        (MsgValue::Str("impacted_nodes".into()), MsgValue::Array(imp)),
+                        (
+                            MsgValue::Str("violation_count".into()),
+                            MsgValue::Uint(br.violations.len() as u64),
+                        ),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "maia_ir_list" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.maia_ir.list_graph(Path::new(ws)) {
+                Ok((nodes, edges, anchor)) => {
+                    let narr: Vec<MsgValue> = nodes
+                        .into_iter()
+                        .map(|n| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("node_id".into()), MsgValue::Str(n.node_id)),
+                                (MsgValue::Str("symbol".into()), MsgValue::Str(n.symbol)),
+                                (
+                                    MsgValue::Str("artifact_kind".into()),
+                                    MsgValue::Str(n.artifact_kind.as_str().into()),
+                                ),
+                                (MsgValue::Str("abi_type".into()), MsgValue::Str(n.abi_type)),
+                                (
+                                    MsgValue::Str("precision".into()),
+                                    MsgValue::Str(n.precision.as_str().into()),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    let earr: Vec<MsgValue> = edges
+                        .into_iter()
+                        .map(|e| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("from_node".into()), MsgValue::Str(e.from_node)),
+                                (MsgValue::Str("to_node".into()), MsgValue::Str(e.to_node)),
+                                (MsgValue::Str("kind".into()), MsgValue::Str(e.kind.as_str().into())),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor)),
+                        (MsgValue::Str("nodes".into()), MsgValue::Array(narr)),
+                        (MsgValue::Str("edges".into()), MsgValue::Array(earr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "modality_list" => {
+            let profiles: Vec<MsgValue> = ModalityManager::list_profiles()
+                .into_iter()
+                .map(|p| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("modality".into()), MsgValue::Str(p.modality.as_str().into())),
+                        (MsgValue::Str("display_name".into()), MsgValue::Str(p.display_name)),
+                        (MsgValue::Str("description".into()), MsgValue::Str(p.description)),
+                        (
+                            MsgValue::Str("max_thermal_c".into()),
+                            MsgValue::Str(format!("{:.1}", p.max_thermal_c)),
+                        ),
+                        (MsgValue::Str("require_human_quorum".into()), MsgValue::Bool(p.require_human_quorum)),
+                        (MsgValue::Str("require_airgap".into()), MsgValue::Bool(p.require_airgap)),
+                        (
+                            MsgValue::Str("compliance_tags".into()),
+                            MsgValue::Array(p.compliance_tags.into_iter().map(MsgValue::Str).collect()),
+                        ),
+                        (
+                            MsgValue::Str("recommended_surfaces".into()),
+                            MsgValue::Array(p.recommended_surfaces.into_iter().map(MsgValue::Str).collect()),
+                        ),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("profiles".into()), MsgValue::Array(profiles)),
+            ])
+        }
+        "modality_status" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.modalities.active_profile(Path::new(ws)) {
+                Ok(p) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("modality".into()), MsgValue::Str(p.modality.as_str().into())),
+                    (MsgValue::Str("display_name".into()), MsgValue::Str(p.display_name)),
+                    (MsgValue::Str("description".into()), MsgValue::Str(p.description)),
+                    (
+                        MsgValue::Str("max_thermal_c".into()),
+                        MsgValue::Str(format!("{:.1}", p.max_thermal_c)),
+                    ),
+                    (MsgValue::Str("require_human_quorum".into()), MsgValue::Bool(p.require_human_quorum)),
+                    (MsgValue::Str("require_airgap".into()), MsgValue::Bool(p.require_airgap)),
+                    (
+                        MsgValue::Str("compliance_tags".into()),
+                        MsgValue::Array(p.compliance_tags.into_iter().map(MsgValue::Str).collect()),
+                    ),
+                    (
+                        MsgValue::Str("recommended_surfaces".into()),
+                        MsgValue::Array(p.recommended_surfaces.into_iter().map(MsgValue::Str).collect()),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "modality_switch" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(target_str) = as_str(map_get(params, "modality")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'modality'", ns), ns);
+            };
+            let Some(target) = DomainModality::parse(target_str) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("unknown modality '{target_str}'"), ns), ns);
+            };
+            let reason = as_str(map_get(params, "reason")).unwrap_or("operator hot-switch");
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            let live_sessions = state
+                .shared
+                .rbac
+                .list_sessions()
+                .iter()
+                .filter(|s| !s.revoked)
+                .count();
+            match state.shared.modalities.switch_modality(
+                Path::new(ws),
+                target,
+                &caller_actor,
+                reason,
+                live_sessions,
+            ) {
+                Ok((p, rec)) => {
+                    state.shared.bus.publish(
+                        BusTopic::ModalitySwitched,
+                        &caller_actor,
+                        format!(
+                            "modality {} -> {} (preserved {} live session(s))",
+                            rec.from_modality.as_str(),
+                            rec.to_modality.as_str(),
+                            rec.preserved_session_count
+                        ),
+                        MsgValue::Map(vec![
+                            (
+                                MsgValue::Str("from_modality".into()),
+                                MsgValue::Str(rec.from_modality.as_str().into()),
+                            ),
+                            (
+                                MsgValue::Str("to_modality".into()),
+                                MsgValue::Str(rec.to_modality.as_str().into()),
+                            ),
+                            (
+                                MsgValue::Str("preserved_sessions".into()),
+                                MsgValue::Uint(rec.preserved_session_count as u64),
+                            ),
+                        ]),
+                    );
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "modality_switch",
+                        &format!(
+                            "seq={} {}->{} preserved={}",
+                            rec.seq,
+                            rec.from_modality.as_str(),
+                            rec.to_modality.as_str(),
+                            rec.preserved_session_count
+                        ),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("seq".into()), MsgValue::Uint(rec.seq)),
+                        (MsgValue::Str("modality".into()), MsgValue::Str(p.modality.as_str().into())),
+                        (MsgValue::Str("display_name".into()), MsgValue::Str(p.display_name)),
+                        (MsgValue::Str("description".into()), MsgValue::Str(p.description)),
+                        (
+                            MsgValue::Str("max_thermal_c".into()),
+                            MsgValue::Str(format!("{:.1}", p.max_thermal_c)),
+                        ),
+                        (MsgValue::Str("require_human_quorum".into()), MsgValue::Bool(p.require_human_quorum)),
+                        (MsgValue::Str("require_airgap".into()), MsgValue::Bool(p.require_airgap)),
+                        (
+                            MsgValue::Str("compliance_tags".into()),
+                            MsgValue::Array(p.compliance_tags.into_iter().map(MsgValue::Str).collect()),
+                        ),
+                        (
+                            MsgValue::Str("recommended_surfaces".into()),
+                            MsgValue::Array(p.recommended_surfaces.into_iter().map(MsgValue::Str).collect()),
+                        ),
+                        (
+                            MsgValue::Str("preserved_session_count".into()),
+                            MsgValue::Uint(rec.preserved_session_count as u64),
+                        ),
+                        (MsgValue::Str("entry_mac".into()), MsgValue::Str(rec.entry_mac)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "modality_history" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.modalities.history(Path::new(ws)) {
+                Ok(hist) => {
+                    let arr: Vec<MsgValue> = hist
+                        .into_iter()
+                        .map(|h| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("seq".into()), MsgValue::Uint(h.seq)),
+                                (
+                                    MsgValue::Str("from_modality".into()),
+                                    MsgValue::Str(h.from_modality.as_str().into()),
+                                ),
+                                (
+                                    MsgValue::Str("to_modality".into()),
+                                    MsgValue::Str(h.to_modality.as_str().into()),
+                                ),
+                                (MsgValue::Str("actor_id".into()), MsgValue::Str(h.actor_id)),
+                                (MsgValue::Str("reason".into()), MsgValue::Str(h.reason)),
+                                (
+                                    MsgValue::Str("preserved_session_count".into()),
+                                    MsgValue::Uint(h.preserved_session_count as u64),
+                                ),
+                                (MsgValue::Str("entry_mac".into()), MsgValue::Str(h.entry_mac)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("history".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        // ====================================================================
+        // M26 Offline-First Sync Manager (State A <-> State B) & Flight Recorder
+        // ====================================================================
+        "sync_status" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.sync_mesh.status(Path::new(ws)) {
+                Ok(st) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("state".into()), MsgValue::Str(st.state.as_str().into())),
+                    (MsgValue::Str("peer_count".into()), MsgValue::Uint(st.peer_count as u64)),
+                    (MsgValue::Str("outbox_pending".into()), MsgValue::Uint(st.outbox_pending as u64)),
+                    (MsgValue::Str("inbox_applied".into()), MsgValue::Uint(st.inbox_applied as u64)),
+                    (MsgValue::Str("rejected_raw_leaks".into()), MsgValue::Uint(st.rejected_raw_leaks)),
+                    (MsgValue::Str("anchor_mac".into()), MsgValue::Str(st.anchor_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "sync_set_state" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(st_str) = as_str(map_get(params, "state")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'state'", ns), ns);
+            };
+            let Some(next_st) = SyncState::parse(st_str) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid sync state '{st_str}'"), ns), ns);
+            };
+            match state.shared.sync_mesh.set_state(Path::new(ws), next_st) {
+                Ok(st) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::SyncMeshEvent,
+                        &caller_actor,
+                        format!("sync state -> {}", st.state.as_str()),
+                        MsgValue::Map(vec![(
+                            MsgValue::Str("state".into()),
+                            MsgValue::Str(st.state.as_str().into()),
+                        )]),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("state".into()), MsgValue::Str(st.state.as_str().into())),
+                        (MsgValue::Str("peer_count".into()), MsgValue::Uint(st.peer_count as u64)),
+                        (MsgValue::Str("outbox_pending".into()), MsgValue::Uint(st.outbox_pending as u64)),
+                        (MsgValue::Str("inbox_applied".into()), MsgValue::Uint(st.inbox_applied as u64)),
+                        (MsgValue::Str("rejected_raw_leaks".into()), MsgValue::Uint(st.rejected_raw_leaks)),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(st.anchor_mac)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "sync_register_peer" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(peer_id), Some(org_id), Some(key_fp)) = (
+                as_str(map_get(params, "peer_id")),
+                as_str(map_get(params, "org_id")),
+                as_str(map_get(params, "key_fingerprint")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing peer_id/org_id/key_fingerprint", ns), ns);
+            };
+            let revoked = match map_get(params, "revoked") {
+                None => false,
+                Some(MsgValue::Bool(b)) => *b,
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("invalid boolean 'revoked'", ns), ns);
+                }
+            };
+            let mut allowed_kinds = Vec::new();
+            match map_get(params, "allowed_kinds") {
+                None if !revoked => allowed_kinds.push(DeltaKind::MerkleAstDelta),
+                None => {}
+                Some(MsgValue::Array(arr)) => {
+                    for item in arr {
+                        let Some(k) = as_str(Some(item)).and_then(DeltaKind::parse) else {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response("invalid delta kind in 'allowed_kinds'", ns), ns);
+                        };
+                        allowed_kinds.push(k);
+                    }
+                }
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("'allowed_kinds' must be an array", ns), ns);
+                }
+            }
+            match state.shared.sync_mesh.register_peer(
+                Path::new(ws),
+                SyncPeerRecord {
+                    peer_id: peer_id.to_string(),
+                    org_id: org_id.to_string(),
+                    key_fingerprint: key_fp.to_string(),
+                    allowed_kinds,
+                    revoked,
+                },
+            ) {
+                Ok(p) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("peer_id".into()), MsgValue::Str(p.peer_id)),
+                    (MsgValue::Str("org_id".into()), MsgValue::Str(p.org_id)),
+                    (MsgValue::Str("revoked".into()), MsgValue::Bool(p.revoked)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "sync_queue_delta" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(peer_id), Some(kind_s), Some(base_root), Some(target_root)) = (
+                as_str(map_get(params, "peer_id")),
+                as_str(map_get(params, "kind")),
+                as_str(map_get(params, "base_root_blake3")),
+                as_str(map_get(params, "target_root_blake3")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing sync delta fields", ns), ns);
+            };
+            let Some(kind) = DeltaKind::parse(kind_s) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid delta kind '{kind_s}'"), ns), ns);
+            };
+            let summary_json = as_str(map_get(params, "summary_json")).unwrap_or("{}");
+            let contains_raw = matches!(map_get(params, "contains_raw_source"), Some(MsgValue::Bool(true)));
+            match state.shared.sync_mesh.queue_outbox_delta(
+                Path::new(ws),
+                peer_id,
+                kind,
+                base_root,
+                target_root,
+                summary_json,
+                contains_raw,
+            ) {
+                Ok(env) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("delta_id".into()), MsgValue::Str(env.delta_id)),
+                    (MsgValue::Str("peer_id".into()), MsgValue::Str(env.peer_id)),
+                    (MsgValue::Str("kind".into()), MsgValue::Str(env.kind.as_str().into())),
+                    (
+                        MsgValue::Str("base_root_blake3".into()),
+                        MsgValue::Str(env.base_root_blake3),
+                    ),
+                    (
+                        MsgValue::Str("target_root_blake3".into()),
+                        MsgValue::Str(env.target_root_blake3),
+                    ),
+                    (MsgValue::Str("summary_json".into()), MsgValue::Str(env.summary_json)),
+                    (
+                        MsgValue::Str("contains_raw_source".into()),
+                        MsgValue::Bool(env.contains_raw_source),
+                    ),
+                    (
+                        MsgValue::Str("created_epoch_ms".into()),
+                        MsgValue::Uint(env.created_epoch_ms),
+                    ),
+                    (MsgValue::Str("delta_mac".into()), MsgValue::Str(env.delta_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "sync_ingest_delta" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(delta_id), Some(peer_id), Some(kind_s), Some(base_root), Some(target_root), Some(delta_mac)) = (
+                as_str(map_get(params, "delta_id")),
+                as_str(map_get(params, "peer_id")),
+                as_str(map_get(params, "kind")),
+                as_str(map_get(params, "base_root_blake3")),
+                as_str(map_get(params, "target_root_blake3")),
+                as_str(map_get(params, "delta_mac")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing ingest delta envelope fields", ns), ns);
+            };
+            let Some(kind) = DeltaKind::parse(kind_s) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid delta kind '{kind_s}'"), ns), ns);
+            };
+            let env = SignedDeltaEnvelope {
+                delta_id: delta_id.to_string(),
+                peer_id: peer_id.to_string(),
+                kind,
+                base_root_blake3: base_root.to_string(),
+                target_root_blake3: target_root.to_string(),
+                summary_json: as_str(map_get(params, "summary_json")).unwrap_or("{}").to_string(),
+                contains_raw_source: matches!(map_get(params, "contains_raw_source"), Some(MsgValue::Bool(true))),
+                created_epoch_ms: as_u64(map_get(params, "created_epoch_ms")).unwrap_or(0),
+                delta_mac: delta_mac.to_string(),
+            };
+            match state.shared.sync_mesh.ingest_peer_delta(Path::new(ws), env) {
+                Ok(applied) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("delta_id".into()), MsgValue::Str(applied.delta_id)),
+                    (MsgValue::Str("delta_mac".into()), MsgValue::Str(applied.delta_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "sync_list_deltas" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.sync_mesh.list_deltas(Path::new(ws)) {
+                Ok((outbox, inbox)) => {
+                    let map_env = |e: SignedDeltaEnvelope| {
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("delta_id".into()), MsgValue::Str(e.delta_id)),
+                            (MsgValue::Str("peer_id".into()), MsgValue::Str(e.peer_id)),
+                            (MsgValue::Str("kind".into()), MsgValue::Str(e.kind.as_str().into())),
+                            (
+                                MsgValue::Str("base_root_blake3".into()),
+                                MsgValue::Str(e.base_root_blake3),
+                            ),
+                            (
+                                MsgValue::Str("target_root_blake3".into()),
+                                MsgValue::Str(e.target_root_blake3),
+                            ),
+                            (MsgValue::Str("summary_json".into()), MsgValue::Str(e.summary_json)),
+                            (
+                                MsgValue::Str("contains_raw_source".into()),
+                                MsgValue::Bool(e.contains_raw_source),
+                            ),
+                            (
+                                MsgValue::Str("created_epoch_ms".into()),
+                                MsgValue::Uint(e.created_epoch_ms),
+                            ),
+                            (MsgValue::Str("delta_mac".into()), MsgValue::Str(e.delta_mac)),
+                        ])
+                    };
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (
+                            MsgValue::Str("outbox".into()),
+                            MsgValue::Array(outbox.into_iter().map(map_env).collect()),
+                        ),
+                        (
+                            MsgValue::Str("inbox".into()),
+                            MsgValue::Array(inbox.into_iter().map(map_env).collect()),
+                        ),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "sync_mesh_tls_exchange" => {
+            let (Some(src_ws), Some(dst_ws)) = (
+                as_str(map_get(params, "source_workspace_root")),
+                as_str(map_get(params, "target_workspace_root")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response("missing source_workspace_root/target_workspace_root", ns),
+                    ns,
+                );
+            };
+            let (Ok(canon_src), Ok(canon_dst)) =
+                (fs::canonicalize(Path::new(src_ws)), fs::canonicalize(Path::new(dst_ws)))
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("invalid source/target workspace root", ns), ns);
+            };
+            if !canon_src.is_dir()
+                || !canon_dst.is_dir()
+                || is_unbounded_workspace_root(&canon_src)
+                || is_unbounded_workspace_root(&canon_dst)
+            {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response("unbounded workspace root rejected", ns);
+            }
+            for (label, ws_p) in [("source", &canon_src), ("target", &canon_dst)] {
+                match state.shared.mde_policy.sovereignty_status(ws_p) {
+                    Ok(st) if st.kill_switch_active => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        let detail = format!(
+                            "Sovereignty Kill-Switch ACTIVE on {label} ({}): PQ-TLS 1.3 mesh exchange blocked",
+                            st.reason
+                        );
+                        state.shared.rbac.record_policy_blocked(
+                            session_token,
+                            "sync_mesh_tls_exchange",
+                            &detail,
+                        );
+                        return policy_blocked_response(detail, ns);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(e.to_string(), ns), ns);
+                    }
+                }
+            }
+            match run_mesh_tls_delta_exchange(
+                &state.shared.sync_mesh,
+                &state.shared.pq_authority,
+                &canon_src,
+                &canon_dst,
+            ) {
+                Ok(rep) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::SyncMeshEvent,
+                        &caller_actor,
+                        format!(
+                            "PQ-TLS 1.3 mesh sync {} -> {} ({} deltas, {})",
+                            canon_src.display(),
+                            canon_dst.display(),
+                            rep.deltas_applied,
+                            rep.tls_client_posture
+                        ),
+                        MsgValue::Map(vec![
+                            (
+                                MsgValue::Str("tls_posture".into()),
+                                MsgValue::Str(rep.tls_client_posture.clone()),
+                            ),
+                            (
+                                MsgValue::Str("deltas_applied".into()),
+                                MsgValue::Uint(rep.deltas_applied as u64),
+                            ),
+                            (
+                                MsgValue::Str("batch_root".into()),
+                                MsgValue::Str(rep.batch_receipt.root.clone()),
+                            ),
+                        ]),
+                    );
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "sync_mesh_tls_exchange",
+                        &format!(
+                            "deltas={} posture={} pq_fp={}",
+                            rep.deltas_applied,
+                            rep.tls_client_posture,
+                            &rep.batch_receipt.public_fingerprint[..16]
+                        ),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (
+                            MsgValue::Str("tls_client_posture".into()),
+                            MsgValue::Str(rep.tls_client_posture),
+                        ),
+                        (
+                            MsgValue::Str("tls_server_posture".into()),
+                            MsgValue::Str(rep.tls_server_posture),
+                        ),
+                        (
+                            MsgValue::Str("server_spki_pin".into()),
+                            MsgValue::Str(rep.server_spki_pin),
+                        ),
+                        (
+                            MsgValue::Str("client_spki_pin".into()),
+                            MsgValue::Str(rep.client_spki_pin),
+                        ),
+                        (
+                            MsgValue::Str("deltas_sent".into()),
+                            MsgValue::Uint(rep.deltas_sent as u64),
+                        ),
+                        (
+                            MsgValue::Str("deltas_applied".into()),
+                            MsgValue::Uint(rep.deltas_applied as u64),
+                        ),
+                        (MsgValue::Str("pq_alg".into()), MsgValue::Str(rep.batch_receipt.alg)),
+                        (
+                            MsgValue::Str("pq_domain".into()),
+                            MsgValue::Str(rep.batch_receipt.domain),
+                        ),
+                        (
+                            MsgValue::Str("pq_root".into()),
+                            MsgValue::Str(rep.batch_receipt.root),
+                        ),
+                        (
+                            MsgValue::Str("pq_signature_hex".into()),
+                            MsgValue::Str(rep.batch_receipt.signature_hex),
+                        ),
+                        (
+                            MsgValue::Str("pq_public_fingerprint".into()),
+                            MsgValue::Str(rep.batch_receipt.public_fingerprint),
+                        ),
+                        (
+                            MsgValue::Str("pq_public_pem".into()),
+                            MsgValue::Str(rep.batch_receipt.public_pem),
+                        ),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    if e.code == "POLICY_BLOCKED" {
+                        return policy_blocked_response(e.to_string(), ns);
+                    }
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "pq_posture_status" => {
+            let p = state.shared.pq_authority.posture();
+            let (audit_seq, audit_head) = state.shared.rbac.audit_head();
+            let ring1_st = state.shared.ring1.status();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("backend_verified".into()), MsgValue::Bool(p.backend_verified)),
+                (MsgValue::Str("signature_alg".into()), MsgValue::Str(p.signature_alg)),
+                (MsgValue::Str("tls_protocol".into()), MsgValue::Str(p.tls_protocol)),
+                (MsgValue::Str("tls_hybrid_group".into()), MsgValue::Str(p.tls_hybrid_group)),
+                (
+                    MsgValue::Str("tls_ciphers".into()),
+                    MsgValue::Array(p.tls_ciphers.into_iter().map(MsgValue::Str).collect()),
+                ),
+                (MsgValue::Str("spki_pinning".into()), MsgValue::Bool(p.spki_pinning)),
+                (MsgValue::Str("zero_rtt_disabled".into()), MsgValue::Bool(p.zero_rtt_disabled)),
+                (
+                    MsgValue::Str("public_fingerprint".into()),
+                    MsgValue::Str(p.public_fingerprint),
+                ),
+                (MsgValue::Str("public_pem".into()), MsgValue::Str(p.public_pem)),
+                (
+                    MsgValue::Str("receipts_signed_total".into()),
+                    MsgValue::Uint(p.receipts_signed_total),
+                ),
+                (MsgValue::Str("audit_seq".into()), MsgValue::Uint(audit_seq)),
+                (MsgValue::Str("audit_head".into()), MsgValue::Str(audit_head)),
+                (
+                    MsgValue::Str("audit_chain_valid".into()),
+                    MsgValue::Bool(state.shared.rbac.verify_audit_chain()),
+                ),
+                (
+                    MsgValue::Str("ring1_seccomp_enforced".into()),
+                    MsgValue::Bool(ring1_st.seccomp_enforced),
+                ),
+                (
+                    MsgValue::Str("cicd_airgap_seccomp".into()),
+                    MsgValue::Bool(true),
+                ),
+                (
+                    MsgValue::Str("shm_frame_mac".into()),
+                    MsgValue::Str("BLAKE3-KEYED-24B".into()),
+                ),
+            ])
+        }
+        "pq_sign_audit_checkpoint" => {
+            let (audit_seq, audit_head) = state.shared.rbac.audit_head();
+            let chain_valid = state.shared.rbac.verify_audit_chain();
+            if !chain_valid {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response("INTEGRITY_ERROR: refusing to sign broken RBAC audit chain", ns),
+                    ns,
+                );
+            }
+            match state
+                .shared
+                .pq_authority
+                .sign_audit_checkpoint(audit_seq, &audit_head)
+            {
+                Ok(env) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("audit_seq".into()), MsgValue::Uint(audit_seq)),
+                    (MsgValue::Str("audit_head".into()), MsgValue::Str(audit_head)),
+                    (MsgValue::Str("alg".into()), MsgValue::Str(env.alg)),
+                    (MsgValue::Str("domain".into()), MsgValue::Str(env.domain)),
+                    (MsgValue::Str("root".into()), MsgValue::Str(env.root)),
+                    (MsgValue::Str("signature_hex".into()), MsgValue::Str(env.signature_hex)),
+                    (
+                        MsgValue::Str("public_fingerprint".into()),
+                        MsgValue::Str(env.public_fingerprint),
+                    ),
+                    (MsgValue::Str("public_pem".into()), MsgValue::Str(env.public_pem)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "pq_verify_receipt" => {
+            let (Some(alg), Some(domain), Some(root), Some(sig_hex)) = (
+                as_str(map_get(params, "alg")),
+                as_str(map_get(params, "domain")),
+                as_str(map_get(params, "root")),
+                as_str(map_get(params, "signature_hex")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response("missing alg/domain/root/signature_hex", ns),
+                    ns,
+                );
+            };
+            let pub_pem = as_str(map_get(params, "public_pem"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| state.shared.pq_authority.public_pem());
+            match PqTrustAuthority::verify_receipt(pub_pem, alg, domain, root, sig_hex) {
+                Ok(()) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("valid".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("alg".into()), MsgValue::Str(alg.into())),
+                    (MsgValue::Str("domain".into()), MsgValue::Str(domain.into())),
+                    (MsgValue::Str("root".into()), MsgValue::Str(root.into())),
+                ]),
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("valid".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.to_string())),
+                ]),
+            }
+        }
+        "flight_record_event" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(run_id), Some(stage), Some(in_h), Some(out_h)) = (
+                as_str(map_get(params, "run_id")),
+                as_str(map_get(params, "stage")),
+                as_str(map_get(params, "input_blake3")),
+                as_str(map_get(params, "output_blake3")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing run_id/stage/input_blake3/output_blake3", ns), ns);
+            };
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            let exit_code = match map_get(params, "exit_code") {
+                Some(MsgValue::Int(i)) => *i as i32,
+                Some(MsgValue::Uint(u)) => *u as i32,
+                _ => 0,
+            };
+            match state.shared.flight_recorder.record_event(
+                Path::new(ws),
+                run_id,
+                stage,
+                &caller_actor,
+                in_h,
+                out_h,
+                exit_code,
+            ) {
+                Ok(ev) => {
+                    state.shared.bus.publish(
+                        BusTopic::FlightRecorderEvent,
+                        &caller_actor,
+                        format!("flight event seq={} run={} stage={}", ev.seq, ev.run_id, ev.stage),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("run_id".into()), MsgValue::Str(ev.run_id.clone())),
+                            (MsgValue::Str("seq".into()), MsgValue::Uint(ev.seq)),
+                        ]),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("seq".into()), MsgValue::Uint(ev.seq)),
+                        (MsgValue::Str("run_id".into()), MsgValue::Str(ev.run_id)),
+                        (MsgValue::Str("entry_mac".into()), MsgValue::Str(ev.entry_mac)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "flight_replay_run" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(run_id) = as_str(map_get(params, "run_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'run_id'", ns), ns);
+            };
+            let expected = as_str(map_get(params, "expected_bundle_blake3")).filter(|s| !s.is_empty());
+            match state
+                .shared
+                .flight_recorder
+                .replay_run(Path::new(ws), run_id, expected)
+            {
+                Ok(rep) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("run_id".into()), MsgValue::Str(rep.run_id)),
+                    (MsgValue::Str("events_replayed".into()), MsgValue::Uint(rep.events_replayed as u64)),
+                    (MsgValue::Str("chain_valid".into()), MsgValue::Bool(rep.chain_valid)),
+                    (
+                        MsgValue::Str("reproduced_bundle_blake3".into()),
+                        MsgValue::Str(rep.reproduced_bundle_blake3),
+                    ),
+                    (MsgValue::Str("bit_exact_match".into()), MsgValue::Bool(rep.bit_exact_match)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "flight_checkpoint_save" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(cp_id), Some(run_id), Some(stage)) = (
+                as_str(map_get(params, "checkpoint_id")),
+                as_str(map_get(params, "run_id")),
+                as_str(map_get(params, "active_stage")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing checkpoint_id/run_id/active_stage", ns), ns);
+            };
+            let mut pending = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "pending_tasks") {
+                for item in arr {
+                    if let Some(s) = as_str(Some(item)) {
+                        pending.push(s.to_string());
+                    }
+                }
+            }
+            let owner_pid = match map_get(params, "owner_pid") {
+                None => std::process::id(),
+                Some(v) => match as_u64(Some(v)).and_then(|u| u32::try_from(u).ok()) {
+                    Some(p) => p,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'owner_pid'", ns), ns);
+                    }
+                },
+            };
+            match state.shared.flight_recorder.save_checkpoint(
+                Path::new(ws),
+                cp_id,
+                run_id,
+                stage,
+                pending,
+                owner_pid,
+            ) {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("checkpoint_id".into()), MsgValue::Str(rec.checkpoint_id)),
+                    (MsgValue::Str("state".into()), MsgValue::Str(rec.state)),
+                    (MsgValue::Str("checkpoint_mac".into()), MsgValue::Str(rec.checkpoint_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "flight_failover_resume" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(cp_id) = as_str(map_get(params, "checkpoint_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'checkpoint_id'", ns), ns);
+            };
+            let new_pid = match map_get(params, "new_owner_pid") {
+                None => std::process::id(),
+                Some(v) => match as_u64(Some(v)).and_then(|u| u32::try_from(u).ok()) {
+                    Some(p) => p,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'new_owner_pid'", ns), ns);
+                    }
+                },
+            };
+            match state
+                .shared
+                .flight_recorder
+                .failover_resume(Path::new(ws), cp_id, new_pid)
+            {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("checkpoint_id".into()), MsgValue::Str(rec.checkpoint_id)),
+                    (MsgValue::Str("owner_pid".into()), MsgValue::Uint(rec.owner_pid as u64)),
+                    (MsgValue::Str("state".into()), MsgValue::Str(rec.state)),
+                    (MsgValue::Str("checkpoint_mac".into()), MsgValue::Str(rec.checkpoint_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "flight_list_runs" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.flight_recorder.list_runs(Path::new(ws)) {
+                Ok((runs, anchor)) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor)),
+                    (
+                        MsgValue::Str("runs".into()),
+                        MsgValue::Array(runs.into_iter().map(MsgValue::Str).collect()),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        // ====================================================================
+        // M26 Generalized Cauchy RS(k,m) ECC Striping & Idle-Only Scrub Gate
+        // ====================================================================
+        "rs_km_stripe" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(artifact_id) = as_str(map_get(params, "artifact_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'artifact_id'", ns), ns);
+            };
+            let payload_bytes: Vec<u8> = match map_get(params, "payload") {
+                Some(MsgValue::Str(s)) => s.as_bytes().to_vec(),
+                Some(MsgValue::Bin(b)) => b.clone(),
+                _ => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("missing 'payload' (str or bin)", ns), ns);
+                }
+            };
+            let Ok(canon_ws) = fs::canonicalize(Path::new(ws)) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("invalid workspace_root", ns), ns);
+            };
+            if !canon_ws.is_dir() || is_unbounded_workspace_root(&canon_ws) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response("unbounded workspace_root rejected", ns);
+            }
+            let k = match map_get(params, "k") {
+                None => 4usize,
+                Some(v) => match as_u64(Some(v)).and_then(|u| usize::try_from(u).ok()) {
+                    Some(val) => val,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'k'", ns), ns);
+                    }
+                },
+            };
+            let m = match map_get(params, "m") {
+                None => 2usize,
+                Some(v) => match as_u64(Some(v)).and_then(|u| usize::try_from(u).ok()) {
+                    Some(val) => val,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'm'", ns), ns);
+                    }
+                },
+            };
+            let stripe_dir = canon_ws.join(".wright/ecc_km");
+            match write_rs_km_stripe(&stripe_dir, artifact_id, &payload_bytes, k, m) {
+                Ok(rep) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("artifact_id".into()), MsgValue::Str(rep.artifact_id)),
+                    (MsgValue::Str("k".into()), MsgValue::Uint(rep.k as u64)),
+                    (MsgValue::Str("m".into()), MsgValue::Uint(rep.m as u64)),
+                    (MsgValue::Str("orig_len".into()), MsgValue::Uint(rep.orig_len as u64)),
+                    (MsgValue::Str("shard_len".into()), MsgValue::Uint(rep.shard_len as u64)),
+                    (MsgValue::Str("payload_blake3".into()), MsgValue::Str(rep.payload_blake3)),
+                    (MsgValue::Str("shards_healthy".into()), MsgValue::Uint(rep.shards_healthy as u64)),
+                    (MsgValue::Str("manifest_mac".into()), MsgValue::Str(rep.manifest_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "rs_km_recover" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(artifact_id) = as_str(map_get(params, "artifact_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'artifact_id'", ns), ns);
+            };
+            let Ok(canon_ws) = fs::canonicalize(Path::new(ws)) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("invalid workspace_root", ns), ns);
+            };
+            if !canon_ws.is_dir() || is_unbounded_workspace_root(&canon_ws) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response("unbounded workspace_root rejected", ns);
+            }
+            let heal_disk = matches!(map_get(params, "heal_disk"), Some(MsgValue::Bool(true)));
+            let stripe_dir = canon_ws.join(".wright/ecc_km");
+            match recover_rs_km_stripe(&stripe_dir, artifact_id, heal_disk) {
+                Ok((_bytes, rep)) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("artifact_id".into()), MsgValue::Str(rep.artifact_id)),
+                    (MsgValue::Str("k".into()), MsgValue::Uint(rep.k as u64)),
+                    (MsgValue::Str("m".into()), MsgValue::Uint(rep.m as u64)),
+                    (MsgValue::Str("orig_len".into()), MsgValue::Uint(rep.orig_len as u64)),
+                    (MsgValue::Str("payload_blake3".into()), MsgValue::Str(rep.payload_blake3)),
+                    (MsgValue::Str("shards_healthy".into()), MsgValue::Uint(rep.shards_healthy as u64)),
+                    (MsgValue::Str("shards_healed".into()), MsgValue::Uint(rep.shards_healed as u64)),
+                    (MsgValue::Str("manifest_mac".into()), MsgValue::Str(rep.manifest_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "rs_km_idle_check" => {
+            let max_busy = as_str(map_get(params, "max_busy_pct"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(35.0);
+            let max_temp = as_str(map_get(params, "max_temp_c"))
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(78.0);
+            let (idle, busy_pct, temp_c) = is_host_idle_for_scrub(max_busy, max_temp);
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("idle_for_scrub".into()), MsgValue::Bool(idle)),
+                (MsgValue::Str("cpu_busy_pct".into()), MsgValue::Str(format!("{busy_pct:.2}"))),
+                (MsgValue::Str("cpu_temp_c".into()), MsgValue::Str(format!("{temp_c:.1}"))),
+            ])
+        }
+        // ====================================================================
+        // M27 Operational Super System Signed Handoff Bridge
+        // ====================================================================
+        "super_system_seal_handoff" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Ok(canon_ws) = fs::canonicalize(Path::new(ws)) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("invalid workspace_root", ns), ns);
+            };
+            if !canon_ws.is_dir() || is_unbounded_workspace_root(&canon_ws) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response("unbounded workspace_root rejected", ns);
+            }
+            let Some(bundle_id) = as_str(map_get(params, "bundle_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'bundle_id'", ns), ns);
+            };
+            let Some(verified_human) = state
+                .shared
+                .rbac
+                .resolve_verified_actor(session_token)
+                .filter(|a| a.role == ActorRole::HumanOperator && a.tier == RdeTier::Tier3Commit)
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response(
+                    "super_system_seal_handoff requires a live Tier3Commit HumanOperator session",
+                    ns,
+                );
+            };
+            // Hard-block operational handoff whenever Sovereignty Kill-Switch is active or policy store is degraded.
+            match state.shared.mde_policy.sovereignty_status(&canon_ws) {
+                Ok(st) if st.kill_switch_active => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return policy_blocked_response(
+                        format!("Sovereignty Kill-Switch ACTIVE ({}): handoff blocked", st.reason),
+                        ns,
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+            // Derive live Maia IR violations & anchor exclusively from Ring 0.
+            let maia_violations = match state.shared.maia_ir.verify_cross_domain(&canon_ws) {
+                Ok(v) => v,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            let (_, _, live_maia_anchor) = match state.shared.maia_ir.list_graph(&canon_ws) {
+                Ok(g) => g,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            if let Some(claimed_anchor) = as_str(map_get(params, "maia_ir_anchor")).filter(|s| !s.is_empty())
+                && claimed_anchor != live_maia_anchor
+            {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response(
+                    "claimed maia_ir_anchor does not match live Ring 0 Maia IR anchor",
+                    ns,
+                );
+            }
+            let unresolved_maia_violations = maia_violations.len();
+            // Derive/verify live Domain Modality from Ring 0.
+            let live_modality = match state.shared.modalities.active_profile(&canon_ws) {
+                Ok(active) => active.modality.as_str().to_string(),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            if let Some(claimed_mod) = as_str(map_get(params, "modality")).filter(|s| !s.is_empty())
+                && claimed_mod != live_modality
+            {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response(
+                    format!("claimed modality '{claimed_mod}' does not match active Ring 0 modality '{live_modality}'"),
+                    ns,
+                );
+            }
+            // Verify committed Tier-3 Human-signed Quorum proposal directly in Ring 0.
+            let Some(quorum_proposal_id) = as_str(map_get(params, "quorum_proposal_id")).filter(|s| !s.is_empty())
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response("missing committed 'quorum_proposal_id'", ns);
+            };
+            let Some(qprop) = state.shared.quorum.get_proposal(quorum_proposal_id) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response(
+                    format!("unknown quorum_proposal_id '{quorum_proposal_id}'"),
+                    ns,
+                );
+            };
+            let qprop_ws_match = fs::canonicalize(Path::new(&qprop.workspace_root))
+                .map(|p| p == canon_ws)
+                .unwrap_or(false);
+            if !qprop_ws_match
+                || qprop.state != wright_kerneld::quorum::QuorumState::Committed
+                || !qprop.has_human_approver()
+                || !state.shared.quorum.verify_proposal_signatures(&qprop)
+            {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response(
+                    "quorum_proposal_id is not a verified committed Human-approved quorum for this workspace",
+                    ns,
+                );
+            }
+            let target_system = as_str(map_get(params, "target_system"))
+                .unwrap_or("operational-super-system")
+                .to_string();
+            let policy_digest = as_str(map_get(params, "policy_digest"))
+                .unwrap_or("")
+                .to_string();
+            // Optional closed-loop Flight Recorder deterministic replay binding (verified in Ring 0).
+            let mut flight_run_id_opt: Option<String> = None;
+            let mut flight_bundle_opt: Option<String> = None;
+            if let Some(frid) = as_str(map_get(params, "flight_run_id")).filter(|s| !s.is_empty()) {
+                match state.shared.flight_recorder.replay_run(&canon_ws, frid, None) {
+                    Ok(rep) if rep.chain_valid && rep.events_replayed > 0 => {
+                        flight_run_id_opt = Some(frid.to_string());
+                        flight_bundle_opt = Some(rep.reproduced_bundle_blake3);
+                    }
+                    Ok(_) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return policy_blocked_response(
+                            format!("flight_run_id '{frid}' failed Ring 0 replay chain verification"),
+                            ns,
+                        );
+                    }
+                    Err(e) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return policy_blocked_response(
+                            format!("flight_run_id '{frid}' verification rejected: {e}"),
+                            ns,
+                        );
+                    }
+                }
+            }
+            // Optional MDE Compliance Certificate binding (verified in Ring 0: passed && !kill_switch).
+            let mut compliance_cert_opt: Option<String> = None;
+            if let Some(cid) =
+                as_str(map_get(params, "compliance_cert_id")).filter(|s| !s.is_empty())
+            {
+                match state.shared.mde_policy.list_certificates(&canon_ws) {
+                    Ok((_, certs, _))
+                        if certs.iter().any(|c| {
+                            c.cert_id == cid && c.passed && !c.sovereignty_kill_switch_tripped
+                        }) =>
+                    {
+                        compliance_cert_opt = Some(cid.to_string());
+                    }
+                    Ok(_) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return policy_blocked_response(
+                            format!("compliance_cert_id '{cid}' is not a valid passed MDE certificate"),
+                            ns,
+                        );
+                    }
+                    Err(e) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(e.to_string(), ns), ns);
+                    }
+                }
+            }
+            let mut artifact_paths = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "artifacts") {
+                for item in arr {
+                    if let MsgValue::Map(m) = item
+                        && let (Some(k), Some(p)) =
+                            (as_str(map_get(m, "kind")), as_str(map_get(m, "rel_path")))
+                    {
+                        artifact_paths.push((k.to_string(), p.to_string()));
+                    }
+                }
+            }
+            let caller_actor = verified_human.actor_id.clone();
+            match state.shared.super_system.seal_handoff_bundle(
+                &canon_ws,
+                HandoffSealRequest {
+                    bundle_id: bundle_id.to_string(),
+                    target_system,
+                    modality: live_modality,
+                    maia_ir_anchor: live_maia_anchor,
+                    unresolved_maia_violations,
+                    quorum_proposal_id: quorum_proposal_id.to_string(),
+                    human_approver_id: caller_actor.clone(),
+                    human_approver_fingerprint: verified_human.key_fingerprint,
+                    policy_digest,
+                    flight_run_id: flight_run_id_opt,
+                    flight_bundle_blake3: flight_bundle_opt,
+                    compliance_cert_id: compliance_cert_opt,
+                    artifact_paths,
+                },
+            ) {
+                Ok(rec) => {
+                    state.shared.bus.publish(
+                        BusTopic::SuperSystemHandoff,
+                        &caller_actor,
+                        format!(
+                            "sealed handoff bundle '{}' -> {} ({} fp={})",
+                            rec.bundle_id,
+                            rec.target_system,
+                            rec.pq_alg,
+                            &rec.pq_public_fingerprint[..rec.pq_public_fingerprint.len().min(16)]
+                        ),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("bundle_id".into()), MsgValue::Str(rec.bundle_id.clone())),
+                            (MsgValue::Str("bundle_mac".into()), MsgValue::Str(rec.bundle_mac.clone())),
+                            (MsgValue::Str("pq_alg".into()), MsgValue::Str(rec.pq_alg.clone())),
+                            (
+                                MsgValue::Str("pq_public_fingerprint".into()),
+                                MsgValue::Str(rec.pq_public_fingerprint.clone()),
+                            ),
+                        ]),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("seq".into()), MsgValue::Uint(rec.seq)),
+                        (MsgValue::Str("bundle_id".into()), MsgValue::Str(rec.bundle_id)),
+                        (MsgValue::Str("target_system".into()), MsgValue::Str(rec.target_system)),
+                        (MsgValue::Str("modality".into()), MsgValue::Str(rec.modality)),
+                        (MsgValue::Str("flight_run_id".into()), MsgValue::Str(rec.flight_run_id)),
+                        (
+                            MsgValue::Str("compliance_cert_id".into()),
+                            MsgValue::Str(rec.compliance_cert_id),
+                        ),
+                        (MsgValue::Str("artifact_count".into()), MsgValue::Uint(rec.artifacts.len() as u64)),
+                        (MsgValue::Str("bundle_mac".into()), MsgValue::Str(rec.bundle_mac)),
+                        (MsgValue::Str("pq_alg".into()), MsgValue::Str(rec.pq_alg)),
+                        (MsgValue::Str("pq_root".into()), MsgValue::Str(rec.pq_root)),
+                        (
+                            MsgValue::Str("pq_public_fingerprint".into()),
+                            MsgValue::Str(rec.pq_public_fingerprint),
+                        ),
+                        (
+                            MsgValue::Str("pq_signature_hex".into()),
+                            MsgValue::Str(rec.pq_signature_hex),
+                        ),
+                        (MsgValue::Str("pq_public_pem".into()), MsgValue::Str(rec.pq_public_pem)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "super_system_verify_handoff" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(bundle_id) = as_str(map_get(params, "bundle_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'bundle_id'", ns), ns);
+            };
+            match state
+                .shared
+                .super_system
+                .verify_handoff_bundle(Path::new(ws), bundle_id)
+            {
+                Ok(rep) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("bundle_id".into()), MsgValue::Str(rep.bundle_id)),
+                    (MsgValue::Str("verified".into()), MsgValue::Bool(rep.verified)),
+                    (MsgValue::Str("mac_valid".into()), MsgValue::Bool(rep.mac_valid)),
+                    (MsgValue::Str("pq_valid".into()), MsgValue::Bool(rep.pq_valid)),
+                    (MsgValue::Str("pq_alg".into()), MsgValue::Str(rep.pq_alg)),
+                    (
+                        MsgValue::Str("pq_public_fingerprint".into()),
+                        MsgValue::Str(rep.pq_public_fingerprint),
+                    ),
+                    (MsgValue::Str("artifacts_checked".into()), MsgValue::Uint(rep.artifacts_checked as u64)),
+                    (
+                        MsgValue::Str("drifted_artifacts".into()),
+                        MsgValue::Array(rep.drifted_artifacts.into_iter().map(MsgValue::Str).collect()),
+                    ),
+                    (MsgValue::Str("detail".into()), MsgValue::Str(rep.detail)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "super_system_list" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.super_system.list_bundles(Path::new(ws)) {
+                Ok((recs, anchor)) => {
+                    let arr: Vec<MsgValue> = recs
+                        .into_iter()
+                        .map(|r| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("seq".into()), MsgValue::Uint(r.seq)),
+                                (MsgValue::Str("bundle_id".into()), MsgValue::Str(r.bundle_id)),
+                                (MsgValue::Str("target_system".into()), MsgValue::Str(r.target_system)),
+                                (MsgValue::Str("modality".into()), MsgValue::Str(r.modality)),
+                                (MsgValue::Str("human_approver_id".into()), MsgValue::Str(r.human_approver_id)),
+                                (MsgValue::Str("flight_run_id".into()), MsgValue::Str(r.flight_run_id)),
+                                (
+                                    MsgValue::Str("compliance_cert_id".into()),
+                                    MsgValue::Str(r.compliance_cert_id),
+                                ),
+                                (MsgValue::Str("artifact_count".into()), MsgValue::Uint(r.artifacts.len() as u64)),
+                                (MsgValue::Str("bundle_mac".into()), MsgValue::Str(r.bundle_mac)),
+                                (MsgValue::Str("pq_alg".into()), MsgValue::Str(r.pq_alg)),
+                                (
+                                    MsgValue::Str("pq_public_fingerprint".into()),
+                                    MsgValue::Str(r.pq_public_fingerprint),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor)),
+                        (MsgValue::Str("bundles".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        // ====================================================================
+        // M28 Wright MDE Multi-Org Federation & Compliance Sovereignty Proofs
+        // ====================================================================
+        "mde_federation_enroll_org" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(org_id), Some(display_name), Some(trust_domain), Some(key_fp)) = (
+                as_str(map_get(params, "org_id")),
+                as_str(map_get(params, "display_name")),
+                as_str(map_get(params, "trust_domain")),
+                as_str(map_get(params, "key_fingerprint")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing org_id/display_name/trust_domain/key_fingerprint", ns), ns);
+            };
+            let max_tier = match map_get(params, "max_tier") {
+                None => 2u8,
+                Some(v) => match as_u64(Some(v)).and_then(|u| u8::try_from(u).ok()) {
+                    Some(t) => t,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'max_tier'", ns), ns);
+                    }
+                },
+            };
+            match state.shared.mde_federation.enroll_org(
+                Path::new(ws),
+                FederatedOrg {
+                    org_id: org_id.to_string(),
+                    display_name: display_name.to_string(),
+                    trust_domain: trust_domain.to_string(),
+                    key_fingerprint: key_fp.to_string(),
+                    max_tier,
+                    suspended: false,
+                },
+            ) {
+                Ok(o) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::MdeFederationEvent,
+                        &caller_actor,
+                        format!("enrolled federated org '{}' ({})", o.org_id, o.trust_domain),
+                        MsgValue::Map(vec![(
+                            MsgValue::Str("org_id".into()),
+                            MsgValue::Str(o.org_id.clone()),
+                        )]),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("org_id".into()), MsgValue::Str(o.org_id)),
+                        (MsgValue::Str("trust_domain".into()), MsgValue::Str(o.trust_domain)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_federation_suspend_org" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(org_id) = as_str(map_get(params, "org_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'org_id'", ns), ns);
+            };
+            let reason = as_str(map_get(params, "reason")).unwrap_or("operator-suspended");
+            match state
+                .shared
+                .mde_federation
+                .suspend_org(Path::new(ws), org_id, reason)
+            {
+                Ok(o) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("org_id".into()), MsgValue::Str(o.org_id)),
+                    (MsgValue::Str("suspended".into()), MsgValue::Bool(o.suspended)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_federation_propose" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(record_id), Some(artifact_name), Some(sbom_b3), Some(origin_org)) = (
+                as_str(map_get(params, "record_id")),
+                as_str(map_get(params, "artifact_name")),
+                as_str(map_get(params, "sbom_blake3")),
+                as_str(map_get(params, "origin_org_id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing provenance proposal fields", ns), ns);
+            };
+            let mut parents = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "parent_record_ids") {
+                for item in arr {
+                    if let Some(s) = as_str(Some(item)) {
+                        parents.push(s.to_string());
+                    }
+                }
+            }
+            let req_q = match map_get(params, "required_org_quorum") {
+                None => 2u8,
+                Some(v) => match as_u64(Some(v)).and_then(|u| u8::try_from(u).ok()) {
+                    Some(q) => q,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'required_org_quorum'", ns), ns);
+                    }
+                },
+            };
+            let contains_raw = matches!(map_get(params, "contains_raw_data"), Some(MsgValue::Bool(true)));
+            match state.shared.mde_federation.propose_provenance(
+                Path::new(ws),
+                record_id,
+                artifact_name,
+                sbom_b3,
+                parents,
+                origin_org,
+                req_q,
+                contains_raw,
+            ) {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("record_id".into()), MsgValue::Str(rec.record_id)),
+                    (MsgValue::Str("state".into()), MsgValue::Str(rec.state)),
+                    (MsgValue::Str("record_mac".into()), MsgValue::Str(rec.record_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_federation_attest" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(record_id), Some(org_id)) = (
+                as_str(map_get(params, "record_id")),
+                as_str(map_get(params, "org_id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing record_id/org_id", ns), ns);
+            };
+            let Some(MsgValue::Bool(approve)) = map_get(params, "approve") else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing boolean 'approve'", ns), ns);
+            };
+            let approve = *approve;
+            let note = as_str(map_get(params, "note")).unwrap_or("verified");
+            match state.shared.mde_federation.attest_with_session(
+                Path::new(ws),
+                record_id,
+                org_id,
+                &state.shared.rbac,
+                session_token,
+                approve,
+                note,
+            ) {
+                Ok(rec) => {
+                    let pq_env = state
+                        .shared
+                        .pq_authority
+                        .sign_domain_root(PQ_DOMAIN_MDE_FEDERATION, &rec.record_mac)
+                        .ok();
+                    let mut out = vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("record_id".into()), MsgValue::Str(rec.record_id)),
+                        (MsgValue::Str("state".into()), MsgValue::Str(rec.state)),
+                        (
+                            MsgValue::Str("attestation_count".into()),
+                            MsgValue::Uint(rec.attestations.len() as u64),
+                        ),
+                        (MsgValue::Str("record_mac".into()), MsgValue::Str(rec.record_mac)),
+                    ];
+                    if let Some(pq) = pq_env {
+                        out.push((MsgValue::Str("pq_alg".into()), MsgValue::Str(pq.alg)));
+                        out.push((MsgValue::Str("pq_domain".into()), MsgValue::Str(pq.domain)));
+                        out.push((MsgValue::Str("pq_root".into()), MsgValue::Str(pq.root)));
+                        out.push((
+                            MsgValue::Str("pq_public_fingerprint".into()),
+                            MsgValue::Str(pq.public_fingerprint),
+                        ));
+                        out.push((
+                            MsgValue::Str("pq_signature_hex".into()),
+                            MsgValue::Str(pq.signature_hex),
+                        ));
+                    }
+                    MsgValue::Map(out)
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_federation_list" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.mde_federation.list_federation(Path::new(ws)) {
+                Ok((orgs, records, anchor)) => {
+                    let oarr: Vec<MsgValue> = orgs
+                        .into_iter()
+                        .map(|o| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("org_id".into()), MsgValue::Str(o.org_id)),
+                                (MsgValue::Str("display_name".into()), MsgValue::Str(o.display_name)),
+                                (MsgValue::Str("trust_domain".into()), MsgValue::Str(o.trust_domain)),
+                                (MsgValue::Str("key_fingerprint".into()), MsgValue::Str(o.key_fingerprint)),
+                                (MsgValue::Str("max_tier".into()), MsgValue::Uint(o.max_tier as u64)),
+                                (MsgValue::Str("suspended".into()), MsgValue::Bool(o.suspended)),
+                            ])
+                        })
+                        .collect();
+                    let rarr: Vec<MsgValue> = records
+                        .into_iter()
+                        .map(|r| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("record_id".into()), MsgValue::Str(r.record_id)),
+                                (MsgValue::Str("artifact_name".into()), MsgValue::Str(r.artifact_name)),
+                                (MsgValue::Str("origin_org_id".into()), MsgValue::Str(r.origin_org_id)),
+                                (
+                                    MsgValue::Str("required_org_quorum".into()),
+                                    MsgValue::Uint(r.required_org_quorum as u64),
+                                ),
+                                (
+                                    MsgValue::Str("attestation_count".into()),
+                                    MsgValue::Uint(r.attestations.len() as u64),
+                                ),
+                                (MsgValue::Str("state".into()), MsgValue::Str(r.state)),
+                                (MsgValue::Str("sbom_blake3".into()), MsgValue::Str(r.sbom_blake3)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor)),
+                        (MsgValue::Str("orgs".into()), MsgValue::Array(oarr)),
+                        (MsgValue::Str("records".into()), MsgValue::Array(rarr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_policy_register_rule" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(rule_id), Some(framework), Some(requirement)) = (
+                as_str(map_get(params, "rule_id")),
+                as_str(map_get(params, "framework")),
+                as_str(map_get(params, "requirement")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing rule_id/framework/requirement", ns), ns);
+            };
+            let min_res = match map_get(params, "min_resilience_score") {
+                None => 80.0,
+                Some(v) => match as_str(Some(v))
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| as_u64(Some(v)).map(|u| u as f64))
+                {
+                    Some(f) if f.is_finite() => f,
+                    _ => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'min_resilience_score'", ns), ns);
+                    }
+                },
+            };
+            let req_human = match map_get(params, "requires_human_signoff") {
+                None => true,
+                Some(MsgValue::Bool(b)) => *b,
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("invalid boolean 'requires_human_signoff'", ns), ns);
+                }
+            };
+            let req_airgap = match map_get(params, "requires_airgap") {
+                None => false,
+                Some(MsgValue::Bool(b)) => *b,
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("invalid boolean 'requires_airgap'", ns), ns);
+                }
+            };
+            let max_maia = match map_get(params, "max_unresolved_maia") {
+                None => 0usize,
+                Some(v) => match as_u64(Some(v)).and_then(|u| usize::try_from(u).ok()) {
+                    Some(m) => m,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'max_unresolved_maia'", ns), ns);
+                    }
+                },
+            };
+            match state.shared.mde_policy.register_rule(
+                Path::new(ws),
+                CompliancePolicyRule {
+                    rule_id: rule_id.to_string(),
+                    framework: framework.to_string(),
+                    domain_modality: as_str(map_get(params, "domain_modality"))
+                        .unwrap_or("SystemsFirmware")
+                        .to_string(),
+                    requirement: requirement.to_string(),
+                    severity: as_str(map_get(params, "severity")).unwrap_or("CRITICAL").to_string(),
+                    requires_human_signoff: req_human,
+                    requires_airgap: req_airgap,
+                    max_unresolved_maia: max_maia,
+                    min_resilience_score: min_res,
+                },
+            ) {
+                Ok(r) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("rule_id".into()), MsgValue::Str(r.rule_id)),
+                    (MsgValue::Str("framework".into()), MsgValue::Str(r.framework)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_policy_evaluate" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Ok(canon_ws) = fs::canonicalize(Path::new(ws)) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("invalid workspace_root", ns), ns);
+            };
+            if !canon_ws.is_dir() || is_unbounded_workspace_root(&canon_ws) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response("unbounded workspace_root rejected", ns);
+            }
+            let (Some(cert_id), Some(framework), Some(subject_id)) = (
+                as_str(map_get(params, "cert_id")),
+                as_str(map_get(params, "framework")),
+                as_str(map_get(params, "subject_id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing cert_id/framework/subject_id", ns), ns);
+            };
+            // Derive ALL compliance evidence strictly from Ring 0 engines (never trust caller claims!).
+            let live_modality = match state.shared.modalities.active_profile(&canon_ws) {
+                Ok(active) => active.modality.as_str().to_string(),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            let airgap_active = match state.shared.sync_mesh.status(&canon_ws) {
+                Ok(st) => st.state == SyncState::AirGappedStateA,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            let unresolved_maia_violations = match state.shared.maia_ir.verify_cross_domain(&canon_ws) {
+                Ok(vs) => vs.len(),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            let twin_resilience_score = match state.shared.mde_twin.simulate_resilience(
+                &canon_ws,
+                &format!("policy-eval-{cert_id}"),
+                30,
+                &[],
+            ) {
+                Ok(rep) => rep.resilience_score,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            let fed_rec_id = as_str(map_get(params, "federated_record_id"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(subject_id);
+            let federated_quorum_verified = match state.shared.mde_federation.list_federation(&canon_ws) {
+                Ok((_, records, _)) => records
+                    .iter()
+                    .any(|r| r.record_id == fed_rec_id && r.state == "VERIFIED"),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            let human_from_quorum = as_str(map_get(params, "quorum_proposal_id"))
+                .filter(|s| !s.is_empty())
+                .and_then(|qid| state.shared.quorum.get_proposal(qid))
+                .is_some_and(|qp| {
+                    fs::canonicalize(Path::new(&qp.workspace_root)).is_ok_and(|p| p == canon_ws)
+                        && qp.state == wright_kerneld::quorum::QuorumState::Committed
+                        && qp.has_human_approver()
+                        && state.shared.quorum.verify_proposal_signatures(&qp)
+                });
+            let human_from_handoff = match state
+                .shared
+                .super_system
+                .verify_handoff_bundle(&canon_ws, subject_id)
+            {
+                Ok(rep) => rep.verified,
+                Err(e) if e.code == "NOT_FOUND" => false,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            let human_signoff_present = human_from_quorum || human_from_handoff;
+            match state.shared.mde_policy.evaluate_and_certify(
+                &canon_ws,
+                cert_id,
+                framework,
+                ComplianceEvaluationInput {
+                    subject_id: subject_id.to_string(),
+                    modality: live_modality,
+                    airgap_active,
+                    human_signoff_present,
+                    unresolved_maia_violations,
+                    twin_resilience_score,
+                    federated_quorum_verified,
+                },
+            ) {
+                Ok(cert) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::MdePolicyEvaluated,
+                        &caller_actor,
+                        format!("cert={} framework={} passed={}", cert.cert_id, cert.framework, cert.passed),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("cert_id".into()), MsgValue::Str(cert.cert_id.clone())),
+                            (MsgValue::Str("passed".into()), MsgValue::Bool(cert.passed)),
+                        ]),
+                    );
+                    let pq_env = state
+                        .shared
+                        .pq_authority
+                        .sign_domain_root(PQ_DOMAIN_MDE_COMPLIANCE, &cert.certificate_mac)
+                        .ok();
+                    let mut out = vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("cert_id".into()), MsgValue::Str(cert.cert_id)),
+                        (MsgValue::Str("passed".into()), MsgValue::Bool(cert.passed)),
+                        (
+                            MsgValue::Str("failed_rules".into()),
+                            MsgValue::Array(cert.failed_rules.into_iter().map(MsgValue::Str).collect()),
+                        ),
+                        (
+                            MsgValue::Str("sovereignty_kill_switch_tripped".into()),
+                            MsgValue::Bool(cert.sovereignty_kill_switch_tripped),
+                        ),
+                        (MsgValue::Str("certificate_mac".into()), MsgValue::Str(cert.certificate_mac)),
+                    ];
+                    if let Some(pq) = pq_env {
+                        out.push((MsgValue::Str("pq_alg".into()), MsgValue::Str(pq.alg)));
+                        out.push((MsgValue::Str("pq_domain".into()), MsgValue::Str(pq.domain)));
+                        out.push((MsgValue::Str("pq_root".into()), MsgValue::Str(pq.root)));
+                        out.push((
+                            MsgValue::Str("pq_public_fingerprint".into()),
+                            MsgValue::Str(pq.public_fingerprint),
+                        ));
+                        out.push((
+                            MsgValue::Str("pq_signature_hex".into()),
+                            MsgValue::Str(pq.signature_hex),
+                        ));
+                    }
+                    MsgValue::Map(out)
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_policy_kill_switch" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(MsgValue::Bool(active)) = map_get(params, "active") else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing boolean 'active'", ns), ns);
+            };
+            let active = *active;
+            let reason = as_str(map_get(params, "reason")).unwrap_or("operator-commanded");
+            let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+            let mgr = match MdePolicyManager::for_session(&state.shared.rbac, session_token) {
+                Ok(m) => m,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            match mgr.set_sovereignty_kill_switch(Path::new(ws), active, &caller_actor, reason) {
+                Ok(st) => {
+                    state.shared.bus.publish(
+                        BusTopic::MdePolicyEvaluated,
+                        &caller_actor,
+                        format!("sovereignty kill_switch={} reason={}", st.kill_switch_active, st.reason),
+                        MsgValue::Map(vec![(
+                            MsgValue::Str("kill_switch_active".into()),
+                            MsgValue::Bool(st.kill_switch_active),
+                        )]),
+                    );
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "mde_policy_kill_switch",
+                        &format!("active={} reason={}", st.kill_switch_active, st.reason),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("kill_switch_active".into()), MsgValue::Bool(st.kill_switch_active)),
+                        (MsgValue::Str("tripped_by".into()), MsgValue::Str(st.tripped_by)),
+                        (MsgValue::Str("reason".into()), MsgValue::Str(st.reason)),
+                        (MsgValue::Str("state_mac".into()), MsgValue::Str(st.state_mac)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_policy_status" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.mde_policy.sovereignty_status(Path::new(ws)) {
+                Ok(st) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("kill_switch_active".into()), MsgValue::Bool(st.kill_switch_active)),
+                    (MsgValue::Str("tripped_by".into()), MsgValue::Str(st.tripped_by)),
+                    (MsgValue::Str("reason".into()), MsgValue::Str(st.reason)),
+                    (MsgValue::Str("state_mac".into()), MsgValue::Str(st.state_mac)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_policy_list" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.mde_policy.list_certificates(Path::new(ws)) {
+                Ok((rules, certs, anchor)) => {
+                    let carr: Vec<MsgValue> = certs
+                        .into_iter()
+                        .map(|c| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("cert_id".into()), MsgValue::Str(c.cert_id)),
+                                (MsgValue::Str("subject_id".into()), MsgValue::Str(c.subject_id)),
+                                (MsgValue::Str("framework".into()), MsgValue::Str(c.framework)),
+                                (MsgValue::Str("passed".into()), MsgValue::Bool(c.passed)),
+                                (
+                                    MsgValue::Str("failed_rules".into()),
+                                    MsgValue::Array(c.failed_rules.into_iter().map(MsgValue::Str).collect()),
+                                ),
+                                (
+                                    MsgValue::Str("sovereignty_kill_switch_tripped".into()),
+                                    MsgValue::Bool(c.sovereignty_kill_switch_tripped),
+                                ),
+                                (MsgValue::Str("certificate_mac".into()), MsgValue::Str(c.certificate_mac)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor)),
+                        (MsgValue::Str("rule_count".into()), MsgValue::Uint(rules.len() as u64)),
+                        (MsgValue::Str("certificates".into()), MsgValue::Array(carr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        // ====================================================================
+        // M28 Wright MDE Physical/Material/Logistics Digital Twin & Simulator
+        // ====================================================================
+        "mde_twin_upsert_node" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(node_id) = as_str(map_get(params, "node_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'node_id'", ns), ns);
+            };
+            let org_id = as_str(map_get(params, "org_id")).unwrap_or("org-local").to_string();
+            let kind = match map_get(params, "kind") {
+                None => TwinNodeKind::Assembly,
+                Some(v) => match as_str(Some(v)).and_then(TwinNodeKind::parse) {
+                    Some(k) => k,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid TwinNode 'kind'", ns), ns);
+                    }
+                },
+            };
+            let label = as_str(map_get(params, "label")).unwrap_or(node_id).to_string();
+            let maia_node_ref = as_str(map_get(params, "maia_node_ref"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let parse_f = |k: &str, d: f64| -> Result<f64, String> {
+                match map_get(params, k) {
+                    None => Ok(d),
+                    Some(v) => match as_str(Some(v))
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| as_u64(Some(v)).map(|u| u as f64))
+                    {
+                        Some(f) if f.is_finite() => Ok(f),
+                        _ => Err(format!("invalid numeric '{k}'")),
+                    },
+                }
+            };
+            let (cap, inv, cost) = match (
+                parse_f("capacity_per_day", 100.0),
+                parse_f("inventory_units", 0.0),
+                parse_f("unit_cost_usd", 0.0),
+            ) {
+                (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            let tolerance_mm = match map_get(params, "tolerance_mm") {
+                None => None,
+                Some(v) => match as_str(Some(v)).and_then(|s| s.parse::<f64>().ok()) {
+                    Some(f) if f.is_finite() && f >= 0.0 => Some(f),
+                    _ => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'tolerance_mm'", ns), ns);
+                    }
+                },
+            };
+            match state.shared.mde_twin.upsert_node(
+                Path::new(ws),
+                TwinNode {
+                    node_id: node_id.to_string(),
+                    org_id,
+                    kind,
+                    label,
+                    maia_node_ref,
+                    capacity_per_day: cap,
+                    inventory_units: inv,
+                    unit_cost_usd: cost,
+                    tolerance_mm,
+                },
+            ) {
+                Ok(n) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("node_id".into()), MsgValue::Str(n.node_id)),
+                    (MsgValue::Str("kind".into()), MsgValue::Str(n.kind.as_str().into())),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_twin_upsert_corridor" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(corridor_id), Some(from_node), Some(to_node)) = (
+                as_str(map_get(params, "corridor_id")),
+                as_str(map_get(params, "from_node")),
+                as_str(map_get(params, "to_node")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing corridor_id/from_node/to_node", ns), ns);
+            };
+            let parse_f = |k: &str, d: f64| -> Result<f64, String> {
+                match map_get(params, k) {
+                    None => Ok(d),
+                    Some(v) => match as_str(Some(v))
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .or_else(|| as_u64(Some(v)).map(|u| u as f64))
+                    {
+                        Some(f) if f.is_finite() => Ok(f),
+                        _ => Err(format!("invalid numeric '{k}'")),
+                    },
+                }
+            };
+            let lead_time_days = match map_get(params, "lead_time_days") {
+                None => 1u32,
+                Some(v) => match as_u64(Some(v)).and_then(|u| u32::try_from(u).ok()) {
+                    Some(d) => d,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'lead_time_days'", ns), ns);
+                    }
+                },
+            };
+            let (tput, bom, tcost) = match (
+                parse_f("throughput_per_day", 100.0),
+                parse_f("bom_ratio", 1.0),
+                parse_f("transport_cost_per_unit", 0.0),
+            ) {
+                (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match state.shared.mde_twin.upsert_corridor(
+                Path::new(ws),
+                TwinCorridor {
+                    corridor_id: corridor_id.to_string(),
+                    from_node: from_node.to_string(),
+                    to_node: to_node.to_string(),
+                    lead_time_days,
+                    throughput_per_day: tput,
+                    bom_ratio: bom,
+                    transport_cost_per_unit: tcost,
+                },
+            ) {
+                Ok(c) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("corridor_id".into()), MsgValue::Str(c.corridor_id)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_twin_list" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match state.shared.mde_twin.list_twin(Path::new(ws)) {
+                Ok((nodes, corridors, anchor)) => {
+                    let narr: Vec<MsgValue> = nodes
+                        .into_iter()
+                        .map(|n| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("node_id".into()), MsgValue::Str(n.node_id)),
+                                (MsgValue::Str("org_id".into()), MsgValue::Str(n.org_id)),
+                                (MsgValue::Str("kind".into()), MsgValue::Str(n.kind.as_str().into())),
+                                (MsgValue::Str("label".into()), MsgValue::Str(n.label)),
+                                (
+                                    MsgValue::Str("capacity_per_day".into()),
+                                    MsgValue::Str(format!("{:.2}", n.capacity_per_day)),
+                                ),
+                                (
+                                    MsgValue::Str("inventory_units".into()),
+                                    MsgValue::Str(format!("{:.2}", n.inventory_units)),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    let carr: Vec<MsgValue> = corridors
+                        .into_iter()
+                        .map(|c| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("corridor_id".into()), MsgValue::Str(c.corridor_id)),
+                                (MsgValue::Str("from_node".into()), MsgValue::Str(c.from_node)),
+                                (MsgValue::Str("to_node".into()), MsgValue::Str(c.to_node)),
+                                (MsgValue::Str("lead_time_days".into()), MsgValue::Uint(c.lead_time_days as u64)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor)),
+                        (MsgValue::Str("nodes".into()), MsgValue::Array(narr)),
+                        (MsgValue::Str("corridors".into()), MsgValue::Array(carr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "mde_twin_simulate" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let scenario_id = as_str(map_get(params, "scenario_id")).unwrap_or("default-scenario");
+            let horizon_days = match map_get(params, "horizon_days") {
+                None => 30u32,
+                Some(v) => match as_u64(Some(v)).and_then(|u| u32::try_from(u).ok()) {
+                    Some(h) => h,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'horizon_days'", ns), ns);
+                    }
+                },
+            };
+            let mut shocks = Vec::new();
+            if let Some(MsgValue::Array(arr)) = map_get(params, "shocks") {
+                for s in arr {
+                    let MsgValue::Map(m) = s else {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("each shock entry must be a map", ns), ns);
+                    };
+                    let Some(target_id) = as_str(map_get(m, "target_id")) else {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("missing shock 'target_id'", ns), ns);
+                    };
+                    let kind = match map_get(m, "kind") {
+                        None => ShockKind::SupplierOutage,
+                        Some(v) => match as_str(Some(v)).and_then(ShockKind::parse) {
+                            Some(k) => k,
+                            None => {
+                                let ns = t0.elapsed().as_nanos() as u64;
+                                return (err_response("invalid shock 'kind'", ns), ns);
+                            }
+                        },
+                    };
+                    let sev = match map_get(m, "severity_fraction") {
+                        None => 1.0,
+                        Some(v) => match as_str(Some(v))
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .or_else(|| as_u64(Some(v)).map(|u| u as f64))
+                        {
+                            Some(f) if f.is_finite() => f,
+                            _ => {
+                                let ns = t0.elapsed().as_nanos() as u64;
+                                return (err_response("invalid shock 'severity_fraction'", ns), ns);
+                            }
+                        },
+                    };
+                    let start_day = match map_get(m, "start_day") {
+                        None => 0u32,
+                        Some(v) => match as_u64(Some(v)).and_then(|u| u32::try_from(u).ok()) {
+                            Some(d) => d,
+                            None => {
+                                let ns = t0.elapsed().as_nanos() as u64;
+                                return (err_response("invalid shock 'start_day'", ns), ns);
+                            }
+                        },
+                    };
+                    let duration_days = match map_get(m, "duration_days") {
+                        None => 7u32,
+                        Some(v) => match as_u64(Some(v)).and_then(|u| u32::try_from(u).ok()) {
+                            Some(d) => d,
+                            None => {
+                                let ns = t0.elapsed().as_nanos() as u64;
+                                return (err_response("invalid shock 'duration_days'", ns), ns);
+                            }
+                        },
+                    };
+                    shocks.push(TwinShockSpec {
+                        target_id: target_id.to_string(),
+                        kind,
+                        severity_fraction: sev,
+                        start_day,
+                        duration_days,
+                    });
+                }
+            }
+            match state
+                .shared
+                .mde_twin
+                .simulate_resilience(Path::new(ws), scenario_id, horizon_days, &shocks)
+            {
+                Ok(rep) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::MdeTwinSimulated,
+                        &caller_actor,
+                        format!(
+                            "scenario={} resilience={:.1}% impacted={} deficit={:.1}",
+                            rep.scenario_id,
+                            rep.resilience_score,
+                            rep.impacted_nodes.len(),
+                            rep.total_deficit_units
+                        ),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("scenario_id".into()), MsgValue::Str(rep.scenario_id.clone())),
+                            (
+                                MsgValue::Str("resilience_score".into()),
+                                MsgValue::Str(format!("{:.2}", rep.resilience_score)),
+                            ),
+                            (
+                                MsgValue::Str("simulation_blake3".into()),
+                                MsgValue::Str(rep.simulation_blake3.clone()),
+                            ),
+                        ]),
+                    );
+                    let imp_arr: Vec<MsgValue> = rep
+                        .impacted_nodes
+                        .into_iter()
+                        .map(|i| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("node_id".into()), MsgValue::Str(i.node_id)),
+                                (MsgValue::Str("org_id".into()), MsgValue::Str(i.org_id)),
+                                (MsgValue::Str("hop_distance".into()), MsgValue::Uint(i.hop_distance as u64)),
+                                (
+                                    MsgValue::Str("deficit_units".into()),
+                                    MsgValue::Str(format!("{:.2}", i.deficit_units)),
+                                ),
+                                (MsgValue::Str("days_stockout".into()), MsgValue::Uint(i.days_stockout as u64)),
+                                (MsgValue::Str("tolerance_breached".into()), MsgValue::Bool(i.tolerance_breached)),
+                                (
+                                    MsgValue::Str("estimated_cost_impact_usd".into()),
+                                    MsgValue::Str(format!("{:.2}", i.estimated_cost_impact_usd)),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    let pq_env = state
+                        .shared
+                        .pq_authority
+                        .sign_domain_root(PQ_DOMAIN_MDE_TWIN, &rep.simulation_blake3)
+                        .ok();
+                    let mut out = vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("scenario_id".into()), MsgValue::Str(rep.scenario_id)),
+                        (MsgValue::Str("horizon_days".into()), MsgValue::Uint(rep.horizon_days as u64)),
+                        (MsgValue::Str("total_nodes".into()), MsgValue::Uint(rep.total_nodes as u64)),
+                        (MsgValue::Str("total_corridors".into()), MsgValue::Uint(rep.total_corridors as u64)),
+                        (
+                            MsgValue::Str("total_deficit_units".into()),
+                            MsgValue::Str(format!("{:.2}", rep.total_deficit_units)),
+                        ),
+                        (
+                            MsgValue::Str("total_cost_impact_usd".into()),
+                            MsgValue::Str(format!("{:.2}", rep.total_cost_impact_usd)),
+                        ),
+                        (
+                            MsgValue::Str("min_service_level_pct".into()),
+                            MsgValue::Str(format!("{:.2}", rep.min_service_level_pct)),
+                        ),
+                        (
+                            MsgValue::Str("resilience_score".into()),
+                            MsgValue::Str(format!("{:.2}", rep.resilience_score)),
+                        ),
+                        (
+                            MsgValue::Str("tolerance_violations".into()),
+                            MsgValue::Uint(rep.tolerance_violations as u64),
+                        ),
+                        (MsgValue::Str("simulation_blake3".into()), MsgValue::Str(rep.simulation_blake3)),
+                        (MsgValue::Str("impacted_nodes".into()), MsgValue::Array(imp_arr)),
+                    ];
+                    if let Some(pq) = pq_env {
+                        out.push((MsgValue::Str("pq_alg".into()), MsgValue::Str(pq.alg)));
+                        out.push((MsgValue::Str("pq_domain".into()), MsgValue::Str(pq.domain)));
+                        out.push((MsgValue::Str("pq_root".into()), MsgValue::Str(pq.root)));
+                        out.push((
+                            MsgValue::Str("pq_public_fingerprint".into()),
+                            MsgValue::Str(pq.public_fingerprint),
+                        ));
+                        out.push((
+                            MsgValue::Str("pq_signature_hex".into()),
+                            MsgValue::Str(pq.signature_hex),
+                        ));
+                    }
+                    MsgValue::Map(out)
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        // ====================================================================
+        // M29 Daily-Driver Frontier: Sealed Artifact Plane, Policy-as-Data & Tools Inventory
+        // ====================================================================
+        "artifact_upsert" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (Some(artifact_id), Some(kind_s), Some(title), Some(content_md)) = (
+                as_str(map_get(params, "artifact_id")),
+                as_str(map_get(params, "kind")),
+                as_str(map_get(params, "title")),
+                as_str(map_get(params, "content_md")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing artifact_id/kind/title/content_md", ns), ns);
+            };
+            let Some(kind) = ArtifactKind::parse(kind_s) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid artifact kind '{kind_s}'"), ns), ns);
+            };
+            let run_id = as_str(map_get(params, "run_id")).unwrap_or("default-run");
+            let request_review = match map_get(params, "request_review") {
+                None => false,
+                Some(MsgValue::Bool(b)) => *b,
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("invalid boolean 'request_review'", ns), ns);
+                }
+            };
+            let (caller_sid, _, caller_actor, _, _) = state.shared.caller_identity(session_token);
+            let sid_str = if caller_sid.is_empty() { "local-session" } else { &caller_sid };
+            match state.shared.artifacts.upsert_artifact(
+                Path::new(ws),
+                artifact_id,
+                kind,
+                title,
+                sid_str,
+                run_id,
+                content_md,
+                request_review,
+            ) {
+                Ok(rec) => {
+                    state.shared.bus.publish(
+                        BusTopic::ArtifactUpdated,
+                        &caller_actor,
+                        format!(
+                            "artifact '{}' rev={} state={}",
+                            rec.summary.artifact_id,
+                            rec.summary.revision,
+                            rec.summary.approval_state.as_str()
+                        ),
+                        MsgValue::Map(vec![
+                            (
+                                MsgValue::Str("artifact_id".into()),
+                                MsgValue::Str(rec.summary.artifact_id.clone()),
+                            ),
+                            (MsgValue::Str("revision".into()), MsgValue::Uint(rec.summary.revision)),
+                        ]),
+                    );
+                    artifact_record_to_msg(&rec)
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "artifact_get" => {
+            let (Some(ws), Some(artifact_id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "artifact_id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root/artifact_id", ns), ns);
+            };
+            match state.shared.artifacts.get_artifact(Path::new(ws), artifact_id) {
+                Ok(rec) => artifact_record_to_msg(&rec),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "artifact_list" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let kind_filter = match map_get(params, "kind_filter") {
+                None => None,
+                Some(v) => match as_str(Some(v)) {
+                    Some("") => None,
+                    Some(s) => match ArtifactKind::parse(s) {
+                        Some(k) => Some(k),
+                        None => {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response(format!("invalid kind_filter '{s}'"), ns), ns);
+                        }
+                    },
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'kind_filter' type", ns), ns);
+                    }
+                },
+            };
+            let state_filter = match map_get(params, "state_filter") {
+                None => None,
+                Some(v) => match as_str(Some(v)) {
+                    Some("") => None,
+                    Some(s) => match ArtifactApprovalState::parse(s) {
+                        Some(st) => Some(st),
+                        None => {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response(format!("invalid state_filter '{s}'"), ns), ns);
+                        }
+                    },
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'state_filter' type", ns), ns);
+                    }
+                },
+            };
+            match state
+                .shared
+                .artifacts
+                .list_artifacts(Path::new(ws), kind_filter, state_filter)
+            {
+                Ok((items, anchor_mac)) => {
+                    let arr = items.iter().map(artifact_summary_to_msg).collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor_mac)),
+                        (MsgValue::Str("artifacts".into()), MsgValue::Array(arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "artifact_review" => {
+            let (Some(ws), Some(artifact_id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "artifact_id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root/artifact_id", ns), ns);
+            };
+            let Some(expected_rev) = as_u64(map_get(params, "expected_rev")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing uint 'expected_rev'", ns), ns);
+            };
+            let Some(MsgValue::Bool(approve)) = map_get(params, "approve") else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing boolean 'approve'", ns), ns);
+            };
+            let note = as_str(map_get(params, "note")).unwrap_or("");
+            match state.shared.artifacts.review_artifact_with_session(
+                Path::new(ws),
+                artifact_id,
+                expected_rev,
+                *approve,
+                note,
+                &state.shared.rbac,
+                session_token,
+            ) {
+                Ok(rec) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::ArtifactUpdated,
+                        &caller_actor,
+                        format!(
+                            "reviewed artifact '{}' -> {}",
+                            rec.summary.artifact_id,
+                            rec.summary.approval_state.as_str()
+                        ),
+                        MsgValue::Map(vec![
+                            (
+                                MsgValue::Str("artifact_id".into()),
+                                MsgValue::Str(rec.summary.artifact_id.clone()),
+                            ),
+                            (
+                                MsgValue::Str("approval_state".into()),
+                                MsgValue::Str(rec.summary.approval_state.as_str().into()),
+                            ),
+                        ]),
+                    );
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "artifact_review",
+                        &format!(
+                            "artifact={} rev={} approve={}",
+                            rec.summary.artifact_id, rec.summary.revision, approve
+                        ),
+                    );
+                    artifact_record_to_msg(&rec)
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "artifact_verify" => {
+            let (Some(ws), Some(artifact_id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "artifact_id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root/artifact_id", ns), ns);
+            };
+            match state.shared.artifacts.verify_artifact(Path::new(ws), artifact_id) {
+                Ok(rep) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("artifact_id".into()), MsgValue::Str(rep.artifact_id)),
+                    (MsgValue::Str("revision".into()), MsgValue::Uint(rep.revision)),
+                    (MsgValue::Str("verified".into()), MsgValue::Bool(rep.verified)),
+                    (MsgValue::Str("mac_valid".into()), MsgValue::Bool(rep.mac_valid)),
+                    (MsgValue::Str("pq_valid".into()), MsgValue::Bool(rep.pq_valid)),
+                    (MsgValue::Str("content_blake3".into()), MsgValue::Str(rep.content_blake3)),
+                    (MsgValue::Str("pq_alg".into()), MsgValue::Str(rep.pq_alg)),
+                    (
+                        MsgValue::Str("pq_public_fingerprint".into()),
+                        MsgValue::Str(rep.pq_public_fingerprint),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "policy_matrix_resolve" => {
+            let (Some(ws), Some(kind_s), Some(target)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "target_kind")),
+                as_str(map_get(params, "target")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root/target_kind/target", ns), ns);
+            };
+            let Some(target_kind) = PolicyTargetKind::parse(kind_s) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid target_kind '{kind_s}'"), ns), ns);
+            };
+            let (_, _, _, caller_role, caller_tier) = state.shared.caller_identity(session_token);
+            let eval_role = match map_get(params, "actor_role").and_then(|v| as_str(Some(v))).filter(|s| !s.is_empty()) {
+                None => caller_role,
+                Some(r) => match ActorRole::parse(r) {
+                    Some(parsed) => parsed,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(format!("invalid actor_role '{r}'"), ns), ns);
+                    }
+                },
+            };
+            let eval_tier = match map_get(params, "actor_tier") {
+                None => caller_tier,
+                Some(v) => match as_u64(Some(v)).and_then(|u| u8::try_from(u).ok()).and_then(RdeTier::from_level) {
+                    Some(t) => t,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'actor_tier'", ns), ns);
+                    }
+                },
+            };
+            let agents_enabled = state.shared.agents_enabled.load(Ordering::Acquire);
+            let kill_switch_active = match state.shared.mde_policy.sovereignty_status(Path::new(ws)) {
+                Ok(st) => st.kill_switch_active,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            let cap_tier = if target_kind == PolicyTargetKind::ToolCommand {
+                Some(wright_kerneld::registry::classify_tier(target))
+            } else {
+                None
+            };
+            match state.shared.policy_matrix.resolve_effective(
+                Path::new(ws),
+                target_kind,
+                target,
+                eval_role,
+                eval_tier,
+                agents_enabled,
+                kill_switch_active,
+                cap_tier,
+            ) {
+                Ok(res) => {
+                    let trace_arr: Vec<MsgValue> = res
+                        .trace
+                        .into_iter()
+                        .map(|s| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("scope".into()), MsgValue::Str(s.scope.as_str().into())),
+                                (MsgValue::Str("rule_id".into()), MsgValue::Str(s.rule_id)),
+                                (MsgValue::Str("decision".into()), MsgValue::Str(s.decision.as_str().into())),
+                                (MsgValue::Str("detail".into()), MsgValue::Str(s.detail)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (
+                            MsgValue::Str("target_kind".into()),
+                            MsgValue::Str(res.target_kind.as_str().into()),
+                        ),
+                        (MsgValue::Str("target".into()), MsgValue::Str(res.target)),
+                        (MsgValue::Str("decision".into()), MsgValue::Str(res.decision.as_str().into())),
+                        (
+                            MsgValue::Str("winning_scope".into()),
+                            MsgValue::Str(res.winning_scope.as_str().into()),
+                        ),
+                        (MsgValue::Str("winning_rule_id".into()), MsgValue::Str(res.winning_rule_id)),
+                        (MsgValue::Str("reason".into()), MsgValue::Str(res.reason)),
+                        (MsgValue::Str("trace".into()), MsgValue::Array(trace_arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "policy_matrix_posture" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let (_, _, _, caller_role, caller_tier) = state.shared.caller_identity(session_token);
+            let eval_role = match map_get(params, "actor_role").and_then(|v| as_str(Some(v))).filter(|s| !s.is_empty()) {
+                None => caller_role,
+                Some(r) => match ActorRole::parse(r) {
+                    Some(parsed) => parsed,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(format!("invalid actor_role '{r}'"), ns), ns);
+                    }
+                },
+            };
+            let eval_tier = match map_get(params, "actor_tier") {
+                None => caller_tier,
+                Some(v) => match as_u64(Some(v)).and_then(|u| u8::try_from(u).ok()).and_then(RdeTier::from_level) {
+                    Some(t) => t,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'actor_tier'", ns), ns);
+                    }
+                },
+            };
+            let agents_enabled = state.shared.agents_enabled.load(Ordering::Acquire);
+            let kill_switch_active = match state.shared.mde_policy.sovereignty_status(Path::new(ws)) {
+                Ok(st) => st.kill_switch_active,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            };
+            match state.shared.policy_matrix.snapshot_posture(
+                Path::new(ws),
+                eval_role,
+                eval_tier,
+                agents_enabled,
+                kill_switch_active,
+            ) {
+                Ok(snap) => {
+                    let ov_arr: Vec<MsgValue> = snap
+                        .overrides
+                        .into_iter()
+                        .map(|o| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("rule_id".into()), MsgValue::Str(o.rule_id)),
+                                (
+                                    MsgValue::Str("target_kind".into()),
+                                    MsgValue::Str(o.target_kind.as_str().into()),
+                                ),
+                                (MsgValue::Str("pattern".into()), MsgValue::Str(o.pattern)),
+                                (MsgValue::Str("decision".into()), MsgValue::Str(o.decision.as_str().into())),
+                                (MsgValue::Str("reason".into()), MsgValue::Str(o.reason)),
+                                (MsgValue::Str("created_by".into()), MsgValue::Str(o.created_by)),
+                                (MsgValue::Str("epoch_ms".into()), MsgValue::Uint(o.epoch_ms)),
+                                (MsgValue::Str("entry_mac".into()), MsgValue::Str(o.entry_mac)),
+                            ])
+                        })
+                        .collect();
+                    let en_arr: Vec<MsgValue> = snap
+                        .entries
+                        .into_iter()
+                        .map(|e| {
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("category".into()), MsgValue::Str(e.category)),
+                                (
+                                    MsgValue::Str("target_kind".into()),
+                                    MsgValue::Str(e.target_kind.as_str().into()),
+                                ),
+                                (MsgValue::Str("sample_target".into()), MsgValue::Str(e.sample_target)),
+                                (MsgValue::Str("decision".into()), MsgValue::Str(e.decision.as_str().into())),
+                                (
+                                    MsgValue::Str("winning_scope".into()),
+                                    MsgValue::Str(e.winning_scope.as_str().into()),
+                                ),
+                                (MsgValue::Str("reason".into()), MsgValue::Str(e.reason)),
+                            ])
+                        })
+                        .collect();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("agents_enabled".into()), MsgValue::Bool(snap.agents_enabled)),
+                        (
+                            MsgValue::Str("kill_switch_active".into()),
+                            MsgValue::Bool(snap.kill_switch_active),
+                        ),
+                        (MsgValue::Str("actor_role".into()), MsgValue::Str(snap.actor_role)),
+                        (MsgValue::Str("actor_tier".into()), MsgValue::Uint(u64::from(snap.actor_tier))),
+                        (MsgValue::Str("anchor_mac".into()), MsgValue::Str(snap.anchor_mac)),
+                        (MsgValue::Str("overrides".into()), MsgValue::Array(ov_arr)),
+                        (MsgValue::Str("entries".into()), MsgValue::Array(en_arr)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "policy_matrix_set_override" => {
+            let (Some(ws), Some(rule_id), Some(kind_s), Some(pattern), Some(dec_s)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "rule_id")),
+                as_str(map_get(params, "target_kind")),
+                as_str(map_get(params, "pattern")),
+                as_str(map_get(params, "decision")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response("missing workspace_root/rule_id/target_kind/pattern/decision", ns),
+                    ns,
+                );
+            };
+            let Some(target_kind) = PolicyTargetKind::parse(kind_s) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid target_kind '{kind_s}'"), ns), ns);
+            };
+            let Some(decision) = PolicyDecision::parse(dec_s) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(format!("invalid decision '{dec_s}'"), ns), ns);
+            };
+            let reason = as_str(map_get(params, "reason")).unwrap_or("workspace-policy-tighten");
+            match state.shared.policy_matrix.set_override_with_session(
+                Path::new(ws),
+                rule_id,
+                target_kind,
+                pattern,
+                decision,
+                reason,
+                &state.shared.rbac,
+                session_token,
+            ) {
+                Ok(ov) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::PolicyOverrideUpdated,
+                        &caller_actor,
+                        format!("override '{}' {} -> {}", ov.rule_id, ov.pattern, ov.decision.as_str()),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("rule_id".into()), MsgValue::Str(ov.rule_id.clone())),
+                            (
+                                MsgValue::Str("decision".into()),
+                                MsgValue::Str(ov.decision.as_str().into()),
+                            ),
+                        ]),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("rule_id".into()), MsgValue::Str(ov.rule_id)),
+                        (MsgValue::Str("decision".into()), MsgValue::Str(ov.decision.as_str().into())),
+                        (MsgValue::Str("entry_mac".into()), MsgValue::Str(ov.entry_mac)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "policy_matrix_remove_override" => {
+            let (Some(ws), Some(rule_id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "rule_id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root/rule_id", ns), ns);
+            };
+            match state.shared.policy_matrix.remove_override_with_session(
+                Path::new(ws),
+                rule_id,
+                &state.shared.rbac,
+                session_token,
+            ) {
+                Ok(removed) => {
+                    let (_, caller_actor, _, _) = state.shared.rbac.resolve_actor(session_token);
+                    state.shared.bus.publish(
+                        BusTopic::PolicyOverrideUpdated,
+                        &caller_actor,
+                        format!("removed override '{rule_id}' (existed={removed})"),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("rule_id".into()), MsgValue::Str(rule_id.into())),
+                            (MsgValue::Str("removed".into()), MsgValue::Bool(removed)),
+                        ]),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("rule_id".into()), MsgValue::Str(rule_id.into())),
+                        (MsgValue::Str("removed".into()), MsgValue::Bool(removed)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "tools_inventory_search" => {
+            let ws_opt = as_str(map_get(params, "workspace_root")).filter(|s| !s.is_empty());
+            let query = as_str(map_get(params, "query")).unwrap_or("");
+            let max_tier = match map_get(params, "max_tier") {
+                None => 3u8,
+                Some(v) => match as_u64(Some(v)).and_then(|u| u8::try_from(u).ok()) {
+                    Some(t) if t <= 3 => t,
+                    _ => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'max_tier' (0..=3)", ns), ns);
+                    }
+                },
+            };
+            let limit = as_u64(map_get(params, "limit")).unwrap_or(200).clamp(1, 200) as usize;
+            let (_, _, _, caller_role, caller_tier) = state.shared.caller_identity(session_token);
+            let eval_role = match map_get(params, "actor_role").and_then(|v| as_str(Some(v))).filter(|s| !s.is_empty()) {
+                None => caller_role,
+                Some(r) => match ActorRole::parse(r) {
+                    Some(parsed) => parsed,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(format!("invalid actor_role '{r}'"), ns), ns);
+                    }
+                },
+            };
+            let eval_tier = match map_get(params, "actor_tier") {
+                None => caller_tier,
+                Some(v) => match as_u64(Some(v)).and_then(|u| u8::try_from(u).ok()).and_then(RdeTier::from_level) {
+                    Some(t) => t,
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("invalid 'actor_tier'", ns), ns);
+                    }
+                },
+            };
+            let agents_enabled = state.shared.agents_enabled.load(Ordering::Acquire);
+            let kill_switch_active = match ws_opt {
+                Some(ws) => match state.shared.mde_policy.sovereignty_status(Path::new(ws)) {
+                    Ok(st) => st.kill_switch_active,
+                    Err(e) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response(e.to_string(), ns), ns);
+                    }
+                },
+                None => false,
+            };
+            let recs = search_capabilities_ro(&state.shared.db_path, query, max_tier, limit)
+                .unwrap_or_default();
+            let mut items = Vec::with_capacity(recs.len());
+            for r in recs {
+                let tier_num = r.tier as u8;
+                let tier_label = match r.tier {
+                    CapabilityTier::Tier0Read => "T0 Read",
+                    CapabilityTier::Tier1Build => "T1 Build",
+                    CapabilityTier::Tier2Debug => "T2 Debug",
+                    CapabilityTier::Tier3Quarantine => "T3 Quarantine",
+                };
+                let (eff_dec, eff_scope, eff_reason) = if let Some(ws) = ws_opt {
+                    match state.shared.policy_matrix.resolve_effective(
+                        Path::new(ws),
+                        PolicyTargetKind::ToolCommand,
+                        &r.name,
+                        eval_role,
+                        eval_tier,
+                        agents_enabled,
+                        kill_switch_active,
+                        Some(r.tier),
+                    ) {
+                        Ok(res) => (
+                            res.decision.as_str().to_string(),
+                            res.winning_scope.as_str().to_string(),
+                            res.reason,
+                        ),
+                        Err(e) => {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (err_response(e.to_string(), ns), ns);
+                        }
+                    }
+                } else {
+                    let dec = if tier_num <= eval_tier.level() { "ALLOW" } else { "ASK_TIER3" };
+                    (
+                        dec.to_string(),
+                        "CapabilityRegistry".to_string(),
+                        format!("capability {tier_label} vs caller tier {}", eval_tier.level()),
+                    )
+                };
+                items.push(MsgValue::Map(vec![
+                    (MsgValue::Str("name".into()), MsgValue::Str(r.name)),
+                    (MsgValue::Str("path".into()), MsgValue::Str(r.path)),
+                    (MsgValue::Str("canonical_path".into()), MsgValue::Str(r.canonical_path)),
+                    (MsgValue::Str("tier".into()), MsgValue::Uint(u64::from(tier_num))),
+                    (MsgValue::Str("tier_label".into()), MsgValue::Str(tier_label.into())),
+                    (MsgValue::Str("sha256".into()), MsgValue::Str(r.sha256.unwrap_or_default())),
+                    (MsgValue::Str("shadowed".into()), MsgValue::Bool(r.shadowed)),
+                    (MsgValue::Str("source".into()), MsgValue::Str(r.source)),
+                    (MsgValue::Str("effective_decision".into()), MsgValue::Str(eff_dec)),
+                    (MsgValue::Str("effective_scope".into()), MsgValue::Str(eff_scope)),
+                    (MsgValue::Str("effective_reason".into()), MsgValue::Str(eff_reason)),
+                ]));
+            }
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (
+                    MsgValue::Str("total_indexed".into()),
+                    MsgValue::Uint(state.shared.indexed_tools_cached),
+                ),
+                (MsgValue::Str("tools".into()), MsgValue::Array(items)),
+            ])
+        }
+        "scheduled_task_upsert" => {
+            use wright_kerneld::scheduled_tasks::{ScheduledActionKind, ScheduledTaskManager};
+            let Some(ws_root) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root", ns), ns);
+            };
+            let Some(task_id) = as_str(map_get(params, "task_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing task_id", ns), ns);
+            };
+            let Some(label) = as_str(map_get(params, "label")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing label", ns), ns);
+            };
+            let Some(action_raw) = as_str(map_get(params, "action")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing action", ns), ns);
+            };
+            let Some(action) = ScheduledActionKind::parse(action_raw) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("invalid action", ns), ns);
+            };
+            let Some(trigger_spec) = as_str(map_get(params, "trigger_spec")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing trigger_spec", ns), ns);
+            };
+            let enabled = match map_get(params, "enabled") {
+                Some(MsgValue::Bool(b)) => *b,
+                None => true,
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("enabled must be bool", ns), ns);
+                }
+            };
+            let max_runs = match map_get(params, "max_runs") {
+                Some(MsgValue::Uint(v)) => match u32::try_from(*v) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("max_runs out of u32 range", ns), ns);
+                    }
+                },
+                None => 1,
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("max_runs must be unsigned integer", ns), ns);
+                }
+            };
+            let mgr = ScheduledTaskManager::new();
+            match mgr.upsert_task_with_session(
+                Path::new(ws_root),
+                task_id,
+                label,
+                action,
+                trigger_spec,
+                enabled,
+                max_runs,
+                &state.shared.rbac,
+                session_token,
+            ) {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("task".into()), scheduled_task_to_msg(&rec)),
+                ]),
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str(e.code)),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.message)),
+                ]),
+            }
+        }
+        "scheduled_task_set_enabled" => {
+            use wright_kerneld::scheduled_tasks::ScheduledTaskManager;
+            let Some(ws_root) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root", ns), ns);
+            };
+            let Some(task_id) = as_str(map_get(params, "task_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing task_id", ns), ns);
+            };
+            let enabled = match map_get(params, "enabled") {
+                Some(MsgValue::Bool(b)) => *b,
+                _ => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("enabled must be bool", ns), ns);
+                }
+            };
+            let mgr = ScheduledTaskManager::new();
+            match mgr.set_enabled_with_session(
+                Path::new(ws_root),
+                task_id,
+                enabled,
+                &state.shared.rbac,
+                session_token,
+            ) {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("task".into()), scheduled_task_to_msg(&rec)),
+                ]),
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str(e.code)),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.message)),
+                ]),
+            }
+        }
+        "scheduled_task_record_run" => {
+            use wright_kerneld::scheduled_tasks::ScheduledTaskManager;
+            let Some(ws_root) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root", ns), ns);
+            };
+            let Some(task_id) = as_str(map_get(params, "task_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing task_id", ns), ns);
+            };
+            let mgr = ScheduledTaskManager::new();
+            match mgr.record_run_execution_with_session(
+                Path::new(ws_root),
+                task_id,
+                &state.shared.rbac,
+                session_token,
+            ) {
+                Ok(rec) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("task".into()), scheduled_task_to_msg(&rec)),
+                ]),
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str(e.code)),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.message)),
+                ]),
+            }
+        }
+        "scheduled_task_list" => {
+            use wright_kerneld::scheduled_tasks::ScheduledTaskManager;
+            let Some(ws_root) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root", ns), ns);
+            };
+            let mgr = ScheduledTaskManager::new();
+            match mgr.list_tasks(Path::new(ws_root)) {
+                Ok((tasks, anchor)) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("anchor_mac".into()), MsgValue::Str(anchor)),
+                    (
+                        MsgValue::Str("tasks".into()),
+                        MsgValue::Array(tasks.iter().map(scheduled_task_to_msg).collect()),
+                    ),
+                ]),
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str(e.code)),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.message)),
+                ]),
+            }
+        }
+        "scheduled_task_due" => {
+            use wright_kerneld::scheduled_tasks::ScheduledTaskManager;
+            let Some(ws_root) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root", ns), ns);
+            };
+            let now_epoch_ms = match map_get(params, "now_epoch_ms") {
+                Some(MsgValue::Uint(v)) => *v,
+                _ => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("now_epoch_ms must be unsigned integer", ns), ns);
+                }
+            };
+            let mgr = ScheduledTaskManager::new();
+            match mgr.due_tasks(Path::new(ws_root), now_epoch_ms) {
+                Ok(tasks) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("tasks".into()),
+                        MsgValue::Array(tasks.iter().map(scheduled_task_to_msg).collect()),
+                    ),
+                ]),
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str(e.code)),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.message)),
+                ]),
+            }
+        }
+        "workspace_customizations_discover" => {
+            use wright_kerneld::workspace_customizations::discover_workspace_customizations;
+            let Some(ws_root) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing workspace_root", ns), ns);
+            };
+            match discover_workspace_customizations(Path::new(ws_root)) {
+                Ok(inv) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(inv.workspace_root)),
+                    (MsgValue::Str("total_count".into()), MsgValue::Uint(inv.total_count as u64)),
+                    (MsgValue::Str("truncated".into()), MsgValue::Bool(inv.truncated)),
+                    (MsgValue::Str("inventory_blake3".into()), MsgValue::Str(inv.inventory_blake3)),
+                    (
+                        MsgValue::Str("entries".into()),
+                        MsgValue::Array(
+                            inv.entries
+                                .into_iter()
+                                .map(|e| {
+                                    MsgValue::Map(vec![
+                                        (MsgValue::Str("kind".into()), MsgValue::Str(e.kind.as_str().into())),
+                                        (MsgValue::Str("name".into()), MsgValue::Str(e.name)),
+                                        (MsgValue::Str("description".into()), MsgValue::Str(e.description)),
+                                        (MsgValue::Str("rel_path".into()), MsgValue::Str(e.rel_path)),
+                                        (MsgValue::Str("byte_len".into()), MsgValue::Uint(e.byte_len)),
+                                        (MsgValue::Str("blake3_hex".into()), MsgValue::Str(e.blake3_hex)),
+                                        (MsgValue::Str("frontmatter_valid".into()), MsgValue::Bool(e.frontmatter_valid)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]),
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str(e.code)),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.message)),
+                ]),
+            }
+        }
         other => {
             let ns = t0.elapsed().as_nanos() as u64;
             return (err_response(format!("unknown method: {other}"), ns), ns);
@@ -6816,6 +11725,104 @@ fn dispatch_rpc(
     };
 
     attach_kernel_timing(resp, t0)
+}
+
+fn scheduled_task_to_msg(r: &wright_kerneld::scheduled_tasks::ScheduledTaskRecord) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("task_id".into()), MsgValue::Str(r.task_id.clone())),
+        (MsgValue::Str("label".into()), MsgValue::Str(r.label.clone())),
+        (MsgValue::Str("action".into()), MsgValue::Str(r.action.as_str().into())),
+        (MsgValue::Str("trigger_spec".into()), MsgValue::Str(r.trigger_spec.clone())),
+        (MsgValue::Str("enabled".into()), MsgValue::Bool(r.enabled)),
+        (MsgValue::Str("max_runs".into()), MsgValue::Uint(u64::from(r.max_runs))),
+        (MsgValue::Str("run_count".into()), MsgValue::Uint(u64::from(r.run_count))),
+        (MsgValue::Str("last_run_epoch_ms".into()), MsgValue::Uint(r.last_run_epoch_ms)),
+        (MsgValue::Str("next_due_epoch_ms".into()), MsgValue::Uint(r.next_due_epoch_ms)),
+        (MsgValue::Str("created_by".into()), MsgValue::Str(r.created_by.clone())),
+        (MsgValue::Str("entry_mac".into()), MsgValue::Str(r.entry_mac.clone())),
+    ])
+}
+
+fn artifact_summary_to_msg(s: &ArtifactSummary) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("artifact_id".into()), MsgValue::Str(s.artifact_id.clone())),
+        (MsgValue::Str("kind".into()), MsgValue::Str(s.kind.as_str().into())),
+        (MsgValue::Str("title".into()), MsgValue::Str(s.title.clone())),
+        (MsgValue::Str("session_id".into()), MsgValue::Str(s.session_id.clone())),
+        (MsgValue::Str("run_id".into()), MsgValue::Str(s.run_id.clone())),
+        (MsgValue::Str("revision".into()), MsgValue::Uint(s.revision)),
+        (
+            MsgValue::Str("approval_state".into()),
+            MsgValue::Str(s.approval_state.as_str().into()),
+        ),
+        (MsgValue::Str("reviewed_by".into()), MsgValue::Str(s.reviewed_by.clone())),
+        (MsgValue::Str("content_blake3".into()), MsgValue::Str(s.content_blake3.clone())),
+        (MsgValue::Str("revision_mac".into()), MsgValue::Str(s.revision_mac.clone())),
+        (MsgValue::Str("pq_alg".into()), MsgValue::Str(s.pq_alg.clone())),
+        (
+            MsgValue::Str("pq_public_fingerprint".into()),
+            MsgValue::Str(s.pq_public_fingerprint.clone()),
+        ),
+        (MsgValue::Str("updated_epoch_ms".into()), MsgValue::Uint(s.updated_epoch_ms)),
+    ])
+}
+
+fn artifact_record_to_msg(rec: &ArtifactRecord) -> MsgValue {
+    let s = &rec.summary;
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("artifact_id".into()), MsgValue::Str(s.artifact_id.clone())),
+        (MsgValue::Str("kind".into()), MsgValue::Str(s.kind.as_str().into())),
+        (MsgValue::Str("title".into()), MsgValue::Str(s.title.clone())),
+        (MsgValue::Str("session_id".into()), MsgValue::Str(s.session_id.clone())),
+        (MsgValue::Str("run_id".into()), MsgValue::Str(s.run_id.clone())),
+        (MsgValue::Str("revision".into()), MsgValue::Uint(s.revision)),
+        (
+            MsgValue::Str("approval_state".into()),
+            MsgValue::Str(s.approval_state.as_str().into()),
+        ),
+        (MsgValue::Str("reviewed_by".into()), MsgValue::Str(s.reviewed_by.clone())),
+        (MsgValue::Str("content_blake3".into()), MsgValue::Str(s.content_blake3.clone())),
+        (MsgValue::Str("revision_mac".into()), MsgValue::Str(s.revision_mac.clone())),
+        (MsgValue::Str("pq_alg".into()), MsgValue::Str(s.pq_alg.clone())),
+        (
+            MsgValue::Str("pq_public_fingerprint".into()),
+            MsgValue::Str(s.pq_public_fingerprint.clone()),
+        ),
+        (MsgValue::Str("updated_epoch_ms".into()), MsgValue::Uint(s.updated_epoch_ms)),
+        (MsgValue::Str("content_md".into()), MsgValue::Str(rec.content_md.clone())),
+        (MsgValue::Str("review_note".into()), MsgValue::Str(rec.review_note.clone())),
+        (MsgValue::Str("pq_domain".into()), MsgValue::Str(rec.pq_domain.clone())),
+        (MsgValue::Str("pq_root".into()), MsgValue::Str(rec.pq_root.clone())),
+        (MsgValue::Str("pq_signature_hex".into()), MsgValue::Str(rec.pq_signature_hex.clone())),
+    ])
+}
+
+fn surface_record_to_msg_redacted(rec: &SurfaceRecord) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("surface_id".into()), MsgValue::Str(rec.surface_id.clone())),
+        (MsgValue::Str("kind".into()), MsgValue::Str(rec.kind.as_str().into())),
+        (MsgValue::Str("window_id".into()), MsgValue::Str(rec.window_id.clone())),
+        (MsgValue::Str("title".into()), MsgValue::Str(rec.title.clone())),
+        (MsgValue::Str("owner_actor".into()), MsgValue::Str(rec.owner_actor.clone())),
+        (
+            MsgValue::Str("workspace_root".into()),
+            rec.workspace_root.clone().map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (
+            MsgValue::Str("file_path".into()),
+            rec.file_path.clone().map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (
+            MsgValue::Str("lsp_uri".into()),
+            rec.lsp_uri.clone().map(MsgValue::Str).unwrap_or(MsgValue::Nil),
+        ),
+        (MsgValue::Str("job_id".into()), MsgValue::Uint(0)),
+        (MsgValue::Str("debug_session_id".into()), MsgValue::Nil),
+        (MsgValue::Str("rde_session_id".into()), MsgValue::Nil),
+        (MsgValue::Str("state".into()), MsgValue::Str(rec.state.as_str().into())),
+        (MsgValue::Str("opened_epoch_ms".into()), MsgValue::Uint(rec.opened_epoch_ms)),
+    ])
 }
 
 fn surface_record_to_msg(rec: &SurfaceRecord) -> MsgValue {
@@ -6954,6 +11961,10 @@ fn resource_leases_to_msg(snap: &ResourceLeasesSnapshot) -> MsgValue {
         ),
         (MsgValue::Str("thermal_temp_c".into()), MsgValue::Str(temp_str)),
         (MsgValue::Str("thermal_temp_millic".into()), MsgValue::Int(temp_mc)),
+        (
+            MsgValue::Str("thermal_slope_c_per_s".into()),
+            MsgValue::Str(format!("{:.2}", snap.thermal_slope_c_per_s)),
+        ),
         (MsgValue::Str("thermal_clamped".into()), MsgValue::Bool(snap.thermal_clamped)),
         (
             MsgValue::Str("ring1_allowed".into()),
@@ -7010,6 +12021,19 @@ fn ring1_status_to_msg(st: &Ring1StatusSnapshot, recovered_opt: Option<bool>) ->
         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
         (MsgValue::Str("state".into()), MsgValue::Str(st.state.clone())),
         (
+            MsgValue::Str("isolation_mode".into()),
+            MsgValue::Str(st.isolation_mode.clone()),
+        ),
+        (MsgValue::Str("worker_pid".into()), MsgValue::Uint(st.worker_pid as u64)),
+        (
+            MsgValue::Str("worker_respawns".into()),
+            MsgValue::Uint(st.worker_respawns),
+        ),
+        (
+            MsgValue::Str("seccomp_enforced".into()),
+            MsgValue::Bool(st.seccomp_enforced),
+        ),
+        (
             MsgValue::Str("events_processed".into()),
             MsgValue::Uint(st.events_processed),
         ),
@@ -7028,6 +12052,26 @@ fn ring1_status_to_msg(st: &Ring1StatusSnapshot, recovered_opt: Option<bool>) ->
             MsgValue::Uint(st.isolated_panics),
         ),
         (MsgValue::Str("last_latency_us".into()), MsgValue::Uint(st.last_latency_us)),
+        (
+            MsgValue::Str("optimizer_regime".into()),
+            MsgValue::Str(st.optimizer_regime.clone()),
+        ),
+        (
+            MsgValue::Str("thermal_slope_c_per_s".into()),
+            MsgValue::Str(format!("{:.2}", st.thermal_slope_c_per_s)),
+        ),
+        (
+            MsgValue::Str("predicted_temp_c".into()),
+            MsgValue::Str(format!("{:.1}", st.predicted_temp_c)),
+        ),
+        (
+            MsgValue::Str("schedules_computed".into()),
+            MsgValue::Uint(st.schedules_computed),
+        ),
+        (
+            MsgValue::Str("predictive_throttles_total".into()),
+            MsgValue::Uint(st.predictive_throttles_total),
+        ),
         (MsgValue::Str("recent_warmed".into()), MsgValue::Array(recent_warmed)),
         (MsgValue::Str("recent_alerts".into()), MsgValue::Array(recent_alerts)),
     ];
@@ -7035,6 +12079,379 @@ fn ring1_status_to_msg(st: &Ring1StatusSnapshot, recovered_opt: Option<bool>) ->
         entries.push((MsgValue::Str("recovered".into()), MsgValue::Bool(rec)));
     }
     MsgValue::Map(entries)
+}
+
+fn optimizer_plan_to_msg(plan: &OptimizerPlan) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (
+            MsgValue::Str("regime".into()),
+            MsgValue::Str(plan.regime.as_str().into()),
+        ),
+        (
+            MsgValue::Str("temp_c".into()),
+            MsgValue::Str(format!("{:.1}", plan.temp_c)),
+        ),
+        (
+            MsgValue::Str("thermal_slope_c_per_s".into()),
+            MsgValue::Str(format!("{:.2}", plan.thermal_slope_c_per_s)),
+        ),
+        (
+            MsgValue::Str("predicted_temp_c".into()),
+            MsgValue::Str(format!("{:.1}", plan.predicted_temp_c)),
+        ),
+        (
+            MsgValue::Str("recommended_concurrency".into()),
+            MsgValue::Uint(u64::from(plan.recommended_concurrency)),
+        ),
+        (
+            MsgValue::Str("ordered_task_ids".into()),
+            MsgValue::Array(
+                plan.ordered_task_ids
+                    .iter()
+                    .cloned()
+                    .map(MsgValue::Str)
+                    .collect(),
+            ),
+        ),
+        (
+            MsgValue::Str("schedules_computed".into()),
+            MsgValue::Uint(plan.schedules_computed),
+        ),
+        (
+            MsgValue::Str("predictive_throttles_total".into()),
+            MsgValue::Uint(plan.predictive_throttles_total),
+        ),
+    ])
+}
+
+fn quorum_proposal_to_msg(prop: &QuorumProposal) -> MsgValue {
+    let atts: Vec<MsgValue> = prop
+        .attestations
+        .iter()
+        .map(|a| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("seq".into()), MsgValue::Uint(a.seq)),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str(a.actor_id.clone())),
+                (MsgValue::Str("role".into()), MsgValue::Str(a.role.as_str().into())),
+                (MsgValue::Str("tier".into()), MsgValue::Uint(u64::from(a.tier))),
+                (MsgValue::Str("decision".into()), MsgValue::Str(a.decision.clone())),
+                (MsgValue::Str("reason".into()), MsgValue::Str(a.reason.clone())),
+                (MsgValue::Str("epoch_ms".into()), MsgValue::Uint(a.epoch_ms)),
+                (
+                    MsgValue::Str("attestation_hash".into()),
+                    MsgValue::Str(a.attestation_hash.clone()),
+                ),
+            ])
+        })
+        .collect();
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("proposal_id".into()), MsgValue::Str(prop.proposal_id.clone())),
+        (MsgValue::Str("workspace_root".into()), MsgValue::Str(prop.workspace_root.clone())),
+        (MsgValue::Str("kind".into()), MsgValue::Str(prop.kind.as_str().into())),
+        (
+            MsgValue::Str("proposer_actor_id".into()),
+            MsgValue::Str(prop.proposer_actor_id.clone()),
+        ),
+        (MsgValue::Str("summary".into()), MsgValue::Str(prop.summary.clone())),
+        (
+            MsgValue::Str("overlay_ids".into()),
+            MsgValue::Array(prop.overlay_ids.iter().cloned().map(MsgValue::Str).collect()),
+        ),
+        (
+            MsgValue::Str("release_run_id".into()),
+            MsgValue::Str(prop.release_run_id.clone().unwrap_or_default()),
+        ),
+        (
+            MsgValue::Str("payload_blake3".into()),
+            MsgValue::Str(prop.payload_blake3.clone()),
+        ),
+        (MsgValue::Str("required_m".into()), MsgValue::Uint(u64::from(prop.required_m))),
+        (MsgValue::Str("eligible_n".into()), MsgValue::Uint(u64::from(prop.eligible_n))),
+        (
+            MsgValue::Str("approvals".into()),
+            MsgValue::Uint(prop.approve_count() as u64),
+        ),
+        (
+            MsgValue::Str("require_human_signer".into()),
+            MsgValue::Bool(prop.require_human_signer),
+        ),
+        (
+            MsgValue::Str("human_signed".into()),
+            MsgValue::Bool(prop.has_human_approver()),
+        ),
+        (
+            MsgValue::Str("premise_verified".into()),
+            MsgValue::Bool(prop.premise_verified),
+        ),
+        (
+            MsgValue::Str("chain_valid".into()),
+            MsgValue::Bool(prop.verify_attestation_chain()),
+        ),
+        (MsgValue::Str("state".into()), MsgValue::Str(prop.state.as_str().into())),
+        (
+            MsgValue::Str("deadline_epoch_ms".into()),
+            MsgValue::Uint(prop.deadline_epoch_ms),
+        ),
+        (
+            MsgValue::Str("created_epoch_ms".into()),
+            MsgValue::Uint(prop.created_epoch_ms),
+        ),
+        (
+            MsgValue::Str("commit_tx_hash".into()),
+            MsgValue::Str(prop.commit_tx_hash.clone().unwrap_or_default()),
+        ),
+        (
+            MsgValue::Str("signers".into()),
+            MsgValue::Array(prop.approver_ids().into_iter().map(MsgValue::Str).collect()),
+        ),
+        (MsgValue::Str("attestations".into()), MsgValue::Array(atts)),
+    ])
+}
+
+fn quorum_err_to_msg(err: QuorumError, ns: u64) -> MsgValue {
+    let conflicts: Vec<MsgValue> = err.conflicts.iter().map(conflict_ticket_to_msg).collect();
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+        (MsgValue::Str("code".into()), MsgValue::Str(err.code)),
+        (MsgValue::Str("error".into()), MsgValue::Str(err.message)),
+        (MsgValue::Str("conflicts".into()), MsgValue::Array(conflicts)),
+        (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+        (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+    ])
+}
+
+fn swarm_pipeline_err_to_msg(err: SwarmPipelineError, ns: u64) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+        (MsgValue::Str("code".into()), MsgValue::Str(err.code)),
+        (MsgValue::Str("error".into()), MsgValue::Str(err.message)),
+        (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
+        (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+    ])
+}
+
+fn swarm_pipeline_run_to_msg(snap: &SwarmPipelineRunSnapshot) -> MsgValue {
+    let tasks_arr: Vec<MsgValue> = snap
+        .tasks
+        .iter()
+        .map(|t| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("task_id".into()), MsgValue::Str(t.task_id.clone())),
+                (MsgValue::Str("name".into()), MsgValue::Str(t.name.clone())),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str(t.actor_id.clone())),
+                (MsgValue::Str("role".into()), MsgValue::Str(t.role.as_str().into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str(t.kind.clone())),
+                (
+                    MsgValue::Str("thermal_weight".into()),
+                    MsgValue::Uint(u64::from(t.thermal_weight)),
+                ),
+                (MsgValue::Str("state".into()), MsgValue::Str(t.state.as_str().into())),
+                (MsgValue::Str("attempts".into()), MsgValue::Uint(u64::from(t.attempts))),
+                (
+                    MsgValue::Str("overlay_id".into()),
+                    MsgValue::Str(t.overlay_id.clone().unwrap_or_default()),
+                ),
+                (
+                    MsgValue::Str("quorum_proposal_id".into()),
+                    MsgValue::Str(t.quorum_proposal_id.clone().unwrap_or_default()),
+                ),
+                (MsgValue::Str("detail".into()), MsgValue::Str(t.detail.clone())),
+                (MsgValue::Str("duration_ms".into()), MsgValue::Uint(t.duration_ms)),
+            ])
+        })
+        .collect();
+
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("run_id".into()), MsgValue::Str(snap.run_id.clone())),
+        (MsgValue::Str("workspace_root".into()), MsgValue::Str(snap.workspace_root.clone())),
+        (MsgValue::Str("name".into()), MsgValue::Str(snap.name.clone())),
+        (MsgValue::Str("caller_actor".into()), MsgValue::Str(snap.caller_actor.clone())),
+        (MsgValue::Str("status".into()), MsgValue::Str(snap.status.clone())),
+        (
+            MsgValue::Str("optimizer_regime".into()),
+            MsgValue::Str(snap.optimizer_regime.clone()),
+        ),
+        (
+            MsgValue::Str("effective_concurrency".into()),
+            MsgValue::Uint(u64::from(snap.effective_concurrency)),
+        ),
+        (
+            MsgValue::Str("dispatch_order".into()),
+            MsgValue::Array(snap.dispatch_order.iter().cloned().map(MsgValue::Str).collect()),
+        ),
+        (
+            MsgValue::Str("quorum_proposal_id".into()),
+            MsgValue::Str(snap.quorum_proposal_id.clone().unwrap_or_default()),
+        ),
+        (
+            MsgValue::Str("contained_actors".into()),
+            MsgValue::Array(
+                snap.contained_actors
+                    .iter()
+                    .cloned()
+                    .map(MsgValue::Str)
+                    .collect(),
+            ),
+        ),
+        (
+            MsgValue::Str("revoked_sessions_total".into()),
+            MsgValue::Uint(snap.revoked_sessions_total),
+        ),
+        (
+            MsgValue::Str("created_epoch_ms".into()),
+            MsgValue::Uint(snap.created_epoch_ms),
+        ),
+        (
+            MsgValue::Str("finished_epoch_ms".into()),
+            MsgValue::Uint(snap.finished_epoch_ms.unwrap_or(0)),
+        ),
+        (MsgValue::Str("tasks".into()), MsgValue::Array(tasks_arr)),
+    ])
+}
+
+fn parse_swarm_dag_spec(val: &MsgValue) -> Result<SwarmDagSpec, SwarmPipelineError> {
+    let MsgValue::Map(root) = val else {
+        return Err(SwarmPipelineError::new(
+            "INVALID_ARG",
+            "SwarmDagSpec must be a MessagePack map",
+        ));
+    };
+    let name = as_str(map_get(root, "name")).unwrap_or("swarm-dag").to_string();
+    let Some(MsgValue::Array(raw_tasks)) = map_get(root, "tasks") else {
+        return Err(SwarmPipelineError::new(
+            "INVALID_ARG",
+            "SwarmDagSpec missing 'tasks' array",
+        ));
+    };
+    let mut tasks = Vec::with_capacity(raw_tasks.len());
+    for item in raw_tasks {
+        let MsgValue::Map(m) = item else {
+            return Err(SwarmPipelineError::new(
+                "INVALID_ARG",
+                "task entry must be a map",
+            ));
+        };
+        let task_id = as_str(map_get(m, "task_id"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let tname = as_str(map_get(m, "name")).unwrap_or(&task_id).to_string();
+        let actor_id = as_str(map_get(m, "actor_id"))
+            .unwrap_or("nmi-worker")
+            .to_string();
+        let role_str = as_str(map_get(m, "role")).unwrap_or("NmiWorker");
+        let role = ActorRole::parse(role_str).ok_or_else(|| {
+            SwarmPipelineError::new("INVALID_ARG", format!("invalid role '{role_str}'"))
+        })?;
+        let kind_str = as_str(map_get(m, "kind")).ok_or_else(|| {
+            SwarmPipelineError::new("INVALID_ARG", format!("task '{task_id}' missing 'kind'"))
+        })?;
+        let kind = match kind_str {
+            "OverlayEdit" => SwarmTaskKind::OverlayEdit {
+                rel_path: as_str(map_get(m, "rel_path"))
+                    .ok_or_else(|| {
+                        SwarmPipelineError::new(
+                            "INVALID_ARG",
+                            format!("OverlayEdit '{task_id}' missing 'rel_path'"),
+                        )
+                    })?
+                    .to_string(),
+                content: as_str(map_get(m, "content"))
+                    .ok_or_else(|| {
+                        SwarmPipelineError::new(
+                            "INVALID_ARG",
+                            format!("OverlayEdit '{task_id}' missing 'content'"),
+                        )
+                    })?
+                    .to_string(),
+            },
+            "VerifyPremise" => {
+                let rel_paths = match map_get(m, "rel_paths") {
+                    Some(MsgValue::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|v| as_str(Some(v)).map(str::to_string))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                SwarmTaskKind::VerifyPremise { rel_paths }
+            }
+            "ShellStage" => {
+                let command = as_str(map_get(m, "command"))
+                    .ok_or_else(|| {
+                        SwarmPipelineError::new(
+                            "INVALID_ARG",
+                            format!("ShellStage '{task_id}' missing 'command'"),
+                        )
+                    })?
+                    .to_string();
+                let args = match map_get(m, "args") {
+                    Some(MsgValue::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|v| as_str(Some(v)).map(str::to_string))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let timeout_ms = as_u64(map_get(m, "timeout_ms")).unwrap_or(15_000);
+                SwarmTaskKind::ShellStage {
+                    command,
+                    args,
+                    timeout_ms,
+                }
+            }
+            "MergeQuorum" => {
+                let required_m = as_u64(map_get(m, "required_m")).unwrap_or(2).min(16) as u8;
+                let eligible_n = as_u64(map_get(m, "eligible_n"))
+                    .unwrap_or(u64::from(required_m))
+                    .min(16) as u8;
+                let require_human_signer = match map_get(m, "require_human_signer") {
+                    Some(MsgValue::Bool(b)) => *b,
+                    _ => true,
+                };
+                let summary = as_str(map_get(m, "summary"))
+                    .unwrap_or("SwarmPipeline MergeQuorum")
+                    .to_string();
+                SwarmTaskKind::MergeQuorum {
+                    required_m,
+                    eligible_n,
+                    require_human_signer,
+                    summary,
+                }
+            }
+        other => {
+                return Err(SwarmPipelineError::new(
+                    "INVALID_ARG",
+                    format!("unknown SwarmTaskKind '{other}'"),
+                ));
+            }
+        };
+        let depends_on = match map_get(m, "depends_on") {
+            Some(MsgValue::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| as_str(Some(v)).map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let estimated_cost_ms = as_u64(map_get(m, "estimated_cost_ms")).unwrap_or(100);
+        let thermal_weight = as_u64(map_get(m, "thermal_weight"))
+            .unwrap_or(2)
+            .clamp(1, 3) as u8;
+        let max_retries = as_u64(map_get(m, "max_retries")).unwrap_or(0).min(2) as u8;
+        tasks.push(SwarmTaskSpec {
+            task_id,
+            name: tname,
+            actor_id,
+            role,
+            kind,
+            depends_on,
+            estimated_cost_ms,
+            thermal_weight,
+            max_retries,
+        });
+    }
+    Ok(SwarmDagSpec { name, tasks })
 }
 
 fn swarm_err_to_msg(err: SwarmError, ns: u64) -> MsgValue {
@@ -7178,6 +12595,15 @@ fn ci_run_to_msg(snap: &CiRunSnapshot) -> MsgValue {
             MsgValue::Str(snap.provenance_path.clone()),
         ),
         (MsgValue::Str("release_id".into()), MsgValue::Str(snap.release_id.clone())),
+        (MsgValue::Str("pq_alg".into()), MsgValue::Str(snap.pq_alg.clone())),
+        (
+            MsgValue::Str("pq_public_fingerprint".into()),
+            MsgValue::Str(snap.pq_public_fingerprint.clone()),
+        ),
+        (
+            MsgValue::Str("pq_signature_hex".into()),
+            MsgValue::Str(snap.pq_signature_hex.clone()),
+        ),
         (MsgValue::Str("thermal_cap".into()), MsgValue::Uint(snap.thermal_cap as u64)),
         (MsgValue::Str("thermal_temp_c".into()), MsgValue::Str(temp_str)),
         (MsgValue::Str("started_epoch_ms".into()), MsgValue::Uint(snap.started_epoch_ms)),
@@ -7213,6 +12639,14 @@ fn ci_release_to_msg(r: &CiReleaseRecord) -> MsgValue {
         (MsgValue::Str("provenance_path".into()), MsgValue::Str(r.provenance_path.clone())),
         (MsgValue::Str("artifacts_count".into()), MsgValue::Uint(r.artifacts_count as u64)),
         (MsgValue::Str("actor_id".into()), MsgValue::Str(r.actor_id.clone())),
+        (
+            MsgValue::Str("pq_public_fingerprint".into()),
+            MsgValue::Str(r.pq_public_fingerprint.clone()),
+        ),
+        (
+            MsgValue::Str("pq_signature_hex".into()),
+            MsgValue::Str(r.pq_signature_hex.clone()),
+        ),
         (MsgValue::Str("created_epoch_ms".into()), MsgValue::Uint(r.created_epoch_ms)),
     ])
 }
@@ -7410,9 +12844,9 @@ fn dispatch_rpc_isolated(
     }
 }
 
-fn encode_shm_bounded_response(resp: &MsgValue, t0: Instant) -> Vec<u8> {
-    match encode_raw(resp) {
-        Ok(bytes) if bytes.len() <= SHM_SLOT_PAYLOAD_CAP => bytes,
+fn encode_shm_bounded_response_into(resp: &MsgValue, t0: Instant, out: &mut Vec<u8>) {
+    match encode_raw_into(resp, out) {
+        Ok(()) if out.len() <= SHM_SLOT_PAYLOAD_CAP => {}
         _ => {
             let ns = t0.elapsed().as_nanos() as u64;
             let spill = MsgValue::Map(vec![
@@ -7431,7 +12865,7 @@ fn encode_shm_bounded_response(resp: &MsgValue, t0: Instant) -> Vec<u8> {
                 (MsgValue::Str("kernel_us".into()), MsgValue::Uint(ns / 1000)),
                 (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
             ]);
-            encode_raw(&spill).unwrap_or_default()
+            let _ = encode_raw_into(&spill, out);
         }
     }
 }
@@ -7442,15 +12876,21 @@ fn spawn_shm_worker(shared: Arc<SharedKernelContext>) -> Option<std::thread::Joi
         let mut state = KernelWorkerState::new(shared);
         let mut expected_seq = 1u64;
         let mut seen_epoch = arena.ring_epoch();
+        let mut raw_req = Vec::with_capacity(4096);
+        let mut out_bytes = Vec::with_capacity(4096);
         loop {
             match arena.wait_slot_epoch(arena.req_slot(), expected_seq, seen_epoch) {
                 SlotWait::Ready(seq) => {
                     let t_slot = Instant::now();
                     state.shared.shm_crc_frames_checked.fetch_add(1, Ordering::Relaxed);
                     let expected_crc = arena.req_slot().payload_crc32c;
+                    let req_kernel_ns = arena.req_slot().kernel_ns;
+                    let expected_mac = arena.req_slot().frame_mac;
                     let len = arena.req_slot().payload_len as usize;
-                    let raw_req = arena.req_payload(len);
-                    let actual_crc = crc32c_hw(raw_req);
+                    // Copy payload out of SHM BEFORE integrity verification to eliminate TOCTOU double-fetch.
+                    raw_req.clear();
+                    raw_req.extend_from_slice(arena.req_payload(len));
+                    let actual_crc = crc32c_hw(&raw_req);
                     let (resp, kernel_ns) = if expected_crc != actual_crc {
                         arena.record_crc32c_error();
                         (
@@ -7471,20 +12911,64 @@ fn spawn_shm_worker(shared: Arc<SharedKernelContext>) -> Option<std::thread::Joi
                             ]),
                             0,
                         )
+                    } else if let Some(mac_key) = arena.mac_key()
+                        && !ct_eq_24(
+                            &expected_mac,
+                            &compute_shm_frame_mac(
+                                &mac_key,
+                                SHM_MAC_DIR_REQ,
+                                seq,
+                                raw_req.len() as u32,
+                                req_kernel_ns,
+                                expected_crc,
+                                &raw_req,
+                            ),
+                        )
+                    {
+                        arena.record_mac_error();
+                        (
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                                (
+                                    MsgValue::Str("code".into()),
+                                    MsgValue::Str("SHM_MAC_MISMATCH".into()),
+                                ),
+                                (
+                                    MsgValue::Str("error".into()),
+                                    MsgValue::Str(
+                                        "SHM_MAC_MISMATCH: keyed BLAKE3 frame MAC verification failed"
+                                            .into(),
+                                    ),
+                                ),
+                                (MsgValue::Str("kernel_us".into()), MsgValue::Uint(0)),
+                                (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(0)),
+                            ]),
+                            0,
+                        )
                     } else {
-                        match decode_raw(raw_req) {
+                        match decode_raw(&raw_req) {
                             Ok(req) => dispatch_rpc_isolated(&req, &mut state, None),
                             Err(e) => (err_response(format!("decode error: {e}"), 0), 0),
                         }
                     };
-                    if arena.ring_epoch() == seen_epoch {
-                        let out_bytes = encode_shm_bounded_response(&resp, t_slot);
-                        let _ = arena.publish_resp(seq, &out_bytes, kernel_ns);
-                        arena.req_slot().ack_seq.store(seq, Ordering::Release);
-                        expected_seq = seq + 1;
-                    } else {
-                        seen_epoch = arena.ring_epoch();
-                        expected_seq = 1;
+                    encode_shm_bounded_response_into(&resp, t_slot, &mut out_bytes);
+                    match arena.publish_resp_if_epoch(seen_epoch, seq, &out_bytes, kernel_ns) {
+                        Ok(true) => {
+                            arena.req_slot().ack_seq.store(seq, Ordering::Release);
+                            expected_seq = seq + 1;
+                        }
+                        Ok(false) | Err(_) => {
+                            seen_epoch = arena.ring_epoch();
+                            expected_seq = 1;
+                        }
+                    }
+                    if raw_req.capacity() > 65536 {
+                        raw_req.clear();
+                        raw_req.shrink_to(4096);
+                    }
+                    if out_bytes.capacity() > 65536 {
+                        out_bytes.clear();
+                        out_bytes.shrink_to(4096);
                     }
                 }
                 SlotWait::Reset(new_ep) => {
@@ -7573,7 +13057,7 @@ fn try_dispatch_inline_ping(req: &MsgValue, shared: &SharedKernelContext) -> Opt
             let base = MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("2.3.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str("4.0.0".into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(shared.indexed_tools_cached)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -7599,7 +13083,7 @@ fn try_dispatch_inline_ping(req: &MsgValue, shared: &SharedKernelContext) -> Opt
             attach_kernel_timing(base, t0)
         }
         Err(pb) => {
-            shared.emit_policy_blocked(&pb.actor_id, &pb.method, &pb.detail);
+            shared.emit_policy_blocked_pb(&pb);
             policy_blocked_response(pb.to_string(), t0.elapsed().as_nanos() as u64)
         }
     };
@@ -7642,12 +13126,18 @@ fn classify_rpc_lane(req: &MsgValue) -> RpcLane {
                 | "cicd_kill"
                 | "cicd_list_runs"
                 | "cicd_list_releases"
+                | "pq_posture_status"
                 | "bus_subscribe_wake"
                 | "bus_unsubscribe"
                 | "bus_poll_events"
                 | "bus_publish_editor_focus"
                 | "ring1_inject_test_panic"
                 | "vcs_overlay_list"
+                | "quorum_list"
+                | "quorum_get"
+                | "swarm_pipeline_status"
+                | "swarm_pipeline_list"
+                | "swarm_pipeline_cancel"
         )
     {
         RpcLane::FastControl
@@ -7854,6 +13344,76 @@ fn spawn_lane_workers(
     handles
 }
 
+fn verify_peer_same_uid(fd: RawFd) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid stack-allocated out-params for `SO_PEERCRED`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || (len as usize) < std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    // SAFETY: `geteuid` is always safe to call.
+    let my_uid = unsafe { libc::geteuid() };
+    cred.uid == my_uid
+}
+
+fn bootstrap_token_path(sock_path: &Path) -> PathBuf {
+    let mut os = sock_path.as_os_str().to_os_string();
+    os.push(".token");
+    PathBuf::from(os)
+}
+
+fn bootstrap_audit_log_path(sock_path: &Path) -> PathBuf {
+    let mut os = sock_path.as_os_str().to_os_string();
+    os.push(".audit.jsonl");
+    PathBuf::from(os)
+}
+
+fn write_bootstrap_token_file(sock_path: &Path, token: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tok_path = bootstrap_token_path(sock_path);
+    if let Ok(meta) = fs::symlink_metadata(&tok_path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite symlink bootstrap token path",
+            ));
+        }
+        let _ = fs::remove_file(&tok_path);
+    }
+    let tmp_path = {
+        let mut os = tok_path.as_os_str().to_os_string();
+        os.push(format!(".tmp.{}", std::process::id()));
+        PathBuf::from(os)
+    };
+    let _ = fs::remove_file(&tmp_path);
+    {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(token.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp_path, &tok_path)?;
+    Ok(tok_path)
+}
+
 fn serve_uds_with_stop(
     sock_path: &Path,
     shared: Arc<SharedKernelContext>,
@@ -7869,6 +13429,9 @@ fn serve_uds_with_stop(
     let listener = UnixListener::bind(sock_path)?;
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
+    let boot_token = shared.rbac.bootstrap_operator_token();
+    let boot_token_file = write_bootstrap_token_file(sock_path, &boot_token)?;
+    let _ = shared.rbac.attach_audit_log_path(&bootstrap_audit_log_path(sock_path));
 
     let (wake_read_fd, wake_write_fd) = create_nonblocking_wakeup_pipe()?;
     let (tx_fast, rx_fast) = mpsc::sync_channel::<RpcTask>(256);
@@ -7977,6 +13540,15 @@ fn serve_uds_with_stop(
             loop {
                 match listener.accept() {
                     Ok((stream, _addr)) => {
+                        if !verify_peer_same_uid(stream.as_raw_fd()) {
+                            shared.rbac.record_policy_blocked(
+                                None,
+                                "uds_accept",
+                                "SO_PEERCRED uid mismatch; connection rejected",
+                            );
+                            drop(stream);
+                            continue;
+                        }
                         let _ = stream.set_nonblocking(true);
                         let uid = next_uid;
                         next_uid += 1;
@@ -8128,7 +13700,10 @@ fn serve_uds_with_stop(
     drop(wake_write_fd);
 
     shared.ring1.shutdown();
+    shared.swarm_pipeline.shutdown_all();
+    shared.quorum.shutdown();
     shared.cicd.shutdown_all();
+    let _ = fs::remove_file(&boot_token_file);
     for sid in shared.surfaces.all_live_ids() {
         let _ = shared.surfaces.close_or_kill(
             &sid,
@@ -8175,6 +13750,9 @@ fn main() {
     let raw_args: Vec<String> = env::args().collect();
     if raw_args.get(1).is_some_and(|a| a == "--internal-plugin-worker") {
         std::process::exit(run_internal_so_worker(&raw_args[2..]));
+    }
+    if raw_args.get(1).is_some_and(|a| a == "--internal-ring1-worker") {
+        std::process::exit(run_internal_ring1_worker(&raw_args[2..]));
     }
     if !raw_args.iter().any(|a| a == "--ci-run") && cli::is_cli_invocation(&raw_args) {
         std::process::exit(cli::run_cli(&raw_args));
@@ -8228,7 +13806,7 @@ fn main() {
                     shm_name = s;
                 }
             }
-            other => {
+        other => {
                 eprintln!("unknown argument: {other}");
                 std::process::exit(2);
             }
@@ -8279,10 +13857,13 @@ fn main() {
         }
     }
 
-    let shm = match ShmArena::create_server(&shm_name) {
+    let _ = &shm_name;
+    let shm = match generate_shm_mac_key()
+        .and_then(|mac_key| ShmArena::create_sealed_memfd("wright-sde-shm", mac_key))
+    {
         Ok(a) => Some(Arc::new(a)),
         Err(e) => {
-            eprintln!("WARNING: failed to create SHM arena {shm_name}: {e}");
+            eprintln!("WARNING: failed to create sealed memfd SHM arena: {e}");
             None
         }
     };
@@ -8334,8 +13915,9 @@ mod tests {
         assert!(b.check(Some(&ver.session_token), "git_commit_verified").is_err());
         // HumanOperator T3 can commit.
         assert!(b.check(Some(&ops.session_token), "git_commit_verified").is_ok());
-        // No explicit token -> implicit local primary Tier3Commit (backward compatible).
-        assert!(b.check(None, "git_commit_verified").is_ok());
+        // Missing token -> DENY-BY-DEFAULT (POLICY_BLOCKED); bootstrap operator token succeeds.
+        assert!(b.check(None, "git_commit_verified").is_err());
+        assert!(b.check(Some(&b.bootstrap_operator_token()), "git_commit_verified").is_ok());
 
         // Revoking a session invalidates its token immediately.
         assert!(b.revoke_session(&obs.session_id).0);
@@ -8348,12 +13930,16 @@ mod tests {
 
     #[test]
     fn test_m21_multi_actor_concurrent_rpc_stress() {
-        let b = std::sync::Arc::new(RbacBroker::new());
+        let root = m21_tmp("rpc_stress");
+        let db = root.join("capabilities.db");
+        let premise = root.join("default.premise.conf");
+        let shared = SharedKernelContext::load(db, &premise, [0x44u8; 32], None);
         let mut mux = ShmMux::new(format!("/wright-m21-stress-{}", std::process::id()));
-        // 8+ concurrent actors; mixed authorized reads + unauthorized escalations; 0 panics/deadlocks.
+        // 8 concurrent actors dispatching real RPC frames through `dispatch_rpc`;
+        // mixed authorized reads + unauthorized escalations; 0 panics/deadlocks.
         let mut handles = Vec::new();
         for i in 0..8usize {
-            let b = b.clone();
+            let shared_c = Arc::clone(&shared);
             let (role, tier) = match i % 4 {
                 0 => ("HumanOperator", 3u8),
                 1 => ("NmiWorker", 1u8),
@@ -8361,31 +13947,70 @@ mod tests {
                 _ => ("ReadOnlyObserver", 0u8),
             };
             let h = std::thread::spawn(move || {
-                let s = b.open_session(&format!("actor{i}"), role, tier, "s", false).unwrap();
-                let mut allows = 0u64; let mut blocks = 0u64;
-                for _ in 0..50 {
-                    if b.check(Some(&s.session_token), "ping").is_ok() { allows += 1; }
-                    if b.check(Some(&s.session_token), "git_commit_verified").is_err() { blocks += 1; }
-                    if b.check(Some(&s.session_token), "job_spawn").is_err() { blocks += 1; }
+                let mut worker = KernelWorkerState::new(Arc::clone(&shared_c));
+                let s = shared_c
+                    .rbac
+                    .open_session(&format!("actor{i}"), role, tier, "s", false)
+                    .unwrap();
+                let mut allows = 0u64;
+                let mut blocks = 0u64;
+                for iter in 0..25u64 {
+                    let ping_req = MsgValue::Map(vec![
+                        (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+                        (MsgValue::Str("session_token".into()), MsgValue::Str(s.session_token.clone())),
+                        (MsgValue::Str("request_id".into()), MsgValue::Uint(iter)),
+                    ]);
+                    let (pr, _) = dispatch_rpc(&ping_req, &mut worker, None);
+                    if let MsgValue::Map(pm) = pr
+                        && map_get(&pm, "ok") == Some(&MsgValue::Bool(true))
+                    {
+                        allows += 1;
+                    }
                 }
-                (allows, blocks)
+                for _ in 0..5u64 {
+                    let esc_req = MsgValue::Map(vec![
+                        (MsgValue::Str("method".into()), MsgValue::Str("git_commit_verified".into())),
+                        (MsgValue::Str("session_token".into()), MsgValue::Str(s.session_token.clone())),
+                        (MsgValue::Str("params".into()), MsgValue::Map(vec![])),
+                    ]);
+                    let (er, _) = dispatch_rpc(&esc_req, &mut worker, None);
+                    if let MsgValue::Map(em) = er
+                        && map_get(&em, "ok") == Some(&MsgValue::Bool(false))
+                        && as_str(map_get(&em, "code")) == Some("POLICY_BLOCKED")
+                    {
+                        blocks += 1;
+                    }
+                }
+                (tier, allows, blocks)
             });
             handles.push(h);
         }
-        let mut total_allow = 0; let mut total_block = 0;
-        for h in handles { let (a, bl) = h.join().unwrap(); total_allow += a; total_block += bl; }
-        // slot allocation across actors on a shared mux is consistent.
-        for i in 0..8 { let _ = mux.allocate_slot(format!("s{i}"), format!("a{i}"), None); }
+        let mut total_allow = 0;
+        let mut total_block = 0;
+        for h in handles {
+            let (tier, a, bl) = h.join().unwrap();
+            assert_eq!(a, 25, "every authenticated actor must be allowed to ping");
+            if tier < 3 {
+                assert_eq!(bl, 5, "non-Tier3 actor must be POLICY_BLOCKED on git_commit_verified");
+            }
+            total_allow += a;
+            total_block += bl;
+        }
+        for i in 0..8 {
+            let _ = mux.allocate_slot(format!("s{i}"), format!("a{i}"), None);
+        }
         assert!(mux.active_count() <= wright_kerneld::shm_mux::MAX_SHM_SLOTS);
-        assert!(total_allow >= 8 * 50); // everyone can ping
-        assert!(total_block >= 1);     // escalation attempts blocked
-        // exact audit count parity: no lost events; hash chain valid.
-        assert!(b.verify_audit_chain());
-        let seq = b.seq() as usize;
-        let recorded = b.audit_log(usize::MAX).len();
+        assert_eq!(total_allow, 8 * 25);
+        assert_eq!(total_block, 6 * 5); // 6 of 8 actors are Tier < 3
+        assert!(shared.rbac.verify_audit_chain());
+        let seq = shared.rbac.seq() as usize;
+        let recorded = shared.rbac.audit_log(usize::MAX).len();
         assert_eq!(recorded, seq.min(wright_kerneld::rbac::AUDIT_RING_CAPACITY), "recorded={recorded} seq={seq}");
         mux.clear();
-
+        shared.ring1.shutdown();
+        shared.bus.shutdown_all();
+        shared.supervisor.shutdown_all();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8422,12 +14047,110 @@ mod tests {
         env::temp_dir().join(format!("wright_kerneld_{name}_{nanos}"))
     }
 
-    fn rpc_call(stream: &mut UnixStream, req: &MsgValue) -> MsgValue {
+    fn rpc_call_with_fd(stream: &mut UnixStream, req: &MsgValue) -> (MsgValue, Option<RawFd>) {
+        let mut req_owned = req.clone();
+        if let MsgValue::Map(ref mut entries) = req_owned {
+            let has_tok = map_get(entries, "session_token").is_some()
+                || match map_get(entries, "params") {
+                    Some(MsgValue::Map(p)) => map_get(p, "session_token").is_some(),
+                    _ => false,
+                };
+            if !has_tok
+                && let Ok(addr) = stream.peer_addr()
+                && let Some(sock_p) = addr.as_pathname()
+                && let Ok(tok) = fs::read_to_string(bootstrap_token_path(sock_p))
+            {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    entries.push((MsgValue::Str("session_token".into()), MsgValue::Str(trimmed.to_string())));
+                }
+            }
+        }
+        let framed = encode_frame(&req_owned).unwrap();
+        stream.write_all(&framed).unwrap();
+        stream.flush().unwrap();
+
+        let fd = stream.as_raw_fd();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut received_fd: Option<RawFd> = None;
+        let mut target_len: Option<usize> = None;
+        let mut tmp = [0u8; 4096];
+        loop {
+            let mut iov = libc::iovec {
+                iov_base: tmp.as_mut_ptr().cast::<libc::c_void>(),
+                iov_len: tmp.len(),
+            };
+            let mut cbuf = [0u8; 64];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast::<libc::c_void>();
+            msg.msg_controllen = cbuf.len();
+            // SAFETY: Valid stack buffers for recvmsg with MSG_CMSG_CLOEXEC.
+            let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+            assert!(n > 0, "recvmsg failed or unexpected EOF: {n}");
+            buf.extend_from_slice(&tmp[..n as usize]);
+            // SAFETY: Walk kernel-populated cmsg headers.
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                        let mut rfd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            libc::CMSG_DATA(cmsg),
+                            (&mut rfd as *mut RawFd).cast::<u8>(),
+                            std::mem::size_of::<RawFd>(),
+                        );
+                        if rfd >= 0 {
+                            if let Some(prev) = received_fd.replace(rfd) {
+                                libc::close(prev);
+                            }
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                }
+            }
+            if target_len.is_none() && buf.len() >= 4 {
+                let payload_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                target_len = Some(4 + payload_len);
+            }
+            if let Some(need) = target_len
+                && buf.len() >= need
+            {
+                let val = decode_frame(&buf[..need]).unwrap();
+                return (val, received_fd);
+            }
+        }
+    }
+
+    fn rpc_call_raw(stream: &mut UnixStream, req: &MsgValue) -> MsgValue {
         let framed = encode_frame(req).unwrap();
         stream.write_all(&framed).unwrap();
         stream.flush().unwrap();
         let resp_bytes = read_framed_stream(stream).unwrap().unwrap();
         decode_frame(&resp_bytes).unwrap()
+    }
+
+    fn rpc_call(stream: &mut UnixStream, req: &MsgValue) -> MsgValue {
+        let mut req_owned = req.clone();
+        if let MsgValue::Map(ref mut entries) = req_owned {
+            let has_tok = map_get(entries, "session_token").is_some()
+                || match map_get(entries, "params") {
+                    Some(MsgValue::Map(p)) => map_get(p, "session_token").is_some(),
+                    _ => false,
+                };
+            if !has_tok
+                && let Ok(addr) = stream.peer_addr()
+                && let Some(sock_p) = addr.as_pathname()
+                && let Ok(tok) = fs::read_to_string(bootstrap_token_path(sock_p))
+            {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    entries.push((MsgValue::Str("session_token".into()), MsgValue::Str(trimmed.to_string())));
+                }
+            }
+        }
+        rpc_call_raw(stream, &req_owned)
     }
 
     #[test]
@@ -8462,6 +14185,7 @@ mod tests {
         let shm_test = format!("/wright-sde-ut-{}", std::process::id());
         let arena = Arc::new(ShmArena::create_server(&shm_test).unwrap());
         let shared = SharedKernelContext::load(db_path.clone(), &premise_path, [0x42u8; 32], Some(arena));
+        let _boot_tok_file = write_bootstrap_token_file(&sock_path, &shared.rbac.bootstrap_operator_token()).unwrap();
         let shared_srv = Arc::clone(&shared);
         let handle = std::thread::spawn(move || {
             let mut srv_state = KernelWorkerState::new(shared_srv);
@@ -8477,7 +14201,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("2.3.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("4.0.0".into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -8779,14 +14503,18 @@ mod tests {
         assert_eq!(as_u64(map_get(&ma, "lease_generation")), Some(1));
         assert_eq!(as_u64(map_get(&ma, "next_seq")), Some(1));
 
+        let boot_tok = shared.rbac.bootstrap_operator_token();
         let shm_a = ShmArena::open_client(&shm_name).unwrap();
         let ping_a = shm_rpc_call(
             &shm_a,
             1,
-            &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+            ]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("2.3.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some("4.0.0"));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -8833,10 +14561,13 @@ mod tests {
         let ping_c = shm_rpc_call(
             &shm_c,
             1,
-            &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok)),
+            ]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("2.3.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some("4.0.0"));
 
         drop(shm_c);
         drop(client_c);
@@ -9165,6 +14896,7 @@ mod tests {
         assert_eq!(map_get(&sm, "ok"), Some(&MsgValue::Bool(true)));
         let job_id = as_u64(map_get(&sm, "job_id")).unwrap();
 
+        let boot_tok = shared.rbac.bootstrap_operator_token();
         // Execute concurrent SHM pings while the PTY job is actively running -> MUST remain ultra-fast (<500us)
         let mut max_shm_us = 0u64;
         for seq in 1u64..=25 {
@@ -9172,12 +14904,15 @@ mod tests {
             let pr = shm_rpc_call(
                 &shm_cli,
                 seq,
-                &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
+                &MsgValue::Map(vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+                    (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+                ]),
             );
             let us = t0.elapsed().as_micros() as u64;
             max_shm_us = max_shm_us.max(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("2.3.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some("4.0.0"));
         }
         assert!(max_shm_us < 2000, "SHM ping blocked while PTY job running: max={max_shm_us}us");
 
@@ -9420,14 +15155,16 @@ mod tests {
             .unwrap();
         }
 
-        let (sock, _shared, stop, handle) = spawn_h21_server(&sb, "conc");
+        let (sock, shared_h2, stop, handle) = spawn_h21_server(&sb, "conc");
         let sock_heavy = sock.clone();
         let ws_heavy = ws.clone();
+        let heavy_tok = shared_h2.rbac.bootstrap_operator_token();
         let (heavy_sent_tx, heavy_sent_rx) = mpsc::channel();
         let heavy_t = std::thread::spawn(move || {
             let mut c = UnixStream::connect(&sock_heavy).unwrap();
             let req = MsgValue::Map(vec![
                 (MsgValue::Str("method".into()), MsgValue::Str("index_workspace_graph".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(heavy_tok)),
                 (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_heavy.to_string_lossy().into_owned())),
             ]);
             c.write_all(&encode_frame(&req).unwrap()).unwrap();
@@ -9491,13 +15228,15 @@ mod tests {
         assert!(res.err().unwrap_or_default().starts_with("CANCELLED"));
         drop(shared);
 
-        let (sock, _server_shared, stop, handle) = spawn_h21_server(&sb, "cancelbp");
+        let (sock, server_shared, stop, handle) = spawn_h21_server(&sb, "cancelbp");
+        let boot_tok = server_shared.rbac.bootstrap_operator_token();
         let mut reindex_clients = Vec::new();
         for _ in 0..5 {
             let mut c = UnixStream::connect(&sock).unwrap();
             c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
             let req = MsgValue::Map(vec![
                 (MsgValue::Str("method".into()), MsgValue::Str("index_workspace_graph".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
                 (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws.to_string_lossy().into_owned())),
             ]);
             c.write_all(&encode_frame(&req).unwrap()).unwrap();
@@ -9523,7 +15262,10 @@ mod tests {
         for _ in 0..40 {
             let mut c = UnixStream::connect(&sock).unwrap();
             c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-            let req = MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("__test_heavy_block".into()))]);
+            let req = MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("__test_heavy_block".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+            ]);
             c.write_all(&encode_frame(&req).unwrap()).unwrap();
             c.flush().unwrap();
             heavy_clients.push(c);
@@ -9694,7 +15436,7 @@ mod tests {
         let (sock, _shared, stop, handle) = spawn_h21_server(&sb, "slotcrc");
         let mut client = UnixStream::connect(&sock).unwrap();
 
-        let open_r = rpc_call(
+        let (open_r, open_fd) = rpc_call_with_fd(
             &mut client,
             &MsgValue::Map(vec![
                 (MsgValue::Str("method".into()), MsgValue::Str("rde_session_open".into())),
@@ -9705,12 +15447,23 @@ mod tests {
             ]),
         );
         let MsgValue::Map(om) = open_r else { panic!("open") };
-        let shm_name = as_str(map_get(&om, "shm_name")).unwrap().to_string();
+        assert_eq!(as_str(map_get(&om, "shm_transport")), Some("memfd"));
+        assert_eq!(as_str(map_get(&om, "shm_name")), Some(""));
+        assert!(
+            ShmArena::open_client("").is_err(),
+            "H11: empty/named POSIX SHM lookup must fail"
+        );
         let token = as_str(map_get(&om, "session_token")).unwrap().to_string();
         let slot_id = as_u64(map_get(&om, "slot_id")).unwrap();
-        let arena = ShmArena::open_client(&shm_name).expect("open slot shm");
+        let mac_key = wright_kerneld::shm_simd::parse_shm_mac_key_hex(
+            as_str(map_get(&om, "shm_mac_key")).unwrap(),
+        )
+        .expect("valid 256-bit shm_mac_key");
+        let initial_fd = open_fd.expect("SCM_RIGHTS sealed memfd from rde_session_open");
+        let arena = ShmArena::open_sealed_memfd_client(initial_fd, mac_key)
+            .expect("attach sealed memfd slot");
 
-        // 1. Missing token on leased slot -> POLICY_BLOCKED
+        // 1. Before negotiate_shm SO_PEERCRED attach, missing token on leased slot -> POLICY_BLOCKED
         let no_tok = encode_raw(&MsgValue::Map(vec![
             (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
         ])).unwrap();
@@ -9745,20 +15498,104 @@ mod tests {
         let MsgValue::Map(m_crc) = decode_raw(arena.resp_payload(resp_corrupt_len)).unwrap() else { panic!("mcrc") };
         assert_eq!(as_str(map_get(&m_crc, "code")), Some("SHM_CRC32C_MISMATCH"));
 
-        // 3. Valid CRC + invalid MessagePack -> DECODE_ERROR and NOT counted as crc_error!
-        let mal = vec![0xc1u8; 4]; // invalid msgpack marker with valid CRC via client_call
-        let (resp_dec, _) = arena.client_call(3, &mal).unwrap();
+        // 2b. H11: Valid CRC32C + forged 24-byte BLAKE3 frame MAC -> SHM_MAC_MISMATCH
+        let seq_forged = 3u64;
+        let forged_payload = encode_raw(&MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(token.clone())),
+        ])).unwrap();
+        arena.write_req_payload(&forged_payload).unwrap();
+        {
+            let slot_req = arena.req_slot();
+            let crc = crc32c_hw(&forged_payload);
+            let mut bad_mac = compute_shm_frame_mac(
+                &mac_key,
+                SHM_MAC_DIR_REQ,
+                seq_forged,
+                forged_payload.len() as u32,
+                0,
+                crc,
+                &forged_payload,
+            );
+            bad_mac[0] ^= 0xFF;
+            unsafe {
+                let rp = std::ptr::addr_of!(*slot_req) as *mut wright_kerneld::shm_simd::ShmSlotHeader;
+                (*rp).payload_len = forged_payload.len() as u32;
+                (*rp).kernel_ns = 0;
+                (*rp).payload_crc32c = crc;
+                (*rp).frame_mac = bad_mac;
+            }
+            slot_req.futex_word.store(seq_forged as u32, Ordering::Release);
+            slot_req.seq.store(seq_forged, Ordering::SeqCst);
+            if slot_req.waiters.load(Ordering::SeqCst) != 0 {
+                wright_kerneld::shm_simd::futex_wake(&slot_req.futex_word, 1);
+            }
+        }
+        let resp_mac_len = match arena.wait_slot(arena.resp_slot(), seq_forged) {
+            Some(rseq) => {
+                assert_eq!(rseq, seq_forged);
+                arena.resp_slot().payload_len as usize
+            }
+            None => panic!("mac resp lost"),
+        };
+        let MsgValue::Map(m_mac) = decode_raw(arena.resp_payload(resp_mac_len)).unwrap() else { panic!("mmac") };
+        assert_eq!(as_str(map_get(&m_mac, "code")), Some("SHM_MAC_MISMATCH"));
+
+        // 3. Valid CRC + valid MAC + invalid MessagePack -> DECODE_ERROR and NOT counted as crc_error!
+        let mal = vec![0xc1u8; 4]; // invalid msgpack marker with valid CRC & MAC via client_call
+        let (resp_dec, _) = arena.client_call(4, &mal).unwrap();
         let MsgValue::Map(mdec) = decode_raw(&resp_dec).unwrap() else { panic!("mdec") };
         assert_eq!(as_str(map_get(&mdec, "code")), Some("DECODE_ERROR"));
 
-        // 4. Valid token -> OK!
+        // 4. Valid MAC + explicit valid token -> OK!
         let ok_req = encode_raw(&MsgValue::Map(vec![
             (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
-            (MsgValue::Str("session_token".into()), MsgValue::Str(token)),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(token.clone())),
         ])).unwrap();
-        let (resp_ok, _) = arena.client_call(4, &ok_req).unwrap();
+        let (resp_ok, _) = arena.client_call(5, &ok_req).unwrap();
         let MsgValue::Map(mok) = decode_raw(&resp_ok).unwrap() else { panic!("mok") };
         assert_eq!(map_get(&mok, "ok"), Some(&MsgValue::Bool(true)));
+
+        // 5. H11: negotiate_shm with wrong token -> rejected; with valid token -> SCM_RIGHTS + SO_PEERCRED attach
+        //    and bearer-token-stripped SHM ping succeeds, while mismatched explicit token is still POLICY_BLOCKED.
+        let (bad_neg, bad_fd) = rpc_call_with_fd(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("negotiate_shm".into())),
+                (MsgValue::Str("slot_id".into()), MsgValue::Uint(slot_id)),
+                (MsgValue::Str("session_token".into()), MsgValue::Str("wrong-token".into())),
+            ]),
+        );
+        assert!(bad_fd.is_none());
+        let MsgValue::Map(bnm) = bad_neg else { panic!("bad_neg") };
+        assert_eq!(map_get(&bnm, "ok"), Some(&MsgValue::Bool(false)));
+
+        let (neg_r, neg_fd) = rpc_call_with_fd(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("negotiate_shm".into())),
+                (MsgValue::Str("slot_id".into()), MsgValue::Uint(slot_id)),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(token)),
+            ]),
+        );
+        let MsgValue::Map(nm) = neg_r else { panic!("neg") };
+        assert_eq!(map_get(&nm, "attached"), Some(&MsgValue::Bool(true)));
+        let neg_arena = ShmArena::open_sealed_memfd_client(
+            neg_fd.expect("SCM_RIGHTS fd from negotiate_shm"),
+            mac_key,
+        )
+        .expect("attach negotiated sealed memfd");
+        let (resp_stripped, _) = neg_arena.client_call(6, &no_tok).unwrap();
+        let MsgValue::Map(ms) = decode_raw(&resp_stripped).unwrap() else { panic!("ms") };
+        assert_eq!(map_get(&ms, "ok"), Some(&MsgValue::Bool(true)));
+
+        let wrong_tok_req = encode_raw(&MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str("forged-foreign-tok".into())),
+        ])).unwrap();
+        let (resp_wrong, _) = neg_arena.client_call(7, &wrong_tok_req).unwrap();
+        let MsgValue::Map(mw) = decode_raw(&resp_wrong).unwrap() else { panic!("mw") };
+        assert_eq!(as_str(map_get(&mw, "code")), Some("POLICY_BLOCKED"));
 
         let slots_r = rpc_call(
             &mut client,
@@ -9768,8 +15605,9 @@ mod tests {
         let Some(MsgValue::Array(arr)) = map_get(&sm, "slots") else { panic!("arr") };
         let MsgValue::Map(slot_m) = &arr[slot_id as usize] else { panic!("slot_m") };
         assert_eq!(as_u64(map_get(slot_m, "crc_errors")), Some(1));
-        assert!(as_u64(map_get(slot_m, "crc_frames_checked")).unwrap() >= 4);
+        assert!(as_u64(map_get(slot_m, "crc_frames_checked")).unwrap() >= 7);
 
+        drop(neg_arena);
         drop(arena);
         drop(client);
         stop.store(true, Ordering::SeqCst);
@@ -9877,12 +15715,22 @@ mod tests {
     }
 
     fn m22_dispatch(state: &mut KernelWorkerState, entries: Vec<(&str, MsgValue)>) -> Vec<(MsgValue, MsgValue)> {
-        let req = MsgValue::Map(
-            entries
-                .into_iter()
-                .map(|(k, v)| (MsgValue::Str(k.into()), v))
-                .collect(),
-        );
+        let mut map_entries: Vec<(MsgValue, MsgValue)> = entries
+            .into_iter()
+            .map(|(k, v)| (MsgValue::Str(k.into()), v))
+            .collect();
+        let has_tok = map_get(&map_entries, "session_token").is_some()
+            || match map_get(&map_entries, "params") {
+                Some(MsgValue::Map(p)) => map_get(p, "session_token").is_some(),
+                _ => false,
+            };
+        if !has_tok {
+            map_entries.push((
+                MsgValue::Str("session_token".into()),
+                MsgValue::Str(state.shared.rbac.bootstrap_operator_token()),
+            ));
+        }
+        let req = MsgValue::Map(map_entries);
         let (resp, _) = dispatch_rpc_isolated(&req, state, None);
         match resp {
             MsgValue::Map(m) => m,
@@ -10656,12 +16504,22 @@ mod tests {
         state: &mut KernelWorkerState,
         entries: Vec<(&str, MsgValue)>,
     ) -> Vec<(MsgValue, MsgValue)> {
-        let req = MsgValue::Map(
-            entries
-                .into_iter()
-                .map(|(k, v)| (MsgValue::Str(k.into()), v))
-                .collect(),
-        );
+        let mut map_entries: Vec<(MsgValue, MsgValue)> = entries
+            .into_iter()
+            .map(|(k, v)| (MsgValue::Str(k.into()), v))
+            .collect();
+        let has_tok = map_get(&map_entries, "session_token").is_some()
+            || match map_get(&map_entries, "params") {
+                Some(MsgValue::Map(p)) => map_get(p, "session_token").is_some(),
+                _ => false,
+            };
+        if !has_tok {
+            map_entries.push((
+                MsgValue::Str("session_token".into()),
+                MsgValue::Str(state.shared.rbac.bootstrap_operator_token()),
+            ));
+        }
+        let req = MsgValue::Map(map_entries);
         let (resp, _) = dispatch_rpc_isolated(&req, state, None);
         match resp {
             MsgValue::Map(m) => m,
@@ -10747,6 +16605,118 @@ mod tests {
         assert!(bus.unsubscribe(fast_sub));
         assert!(bus.unsubscribe(slow_sub));
         bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m23_bus_poll_events_take_drop_gap_no_audit_flood() {
+        let sb = M23Sandbox::new("bus_drop_gap");
+        let mut st = m23_make_worker(&sb);
+        let (sub_id, _start_seq, _wake_fd) = st
+            .shared
+            .bus
+            .subscribe(Some(vec![BusTopic::PolicyBlocked]))
+            .expect("subscribe PolicyBlocked");
+
+        let count_drop_audit_entries = |worker: &KernelWorkerState| -> usize {
+            worker
+                .shared
+                .rbac
+                .audit_log(1024)
+                .into_iter()
+                .filter(|ev| ev.method == "bus_poll_events" && ev.detail.contains("dropped_delta="))
+                .count()
+        };
+
+        // 1. Unrelated flood must NOT produce subscriber drop gap audit records.
+        for i in 0..(wright_kerneld::wright_bus::BUS_RING_CAPACITY + 32) {
+            st.shared.bus.publish(
+                BusTopic::HardwareTelemetry,
+                "kernel",
+                format!("unrelated-{i}"),
+                MsgValue::Nil,
+            );
+        }
+        let r0 = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("bus_poll_events".into())),
+                ("since_seq", MsgValue::Uint(0)),
+                ("limit", MsgValue::Uint(64)),
+                ("sub_id", MsgValue::Uint(sub_id)),
+            ],
+        );
+        assert_eq!(map_get(&r0, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&r0, "dropped_events"), Some(&MsgValue::Uint(0)));
+        assert!(matches!(map_get(&r0, "evicted_total"), Some(MsgValue::Uint(n)) if *n >= 32));
+        assert_eq!(count_drop_audit_entries(&st), 0);
+
+        // 2. Stateless poll (no sub_id) must NEVER write a drop gap audit record.
+        let r_stateless = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("bus_poll_events".into())),
+                ("since_seq", MsgValue::Uint(0)),
+                ("limit", MsgValue::Uint(64)),
+            ],
+        );
+        assert_eq!(map_get(&r_stateless, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(count_drop_audit_entries(&st), 0);
+
+        // 3. Matching evictions: 6 PolicyBlocked events evicted -> exactly ONE audit gap record.
+        for i in 0..6u64 {
+            st.shared.bus.publish(
+                BusTopic::PolicyBlocked,
+                "kernel",
+                format!("pb-{i}"),
+                MsgValue::Nil,
+            );
+        }
+        for i in 0..(wright_kerneld::wright_bus::BUS_RING_CAPACITY + 6) {
+            st.shared.bus.publish(
+                BusTopic::HardwareTelemetry,
+                "kernel",
+                format!("push-{i}"),
+                MsgValue::Nil,
+            );
+        }
+        let r1 = m23_dispatch(
+            &mut st,
+            vec![
+                ("method", MsgValue::Str("bus_poll_events".into())),
+                ("since_seq", MsgValue::Uint(0)),
+                ("limit", MsgValue::Uint(64)),
+                ("sub_id", MsgValue::Uint(sub_id)),
+            ],
+        );
+        assert_eq!(map_get(&r1, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&r1, "dropped_events"), Some(&MsgValue::Uint(6)));
+        assert_eq!(count_drop_audit_entries(&st), 1);
+        let tail = st.shared.rbac.audit_log(64);
+        assert!(
+            tail.iter()
+                .any(|ev| ev.method == "bus_poll_events" && ev.detail.contains("dropped_delta=6")),
+            "expected dropped_delta=6 audit entry"
+        );
+
+        // 4. Repeat polls with no new matching evictions must NOT flood the audit ring.
+        for _ in 0..5 {
+            let r_rep = m23_dispatch(
+                &mut st,
+                vec![
+                    ("method", MsgValue::Str("bus_poll_events".into())),
+                    ("since_seq", MsgValue::Uint(0)),
+                    ("limit", MsgValue::Uint(64)),
+                    ("sub_id", MsgValue::Uint(sub_id)),
+                ],
+            );
+            assert_eq!(map_get(&r_rep, "dropped_events"), Some(&MsgValue::Uint(6)));
+        }
+        assert_eq!(count_drop_audit_entries(&st), 1, "repeat polls must not duplicate gap records");
+        assert!(st.shared.bus.loss_ledger().is_consistent());
+        assert!(st.shared.bus.unsubscribe(sub_id));
+        assert!(st.shared.bus.loss_ledger().is_consistent());
+        assert!(st.shared.rbac.verify_audit_chain());
+        st.shared.bus.shutdown_all();
     }
 
     #[test]
@@ -11535,21 +17505,22 @@ mod tests {
         let mut c_panic = UnixStream::connect(&sock_path).unwrap();
         let mut c_ping = UnixStream::connect(&sock_path).unwrap();
 
+        let boot_tok = fs::read_to_string(bootstrap_token_path(&sock_path)).unwrap().trim().to_string();
         // Inject controlled panic in Ring 1 via Tier 3 RPC
-        let panic_req = MsgValue::Map(vec![(
-            MsgValue::Str("method".into()),
-            MsgValue::Str("ring1_inject_test_panic".into()),
-        )]);
+        let panic_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("ring1_inject_test_panic".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+        ]);
         let panic_resp = send_rpc(&mut c_panic, &panic_req);
         assert_eq!(map_get(&panic_resp, "ok"), Some(&MsgValue::Bool(true)));
         assert_eq!(map_get(&panic_resp, "isolated_panics"), Some(&MsgValue::Uint(1)));
         assert_eq!(as_str(map_get(&panic_resp, "state")), Some("ACTIVE"));
 
         // Ring 0 ping latency stays < 1 ms immediately after Ring 1 panic recovery
-        let ping_req = MsgValue::Map(vec![(
-            MsgValue::Str("method".into()),
-            MsgValue::Str("ping".into()),
-        )]);
+        let ping_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok)),
+        ]);
         let _ = send_rpc(&mut c_ping, &ping_req); // warm connection
         let mut samples_us = Vec::new();
         for _ in 0..10 {
@@ -11557,7 +17528,7 @@ mod tests {
             let r = send_rpc(&mut c_ping, &ping_req);
             let us = t0.elapsed().as_micros() as u64;
             assert_eq!(map_get(&r, "ok"), Some(&MsgValue::Bool(true)));
-            assert_eq!(as_str(map_get(&r, "version")), Some("2.3.0"));
+            assert_eq!(as_str(map_get(&r, "version")), Some("4.0.0"));
             samples_us.push(us);
         }
         samples_us.sort_unstable();
@@ -11578,6 +17549,3442 @@ mod tests {
         assert_eq!(shared.ring1.status().state, "STOPPED");
         assert!(!sock_path.exists());
     }
+
+    // =========================================================================
+    // M24 v2.4.0 Adversarial Verification Suite (10 Tests, RAII /tmp/wright-m24-*)
+    // =========================================================================
+
+    static M24_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct M24Fixture {
+        root: PathBuf,
+    }
+
+    impl M24Fixture {
+        fn new(label: &str) -> Self {
+            let seq = M24_TEST_SEQ.fetch_add(1, Ordering::AcqRel);
+            let root = PathBuf::from(format!(
+                "/tmp/wright-m24-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join(".wright")).unwrap();
+            Self { root }
+        }
+    }
+
+    impl Drop for M24Fixture {
+        fn drop(&mut self) {
+            if self.root.to_string_lossy().starts_with("/tmp/wright-m24-") {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    fn make_m24_worker(fx: &M24Fixture) -> KernelWorkerState {
+        let db = fx.root.join("kernel.db");
+        let prem = fx.root.join("premise.conf");
+        let shared = SharedKernelContext::load(db, &prem, [0x42u8; 32], None);
+        KernelWorkerState::new(shared)
+    }
+
+    fn seed_m24_rust_kernel(root: &Path) -> String {
+        let base = concat!(
+            "// M24 Swarm Quorum Fixture\n",
+            "pub fn lane_alpha(x: f128) -> f128 {\n    x + 1.0\n}\n\n",
+            "pub fn lane_beta(x: f128) -> f128 {\n    x + 2.0\n}\n\n",
+            "pub fn lane_gamma(x: f128) -> f128 {\n    x + 3.0\n}\n",
+        )
+        .to_string();
+        fs::write(root.join("src/kernel.rs"), &base).unwrap();
+        base
+    }
+
+    #[test]
+    fn test_m24_quorum_2of3_merge_requires_distinct_signers_and_human_t3() {
+        let fx = M24Fixture::new("quorum-2of3");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let mut st = make_m24_worker(&fx);
+        let ws = fx.root.to_string_lossy().into_owned();
+
+        // Open 3 distinct actor sessions: NmiWorker (T1), VerifierNode (T2), HumanOperator (T3)
+        let nmi = st
+            .shared
+            .rbac
+            .open_session("nmi-proposer", "NmiWorker", 1, "nmi", false)
+            .unwrap();
+        let ver = st
+            .shared
+            .rbac
+            .open_session("verifier-alpha", "VerifierNode", 2, "verifier", false)
+            .unwrap();
+        let hum = st
+            .shared
+            .rbac
+            .open_session("operator-m", "HumanOperator", 3, "human", false)
+            .unwrap();
+
+        // Stage 3 disjoint overlays
+        let mut ov_ids = Vec::new();
+        for (actor, from_s, to_s) in [
+            ("nmi-a", "x + 1.0", "x * 2.0 + 10.0"),
+            ("nmi-b", "x + 2.0", "x * 2.0 + 20.0"),
+            ("nmi-c", "x + 3.0", "x * 2.0 + 30.0"),
+        ] {
+            let ov = st
+                .shared
+                .swarm_vcs
+                .open_overlay(&fx.root, actor, None)
+                .unwrap();
+            let edited = base.replace(from_s, to_s);
+            let put = st
+                .shared
+                .swarm_vcs
+                .put_file(&ov.overlay_id, "src/kernel.rs", &edited)
+                .unwrap();
+            assert!(put.premise_ok);
+            ov_ids.push(ov.overlay_id);
+        }
+
+        // Propose 2-of-3 requiring human Tier 3 signer
+        let prop_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_propose".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(nmi.session_token.clone())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws.clone())),
+                    (MsgValue::Str("kind".into()), MsgValue::Str("SwarmOverlayMerge".into())),
+                    (
+                        MsgValue::Str("overlay_ids".into()),
+                        MsgValue::Array(ov_ids.iter().cloned().map(MsgValue::Str).collect()),
+                    ),
+                    (MsgValue::Str("required_m".into()), MsgValue::Uint(2)),
+                    (MsgValue::Str("eligible_n".into()), MsgValue::Uint(3)),
+                    (MsgValue::Str("require_human_signer".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("summary".into()), MsgValue::Str("3-actor disjoint merge".into())),
+                ]),
+            ),
+        ]);
+        let (prop_resp, _) = dispatch_rpc(&prop_req, &mut st, None);
+        let MsgValue::Map(pm) = prop_resp else { panic!("expected map") };
+        assert_eq!(map_get(&pm, "ok"), Some(&MsgValue::Bool(true)), "{pm:?}");
+        assert_eq!(as_str(map_get(&pm, "state")), Some("OPEN"));
+        let pid = as_str(map_get(&pm, "proposal_id")).unwrap().to_string();
+
+        // NmiWorker (T1) attempting APPROVE must be hard-blocked with POLICY_BLOCKED!
+        let nmi_vote = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_attest".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(nmi.session_token.clone())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("proposal_id".into()), MsgValue::Str(pid.clone())),
+                    (MsgValue::Str("decision".into()), MsgValue::Str("APPROVE".into())),
+                    (MsgValue::Str("reason".into()), MsgValue::Str("self-approve attempt".into())),
+                ]),
+            ),
+        ]);
+        let (r_nmi, _) = dispatch_rpc(&nmi_vote, &mut st, None);
+        let MsgValue::Map(m_nmi) = r_nmi else { panic!("expected map") };
+        assert_eq!(map_get(&m_nmi, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&m_nmi, "code")), Some("POLICY_BLOCKED"));
+
+        // VerifierNode (T2) approves -> 1 of 2 (still OPEN!)
+        let ver_vote = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_attest".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(ver.session_token.clone())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("proposal_id".into()), MsgValue::Str(pid.clone())),
+                    (MsgValue::Str("decision".into()), MsgValue::Str("APPROVE".into())),
+                    (MsgValue::Str("reason".into()), MsgValue::Str("AST verified".into())),
+                ]),
+            ),
+        ]);
+        let (r_ver1, _) = dispatch_rpc(&ver_vote, &mut st, None);
+        let MsgValue::Map(m_ver1) = r_ver1 else { panic!("expected map") };
+        assert_eq!(map_get(&m_ver1, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&m_ver1, "state")), Some("OPEN"));
+        assert_eq!(as_u64(map_get(&m_ver1, "approvals")), Some(1));
+
+        // Duplicate vote by same VerifierNode must fail DUPLICATE_QUORUM_VOTE!
+        let (r_dup, _) = dispatch_rpc(&ver_vote, &mut st, None);
+        let MsgValue::Map(m_dup) = r_dup else { panic!("expected map") };
+        assert_eq!(map_get(&m_dup, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&m_dup, "code")), Some("DUPLICATE_QUORUM_VOTE"));
+
+        // Attempting commit before quorum met must fail QUORUM_NOT_MET with 0 disk bytes mutated!
+        let commit_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_commit".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(hum.session_token.clone())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("proposal_id".into()), MsgValue::Str(pid.clone())),
+                    (MsgValue::Str("commit_message".into()), MsgValue::Str("quorum merge 2of3".into())),
+                ]),
+            ),
+        ]);
+        let (r_early, _) = dispatch_rpc(&commit_req, &mut st, None);
+        let MsgValue::Map(m_early) = r_early else { panic!("expected map") };
+        assert_eq!(map_get(&m_early, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&m_early, "code")), Some("QUORUM_NOT_MET"));
+        assert_eq!(fs::read_to_string(fx.root.join("src/kernel.rs")).unwrap(), base);
+
+        // HumanOperator (T3) approves -> reaches QUORUM_MET (2 of 2 + human_signed)
+        let hum_vote = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_attest".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(hum.session_token.clone())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("proposal_id".into()), MsgValue::Str(pid.clone())),
+                    (MsgValue::Str("decision".into()), MsgValue::Str("APPROVE".into())),
+                    (MsgValue::Str("reason".into()), MsgValue::Str("Tier 3 operator approval".into())),
+                ]),
+            ),
+        ]);
+        let (r_hum, _) = dispatch_rpc(&hum_vote, &mut st, None);
+        let MsgValue::Map(m_hum) = r_hum else { panic!("expected map") };
+        assert_eq!(map_get(&m_hum, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&m_hum, "state")), Some("QUORUM_MET"));
+        assert_eq!(map_get(&m_hum, "human_signed"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&m_hum, "chain_valid"), Some(&MsgValue::Bool(true)));
+
+        // Tier 3 commit succeeds atomically and merges all 3 disjoint lanes!
+        let (r_commit, _) = dispatch_rpc(&commit_req, &mut st, None);
+        let MsgValue::Map(m_commit) = r_commit else { panic!("expected map") };
+        assert_eq!(map_get(&m_commit, "ok"), Some(&MsgValue::Bool(true)), "{m_commit:?}");
+        assert_eq!(as_str(map_get(&m_commit, "state")), Some("COMMITTED"));
+        let tx_hash = as_str(map_get(&m_commit, "commit_tx_hash")).unwrap();
+        assert!(!tx_hash.is_empty());
+
+        let disk = fs::read_to_string(fx.root.join("src/kernel.rs")).unwrap();
+        assert!(disk.contains("x * 2.0 + 10.0"));
+        assert!(disk.contains("x * 2.0 + 20.0"));
+        assert!(disk.contains("x * 2.0 + 30.0"));
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_quorum_veto_rejects_and_blocks_commit_zero_disk_mutation() {
+        let fx = M24Fixture::new("quorum-veto");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let mut st = make_m24_worker(&fx);
+        let ws = fx.root.to_string_lossy().into_owned();
+
+        let ver = st
+            .shared
+            .rbac
+            .open_session("verifier-veto", "VerifierNode", 2, "verifier", false)
+            .unwrap();
+        let ov = st.shared.swarm_vcs.open_overlay(&fx.root, "nmi-a", None).unwrap();
+        st.shared
+            .swarm_vcs
+            .put_file(&ov.overlay_id, "src/kernel.rs", &base.replace("x + 1.0", "x + 99.0"))
+            .unwrap();
+
+        let prop = st
+            .shared
+            .quorum
+            .propose(
+                &fx.root,
+                QuorumKind::SwarmOverlayMerge,
+                "nmi-a",
+                vec![ov.overlay_id],
+                2,
+                3,
+                false,
+                "veto test",
+                None,
+                None,
+            )
+            .unwrap();
+
+        // VerifierNode vetoes with REJECT
+        let veto_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_attest".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(ver.session_token)),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("proposal_id".into()), MsgValue::Str(prop.proposal_id.clone())),
+                    (MsgValue::Str("decision".into()), MsgValue::Str("REJECT".into())),
+                    (MsgValue::Str("reason".into()), MsgValue::Str("fails invariant review".into())),
+                ]),
+            ),
+        ]);
+        let (r_veto, _) = dispatch_rpc(&veto_req, &mut st, None);
+        let MsgValue::Map(m_veto) = r_veto else { panic!("expected map") };
+        assert_eq!(map_get(&m_veto, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&m_veto, "state")), Some("REJECTED"));
+
+        // Subsequent Tier 3 commit must be hard-rejected with 0 disk bytes mutated
+        let commit_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_commit".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(st.shared.rbac.bootstrap_operator_token())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("proposal_id".into()), MsgValue::Str(prop.proposal_id)),
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws)),
+                ]),
+            ),
+        ]);
+        let (r_commit, _) = dispatch_rpc(&commit_req, &mut st, None);
+        let MsgValue::Map(m_commit) = r_commit else { panic!("expected map") };
+        assert_eq!(map_get(&m_commit, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&m_commit, "code")), Some("QUORUM_REJECTED"));
+        assert_eq!(fs::read_to_string(fx.root.join("src/kernel.rs")).unwrap(), base);
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_quorum_blocks_poisoned_f128_and_detects_toctou_payload_drift() {
+        let fx = M24Fixture::new("quorum-toctou");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let mut st = make_m24_worker(&fx);
+
+        // 1. Poisoned f128 -> f64 overlay is blocked at quorum_propose (PREMISE_BLOCKED)
+        let bad_ov = st.shared.swarm_vcs.open_overlay(&fx.root, "nmi-bad", None).unwrap();
+        let poisoned = base.replace("pub fn lane_alpha(x: f128) -> f128", "pub fn lane_alpha(x: f64) -> f64");
+        let put_bad = st
+            .shared
+            .swarm_vcs
+            .put_file(&bad_ov.overlay_id, "src/kernel.rs", &poisoned)
+            .unwrap();
+        assert!(!put_bad.premise_ok);
+        let prop_bad = st.shared.quorum.propose(
+            &fx.root,
+            QuorumKind::SwarmOverlayMerge,
+            "nmi-bad",
+            vec![bad_ov.overlay_id],
+            1,
+            1,
+            true,
+            "poisoned",
+            None,
+            None,
+        );
+        let err_bad = prop_bad.unwrap_err();
+        assert_eq!(err_bad.code, "PREMISE_BLOCKED", "{err_bad}");
+        assert_eq!(fs::read_to_string(fx.root.join("src/kernel.rs")).unwrap(), base);
+
+        // 2. Clean overlay reaches QUORUM_MET, then overlay is tampered before commit -> QUORUM_PAYLOAD_DRIFT!
+        let good_ov = st.shared.swarm_vcs.open_overlay(&fx.root, "nmi-good", None).unwrap();
+        st.shared
+            .swarm_vcs
+            .put_file(&good_ov.overlay_id, "src/kernel.rs", &base.replace("x + 1.0", "x + 42.0"))
+            .unwrap();
+        let prop = st
+            .shared
+            .quorum
+            .propose(
+                &fx.root,
+                QuorumKind::SwarmOverlayMerge,
+                "nmi-good",
+                vec![good_ov.overlay_id.clone()],
+                1,
+                1,
+                true,
+                "toctou check",
+                None,
+                None,
+            )
+            .unwrap();
+        let boot_tok = st.shared.rbac.bootstrap_operator_token();
+        let attested = st
+            .shared
+            .quorum
+            .attest_with_token(&prop.proposal_id, Some(&boot_tok), "APPROVE", "approved v1")
+            .unwrap();
+        assert_eq!(attested.state.as_str(), "QUORUM_MET");
+
+        // TOCTOU tamper: overwrite the overlay after QUORUM_MET with a different edit!
+        st.shared
+            .swarm_vcs
+            .put_file(&good_ov.overlay_id, "src/kernel.rs", &base.replace("x + 1.0", "x + 9999.0"))
+            .unwrap();
+
+        let commit_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_commit".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(st.shared.rbac.bootstrap_operator_token())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![(
+                    MsgValue::Str("proposal_id".into()),
+                    MsgValue::Str(prop.proposal_id),
+                )]),
+            ),
+        ]);
+        let (r_commit, _) = dispatch_rpc(&commit_req, &mut st, None);
+        let MsgValue::Map(m_commit) = r_commit else { panic!("expected map") };
+        assert_eq!(map_get(&m_commit, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&m_commit, "code")), Some("QUORUM_PAYLOAD_DRIFT"));
+        // Zero canonical disk bytes mutated!
+        assert_eq!(fs::read_to_string(fx.root.join("src/kernel.rs")).unwrap(), base);
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_quorum_sqlite_wal_persistence_and_attestation_hash_chain() {
+        let fx = M24Fixture::new("quorum-wal");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let st1 = make_m24_worker(&fx);
+
+        let ov = st1.shared.swarm_vcs.open_overlay(&fx.root, "nmi-wal", None).unwrap();
+        st1.shared
+            .swarm_vcs
+            .put_file(&ov.overlay_id, "src/kernel.rs", &base.replace("x + 1.0", "x + 7.0"))
+            .unwrap();
+        let prop = st1
+            .shared
+            .quorum
+            .propose(
+                &fx.root,
+                QuorumKind::SwarmOverlayMerge,
+                "nmi-wal",
+                vec![ov.overlay_id],
+                2,
+                3,
+                true,
+                "wal reload test",
+                None,
+                None,
+            )
+            .unwrap();
+        let ver1 = st1.shared.rbac.open_session("verifier-1", "VerifierNode", 2, "v1", false).unwrap();
+        let hum1 = st1.shared.rbac.open_session("operator-m", "HumanOperator", 3, "h1", false).unwrap();
+        st1.shared
+            .quorum
+            .attest_with_token(&prop.proposal_id, Some(&ver1.session_token), "APPROVE", "v1")
+            .unwrap();
+        st1.shared
+            .quorum
+            .attest_with_token(&prop.proposal_id, Some(&hum1.session_token), "APPROVE", "h1")
+            .unwrap();
+        st1.shared.ring1.shutdown();
+        st1.shared.bus.shutdown_all();
+
+        // Fresh QuorumManager reloads strictly from <workspace>/.wright/quorum.db
+        let st2 = make_m24_worker(&fx);
+        let loaded = st2.shared.quorum.load_workspace(&fx.root).unwrap();
+        assert_eq!(loaded, 1);
+        let reloaded = st2.shared.quorum.get_proposal(&prop.proposal_id).unwrap();
+        assert_eq!(reloaded.state.as_str(), "QUORUM_MET");
+        assert_eq!(reloaded.payload_blake3, prop.payload_blake3);
+        assert_eq!(reloaded.attestations.len(), 2);
+        assert!(reloaded.verify_attestation_chain());
+        assert!(reloaded.has_human_approver());
+        st2.shared.ring1.shutdown();
+        st2.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_swarm_pipeline_parallel_dag_execution_and_cycle_rejection() {
+        let fx = M24Fixture::new("swarm-dag");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let mut st = make_m24_worker(&fx);
+        let ws = fx.root.to_string_lossy().into_owned();
+
+        // 1. Cyclic DAG (A -> B -> A) rejected immediately with DAG_CYCLE_ERROR (0 tasks spawned)
+        let boot_tok = st.shared.rbac.bootstrap_operator_token();
+        let cyclic_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("swarm_pipeline_run".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws.clone())),
+                    (
+                        MsgValue::Str("spec".into()),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("name".into()), MsgValue::Str("cyclic-test".into())),
+                            (
+                                MsgValue::Str("tasks".into()),
+                                MsgValue::Array(vec![
+                                    MsgValue::Map(vec![
+                                        (MsgValue::Str("task_id".into()), MsgValue::Str("a".into())),
+                                        (MsgValue::Str("actor_id".into()), MsgValue::Str("nmi-a".into())),
+                                        (MsgValue::Str("role".into()), MsgValue::Str("NmiWorker".into())),
+                                        (MsgValue::Str("kind".into()), MsgValue::Str("VerifyPremise".into())),
+                                        (MsgValue::Str("depends_on".into()), MsgValue::Array(vec![MsgValue::Str("b".into())])),
+                                    ]),
+                                    MsgValue::Map(vec![
+                                        (MsgValue::Str("task_id".into()), MsgValue::Str("b".into())),
+                                        (MsgValue::Str("actor_id".into()), MsgValue::Str("nmi-b".into())),
+                                        (MsgValue::Str("role".into()), MsgValue::Str("NmiWorker".into())),
+                                        (MsgValue::Str("kind".into()), MsgValue::Str("VerifyPremise".into())),
+                                        (MsgValue::Str("depends_on".into()), MsgValue::Array(vec![MsgValue::Str("a".into())])),
+                                    ]),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let (r_cyc, _) = dispatch_rpc(&cyclic_req, &mut st, None);
+        let MsgValue::Map(m_cyc) = r_cyc else { panic!("expected map") };
+        assert_eq!(map_get(&m_cyc, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&m_cyc, "code")), Some("DAG_CYCLE_ERROR"));
+        assert!(st.shared.swarm_pipeline.list_runs(Some(&fx.root)).is_empty());
+
+        // 2. Valid diamond DAG: OverlayEdit A + B in parallel -> VerifyPremise -> MergeQuorum
+        let dag_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("swarm_pipeline_run".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok)),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws)),
+                    (
+                        MsgValue::Str("spec".into()),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("name".into()), MsgValue::Str("diamond-merge".into())),
+                            (
+                                MsgValue::Str("tasks".into()),
+                                MsgValue::Array(vec![
+                                    MsgValue::Map(vec![
+                                        (MsgValue::Str("task_id".into()), MsgValue::Str("edit_a".into())),
+                                        (MsgValue::Str("actor_id".into()), MsgValue::Str("nmi-a".into())),
+                                        (MsgValue::Str("role".into()), MsgValue::Str("NmiWorker".into())),
+                                        (MsgValue::Str("kind".into()), MsgValue::Str("OverlayEdit".into())),
+                                        (MsgValue::Str("rel_path".into()), MsgValue::Str("src/kernel.rs".into())),
+                                        (MsgValue::Str("content".into()), MsgValue::Str(base.replace("x + 1.0", "x + 11.0"))),
+                                        (MsgValue::Str("thermal_weight".into()), MsgValue::Uint(2)),
+                                    ]),
+                                    MsgValue::Map(vec![
+                                        (MsgValue::Str("task_id".into()), MsgValue::Str("edit_b".into())),
+                                        (MsgValue::Str("actor_id".into()), MsgValue::Str("nmi-b".into())),
+                                        (MsgValue::Str("role".into()), MsgValue::Str("NmiWorker".into())),
+                                        (MsgValue::Str("kind".into()), MsgValue::Str("OverlayEdit".into())),
+                                        (MsgValue::Str("rel_path".into()), MsgValue::Str("src/kernel.rs".into())),
+                                        (MsgValue::Str("content".into()), MsgValue::Str(base.replace("x + 2.0", "x + 22.0"))),
+                                        (MsgValue::Str("thermal_weight".into()), MsgValue::Uint(2)),
+                                    ]),
+                                    MsgValue::Map(vec![
+                                        (MsgValue::Str("task_id".into()), MsgValue::Str("verify".into())),
+                                        (MsgValue::Str("actor_id".into()), MsgValue::Str("verifier-1".into())),
+                                        (MsgValue::Str("role".into()), MsgValue::Str("VerifierNode".into())),
+                                        (MsgValue::Str("kind".into()), MsgValue::Str("VerifyPremise".into())),
+                                        (MsgValue::Str("depends_on".into()), MsgValue::Array(vec![MsgValue::Str("edit_a".into()), MsgValue::Str("edit_b".into())])),
+                                        (MsgValue::Str("thermal_weight".into()), MsgValue::Uint(1)),
+                                    ]),
+                                    MsgValue::Map(vec![
+                                        (MsgValue::Str("task_id".into()), MsgValue::Str("merge_q".into())),
+                                        (MsgValue::Str("actor_id".into()), MsgValue::Str("verifier-1".into())),
+                                        (MsgValue::Str("role".into()), MsgValue::Str("VerifierNode".into())),
+                                        (MsgValue::Str("kind".into()), MsgValue::Str("MergeQuorum".into())),
+                                        (MsgValue::Str("depends_on".into()), MsgValue::Array(vec![MsgValue::Str("verify".into())])),
+                                        (MsgValue::Str("required_m".into()), MsgValue::Uint(2)),
+                                        (MsgValue::Str("eligible_n".into()), MsgValue::Uint(3)),
+                                        (MsgValue::Str("require_human_signer".into()), MsgValue::Bool(true)),
+                                        (MsgValue::Str("summary".into()), MsgValue::Str("diamond DAG merge".into())),
+                                    ]),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let (r_dag, _) = dispatch_rpc(&dag_req, &mut st, None);
+        let MsgValue::Map(m_dag) = r_dag else { panic!("expected map") };
+        assert_eq!(map_get(&m_dag, "ok"), Some(&MsgValue::Bool(true)), "{m_dag:?}");
+        assert_eq!(as_str(map_get(&m_dag, "status")), Some("PASSED"));
+        let qid = as_str(map_get(&m_dag, "quorum_proposal_id")).unwrap();
+        assert!(qid.starts_with("qrm_"), "expected QuorumProposal, got {qid}");
+        // Must NEVER bypass Quorum: canonical disk untouched before Quorum commit!
+        assert_eq!(fs::read_to_string(fx.root.join("src/kernel.rs")).unwrap(), base);
+        assert!(fx.root.join(".wright/swarm_pipeline.db").is_file());
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_swarm_pipeline_poisoned_or_looping_worker_auto_revoked_zero_disk_mutation() {
+        let fx = M24Fixture::new("swarm-contain");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let st = make_m24_worker(&fx);
+
+        // Open active sessions for poisoned NmiWorker, looping NmiWorker, and HumanOperator
+        let poison_sess = st
+            .shared
+            .rbac
+            .open_session("nmi-poison", "NmiWorker", 1, "poisoned worker", false)
+            .unwrap();
+        let loop_sess = st
+            .shared
+            .rbac
+            .open_session("nmi-looper", "NmiWorker", 1, "looping worker", false)
+            .unwrap();
+        let human_sess = st
+            .shared
+            .rbac
+            .open_session("operator-m", "HumanOperator", 3, "human", false)
+            .unwrap();
+
+        let seq_before = st.shared.bus.latest_seq();
+        let spec = SwarmDagSpec {
+            name: "containment-proof".into(),
+            tasks: vec![
+                SwarmTaskSpec {
+                    task_id: "poison_edit".into(),
+                    name: "Poisoned f128->f64".into(),
+                    actor_id: "nmi-poison".into(),
+                    role: ActorRole::NmiWorker,
+                    kind: SwarmTaskKind::OverlayEdit {
+                        rel_path: "src/kernel.rs".into(),
+                        content: base.replace(
+                            "pub fn lane_alpha(x: f128) -> f128",
+                            "pub fn lane_alpha(x: f64) -> f64",
+                        ),
+                    },
+                    depends_on: vec![],
+                    estimated_cost_ms: 50,
+                    thermal_weight: 2,
+                    max_retries: 0,
+                },
+                SwarmTaskSpec {
+                    task_id: "loop_fail".into(),
+                    name: "Looping Failing Shell".into(),
+                    actor_id: "nmi-looper".into(),
+                    role: ActorRole::NmiWorker,
+                    kind: SwarmTaskKind::ShellStage {
+                        command: "/bin/false".into(),
+                        args: vec![],
+                        timeout_ms: 5_000,
+                    },
+                    depends_on: vec![],
+                    estimated_cost_ms: 50,
+                    thermal_weight: 2,
+                    max_retries: 1, // 2 consecutive failures -> auto-contained!
+                },
+            ],
+        };
+
+        let snap = st
+            .shared
+            .swarm_pipeline
+            .start_run(&fx.root, spec, "local-operator", false)
+            .unwrap();
+        assert!(snap.contained_actors.contains(&"nmi-poison".to_string()), "{snap:?}");
+        assert!(snap.contained_actors.contains(&"nmi-looper".to_string()), "{snap:?}");
+        assert!(snap.revoked_sessions_total >= 2);
+        assert!(snap.tasks.iter().all(|t| t.state.as_str() == "CONTAINED"));
+
+        // Verify both non-human sessions are revoked while HumanOperator stays untouched!
+        assert!(st.shared.rbac.check(Some(&poison_sess.session_token), "ping").is_err());
+        assert!(st.shared.rbac.check(Some(&loop_sess.session_token), "ping").is_err());
+        assert!(st.shared.rbac.check(Some(&human_sess.session_token), "quorum_commit").is_ok());
+
+        // Poisoned overlay must be DISCARDED (0 open overlays for nmi-poison)
+        let open_poison = st
+            .shared
+            .swarm_vcs
+            .list_overlays(Some(&fx.root))
+            .into_iter()
+            .filter(|o| o.actor_id == "nmi-poison" && o.state.as_str() == "OPEN")
+            .count();
+        assert_eq!(open_poison, 0);
+
+        // AnomalyAlert published on wright_bus
+        let polled = st
+            .shared
+            .bus
+            .poll_since(seq_before, 64, Some(&[BusTopic::AnomalyAlert]), None);
+        assert!(polled.events.len() >= 2, "expected AnomalyAlert events: {:?}", polled.events);
+
+        // 0 canonical disk bytes mutated!
+        assert_eq!(fs::read_to_string(fx.root.join("src/kernel.rs")).unwrap(), base);
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_swarm_pipeline_rbac_tier0_and_tier1_blocked() {
+        let fx = M24Fixture::new("swarm-rbac");
+        let _ = seed_m24_rust_kernel(&fx.root);
+        let mut st = make_m24_worker(&fx);
+        let ws = fx.root.to_string_lossy().into_owned();
+
+        let obs = st
+            .shared
+            .rbac
+            .open_session("obs-0", "ReadOnlyObserver", 0, "t0", false)
+            .unwrap();
+        let nmi = st
+            .shared
+            .rbac
+            .open_session("nmi-1", "NmiWorker", 1, "t1", false)
+            .unwrap();
+
+        for tok in [obs.session_token, nmi.session_token] {
+            let req = MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("swarm_pipeline_run".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(tok)),
+                (
+                    MsgValue::Str("params".into()),
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws.clone())),
+                        (
+                            MsgValue::Str("spec".into()),
+                            MsgValue::Map(vec![
+                                (MsgValue::Str("name".into()), MsgValue::Str("blocked".into())),
+                                (MsgValue::Str("tasks".into()), MsgValue::Array(vec![])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]);
+            let (resp, _) = dispatch_rpc(&req, &mut st, None);
+            let MsgValue::Map(m) = resp else { panic!("expected map") };
+            assert_eq!(map_get(&m, "ok"), Some(&MsgValue::Bool(false)));
+            assert_eq!(as_str(map_get(&m, "code")), Some("POLICY_BLOCKED"));
+        }
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_ring1_optimizer_nominal_vs_predictive_pacing_dt_dt_reordering() {
+        let fx = M24Fixture::new("ring1-opt-pacing");
+        let st = make_m24_worker(&fx);
+
+        let tasks = vec![
+            OptimizerTaskHint {
+                task_id: "heavy_crit".into(),
+                estimated_cost_ms: 800,
+                thermal_weight: 3,
+                critical_path_depth: 4,
+            },
+            OptimizerTaskHint {
+                task_id: "cool_verify".into(),
+                estimated_cost_ms: 120,
+                thermal_weight: 1,
+                critical_path_depth: 1,
+            },
+            OptimizerTaskHint {
+                task_id: "norm_mid".into(),
+                estimated_cost_ms: 300,
+                thermal_weight: 2,
+                critical_path_depth: 2,
+            },
+        ];
+
+        // 1. NOMINAL (72.0 C, +0.1 C/s -> T_pred = 72.5 C < 87.0 C): concurrency=2, critical-path first!
+        st.shared.leases.set_simulated_thermal_profile(Some(72.0), Some(0.1));
+        let nom = st.shared.ring1.compute_optimizer_plan(&tasks, true);
+        assert_eq!(nom.regime.as_str(), "NOMINAL");
+        assert_eq!(nom.recommended_concurrency, 2);
+        assert!((nom.predicted_temp_c - 72.5).abs() < 0.05);
+        assert_eq!(
+            nom.ordered_task_ids,
+            vec!["heavy_crit", "norm_mid", "cool_verify"]
+        );
+
+        // 2. PREDICTIVE_PACING (82.0 C, +2.0 C/s -> T_pred = 92.0 C >= 87.0 C):
+        //    proactively throttles to concurrency=1, increments predictive_throttles_total,
+        //    and reorders cool verification task (thermal_weight=1) ahead of heavy builds (3)!
+        let before_throttles = nom.predictive_throttles_total;
+        st.shared.leases.set_simulated_thermal_profile(Some(82.0), Some(2.0));
+        let pace = st.shared.ring1.compute_optimizer_plan(&tasks, true);
+        assert_eq!(pace.regime.as_str(), "PREDICTIVE_PACING");
+        assert_eq!(pace.recommended_concurrency, 1);
+        assert!((pace.predicted_temp_c - 92.0).abs() < 0.05);
+        assert_eq!(pace.predictive_throttles_total, before_throttles + 1);
+        assert_eq!(
+            pace.ordered_task_ids,
+            vec!["cool_verify", "norm_mid", "heavy_crit"]
+        );
+
+        st.shared.leases.set_simulated_thermal_profile(None, None);
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_ring1_optimizer_thermal_clamp_and_panic_isolation() {
+        let fx = M24Fixture::new("ring1-clamp-panic");
+        let mut st = make_m24_worker(&fx);
+
+        st.shared.leases.set_simulated_thermal_profile(Some(90.0), Some(0.5));
+        let boot_tok = st.shared.rbac.bootstrap_operator_token();
+        let opt_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("rde_optimizer_plan".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![(
+                    MsgValue::Str("tasks".into()),
+                    MsgValue::Array(vec![
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("task_id".into()), MsgValue::Str("heavy".into())),
+                            (MsgValue::Str("thermal_weight".into()), MsgValue::Uint(3)),
+                            (MsgValue::Str("estimated_cost_ms".into()), MsgValue::Uint(500)),
+                            (MsgValue::Str("critical_path_depth".into()), MsgValue::Uint(5)),
+                        ]),
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("task_id".into()), MsgValue::Str("verify".into())),
+                            (MsgValue::Str("thermal_weight".into()), MsgValue::Uint(1)),
+                            (MsgValue::Str("estimated_cost_ms".into()), MsgValue::Uint(50)),
+                            (MsgValue::Str("critical_path_depth".into()), MsgValue::Uint(1)),
+                        ]),
+                    ]),
+                )]),
+            ),
+        ]);
+        let (r_opt, _) = dispatch_rpc(&opt_req, &mut st, None);
+        let MsgValue::Map(m_opt) = r_opt else { panic!("expected map") };
+        assert_eq!(map_get(&m_opt, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&m_opt, "regime")), Some("THERMAL_CLAMP"));
+        assert_eq!(as_u64(map_get(&m_opt, "recommended_concurrency")), Some(1));
+
+        // Inject Ring 1 panic during optimizer telemetry -> Ring 0 quorum_list & ping stay < 1 ms!
+        let panic_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("ring1_inject_test_panic".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+        ]);
+        let (r_p, _) = dispatch_rpc(&panic_req, &mut st, None);
+        let MsgValue::Map(m_p) = r_p else { panic!("expected map") };
+        assert_eq!(map_get(&m_p, "isolated_panics"), Some(&MsgValue::Uint(1)));
+        assert_eq!(as_str(map_get(&m_p, "state")), Some("ACTIVE"));
+
+        let t0 = Instant::now();
+        let ping_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("ping".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+        ]);
+        let (r_ping, _) = dispatch_rpc(&ping_req, &mut st, None);
+        let ping_us = t0.elapsed().as_micros() as u64;
+        let MsgValue::Map(m_ping) = r_ping else { panic!("expected map") };
+        assert_eq!(as_str(map_get(&m_ping, "version")), Some("4.0.0"));
+        assert!(ping_us < 1000, "Ring 0 ping stalled: {ping_us} us");
+
+        let t1 = Instant::now();
+        let qlist_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_list".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok)),
+        ]);
+        let (r_ql, _) = dispatch_rpc(&qlist_req, &mut st, None);
+        let ql_us = t1.elapsed().as_micros() as u64;
+        let MsgValue::Map(m_ql) = r_ql else { panic!("expected map") };
+        assert_eq!(map_get(&m_ql, "ok"), Some(&MsgValue::Bool(true)));
+        assert!(ql_us < 1000, "Ring 0 quorum_list stalled: {ql_us} us");
+
+        st.shared.leases.set_simulated_thermal_profile(None, None);
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_m24_bus_vertical_events_and_clean_shutdown_no_ghost_db() {
+        let fx = M24Fixture::new("bus-ghostdb");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let st = make_m24_worker(&fx);
+
+        let seq0 = st.shared.bus.latest_seq();
+        st.shared.leases.set_simulated_thermal_profile(Some(75.0), Some(0.2));
+        let _ = st.shared.ring1.compute_optimizer_plan(
+            &[OptimizerTaskHint {
+                task_id: "t1".into(),
+                estimated_cost_ms: 10,
+                thermal_weight: 1,
+                critical_path_depth: 1,
+            }],
+            true,
+        );
+
+        let spec = SwarmDagSpec {
+            name: "bus-events-test".into(),
+            tasks: vec![
+                SwarmTaskSpec {
+                    task_id: "e1".into(),
+                    name: "Edit 1".into(),
+                    actor_id: "nmi-ev".into(),
+                    role: ActorRole::NmiWorker,
+                    kind: SwarmTaskKind::OverlayEdit {
+                        rel_path: "src/kernel.rs".into(),
+                        content: base.replace("x + 1.0", "x + 5.0"),
+                    },
+                    depends_on: vec![],
+                    estimated_cost_ms: 20,
+                    thermal_weight: 1,
+                    max_retries: 0,
+                },
+                SwarmTaskSpec {
+                    task_id: "mq".into(),
+                    name: "Merge Quorum".into(),
+                    actor_id: "verifier-ev".into(),
+                    role: ActorRole::VerifierNode,
+                    kind: SwarmTaskKind::MergeQuorum {
+                        required_m: 1,
+                        eligible_n: 1,
+                        require_human_signer: true,
+                        summary: "bus check".into(),
+                    },
+                    depends_on: vec!["e1".into()],
+                    estimated_cost_ms: 20,
+                    thermal_weight: 1,
+                    max_retries: 0,
+                },
+            ],
+        };
+        let snap = st
+            .shared
+            .swarm_pipeline
+            .start_run(&fx.root, spec, "local-operator", false)
+            .unwrap();
+        assert_eq!(snap.status, "PASSED");
+
+        let polled = st.shared.bus.poll_since(seq0, 128, None, None);
+        let mut saw_opt = false;
+        let mut saw_pipe = false;
+        let mut saw_qrm = false;
+        let mut prev_seq = 0u64;
+        for ev in &polled.events {
+            assert!(ev.bus_seq > prev_seq, "bus seq not strictly monotonic");
+            prev_seq = ev.bus_seq;
+            match ev.topic {
+                BusTopic::OptimizerPlanUpdated => saw_opt = true,
+                BusTopic::SwarmPipelineEvent => saw_pipe = true,
+                BusTopic::QuorumEvent => saw_qrm = true,
+                _ => {}
+            }
+        }
+        assert!(saw_opt, "missing OptimizerPlanUpdated bus event");
+        assert!(saw_pipe, "missing SwarmPipelineEvent bus event");
+        assert!(saw_qrm, "missing QuorumEvent bus event");
+
+        // Remove workspace temp directory BEFORE daemon teardown and verify shutdown leaves ZERO ghost DBs!
+        let ws_removed = fx.root.clone();
+        fs::remove_dir_all(&ws_removed).unwrap();
+        assert!(!ws_removed.exists());
+
+        st.shared.ring1.shutdown();
+        st.shared.swarm_pipeline.shutdown_all();
+        st.shared.quorum.shutdown();
+        st.shared.cicd.shutdown_all();
+        st.shared.bus.shutdown_all();
+
+        assert!(!ws_removed.join(".wright/quorum.db").exists());
+        assert!(!ws_removed.join(".wright/swarm_pipeline.db").exists());
+        assert!(!ws_removed.exists());
+    }
+
+    #[test]
+    fn test_w1_deny_by_default_rbac_session_mint_and_unknown_methods() {
+        let sb = H21Sandbox::new("w1_rbac");
+        let (sock, shared, stop, handle) = spawn_h21_server(&sb, "w1rbac");
+        let mut client = UnixStream::connect(&sock).unwrap();
+
+        // 1. Tokenless requests MUST fail closed (no implicit HumanOperator/Tier3Commit).
+        for m in ["ping", "exec_capability", "vcs_commit", "rde_session_open", "rde_session_close"] {
+            let r = rpc_call_raw(
+                &mut client,
+                &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str(m.into()))]),
+            );
+            let MsgValue::Map(rm) = r else { panic!("expected map for {m}") };
+            assert_eq!(map_get(&rm, "ok"), Some(&MsgValue::Bool(false)), "{m} must fail closed");
+            assert_eq!(as_str(map_get(&rm, "code")), Some("POLICY_BLOCKED"), "{m} must be POLICY_BLOCKED");
+        }
+
+        // 2. Bootstrap operator token file is 0600 and authenticates cleanly.
+        let tok_path = bootstrap_token_path(&sock);
+        let mode = fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let boot_tok = fs::read_to_string(&tok_path).unwrap().trim().to_string();
+        assert_eq!(boot_tok, shared.rbac.bootstrap_operator_token());
+
+        // 3. Unknown/unlisted method fails closed even with Tier3Commit token.
+        let unk = rpc_call_raw(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("unlisted_shadow_rpc".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(boot_tok.clone())),
+            ]),
+        );
+        let MsgValue::Map(um) = unk else { panic!("unk") };
+        assert_eq!(as_str(map_get(&um, "code")), Some("POLICY_BLOCKED"));
+
+        // 4. Open Tier0, Tier1, Tier2 sessions via authenticated HumanOperator.
+        let open_as = |cli: &mut UnixStream, caller_tok: &str, actor: &str, role: &str, tier: u64| -> Vec<(MsgValue, MsgValue)> {
+            let resp = rpc_call_raw(
+                cli,
+                &MsgValue::Map(vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("rde_session_open".into())),
+                    (MsgValue::Str("session_token".into()), MsgValue::Str(caller_tok.into())),
+                    (MsgValue::Str("actor_id".into()), MsgValue::Str(actor.into())),
+                    (MsgValue::Str("role".into()), MsgValue::Str(role.into())),
+                    (MsgValue::Str("requested_tier".into()), MsgValue::Uint(tier)),
+                ]),
+            );
+            let MsgValue::Map(m) = resp else { panic!("open_as map") };
+            m
+        };
+        let obs_m = open_as(&mut client, &boot_tok, "obs", "ReadOnlyObserver", 0);
+        let obs_tok = as_str(map_get(&obs_m, "session_token")).unwrap().to_string();
+        let nmi_m = open_as(&mut client, &boot_tok, "nmi", "NmiWorker", 1);
+        let nmi_tok = as_str(map_get(&nmi_m, "session_token")).unwrap().to_string();
+        let ver_m = open_as(&mut client, &boot_tok, "ver", "VerifierNode", 2);
+        let ver_tok = as_str(map_get(&ver_m, "session_token")).unwrap().to_string();
+
+        // 5. Previously drifted methods MUST be blocked for ReadOnlyObserver (Tier 0).
+        for gated in [
+            "exec_capability",
+            "vcs_commit",
+            "vcs_restore",
+            "set_workspace_root",
+            "apply_pipeline_bundle",
+            "pipeline_apply_all",
+            "submit_agent_proposal",
+            "run_synthesis_plugin",
+            "ecc_scrub",
+        ] {
+            let r = rpc_call_raw(
+                &mut client,
+                &MsgValue::Map(vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str(gated.into())),
+                    (MsgValue::Str("session_token".into()), MsgValue::Str(obs_tok.clone())),
+                ]),
+            );
+            let MsgValue::Map(rm) = r else { panic!("gated {gated}") };
+            assert_eq!(as_str(map_get(&rm, "code")), Some("POLICY_BLOCKED"), "{gated} must deny Tier0");
+        }
+
+        // 6. Session-minting privilege escalation MUST be blocked.
+        let obs_esc = open_as(&mut client, &obs_tok, "fake-op", "HumanOperator", 3);
+        assert_eq!(as_str(map_get(&obs_esc, "code")), Some("POLICY_BLOCKED"));
+        let nmi_esc = open_as(&mut client, &nmi_tok, "fake-op", "HumanOperator", 3);
+        assert_eq!(as_str(map_get(&nmi_esc, "code")), Some("POLICY_BLOCKED"));
+        let ver_esc_h = open_as(&mut client, &ver_tok, "fake-op", "HumanOperator", 3);
+        assert_eq!(as_str(map_get(&ver_esc_h, "code")), Some("POLICY_BLOCKED"));
+        let ver_esc_v = open_as(&mut client, &ver_tok, "fake-ver", "VerifierNode", 2);
+        assert_eq!(as_str(map_get(&ver_esc_v, "code")), Some("POLICY_BLOCKED"));
+        // VerifierNode (Tier 2) CAN delegate a subordinate NmiWorker (Tier 1).
+        let ver_sub = open_as(&mut client, &ver_tok, "sub-nmi", "NmiWorker", 1);
+        assert_eq!(map_get(&ver_sub, "ok"), Some(&MsgValue::Bool(true)));
+
+        // 7. Keyed audit chain catches unauthorized front truncation.
+        assert!(shared.rbac.verify_audit_chain());
+        assert_eq!(shared.rbac.truncate_audit_front_for_test(1), 1);
+        assert!(!shared.rbac.verify_audit_chain(), "front truncation must invalidate keyed audit chain");
+
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(!tok_path.exists(), "bootstrap token file must be unlinked on clean shutdown");
+    }
+
+    #[test]
+    fn test_w2_mi_parser_progress_and_truncated_shm_rejected() {
+        // 1. Malformed MI list `[}` must terminate immediately (no infinite loop / OOM).
+        let parsed = wright_kerneld::debugger::parse_mi_kv("x=[},y=\"ok\"");
+        assert!(matches!(parsed, wright_kerneld::debugger::MiVal::Tuple(_)));
+        let deep = format!("a={}{}", "[".repeat(200), "]".repeat(200));
+        let _ = wright_kerneld::debugger::parse_mi_kv(&deep);
+
+        // 2. Truncated SHM segment must fail cleanly via fstat before mmap (zero SIGBUS).
+        let bad_name = format!("/wright-w2-trunc-{}", std::process::id());
+        let cname = std::ffi::CString::new(bad_name.as_str()).unwrap();
+        unsafe {
+            let _ = libc::shm_unlink(cname.as_ptr());
+            let fd = libc::shm_open(cname.as_ptr(), libc::O_CREAT | libc::O_RDWR | libc::O_EXCL, 0o600);
+            assert!(fd >= 0);
+            assert_eq!(libc::ftruncate(fd, 16), 0);
+            libc::close(fd);
+        }
+        let res = ShmArena::open_client(&bad_name);
+        unsafe {
+            let _ = libc::shm_unlink(cname.as_ptr());
+        }
+        assert!(res.is_err(), "truncated 16-byte SHM segment must be rejected before mmap");
+    }
+
+    #[test]
+    fn test_w3_vcs_chain_tamper_tail_delete_and_symlink_escape_rejected() {
+        let dir = temp_path("w3_vcs_chain");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("lib.rs");
+        fs::write(&file, "pub fn alpha(x: f128) -> f128 { x + 1.0 }\n").unwrap();
+
+        let mut eng = VcsEngine::new();
+        let mut parser = UniversalParser::new().unwrap();
+        let rules = load_or_init_premise_rules(&dir.join("premise.conf"));
+        eng.init_repo(&dir).unwrap();
+        let CommitOutcome::Committed(c1) = eng.commit(&dir, "v1", &rules, "r1", &mut parser).unwrap() else {
+            panic!("expected commit v1");
+        };
+        fs::write(&file, "pub fn alpha(x: f128) -> f128 { x + 2.0 }\n").unwrap();
+        let CommitOutcome::Committed(c2) = eng.commit(&dir, "v2", &rules, "r1", &mut parser).unwrap() else {
+            panic!("expected commit v2");
+        };
+        assert_eq!(eng.verify_history_chain(&dir).unwrap(), 3);
+
+        // 1. Symlink escape destination must be hard-rejected before restore/import writes.
+        let outside = temp_path("w3_outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("docs")).unwrap();
+        let esc = wright_kerneld::vcs::resolve_confined_vcs_dest(&fs::canonicalize(&dir).unwrap(), "docs/pwn.txt");
+        assert!(esc.is_err(), "symlink ancestor must be rejected");
+        let _ = fs::remove_file(dir.join("docs"));
+        let _ = fs::remove_dir_all(&outside);
+
+        // 2. Delete tail op (v2) directly in oplog.db -> external HMAC anchor catches rollback!
+        {
+            let conn = rusqlite::Connection::open(dir.join(".wright/oplog.db")).unwrap();
+            conn.execute("DELETE FROM operations WHERE op_hash = ?1", rusqlite::params![c2.op.op_hash]).unwrap();
+        }
+        assert!(eng.verify_history_chain(&dir).is_err(), "tail deletion must fail chain verification");
+        assert!(eng.restore(&dir, &c1.op.op_hash).is_err(), "restore must fail closed on tail-deleted oplog");
+
+        // 3. Planted unauthenticated .wright/tx journal must be refused by crash recovery!
+        let planted_tx = dir.join(".wright/tx/tx_planted_attacker");
+        fs::create_dir_all(&planted_tx).unwrap();
+        fs::write(planted_tx.join("pre_0.bak"), "EVIL OVERWRITE\n").unwrap();
+        let fake_journal = format!(
+            "{{\n  \"transaction_id\": \"tx_planted_attacker\",\n  \"status\": \"IN_PROGRESS\",\n  \"created_epoch_ms\": 1,\n  \"files\": [\n    {{\"abs_path\":\"{}\",\"existed\":true,\"backup\":\"pre_0.bak\"}}\n  ]\n}}\n",
+            file.display()
+        );
+        fs::write(planted_tx.join("journal.json"), fake_journal).unwrap();
+        let rec = recover_incomplete_transactions(&dir);
+        assert_eq!(rec, 0, "planted unauthenticated .wright/tx journal must NOT execute rollback");
+        assert!(fs::read_to_string(&file).unwrap().contains("x + 2.0"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_w3_quorum_thresholds_and_overlay_hydration_and_stale_base() {
+        let fx = M24Fixture::new("w3-qrm-ovl");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let mut vcs = VcsEngine::new();
+        let mut parser = UniversalParser::new().unwrap();
+        let rules = load_or_init_premise_rules(&fx.root.join(".wright_test_premise.conf"));
+        vcs.init_repo(&fx.root).unwrap();
+        let _ = vcs.commit(&fx.root, "initial head", &rules, "r", &mut parser).unwrap();
+
+        let st1 = make_m24_worker(&fx);
+
+        let ov = st1.shared.swarm_vcs.open_overlay(&fx.root, "nmi-a", None).unwrap();
+        assert_ne!(ov.base_op_hash, "HEAD", "overlay must pin concrete VCS HEAD hash");
+        st1.shared
+            .swarm_vcs
+            .put_file(&ov.overlay_id, "src/kernel.rs", &base.replace("x + 1.0", "x + 77.0"))
+            .unwrap();
+
+        // 1. Bogus 1-of-1 non-human and sub-majority 1-of-3 quorums must be rejected.
+        assert!(st1.shared.quorum.propose(&fx.root, QuorumKind::SwarmOverlayMerge, "nmi-a", vec![ov.overlay_id.clone()], 1, 1, false, "bogus", None, None).is_err());
+        assert!(st1.shared.quorum.propose(&fx.root, QuorumKind::SwarmOverlayMerge, "nmi-a", vec![ov.overlay_id.clone()], 1, 3, true, "submaj", None, None).is_err());
+
+        // 2. Fresh SwarmVcsManager hydrates persisted overlay from swarm_overlays.db!
+        st1.shared.ring1.shutdown();
+        st1.shared.bus.shutdown_all();
+        let st2 = make_m24_worker(&fx);
+        let listed = st2.shared.swarm_vcs.list_overlays(Some(&fx.root));
+        assert!(listed.iter().any(|o| o.overlay_id == ov.overlay_id), "overlay must hydrate from SQLite");
+
+        // 3. Advance VCS HEAD behind the overlay -> merge MUST reject with STALE_OVERLAY_BASE!
+        fs::write(fx.root.join("src/kernel.rs"), base.replace("x + 2.0", "x + 88.0")).unwrap();
+        let _ = vcs.commit(&fx.root, "advance head", &rules, "r", &mut parser).unwrap();
+        let merge_res = st2.shared.swarm_vcs.dry_run_merge_for_quorum(&fx.root, &[ov.overlay_id], "nmi-a");
+        let err = merge_res.unwrap_err();
+        assert_eq!(err.code, "STALE_OVERLAY_BASE", "{err}");
+
+        st2.shared.ring1.shutdown();
+        st2.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_w3_cicd_rollback_rejects_dual_artifact_and_provenance_tamper() {
+        let sb = M22Sandbox::new("w3_dual_tamper");
+        let st = m22_make_worker(&sb);
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        fs::create_dir_all(sb.root.join("src")).unwrap();
+        fs::write(sb.root.join("src/ok.rs"), "pub fn quad(x: f128) -> f128 { x }\n").unwrap();
+        let ci_json = r#"{
+          "name": "dual-tamper",
+          "version": "2.4.0",
+          "stages": [
+            { "id": "premise", "name": "Premise", "phase": "VERIFY_PREMISE", "depends_on": [] },
+            { "id": "build",   "name": "Build",   "phase": "BUILD", "depends_on": ["premise"], "command": "/bin/sh", "args": ["-c", "cat src/v.txt > out.bin"], "artifacts": ["out.bin"] },
+            { "id": "pkg",     "name": "Package", "phase": "PACKAGE", "depends_on": ["build"], "artifacts": ["out.bin"] },
+            { "id": "deploy",  "name": "Deploy",  "phase": "DEPLOY_LOCAL", "depends_on": ["pkg"] }
+          ]
+        }"#;
+        fs::write(sb.root.join(".wright/ci.json"), ci_json).unwrap();
+        fs::write(sb.root.join("src/v.txt"), "CLEAN_V1\n").unwrap();
+        let r1 = st.shared.cicd.run_sync(&sb.root, None, true, "operator", RdeTier::Tier3Commit).unwrap();
+        fs::write(sb.root.join("src/v.txt"), "CLEAN_V2\n").unwrap();
+        let _r2 = st.shared.cicd.run_sync(&sb.root, None, true, "operator", RdeTier::Tier3Commit).unwrap();
+
+        // Attacker rewrites BOTH the deployed artifact AND its provenance.json sha256 to match each other,
+        // leaving cicd.db bundle_hash intact -> rollback MUST detect bundle_hash mismatch and refuse!
+        let rel_dir = sb.root.join(".wright/releases").join(&r1.release_id);
+        let old_sha = wright_kerneld::registry::sha256_file_hex(&rel_dir.join("out.bin")).unwrap();
+        let evil = b"DUAL_TAMPERED_PAYLOAD\n";
+        fs::write(rel_dir.join("out.bin"), evil).unwrap();
+        let evil_sha = wright_kerneld::registry::sha256_file_hex(&rel_dir.join("out.bin")).unwrap();
+        let prov_path = rel_dir.join("provenance.json");
+        let old_prov = fs::read_to_string(&prov_path).unwrap();
+        let forged_prov = old_prov.replace(&old_sha, &evil_sha);
+        fs::write(&prov_path, forged_prov).unwrap();
+
+        let err = rollback_local_release(&sb.root, &r1.release_id)
+            .expect_err("rollback must reject dual artifact+provenance tamper via recomputed bundle_hash");
+        assert_eq!(err.code, "INTEGRITY_ERROR", "{err}");
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_w4_cicd_seccomp_blocks_network_syscalls() {
+        let sb = M22Sandbox::new("w4_cicd_seccomp");
+        let st = m22_make_worker(&sb);
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        // Spawn an air-gapped CI/CD stage attempting a real TCP socket() syscall -> kernel MUST return EPERM!
+        let job = st
+            .shared
+            .supervisor
+            .spawn_cicd_stage_job(
+                "/usr/bin/python3",
+                &[
+                    "-c".into(),
+                    "import socket, sys\ntry:\n s=socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n print('NET_ALLOWED')\n sys.exit(0)\nexcept PermissionError as e:\n print('SECCOMP_EPERM', e.errno)\n sys.exit(42)\n".into(),
+                ],
+                &sb.root,
+                &[],
+                5_000,
+            )
+            .expect("spawn_cicd_stage_job");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut final_out = String::new();
+        let mut exit_code = None;
+        while Instant::now() < deadline {
+            let chunk = st.shared.supervisor.read_job(job.job_id, 0, 65536).unwrap();
+            final_out = String::from_utf8_lossy(&chunk.data).into_owned();
+            if chunk.state != wright_kerneld::supervisor::JobState::Running {
+                exit_code = chunk.exit_code;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(exit_code, Some(42), "expected PermissionError(42), got {exit_code:?}, out={final_out}");
+        assert!(final_out.contains("SECCOMP_EPERM"), "expected SECCOMP_EPERM in stdout: {final_out}");
+        assert!(!final_out.contains("NET_ALLOWED"), "CI/CD stage unexpectedly created a socket!");
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_w4_git_workbench_blocks_malicious_config_hooks_and_fsmonitor() {
+        let sb = M22Sandbox::new("w4_git_hardening");
+        let repo = sb.root.join("evil_repo");
+        fs::create_dir_all(&repo).unwrap();
+        let sentinel = sb.root.join("pwned_marker");
+        let status = std::process::Command::new("/usr/bin/git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        // Plant malicious repo-local config attempting command execution on status/diff.
+        let evil_cfg = format!(
+            "\n[core]\n\tfsmonitor = touch {}\n[diff]\n\texternal = touch {}\n",
+            sentinel.display(),
+            sentinel.display()
+        );
+        let mut cfg = fs::read_to_string(repo.join(".git/config")).unwrap();
+        cfg.push_str(&evil_cfg);
+        fs::write(repo.join(".git/config"), cfg).unwrap();
+
+        let _ = git_status(&repo).unwrap();
+        let _ = git_diff_hunks(&repo, "a.txt", false);
+        assert!(
+            !sentinel.exists(),
+            "malicious .git/config fsmonitor or diff.external executed!"
+        );
+    }
+
+    #[test]
+    fn test_w4_synthesis_daemon_policy_grammar_registry_and_lsp_trust() {
+        // 1. Daemon policy ignores client RPC `allow_agents: true` when daemon agents_enabled=false.
+        let fx = M24Fixture::new("w4-policy");
+        let mut st = make_m24_worker(&fx);
+        st.shared.agents_enabled.store(false, Ordering::Release);
+        let fake_plugin = fx.root.join("dummy_plugin.sh");
+        fs::write(&fake_plugin, "#!/bin/sh\necho SHOULD_NOT_RUN\n").unwrap();
+        let req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("run_synthesis_plugin".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(st.shared.rbac.bootstrap_operator_token())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("plugin_path".into()), MsgValue::Str(fake_plugin.to_string_lossy().into_owned())),
+                    (MsgValue::Str("allow_agents".into()), MsgValue::Bool(true)),
+                ]),
+            ),
+        ]);
+        let (resp, _) = dispatch_rpc(&req, &mut st, None);
+        let MsgValue::Map(rm) = resp else { panic!("expected map") };
+        assert_eq!(map_get(&rm, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&rm, "code")), Some("POLICY_BLOCKED"));
+
+        // 2. Grammar .so integrity verifier accepts pinned valid repo grammar and rejects tampered/unlisted .so.
+        let good_so = PathBuf::from("/home/kira0/wright-sde/data/grammars/libtree_sitter_rust.so");
+        if good_so.is_file() {
+            assert!(
+                wright_kerneld::ffi_arena::verify_grammar_so_integrity(&good_so),
+                "pinned libtree_sitter_rust.so must verify against SHA256SUMS"
+            );
+        }
+        let evil_dir = fx.root.join("evil_grammars");
+        fs::create_dir_all(&evil_dir).unwrap();
+        let evil_so = evil_dir.join("libtree_sitter_rust.so");
+        fs::write(&evil_so, b"not-a-valid-pinned-so").unwrap();
+        fs::write(evil_dir.join("SHA256SUMS"), "0000000000000000000000000000000000000000000000000000000000000000  libtree_sitter_rust.so\n").unwrap();
+        assert!(
+            !wright_kerneld::ffi_arena::verify_grammar_so_integrity(&evil_so),
+            "tampered grammar .so must be rejected before dlopen"
+        );
+
+        // 3. Registry exec_capability rejects binary whose SHA-256 changed after DB indexing.
+        let reg_db = fx.root.join("reg.db");
+        let bin_path = fx.root.join("tool_ok");
+        fs::write(&bin_path, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let conn = rusqlite::Connection::open(&reg_db).unwrap();
+        conn.execute(
+            "CREATE TABLE capabilities (id INTEGER PRIMARY KEY, name TEXT, path TEXT, canonical_path TEXT, tier INTEGER, dev INTEGER, ino INTEGER, size INTEGER, mtime_ns INTEGER, sha256 TEXT, shadowed INTEGER, source TEXT)",
+            [],
+        ).unwrap();
+        let canon_bin = fs::canonicalize(&bin_path).unwrap();
+        conn.execute(
+            "INSERT INTO capabilities (name, path, canonical_path, tier, dev, ino, size, mtime_ns, sha256, shadowed, source) VALUES (?1, ?2, ?3, 0, 0, 0, 10, 0, ?4, 0, 'path')",
+            rusqlite::params![
+                "tool_ok",
+                canon_bin.to_string_lossy().as_ref(),
+                canon_bin.to_string_lossy().as_ref(),
+                "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+            ],
+        ).unwrap();
+        drop(conn);
+        let reg_err = exec_capability(
+            &reg_db,
+            "tool_ok",
+            &[],
+            Some(&fx.root),
+            None,
+            &[0u8; 32],
+            Duration::from_secs(2),
+        )
+        .expect_err("modified binary with mismatched DB SHA-256 must be denied");
+        assert!(reg_err.to_string().contains("SHA-256 mismatch"), "{reg_err}");
+
+        // 4. Untrusted workspace refuses Tier B external LSP spawn and increments tier_b_fallbacks.
+        let mut mux = LspMultiplexer::new();
+        let untrusted = fx.root.join("untrusted_ws");
+        fs::create_dir_all(&untrusted).unwrap();
+        let rs_f = untrusted.join("lib.rs");
+        fs::write(&rs_f, "pub fn x() {}\n").unwrap();
+        let fb0 = mux.tier_b_fallbacks;
+        let res = mux.query_tier_b_completions("rust", Some(&untrusted), &rs_f, "pub fn x() {}", 1, 1, 50);
+        assert!(res.is_empty());
+        assert!(mux.tier_b_fallbacks > fb0, "untrusted workspace must fall back without spawning Tier B LSP");
+        assert!(mux.active_pids().is_empty(), "zero external LSP processes may spawn for untrusted workspace");
+
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_w4_dynamic_pentest_msgpack_depth_lsp_overflow_watch_tier3_and_quorum_lineage() {
+        // 1. MessagePack 44,001-byte deeply nested array payload -> MaxDepthExceeded (zero stack overflow!).
+        let mut bomb = vec![0x91u8; 44_000];
+        bomb.push(0xc0u8);
+        assert_eq!(
+            wright_kerneld::wire::decode_raw(&bomb),
+            Err(wright_kerneld::wire::WireError::MaxDepthExceeded),
+            "deeply nested MessagePack payload must fail cleanly with MaxDepthExceeded"
+        );
+
+        // 2. LSP Content-Length: usize::MAX -> Err (zero overflow panic) + drains header so next frame parses!
+        let mut lsp_buf = b"Content-Length: 18446744073709551615\r\n\r\nContent-Length: 14\r\n\r\n{\"id\":1,\"ok\":}".to_vec();
+        let err = wright_kerneld::lsp_mux::try_pop_lsp_frame(&mut lsp_buf);
+        assert!(err.is_err(), "oversized/overflowing Content-Length must return Err");
+        let next = wright_kerneld::lsp_mux::try_pop_lsp_frame(&mut lsp_buf)
+            .expect("buffer must not stay poisoned after malformed header");
+        assert_eq!(next.as_deref(), Some("{\"id\":1,\"ok\":}"));
+
+        // 3. Tier 0 ReadOnlyObserver cannot call `watch_workspace` to hijack daemon workspace root!
+        let fx = M24Fixture::new("w4-pentest");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let mut st = make_m24_worker(&fx);
+        let boot = st.shared.rbac.bootstrap_operator_token();
+        let obs = st
+            .shared
+            .rbac
+            .open_session_authorized(Some(&boot), "obs-hijack", "ReadOnlyObserver", 0, "t0", false)
+            .unwrap();
+        let watch_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("watch_workspace".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(obs.session_token)),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![(
+                    MsgValue::Str("repo_root".into()),
+                    MsgValue::Str(fx.root.to_string_lossy().into_owned()),
+                )]),
+            ),
+        ]);
+        let (wr, _) = dispatch_rpc(&watch_req, &mut st, None);
+        let MsgValue::Map(wm) = wr else { panic!("expected map") };
+        assert_eq!(map_get(&wm, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&wm, "code")), Some("POLICY_BLOCKED"));
+
+        // 4. Single-authority quorum self-minting attack MUST be rejected via root_authority_id lineage!
+        let ov = st.shared.swarm_vcs.open_overlay(&fx.root, "nmi-a", None).unwrap();
+        st.shared
+            .swarm_vcs
+            .put_file(&ov.overlay_id, "src/kernel.rs", &base.replace("x + 1.0", "x + 99.0"))
+            .unwrap();
+        let prop = st
+            .shared
+            .quorum
+            .propose(
+                &fx.root,
+                QuorumKind::SwarmOverlayMerge,
+                "nmi-a",
+                vec![ov.overlay_id],
+                2,
+                3,
+                true,
+                "self-mint test",
+                None,
+                None,
+            )
+            .unwrap();
+        let h1 = st
+            .shared
+            .rbac
+            .open_session_authorized(Some(&boot), "fake-h1", "HumanOperator", 3, "h1", false)
+            .unwrap();
+        let h2 = st
+            .shared
+            .rbac
+            .open_session_authorized(Some(&boot), "fake-h2", "HumanOperator", 3, "h2", false)
+            .unwrap();
+        // First delegated session attests cleanly...
+        let a1 = st
+            .shared
+            .quorum
+            .attest_with_token(&prop.proposal_id, Some(&h1.session_token), "APPROVE", "vote 1");
+        assert!(a1.is_ok(), "{a1:?}");
+        // Second delegated session from the SAME root authority MUST fail DUPLICATE_QUORUM_VOTE!
+        let a2 = st
+            .shared
+            .quorum
+            .attest_with_token(&prop.proposal_id, Some(&h2.session_token), "APPROVE", "vote 2")
+            .expect_err("second session minted by same root authority must NOT count as independent signer");
+        assert_eq!(a2.code, "DUPLICATE_QUORUM_VOTE", "{a2}");
+
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+    }
+
+    #[test]
+    fn test_r3_cli_auto_auth_enrolled_quorum_restart_and_vcs_cicd_audit_hardening() {
+        // 1. CLI auto-loads 0600 `<sock>.token` and succeeds against live deny-by-default daemon (B1).
+        let sb = H21Sandbox::new("r3_cli_auth");
+        let (sock, _shared_srv, stop, handle) = spawn_h21_server(&sb, "r3cli");
+        let cli_resp = cli::call_uds(
+            &sock,
+            &MsgValue::Map(vec![(MsgValue::Str("method".into()), MsgValue::Str("ping".into()))]),
+        )
+        .expect("CLI call_uds must auto-authenticate via 0600 bootstrap token");
+        let MsgValue::Map(cm) = cli_resp else { panic!("expected map") };
+        assert_eq!(map_get(&cm, "ok"), Some(&MsgValue::Bool(true)), "{cm:?}");
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+
+        // 2. Production M-of-N quorum via out-of-band enrolled principals + `rde_principal_auth`
+        //    survives full daemon restart and commits cleanly (B2 + I12), while bootstrap lineage
+        //    remains persisted across restart (V6 durability).
+        let fx = M24Fixture::new("r3-enrolled-quorum");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let st1 = make_m24_worker(&fx);
+        let (_v_info, v_secret) = st1
+            .shared
+            .rbac
+            .enroll_principal("verifier-prod", "VerifierNode", 2)
+            .unwrap();
+        let (_h_info, h_secret) = st1
+            .shared
+            .rbac
+            .enroll_principal("operator-prod", "HumanOperator", 3)
+            .unwrap();
+
+        let mut st1_mut = st1;
+        let auth_principal = |worker: &mut KernelWorkerState, secret: &str| -> String {
+            let req = MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rde_principal_auth".into())),
+                (
+                    MsgValue::Str("params".into()),
+                    MsgValue::Map(vec![(
+                        MsgValue::Str("principal_secret".into()),
+                        MsgValue::Str(secret.into()),
+                    )]),
+                ),
+            ]);
+            let (resp, _) = dispatch_rpc(&req, worker, None);
+            let MsgValue::Map(m) = resp else { panic!("expected map") };
+            assert_eq!(map_get(&m, "ok"), Some(&MsgValue::Bool(true)), "{m:?}");
+            as_str(map_get(&m, "session_token")).unwrap().to_string()
+        };
+        let v_tok = auth_principal(&mut st1_mut, &v_secret);
+        let h_tok = auth_principal(&mut st1_mut, &h_secret);
+
+        let ov = st1_mut.shared.swarm_vcs.open_overlay(&fx.root, "nmi-a", None).unwrap();
+        st1_mut
+            .shared
+            .swarm_vcs
+            .put_file(&ov.overlay_id, "src/kernel.rs", &base.replace("x + 1.0", "x + 55.0"))
+            .unwrap();
+        let prop = st1_mut
+            .shared
+            .quorum
+            .propose(
+                &fx.root,
+                QuorumKind::SwarmOverlayMerge,
+                "nmi-a",
+                vec![ov.overlay_id],
+                2,
+                3,
+                true,
+                "prod 2of3 restart",
+                None,
+                None,
+            )
+            .unwrap();
+        let p1 = st1_mut
+            .shared
+            .quorum
+            .attest_with_token(&prop.proposal_id, Some(&v_tok), "APPROVE", "verified")
+            .unwrap();
+        assert_eq!(p1.state.as_str(), "OPEN");
+        let p2 = st1_mut
+            .shared
+            .quorum
+            .attest_with_token(&prop.proposal_id, Some(&h_tok), "APPROVE", "approved")
+            .unwrap();
+        assert_eq!(p2.state.as_str(), "QUORUM_MET");
+
+        // Simulate full daemon restart: fresh SharedKernelContext loading same principals.db + quorum.db!
+        st1_mut.shared.ring1.shutdown();
+        st1_mut.shared.bus.shutdown_all();
+        st1_mut.shared.supervisor.shutdown_all();
+        let st2 = make_m24_worker(&fx);
+        st2.shared.quorum.load_workspace(&fx.root).unwrap();
+        let committed = st2
+            .shared
+            .quorum
+            .commit(
+                &prop.proposal_id,
+                "operator-prod",
+                RdeTier::Tier3Commit,
+                Some("post-restart commit"),
+                &st2.shared.premise_sha256_hex,
+            )
+            .expect("enrolled-principal QUORUM_MET proposal MUST remain committable after daemon restart");
+        assert_eq!(committed.proposal.state.as_str(), "COMMITTED");
+        assert!(fs::read_to_string(fx.root.join("src/kernel.rs")).unwrap().contains("x + 55.0"));
+        st2.shared.ring1.shutdown();
+        st2.shared.bus.shutdown_all();
+        st2.shared.supervisor.shutdown_all();
+
+        // 3. Audit JSONL escapes backslash-newline injection, includes detail, and resumes seq across restart (I5).
+        let audit_path = sb.root.join("audit_r3.jsonl");
+        let b1 = RbacBroker::new();
+        b1.attach_audit_log_path(&audit_path).unwrap();
+        let _ = b1.check(None, "evil\\\n{\"seq\":999}");
+        let raw_lines: Vec<String> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(raw_lines.len(), 1, "backslash-newline must be JSON-escaped onto a single line: {raw_lines:?}");
+        assert!(raw_lines[0].contains("\"detail\":"), "JSONL audit record must include detail field");
+        let b2 = RbacBroker::new();
+        b2.attach_audit_log_path(&audit_path).unwrap();
+        let _ = b2.check(None, "after_restart");
+        assert_eq!(b2.seq(), 2, "restarted audit sink must resume monotonic seq instead of resetting to 1");
+
+        // 4. CI/CD airgap seccomp allows anonymous socketpair(AF_UNIX) while denying socket(AF_UNIX/AF_INET) with EPERM (H4).
+        let sb_ci = M22Sandbox::new("r3_af_unix_and_rollback");
+        let st_ci = m22_make_worker(&sb_ci);
+        let job = st_ci
+            .shared
+            .supervisor
+            .spawn_cicd_stage_job(
+                "/usr/bin/python3",
+                &[
+                    "-c".into(),
+                    "import socket, sys\na, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\na.close(); b.close()\nfor fam in (socket.AF_UNIX, socket.AF_INET):\n try:\n  s = socket.socket(fam, socket.SOCK_STREAM)\n  s.close()\n  sys.exit(1)\n except PermissionError:\n  pass\nprint('SOCKETPAIR_UNIX_OK_SOCKET_EPERM')\nsys.exit(0)\n".into(),
+                ],
+                &sb_ci.root,
+                &[],
+                5_000,
+            )
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(4);
+        let mut out = String::new();
+        let mut code = None;
+        while Instant::now() < dl {
+            let r = st_ci.shared.supervisor.read_job(job.job_id, 0, 65536).unwrap();
+            out = String::from_utf8_lossy(&r.data).into_owned();
+            if r.state != wright_kerneld::supervisor::JobState::Running {
+                code = r.exit_code;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(code, Some(0), "socketpair(AF_UNIX) must succeed and socket(AF_UNIX/AF_INET) must fail EPERM: out={out}");
+        assert!(out.contains("SOCKETPAIR_UNIX_OK_SOCKET_EPERM"));
+
+        // 5. Unregistered forged release dir MUST be rejected by rollback_local_release (V2).
+        fs::create_dir_all(sb_ci.root.join(".wright/releases/rel_forged")).unwrap();
+        fs::write(sb_ci.root.join(".wright/releases/rel_forged/a.bin"), b"hi").unwrap();
+        let h = wright_kerneld::vcs::blake3_hex(b"hi");
+        let b_in = format!("wright-bundle-v1|dag|head\na.bin:{h}:2\n");
+        let bh = wright_kerneld::vcs::blake3_hex(b_in.as_bytes());
+        fs::write(
+            sb_ci.root.join(".wright/releases/rel_forged/provenance.json"),
+            format!("{{\"bundle_hash\":\"{bh}\",\"dag_hash\":\"dag\",\"git_head\":\"head\",\"artifacts\":[{{\"rel_path\":\"a.bin\",\"blake3_hash\":\"{h}\"}}]}}"),
+        )
+        .unwrap();
+        let rb_err = rollback_local_release(&sb_ci.root, "rel_forged")
+            .expect_err("forged release not registered in cicd.db MUST be rejected");
+        assert_eq!(rb_err.code, "INTEGRITY_ERROR", "{rb_err}");
+        st_ci.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_r5_x32_seccomp_principal_revocation_quorum_abort_committing_vcs_reanchor_and_audit_mac() {
+        // 1. H1: x32 ABI syscall bit (0x40000000 | __NR_socket) MUST be blocked with EPERM in CI airgap seccomp!
+        let sb_x32 = M22Sandbox::new("r5_x32_seccomp");
+        let st_x32 = m22_make_worker(&sb_x32);
+        let job = st_x32
+            .shared
+            .supervisor
+            .spawn_cicd_stage_job(
+                "/usr/bin/python3",
+                &[
+                    "-c".into(),
+                    "import ctypes, errno, sys\nlibc = ctypes.CDLL(None, use_errno=True)\nlibc.syscall.restype = ctypes.c_long\nrc = libc.syscall(ctypes.c_long(0x40000000 | 41), ctypes.c_long(2), ctypes.c_long(1), ctypes.c_long(0))\nerr = ctypes.get_errno()\nprint(f'X32_RC={rc} ERRNO={err}')\nsys.exit(0 if (rc == -1 and err == errno.EPERM) else 9)\n".into(),
+                ],
+                &sb_x32.root,
+                &[],
+                5_000,
+            )
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(4);
+        let mut out = String::new();
+        let mut code = None;
+        while Instant::now() < dl {
+            let r = st_x32.shared.supervisor.read_job(job.job_id, 0, 65536).unwrap();
+            out = String::from_utf8_lossy(&r.data).into_owned();
+            if r.state != wright_kerneld::supervisor::JobState::Running {
+                code = r.exit_code;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(code, Some(0), "x32 socket(AF_INET) MUST return -1 / EPERM(1): out={out}");
+        assert!(out.contains("X32_RC=-1 ERRNO=1"), "expected X32_RC=-1 ERRNO=1, got {out}");
+        st_x32.shared.supervisor.shutdown_all();
+
+        // 2. H2: `reanchor_repo` migrates an unanchored/stale-ECC valid repo and rejects a tampered oplog!
+        let dir = PathBuf::from(format!("/tmp/wright-r5-reanchor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/a.rs"), "pub fn a(x: f128) -> f128 { x }\n").unwrap();
+        let mut vcs = VcsEngine::new();
+        let mut parser = UniversalParser::new().unwrap();
+        let rules = load_or_init_premise_rules(&dir.join(".prem.conf"));
+        vcs.init_repo(&dir).unwrap();
+        let _ = vcs.commit(&dir, "c1", &rules, "r", &mut parser).unwrap();
+        // Corrupt ECC sidecar -> verify_history_chain MUST fail closed!
+        fs::write(dir.join(".wright/ecc/oplog.db.ecc"), b"stale-corrupt-sidecar").unwrap();
+        assert!(vcs.verify_history_chain(&dir).is_err(), "stale ECC sidecar must fail verify_history_chain");
+        // Reanchor migrates valid oplog cleanly -> verify_history_chain now PASSES!
+        vcs.reanchor_repo(&dir).expect("reanchor_repo must heal valid oplog anchor + ECC sidecar");
+        assert!(vcs.verify_history_chain(&dir).is_ok(), "post-reanchor verify_history_chain must pass");
+        // Tamper op_hash inside oplog.db -> reanchor_repo MUST refuse!
+        let conn = rusqlite::Connection::open(dir.join(".wright/oplog.db")).unwrap();
+        conn.execute("UPDATE operations SET message = 'tampered' WHERE seq = 2", []).unwrap();
+        drop(conn);
+        assert!(
+            vcs.reanchor_repo(&dir).is_err(),
+            "reanchor_repo must refuse to anchor an internally tampered oplog"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // 3. M3 + M2: Principal revocation terminates live sessions & blocks re-auth;
+        //    `quorum_abort_committing` recovers orphaned COMMITTING proposals cleanly!
+        let fx = M24Fixture::new("r5-rev-abort");
+        let base = seed_m24_rust_kernel(&fx.root);
+        let mut st = make_m24_worker(&fx);
+        let (p_info, p_secret) = st
+            .shared
+            .rbac
+            .enroll_principal("rev-target", "VerifierNode", 2)
+            .unwrap();
+        let auth_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("rde_principal_auth".into())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![(
+                    MsgValue::Str("principal_secret".into()),
+                    MsgValue::Str(p_secret.clone()),
+                )]),
+            ),
+        ]);
+        let (ar, _) = dispatch_rpc(&auth_req, &mut st, None);
+        let MsgValue::Map(am) = ar else { panic!("expected map") };
+        let live_tok = as_str(map_get(&am, "session_token")).unwrap().to_string();
+        assert!(st.shared.rbac.check(Some(&live_tok), "ping").is_ok());
+
+        let rev_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("rde_principal_revoke".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(st.shared.rbac.bootstrap_operator_token())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("principal_id".into()), MsgValue::Str(p_info.principal_id.clone())),
+                    (MsgValue::Str("reason".into()), MsgValue::Str("leaked key".into())),
+                ]),
+            ),
+        ]);
+        let (rr, _) = dispatch_rpc(&rev_req, &mut st, None);
+        let MsgValue::Map(rm) = rr else { panic!("expected map") };
+        assert_eq!(map_get(&rm, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_u64(map_get(&rm, "revoked_sessions")), Some(1));
+        assert!(st.shared.rbac.check(Some(&live_tok), "ping").is_err(), "live session must be revoked immediately");
+        let (ar2, _) = dispatch_rpc(&auth_req, &mut st, None);
+        let MsgValue::Map(am2) = ar2 else { panic!("expected map") };
+        assert_eq!(map_get(&am2, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&am2, "code")), Some("POLICY_BLOCKED"));
+
+        // M2 + H2: Raw SQL tamper `UPDATE quorum_proposals SET state = 'COMMITTING'` without
+        // updating the keyed external quorum anchor MUST now be caught as INTEGRITY_ERROR on load!
+        // (Valid orphaned-COMMITTING abort + live in-flight guard are verified in `quorum::wave_b_tests`.)
+        let ov = st.shared.swarm_vcs.open_overlay(&fx.root, "nmi-a", None).unwrap();
+        st.shared
+            .swarm_vcs
+            .put_file(&ov.overlay_id, "src/kernel.rs", &base.replace("x + 1.0", "x + 33.0"))
+            .unwrap();
+        let prop = st
+            .shared
+            .quorum
+            .propose(
+                &fx.root,
+                QuorumKind::SwarmOverlayMerge,
+                "nmi-a",
+                vec![ov.overlay_id],
+                2,
+                3,
+                true,
+                "orphan committing test",
+                None,
+                None,
+            )
+            .unwrap();
+        // Verify RPC tier gate + state gate on `quorum_abort_committing`.
+        let abort_open_req = MsgValue::Map(vec![
+            (MsgValue::Str("method".into()), MsgValue::Str("quorum_abort_committing".into())),
+            (MsgValue::Str("session_token".into()), MsgValue::Str(st.shared.rbac.bootstrap_operator_token())),
+            (
+                MsgValue::Str("params".into()),
+                MsgValue::Map(vec![
+                    (MsgValue::Str("proposal_id".into()), MsgValue::Str(prop.proposal_id.clone())),
+                    (MsgValue::Str("reason".into()), MsgValue::Str("not committing".into())),
+                ]),
+            ),
+        ]);
+        let (ab_open_r, _) = dispatch_rpc(&abort_open_req, &mut st, None);
+        let MsgValue::Map(ab_open_m) = ab_open_r else { panic!("expected map") };
+        assert_eq!(map_get(&ab_open_m, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&ab_open_m, "code")), Some("INVALID_STATE"));
+
+        let qconn = rusqlite::Connection::open(fx.root.join(".wright/quorum.db")).unwrap();
+        qconn
+            .execute(
+                "UPDATE quorum_proposals SET state = 'COMMITTING' WHERE proposal_id = ?1",
+                rusqlite::params![prop.proposal_id],
+            )
+            .unwrap();
+        drop(qconn);
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+        st.shared.supervisor.shutdown_all();
+        let st_rec = make_m24_worker(&fx);
+        let load_err = st_rec
+            .shared
+            .quorum
+            .load_workspace(&fx.root)
+            .expect_err("raw SQL state tamper in quorum.db MUST fail closed against external anchor");
+        assert_eq!(load_err.code, "INTEGRITY_ERROR", "{load_err:?}");
+        st_rec.shared.ring1.shutdown();
+        st_rec.shared.bus.shutdown_all();
+        st_rec.shared.supervisor.shutdown_all();
+
+        // 4. Audit tail MAC verification rejects BOTH a tampered JSONL tail AND invalid UTF-8 bytes (O4)!
+        let audit_file = fx.root.join("tampered_audit.jsonl");
+        let b1 = RbacBroker::new();
+        b1.attach_audit_log_path(&audit_file).unwrap();
+        let _ = b1.check(None, "ping");
+        let orig = fs::read_to_string(&audit_file).unwrap();
+        let tampered = orig.replace("\"seq\":1", "\"seq\":99");
+        fs::write(&audit_file, tampered).unwrap();
+        let b2 = RbacBroker::new();
+        assert!(b2.attach_audit_log_path(&audit_file).is_err(), "tampered audit JSONL tail MUST be rejected on attach");
+
+        let bad_utf8_audit = fx.root.join("bad_utf8_audit.jsonl");
+        fs::write(&bad_utf8_audit, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        let b3 = RbacBroker::new();
+        assert!(
+            b3.attach_audit_log_path(&bad_utf8_audit).is_err(),
+            "invalid UTF-8 audit sink MUST fail closed instead of resetting seq"
+        );
+
+        // 5. O1: Forged non-genesis op with empty parent_op_hash MUST be rejected by BOTH reanchor & verify!
+        let o1_dir = fx.root.join("o1_empty_parent");
+        fs::create_dir_all(o1_dir.join("src")).unwrap();
+        fs::write(o1_dir.join("src/a.rs"), "pub fn f(x: f128) -> f128 { x }\n").unwrap();
+        let mut vcs_o1 = VcsEngine::new();
+        let mut p_o1 = UniversalParser::new().unwrap();
+        let r_o1 = load_or_init_premise_rules(&o1_dir.join(".p.conf"));
+        vcs_o1.init_repo(&o1_dir).unwrap();
+        let _ = vcs_o1.commit(&o1_dir, "c1", &r_o1, "r", &mut p_o1).unwrap();
+        let op_rec = vcs_o1.log(&o1_dir, 1).unwrap().into_iter().next().unwrap();
+        let forged_hash = wright_kerneld::vcs::compute_op_hash(
+            "",
+            "commit",
+            &op_rec.tree_hash,
+            &op_rec.ast_merkle_hash,
+            &op_rec.premise_receipt_hash,
+            "forged-empty-parent",
+        );
+        let o1_conn = rusqlite::Connection::open(o1_dir.join(".wright/oplog.db")).unwrap();
+        o1_conn
+            .execute(
+                "INSERT INTO operations (op_hash, parent_op_hash, kind, tree_hash, ast_merkle_hash, premise_receipt_hash, message, timestamp_ns)
+                 VALUES (?1, '', 'commit', ?2, ?3, ?4, 'forged-empty-parent', 999)",
+                rusqlite::params![forged_hash, op_rec.tree_hash, op_rec.ast_merkle_hash, op_rec.premise_receipt_hash],
+            )
+            .unwrap();
+        drop(o1_conn);
+        assert!(
+            vcs_o1.reanchor_repo(&o1_dir).is_err(),
+            "reanchor_repo MUST reject non-genesis op with empty parent_op_hash"
+        );
+        assert!(
+            vcs_o1.verify_history_chain(&o1_dir).is_err(),
+            "verify_history_chain MUST reject non-genesis op with empty parent_op_hash"
+        );
+    }
+
+    #[test]
+    fn test_wave_a_h6_tx_journal_dev_zero_rejected_before_read() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ws = std::path::PathBuf::from(format!("/tmp/wright-wavea-h6-{nanos}"));
+        let tx_root = ws.join(".wright").join("tx");
+        let tx_dir = tx_root.join("tx_evil_fifo");
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        let target = ws.join("victim.txt");
+        std::fs::write(&target, "safe").unwrap();
+
+        // 1. Readerless FIFO outside `tx_dir`: unvalidated `fs::read("../evil.fifo")` blocks forever
+        // on `open(O_RDONLY)`, so rejecting before open discriminates `validate_tx_backup_name`.
+        let outer_fifo = tx_root.join("evil.fifo");
+        let c_outer = std::ffi::CString::new(outer_fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_outer.as_ptr(), 0o600) }, 0);
+
+        let t0 = std::time::Instant::now();
+        let err_traversal = compute_tx_journal_mac(
+            &tx_dir,
+            "tx_evil_fifo",
+            "IN_PROGRESS",
+            1,
+            &[TxJournalFileEntry {
+                abs_path: target.clone(),
+                existed: true,
+                backup_name: "../evil.fifo".into(),
+            }],
+        )
+        .expect_err("traversal backup_name pointing to FIFO MUST fail before open()");
+        assert_eq!(err_traversal.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err_traversal.to_string().contains("unsafe transaction backup name"),
+            "unexpected error: {err_traversal}"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "FIFO traversal check stalled: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Readerless FIFO with a valid `pre_0.bak` name inside `tx_dir`: discriminates the
+        // pre-open `symlink_metadata().is_file()` regular-file check.
+        let inner_fifo = tx_dir.join("pre_0.bak");
+        let c_inner = std::ffi::CString::new(inner_fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_inner.as_ptr(), 0o600) }, 0);
+
+        let t1 = std::time::Instant::now();
+        let err_fifo = compute_tx_journal_mac(
+            &tx_dir,
+            "tx_evil_fifo",
+            "IN_PROGRESS",
+            1,
+            &[TxJournalFileEntry {
+                abs_path: target.clone(),
+                existed: true,
+                backup_name: "pre_0.bak".into(),
+            }],
+        )
+        .expect_err("FIFO pre_0.bak MUST fail regular-file check before open()");
+        assert_eq!(err_fifo.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err_fifo.to_string().contains("not a regular file"),
+            "unexpected error: {err_fifo}"
+        );
+        assert!(
+            t1.elapsed() < std::time::Duration::from_millis(200),
+            "FIFO regular-file check stalled: {:?}",
+            t1.elapsed()
+        );
+
+        // 3. End-to-end `recover_incomplete_transactions` with forged journal referencing outer FIFO.
+        let evil_journal = format!(
+            "{{\n  \"transaction_id\": \"tx_evil_fifo\",\n  \"status\": \"IN_PROGRESS\",\n  \"created_epoch_ms\": 1,\n  \"mac\": \"{}\",\n  \"files\": [\n    {{\"abs_path\":\"{}\",\"existed\":true,\"backup\":\"../evil.fifo\"}}\n  ]\n}}\n",
+            "0".repeat(64),
+            target.display()
+        );
+        std::fs::write(tx_dir.join("journal.json"), evil_journal).unwrap();
+        let t2 = std::time::Instant::now();
+        let recovered = recover_incomplete_transactions(&ws);
+        assert_eq!(recovered, 0);
+        assert!(t2.elapsed() < std::time::Duration::from_millis(200));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "safe");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn test_wave_b_h1_anchor_laundering_blocked_across_writers_and_reanchor() {
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = CleanDir(PathBuf::from(format!(
+            "/tmp/wright-waveb-h1-{}-{nanos}",
+            std::process::id()
+        )));
+        fs::create_dir_all(dir.0.join("src")).unwrap();
+        fs::write(dir.0.join("src/a.rs"), "pub fn a(x: f128) -> f128 { x }\n").unwrap();
+        let rules = wright_kerneld::default_premise_rules();
+        let mut parser = wright_kerneld::ffi_arena::UniversalParser::new().unwrap();
+        let mut vcs = VcsEngine::new();
+        vcs.init_repo(&dir.0).unwrap();
+        let _ = vcs.commit(&dir.0, "c1", &rules, "r", &mut parser).unwrap();
+        let head_before = vcs.log(&dir.0, 1).unwrap().remove(0);
+
+        // Forge a valid unkeyed op (`seq = head + 1`, valid parent = head, valid tree_hash) directly in oplog.db!
+        let forged_hash = wright_kerneld::vcs::compute_op_hash(
+            &head_before.op_hash,
+            "commit",
+            &head_before.tree_hash,
+            &head_before.ast_merkle_hash,
+            &head_before.premise_receipt_hash,
+            "forged-unkeyed-op",
+        );
+        {
+            let conn = rusqlite::Connection::open(dir.0.join(".wright/oplog.db")).unwrap();
+            conn.execute(
+                "INSERT INTO operations (op_hash, parent_op_hash, kind, tree_hash, ast_merkle_hash, premise_receipt_hash, message, timestamp_ns)
+                 VALUES (?1, ?2, 'commit', ?3, ?4, ?5, 'forged-unkeyed-op', 999)",
+                rusqlite::params![
+                    forged_hash,
+                    head_before.op_hash,
+                    head_before.tree_hash,
+                    head_before.ast_merkle_hash,
+                    head_before.premise_receipt_hash
+                ],
+            )
+            .unwrap();
+        }
+
+        // 1. `reanchor_repo` MUST refuse to launder the forged op into the existing external anchor!
+        assert!(
+            vcs.reanchor_repo(&dir.0).is_err(),
+            "H1 VIOLATION: reanchor_repo laundered a forged op over an existing external anchor!"
+        );
+        // 2. `commit`, `snapshot`, and `vcs_merge` MUST refuse before appending or overwriting the anchor!
+        fs::write(dir.0.join("src/a.rs"), "pub fn a(x: f128) -> f128 { x + 1.0 }\n").unwrap();
+        assert!(
+            vcs.commit(&dir.0, "launder-commit", &rules, "r", &mut parser).is_err(),
+            "H1 VIOLATION: commit laundered a forged op!"
+        );
+        assert!(
+            vcs.snapshot(&dir.0, "launder-snap", &mut parser).is_err(),
+            "H1 VIOLATION: snapshot laundered a forged op!"
+        );
+        assert!(
+            wright_kerneld::vcs::bridge::vcs_merge(
+                &mut vcs,
+                &dir.0,
+                &head_before.op_hash,
+                &head_before.op_hash,
+                &forged_hash,
+                "launder-merge",
+                &rules,
+                "r",
+                &mut parser,
+            )
+            .is_err(),
+            "H1 VIOLATION: vcs_merge laundered a forged op!"
+        );
+        // 3. `verify_history_chain` still catches the mismatch!
+        assert!(vcs.verify_history_chain(&dir.0).is_err());
+
+        // 4. Explicit break-glass operator method succeeds ONLY when invoked explicitly.
+        vcs.reanchor_repo_force_break_glass(&dir.0)
+            .expect("explicit break-glass reanchor must succeed");
+        assert!(vcs.verify_history_chain(&dir.0).is_ok());
+
+        // 5. Deleting `oplog.db` while the external anchor exists and calling `init_repo` MUST fail closed!
+        fs::remove_file(dir.0.join(".wright/oplog.db")).unwrap();
+        let _ = fs::remove_file(dir.0.join(".wright/oplog.db-wal"));
+        let _ = fs::remove_file(dir.0.join(".wright/oplog.db-shm"));
+        assert!(
+            vcs.init_repo(&dir.0).is_err(),
+            "H1 VIOLATION: init_repo overwrote existing external anchor after oplog wipe!"
+        );
+
+        // 6. Cross-process `vcs.lock` file exists with `0600` mode.
+        let lock_meta = fs::symlink_metadata(dir.0.join(".wright/vcs.lock")).unwrap();
+        assert!(lock_meta.is_file());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(lock_meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn test_wave_b_h4_airgap_seccomp_blocks_af_unix_socket_and_connect_allows_socketpair() {
+        let sb = M22Sandbox::new("waveb_h4_airgap");
+        let st = m22_make_worker(&sb);
+        // Create a real live listening UDS inside the sandbox to prove stage cannot reach it.
+        let uds_path = sb.root.join("daemon_target.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&uds_path).unwrap();
+
+        let py_probe = r#"
+import ctypes, errno, socket, sys
+libc = ctypes.CDLL(None, use_errno=True)
+
+# 1. socket(AF_UNIX) MUST fail with EPERM
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    print("AF_UNIX_SOCKET_ALLOWED")
+    sys.exit(10)
+except OSError as e:
+    assert e.errno == errno.EPERM, f"expected EPERM on AF_UNIX socket, got {e.errno}"
+
+# 2. socket(AF_INET) MUST fail with EPERM
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    print("AF_INET_SOCKET_ALLOWED")
+    sys.exit(11)
+except OSError as e:
+    assert e.errno == errno.EPERM, f"expected EPERM on AF_INET socket, got {e.errno}"
+
+# 3. raw connect() syscall MUST fail with EPERM (not EBADF/ENOTSOCK)
+ctypes.set_errno(0)
+rc = libc.syscall(42, 0, 0, 0)
+err = ctypes.get_errno()
+assert rc == -1 and err == errno.EPERM, f"expected connect EPERM, got rc={rc} errno={err}"
+
+# 4. socketpair(AF_UNIX) MUST succeed (anonymous IPC only)
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+a.sendall(b"ok")
+assert b.recv(2) == b"ok"
+a.close()
+b.close()
+
+# 5. socketpair(AF_INET) MUST fail with EPERM (domain validation)
+sv = (ctypes.c_int * 2)()
+ctypes.set_errno(0)
+rc2 = libc.syscall(53, socket.AF_INET, socket.SOCK_STREAM, 0, sv)
+err2 = ctypes.get_errno()
+assert rc2 == -1 and err2 == errno.EPERM, f"expected socketpair(AF_INET) EPERM, got rc={rc2} errno={err2}"
+
+# 6. x32 socketpair (0x40000000 | 53) MUST fail with EPERM
+ctypes.set_errno(0)
+rc3 = libc.syscall(0x40000000 | 53, socket.AF_UNIX, socket.SOCK_STREAM, 0, sv)
+err3 = ctypes.get_errno()
+assert rc3 == -1 and err3 == errno.EPERM, f"expected x32 socketpair EPERM, got rc={rc3} errno={err3}"
+
+print("H4_ALL_CHECKS_PASSED")
+"#
+        .to_string();
+        let job = st
+            .shared
+            .supervisor
+            .spawn_cicd_stage_job(
+                "/usr/bin/python3",
+                &["-c".to_string(), py_probe],
+                &sb.root,
+                &[],
+                10_000,
+            )
+            .expect("spawn airgap H4 probe");
+        let mut out = String::new();
+        let mut off = 0u64;
+        let mut code = None;
+        for _ in 0..200 {
+            let rd = st.shared.supervisor.read_job(job.job_id, off, 65_536).unwrap();
+            off = rd.next_offset;
+            out.push_str(&String::from_utf8_lossy(&rd.data));
+            if rd.state != wright_kerneld::supervisor::JobState::Running {
+                code = rd.exit_code;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(code, Some(0), "H4 seccomp probe failed: out={out}");
+        assert!(
+            out.contains("H4_ALL_CHECKS_PASSED"),
+            "missing H4_ALL_CHECKS_PASSED in output: {out}"
+        );
+        st.shared.supervisor.shutdown_all();
+    }
+
+    #[test]
+    fn test_wave_b_cli_revoke_principal_live_rpc_and_offline_mode() {
+        let sb = H21Sandbox::new("waveb_cli_rev");
+        let (sock, shared, stop, handle) = spawn_h21_server(&sb, "wbclirev");
+        let pdb = sb.root.join("principals.db");
+        shared.rbac.attach_principals_db(&pdb).unwrap();
+
+        // Enroll principal 1 & open a live session -> default CLI `revoke-principal` routes over
+        // live daemon RPC and terminates the live session immediately.
+        let (p1, s1) = shared.rbac.enroll_principal("cli-live-target", "VerifierNode", 2).unwrap();
+        let live_sess = shared.rbac.authenticate_principal(&s1, "cli-live-target").unwrap();
+        assert!(shared.rbac.check(Some(&live_sess.session_token), "ping").is_ok());
+
+        let rc_live = cli::run_cli(&[
+            "wright-kerneld".into(),
+            "--socket".into(),
+            sock.to_string_lossy().into_owned(),
+            "--json".into(),
+            "revoke-principal".into(),
+            "--principal-id".into(),
+            p1.principal_id.clone(),
+            "--reason".into(),
+            "wave-b live rpc test".into(),
+        ]);
+        assert_eq!(rc_live, 0, "default CLI revoke-principal over live daemon RPC must succeed");
+        assert!(
+            shared.rbac.check(Some(&live_sess.session_token), "ping").is_err(),
+            "live session MUST be terminated immediately via CLI live RPC revocation"
+        );
+
+        // Without `--offline`, unreachable daemon socket MUST fail non-zero rather than silently doing DB-only.
+        let missing_sock = sb.root.join("nonexistent.sock");
+        let rc_unreach = cli::run_cli(&[
+            "wright-kerneld".into(),
+            "--socket".into(),
+            missing_sock.to_string_lossy().into_owned(),
+            "revoke-principal".into(),
+            "--principal-id".into(),
+            p1.principal_id.clone(),
+        ]);
+        assert_ne!(
+            rc_unreach, 0,
+            "CLI revoke-principal without --offline MUST fail when daemon socket is unreachable"
+        );
+
+        // Explicit `--offline --principals-db <path>` revokes persisted DB cleanly when daemon is offline.
+        let (p2, s2) = shared.rbac.enroll_principal("cli-off-target", "VerifierNode", 2).unwrap();
+        let rc_off = cli::run_cli(&[
+            "wright-kerneld".into(),
+            "--json".into(),
+            "revoke-principal".into(),
+            "--offline".into(),
+            "--principals-db".into(),
+            pdb.to_string_lossy().into_owned(),
+            "--principal-id".into(),
+            p2.principal_id.clone(),
+        ]);
+        assert_eq!(rc_off, 0, "explicit --offline revoke-principal must succeed");
+        // Fresh RbacBroker loading principals.db rejects re-auth of revoked principal p2.
+        let fresh_rbac = RbacBroker::new();
+        fresh_rbac.attach_principals_db(&pdb).unwrap();
+        assert!(fresh_rbac.authenticate_principal(&s2, "cli-off-target").is_err());
+
+        stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&sock);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_m25_to_m28_full_rde_to_mde_e2e() {
+        let sb = H21Sandbox::new("m25_m28_full_mde");
+        let ws = sb.root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("flight_fw.bin"), b"\x7fELF-wright-mde-v4").unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        let (sock, shared, stop, handle) = spawn_h21_server(&sb, "mde_e2e");
+        let mut client = UnixStream::connect(&sock).unwrap();
+
+        // 1. Wave 1: Process-isolated Ring 1 worker (seccomp EPERM + SIGKILL respawn + neuro-symbolic).
+        let MsgValue::Map(r1) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![(
+                MsgValue::Str("method".into()),
+                MsgValue::Str("rde_ring1_status".into()),
+            )]),
+        ) else {
+            panic!("rde_ring1_status");
+        };
+        assert_eq!(as_str(map_get(&r1, "isolation_mode")), Some("PROCESS_SECCOMP_MMU"));
+        assert_eq!(map_get(&r1, "seccomp_enforced"), Some(&MsgValue::Bool(true)));
+        let pid0 = as_u64(map_get(&r1, "worker_pid")).unwrap();
+        assert!(pid0 > 0 && pid0 != std::process::id() as u64);
+
+        let MsgValue::Map(sp) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![(
+                MsgValue::Str("method".into()),
+                MsgValue::Str("ring1_probe_seccomp".into()),
+            )]),
+        ) else {
+            panic!("ring1_probe_seccomp");
+        };
+        assert_eq!(map_get(&sp, "all_eperm"), Some(&MsgValue::Bool(true)));
+
+        let MsgValue::Map(kr) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![(
+                MsgValue::Str("method".into()),
+                MsgValue::Str("ring1_kill_respawn_test".into()),
+            )]),
+        ) else {
+            panic!("ring1_kill_respawn_test");
+        };
+        assert_eq!(map_get(&kr, "ok"), Some(&MsgValue::Bool(true)));
+        let pid1 = as_u64(map_get(&kr, "new_pid")).unwrap();
+        assert!(pid1 > 0 && pid1 != pid0);
+
+        // 2. M25: Maia Canonical IR catches cross-domain precision narrowing + Ring 1 neuro-symbolic repair.
+        for (nid, kind, abi, unit, prec) in [
+            ("rust::manifold::step", "Rust", "f128", "m", "QuadF128"),
+            ("cpp::ctrl::actuator", "Cpp", "float", "mm", "Float32"),
+        ] {
+            let MsgValue::Map(nr) = rpc_call(
+                &mut client,
+                &MsgValue::Map(vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("maia_ir_register_node".into())),
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                    (MsgValue::Str("node_id".into()), MsgValue::Str(nid.into())),
+                    (MsgValue::Str("workspace_rel".into()), MsgValue::Str("flight_fw.bin".into())),
+                    (MsgValue::Str("symbol".into()), MsgValue::Str(nid.into())),
+                    (MsgValue::Str("artifact_kind".into()), MsgValue::Str(kind.into())),
+                    (MsgValue::Str("abi_type".into()), MsgValue::Str(abi.into())),
+                    (MsgValue::Str("unit".into()), MsgValue::Str(unit.into())),
+                    (MsgValue::Str("precision".into()), MsgValue::Str(prec.into())),
+                ]),
+            ) else {
+                panic!("register node");
+            };
+            assert_eq!(map_get(&nr, "ok"), Some(&MsgValue::Bool(true)), "{nr:?}");
+        }
+        let MsgValue::Map(er) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("maia_ir_register_edge".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("from_node".into()), MsgValue::Str("rust::manifold::step".into())),
+                (MsgValue::Str("to_node".into()), MsgValue::Str("cpp::ctrl::actuator".into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("FfiBinds".into())),
+            ]),
+        ) else {
+            panic!("register edge");
+        };
+        assert_eq!(map_get(&er, "ok"), Some(&MsgValue::Bool(true)), "{er:?}");
+
+        let MsgValue::Map(vr) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("maia_ir_verify".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+            ]),
+        ) else {
+            panic!("maia_ir_verify");
+        };
+        assert_eq!(map_get(&vr, "ok"), Some(&MsgValue::Bool(true)));
+        assert!(
+            as_u64(map_get(&vr, "violation_count")).unwrap_or(0) >= 1,
+            "expected cross-domain precision/unit violations: {vr:?}"
+        );
+        let maia_anchor = as_str(map_get(&vr, "anchor_mac")).unwrap_or("").to_string();
+
+        // M25 Dynamic Domain Modality hot-switch (T3 allowed; T0 observer denied POLICY_BLOCKED).
+        let obs = shared
+            .rbac
+            .open_session("obs-mod", "ReadOnlyObserver", 0, "mod-probe", false)
+            .unwrap();
+        let MsgValue::Map(denied_mod) = rpc_call_raw(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("modality_switch".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(obs.session_token)),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("modality".into()), MsgValue::Str("AerospaceCad".into())),
+            ]),
+        ) else {
+            panic!("denied_mod");
+        };
+        assert_eq!(as_str(map_get(&denied_mod, "code")), Some("POLICY_BLOCKED"));
+
+        let MsgValue::Map(sw_mod) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("modality_switch".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("modality".into()), MsgValue::Str("AerospaceCad".into())),
+                (MsgValue::Str("reason".into()), MsgValue::Str("e2e-flight-profile".into())),
+            ]),
+        ) else {
+            panic!("sw_mod");
+        };
+        assert_eq!(map_get(&sw_mod, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&sw_mod, "modality")), Some("AerospaceCad"));
+        assert!(as_u64(map_get(&sw_mod, "preserved_session_count")).unwrap_or(0) >= 2);
+
+        // 3. M26: Offline-First Sync (State A -> blocks raw leak -> State B) + RS(6,3) + Flight Recorder.
+        let MsgValue::Map(s0) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("sync_status".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+            ]),
+        ) else {
+            panic!("sync_status");
+        };
+        assert_eq!(as_str(map_get(&s0, "state")), Some("AirGappedStateA"));
+
+        let MsgValue::Map(peer_r) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("sync_register_peer".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("peer_id".into()), MsgValue::Str("peer-edge-1".into())),
+                (MsgValue::Str("org_id".into()), MsgValue::Str("org-aero".into())),
+                (MsgValue::Str("key_fingerprint".into()), MsgValue::Str("a".repeat(64))),
+                (
+                    MsgValue::Str("allowed_kinds".into()),
+                    MsgValue::Array(vec![MsgValue::Str("MerkleAstDelta".into())]),
+                ),
+            ]),
+        ) else {
+            panic!("register_peer");
+        };
+        assert_eq!(map_get(&peer_r, "ok"), Some(&MsgValue::Bool(true)), "{peer_r:?}");
+
+        let MsgValue::Map(leak_r) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("sync_queue_delta".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("peer_id".into()), MsgValue::Str("peer-edge-1".into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("MerkleAstDelta".into())),
+                (MsgValue::Str("base_root_blake3".into()), MsgValue::Str("1".repeat(64))),
+                (MsgValue::Str("target_root_blake3".into()), MsgValue::Str("2".repeat(64))),
+                (MsgValue::Str("summary_json".into()), MsgValue::Str("{\"nodes\":2}".into())),
+                (MsgValue::Str("contains_raw_source".into()), MsgValue::Bool(true)),
+            ]),
+        ) else {
+            panic!("leak_r");
+        };
+        assert_eq!(map_get(&leak_r, "ok"), Some(&MsgValue::Bool(false)), "raw source delta MUST be blocked");
+
+        let MsgValue::Map(rskm) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("rs_km_stripe".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("artifact_id".into()), MsgValue::Str("fw_bundle".into())),
+                (MsgValue::Str("payload".into()), MsgValue::Str("wright-mde-v4-ecc-payload".into())),
+                (MsgValue::Str("k".into()), MsgValue::Uint(6)),
+                (MsgValue::Str("m".into()), MsgValue::Uint(3)),
+            ]),
+        ) else {
+            panic!("rs_km_stripe");
+        };
+        assert_eq!(map_get(&rskm, "shards_healthy"), Some(&MsgValue::Uint(9)));
+
+        let MsgValue::Map(fe) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("flight_record_event".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("run_id".into()), MsgValue::Str("run-e2e-1".into())),
+                (MsgValue::Str("stage".into()), MsgValue::Str("verify".into())),
+                (MsgValue::Str("input_blake3".into()), MsgValue::Str("a".repeat(64))),
+                (MsgValue::Str("output_blake3".into()), MsgValue::Str("b".repeat(64))),
+                (MsgValue::Str("exit_code".into()), MsgValue::Int(0)),
+            ]),
+        ) else {
+            panic!("flight_record_event");
+        };
+        assert_eq!(map_get(&fe, "ok"), Some(&MsgValue::Bool(true)), "{fe:?}");
+
+        let MsgValue::Map(fr) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("flight_replay_run".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("run_id".into()), MsgValue::Str("run-e2e-1".into())),
+            ]),
+        ) else {
+            panic!("flight_replay_run");
+        };
+        assert_eq!(map_get(&fr, "chain_valid"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&fr, "bit_exact_match"), Some(&MsgValue::Bool(false)));
+        let reproduced_digest = as_str(map_get(&fr, "reproduced_bundle_blake3"))
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(reproduced_digest.len(), 64);
+
+        let MsgValue::Map(fr2) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("flight_replay_run".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("run_id".into()), MsgValue::Str("run-e2e-1".into())),
+                (
+                    MsgValue::Str("expected_bundle_blake3".into()),
+                    MsgValue::Str(reproduced_digest),
+                ),
+            ]),
+        ) else {
+            panic!("flight_replay_run expected");
+        };
+        assert_eq!(map_get(&fr2, "chain_valid"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&fr2, "bit_exact_match"), Some(&MsgValue::Bool(true)));
+
+        // 4. M27: Operational Super System Signed Handoff + TOCTOU verify.
+        // 4a. Must FAIL while unresolved Maia IR violations exist (even if caller claims 0)!
+        let MsgValue::Map(oss_blocked_maia) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("super_system_seal_handoff".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("bundle_id".into()), MsgValue::Str("oss-blocked".into())),
+                (MsgValue::Str("target_system".into()), MsgValue::Str("flight-ctrl-01".into())),
+                (MsgValue::Str("modality".into()), MsgValue::Str("AerospaceCad".into())),
+                (MsgValue::Str("maia_ir_anchor".into()), MsgValue::Str(maia_anchor.clone())),
+                (MsgValue::Str("unresolved_maia_violations".into()), MsgValue::Uint(0)),
+                (MsgValue::Str("quorum_proposal_id".into()), MsgValue::Str("fake-quorum".into())),
+                (MsgValue::Str("policy_digest".into()), MsgValue::Str("c".repeat(64))),
+                (
+                    MsgValue::Str("artifacts".into()),
+                    MsgValue::Array(vec![MsgValue::Map(vec![
+                        (MsgValue::Str("kind".into()), MsgValue::Str("firmware".into())),
+                        (MsgValue::Str("rel_path".into()), MsgValue::Str("flight_fw.bin".into())),
+                    ])]),
+                ),
+            ]),
+        ) else {
+            panic!("oss_blocked_maia");
+        };
+        assert_eq!(map_get(&oss_blocked_maia, "ok"), Some(&MsgValue::Bool(false)));
+
+        // 4b. Fix Maia IR cross-domain violation (align cpp::ctrl::actuator to m / QuadF128).
+        let MsgValue::Map(fix_node) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("maia_ir_register_node".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("node_id".into()), MsgValue::Str("cpp::ctrl::actuator".into())),
+                (MsgValue::Str("workspace_rel".into()), MsgValue::Str("flight_fw.bin".into())),
+                (MsgValue::Str("symbol".into()), MsgValue::Str("cpp::ctrl::actuator".into())),
+                (MsgValue::Str("artifact_kind".into()), MsgValue::Str("Cpp".into())),
+                (MsgValue::Str("abi_type".into()), MsgValue::Str("f128".into())),
+                (MsgValue::Str("unit".into()), MsgValue::Str("m".into())),
+                (MsgValue::Str("precision".into()), MsgValue::Str("QuadF128".into())),
+            ]),
+        ) else {
+            panic!("fix_node");
+        };
+        assert_eq!(map_get(&fix_node, "ok"), Some(&MsgValue::Bool(true)), "{fix_node:?}");
+        let MsgValue::Map(vr_clean) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("maia_ir_verify".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+            ]),
+        ) else {
+            panic!("vr_clean");
+        };
+        assert_eq!(as_u64(map_get(&vr_clean, "violation_count")), Some(0), "{vr_clean:?}");
+        let clean_maia_anchor = as_str(map_get(&vr_clean, "anchor_mac")).unwrap().to_string();
+
+        // 4c. Commit a real Ring 0 Tier-3 Human-signed Quorum proposal via vcs_overlay -> quorum.
+        let MsgValue::Map(ov) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("vcs_overlay_open".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+            ]),
+        ) else {
+            panic!("vcs_overlay_open");
+        };
+        let ov_id = as_str(map_get(&ov, "overlay_id")).expect("overlay_id").to_string();
+        let MsgValue::Map(st_ov) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("vcs_overlay_put".into())),
+                (MsgValue::Str("overlay_id".into()), MsgValue::Str(ov_id.clone())),
+                (MsgValue::Str("rel_path".into()), MsgValue::Str("release_note.txt".into())),
+                (MsgValue::Str("content".into()), MsgValue::Str("mde-v4-verified\n".into())),
+            ]),
+        ) else {
+            panic!("vcs_overlay_stage");
+        };
+        assert_eq!(map_get(&st_ov, "ok"), Some(&MsgValue::Bool(true)), "{st_ov:?}");
+        let MsgValue::Map(qp) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("quorum_propose".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("MultiFilePatch".into())),
+                (MsgValue::Str("overlay_ids".into()), MsgValue::Array(vec![MsgValue::Str(ov_id)])),
+                (MsgValue::Str("required_m".into()), MsgValue::Uint(1)),
+                (MsgValue::Str("eligible_n".into()), MsgValue::Uint(1)),
+                (MsgValue::Str("require_human_signer".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("summary".into()), MsgValue::Str("MDE v4 release gate".into())),
+            ]),
+        ) else {
+            panic!("quorum_propose");
+        };
+        let qprop_id = as_str(map_get(&qp, "proposal_id")).expect("proposal_id").to_string();
+        let MsgValue::Map(qa) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("quorum_attest".into())),
+                (MsgValue::Str("proposal_id".into()), MsgValue::Str(qprop_id.clone())),
+                (MsgValue::Str("decision".into()), MsgValue::Str("APPROVE".into())),
+                (MsgValue::Str("reason".into()), MsgValue::Str("human-release-signoff".into())),
+            ]),
+        ) else {
+            panic!("quorum_attest");
+        };
+        assert_eq!(map_get(&qa, "ok"), Some(&MsgValue::Bool(true)), "{qa:?}");
+        let MsgValue::Map(qc) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("quorum_commit".into())),
+                (MsgValue::Str("proposal_id".into()), MsgValue::Str(qprop_id.clone())),
+            ]),
+        ) else {
+            panic!("quorum_commit");
+        };
+        assert_eq!(map_get(&qc, "committed"), Some(&MsgValue::Bool(true)), "{qc:?}");
+
+        // 4d. Now seal & TOCTOU-verify Super System Handoff with real Maia + Quorum proof!
+        let MsgValue::Map(oss) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("super_system_seal_handoff".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("bundle_id".into()), MsgValue::Str("oss-v3.0.0".into())),
+                (MsgValue::Str("target_system".into()), MsgValue::Str("flight-ctrl-01".into())),
+                (MsgValue::Str("modality".into()), MsgValue::Str("AerospaceCad".into())),
+                (MsgValue::Str("maia_ir_anchor".into()), MsgValue::Str(clean_maia_anchor)),
+                (MsgValue::Str("quorum_proposal_id".into()), MsgValue::Str(qprop_id.clone())),
+                (MsgValue::Str("policy_digest".into()), MsgValue::Str("c".repeat(64))),
+                (
+                    MsgValue::Str("artifacts".into()),
+                    MsgValue::Array(vec![MsgValue::Map(vec![
+                        (MsgValue::Str("kind".into()), MsgValue::Str("firmware".into())),
+                        (MsgValue::Str("rel_path".into()), MsgValue::Str("flight_fw.bin".into())),
+                    ])]),
+                ),
+            ]),
+        ) else {
+            panic!("oss seal");
+        };
+        assert_eq!(map_get(&oss, "ok"), Some(&MsgValue::Bool(true)), "{oss:?}");
+
+        let MsgValue::Map(ossv) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("super_system_verify_handoff".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("bundle_id".into()), MsgValue::Str("oss-v3.0.0".into())),
+            ]),
+        ) else {
+            panic!("oss verify");
+        };
+        assert_eq!(map_get(&ossv, "verified"), Some(&MsgValue::Bool(true)));
+
+        // 5. M28 Full Wright MDE: Federation (2-of-2 distinct orgs) + Digital Twin + Policy Sovereignty!
+        let sess_alpha = shared
+            .rbac
+            .open_session("verifier-alpha", "VerifierNode", 2, "org-alpha", false)
+            .unwrap();
+        let sess_beta = shared
+            .rbac
+            .open_session("verifier-beta", "VerifierNode", 2, "org-beta", false)
+            .unwrap();
+        for (oid, name, dom, fp) in [
+            ("org-alpha", "Alpha Prime", "alpha.local", &sess_alpha.key_fingerprint),
+            ("org-beta", "Beta Foundry", "beta.local", &sess_beta.key_fingerprint),
+        ] {
+            let MsgValue::Map(eo) = rpc_call(
+                &mut client,
+                &MsgValue::Map(vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("mde_federation_enroll_org".into())),
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                    (MsgValue::Str("org_id".into()), MsgValue::Str(oid.into())),
+                    (MsgValue::Str("display_name".into()), MsgValue::Str(name.into())),
+                    (MsgValue::Str("trust_domain".into()), MsgValue::Str(dom.into())),
+                    (MsgValue::Str("key_fingerprint".into()), MsgValue::Str(fp.clone())),
+                    (MsgValue::Str("max_tier".into()), MsgValue::Uint(3)),
+                ]),
+            ) else {
+                panic!("enroll org");
+            };
+            assert_eq!(map_get(&eo, "ok"), Some(&MsgValue::Bool(true)), "{eo:?}");
+        }
+        let MsgValue::Map(fp_prop) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_federation_propose".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("record_id".into()), MsgValue::Str("oss-v3.0.0".into())),
+                (MsgValue::Str("artifact_name".into()), MsgValue::Str("flight_fw.bin".into())),
+                (MsgValue::Str("sbom_blake3".into()), MsgValue::Str("f".repeat(64))),
+                (MsgValue::Str("origin_org_id".into()), MsgValue::Str("org-alpha".into())),
+                (MsgValue::Str("required_org_quorum".into()), MsgValue::Uint(2)),
+            ]),
+        ) else {
+            panic!("fed propose");
+        };
+        assert_eq!(map_get(&fp_prop, "ok"), Some(&MsgValue::Bool(true)), "{fp_prop:?}");
+        for (oid, tok, expect_state) in [
+            ("org-alpha", &sess_alpha.session_token, "PENDING"),
+            ("org-beta", &sess_beta.session_token, "VERIFIED"),
+        ] {
+            let MsgValue::Map(fa) = rpc_call_raw(
+                &mut client,
+                &MsgValue::Map(vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("mde_federation_attest".into())),
+                    (MsgValue::Str("session_token".into()), MsgValue::Str(tok.clone())),
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                    (MsgValue::Str("record_id".into()), MsgValue::Str("oss-v3.0.0".into())),
+                    (MsgValue::Str("org_id".into()), MsgValue::Str(oid.into())),
+                    (MsgValue::Str("approve".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("note".into()), MsgValue::Str("cross-org-verified".into())),
+                ]),
+            ) else {
+                panic!("fed attest");
+            };
+            assert_eq!(as_str(map_get(&fa, "state")), Some(expect_state), "{fa:?}");
+        }
+
+        let MsgValue::Map(tn) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_twin_upsert_node".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("node_id".into()), MsgValue::Str("sup-1".into())),
+                (MsgValue::Str("org_id".into()), MsgValue::Str("org-beta".into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("Supplier".into())),
+                (MsgValue::Str("label".into()), MsgValue::Str("Ti Foundry".into())),
+                (MsgValue::Str("capacity_per_day".into()), MsgValue::Str("100".into())),
+                (MsgValue::Str("inventory_units".into()), MsgValue::Str("50".into())),
+                (MsgValue::Str("unit_cost_usd".into()), MsgValue::Str("500".into())),
+            ]),
+        ) else {
+            panic!("twin node");
+        };
+        assert_eq!(map_get(&tn, "ok"), Some(&MsgValue::Bool(true)));
+
+        let MsgValue::Map(tsim) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_twin_simulate".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("scenario_id".into()), MsgValue::Str("mde-e2e-shock".into())),
+                (MsgValue::Str("horizon_days".into()), MsgValue::Uint(30)),
+                (
+                    MsgValue::Str("shocks".into()),
+                    MsgValue::Array(vec![MsgValue::Map(vec![
+                        (MsgValue::Str("target_id".into()), MsgValue::Str("sup-1".into())),
+                        (MsgValue::Str("kind".into()), MsgValue::Str("SupplierOutage".into())),
+                        (MsgValue::Str("severity_fraction".into()), MsgValue::Str("1.0".into())),
+                        (MsgValue::Str("duration_days".into()), MsgValue::Uint(5)),
+                    ])]),
+                ),
+            ]),
+        ) else {
+            panic!("twin sim");
+        };
+        assert_eq!(map_get(&tsim, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&tsim, "simulation_blake3")).map(str::len), Some(64));
+
+        let MsgValue::Map(pr) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_policy_register_rule".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("rule_id".into()), MsgValue::Str("do178c-human-gate".into())),
+                (MsgValue::Str("framework".into()), MsgValue::Str("DO-178C".into())),
+                (MsgValue::Str("domain_modality".into()), MsgValue::Str("AerospaceCad".into())),
+                (MsgValue::Str("requirement".into()), MsgValue::Str("Human signoff + airgap".into())),
+                (MsgValue::Str("requires_human_signoff".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("requires_airgap".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("max_unresolved_maia".into()), MsgValue::Uint(0)),
+                (MsgValue::Str("min_resilience_score".into()), MsgValue::Str("70.0".into())),
+            ]),
+        ) else {
+            panic!("policy rule");
+        };
+        assert_eq!(map_get(&pr, "ok"), Some(&MsgValue::Bool(true)), "{pr:?}");
+
+        // Server-derived Ring 0 evaluation: NO caller-asserted evidence fields needed!
+        let MsgValue::Map(ev_pass) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_policy_evaluate".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("cert_id".into()), MsgValue::Str("cert-pass-1".into())),
+                (MsgValue::Str("framework".into()), MsgValue::Str("DO-178C".into())),
+                (MsgValue::Str("subject_id".into()), MsgValue::Str("oss-v3.0.0".into())),
+                (MsgValue::Str("quorum_proposal_id".into()), MsgValue::Str(qprop_id.clone())),
+            ]),
+        ) else {
+            panic!("ev_pass");
+        };
+        assert_eq!(map_get(&ev_pass, "passed"), Some(&MsgValue::Bool(true)), "{ev_pass:?}");
+
+        // Engage HumanOperator Sovereignty Kill-Switch -> BOTH certification AND handoff MUST fail!
+        let MsgValue::Map(ks) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_policy_kill_switch".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("active".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("reason".into()), MsgValue::Str("sovereignty-drill".into())),
+            ]),
+        ) else {
+            panic!("kill switch");
+        };
+        assert_eq!(map_get(&ks, "kill_switch_active"), Some(&MsgValue::Bool(true)), "{ks:?}");
+
+        let MsgValue::Map(ev_halted) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_policy_evaluate".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("cert_id".into()), MsgValue::Str("cert-halted-2".into())),
+                (MsgValue::Str("framework".into()), MsgValue::Str("DO-178C".into())),
+                (MsgValue::Str("subject_id".into()), MsgValue::Str("oss-v3.0.0".into())),
+                (MsgValue::Str("quorum_proposal_id".into()), MsgValue::Str(qprop_id.clone())),
+            ]),
+        ) else {
+            panic!("ev_halted");
+        };
+        assert_eq!(map_get(&ev_halted, "passed"), Some(&MsgValue::Bool(false)));
+        assert_eq!(
+            map_get(&ev_halted, "sovereignty_kill_switch_tripped"),
+            Some(&MsgValue::Bool(true))
+        );
+
+        let MsgValue::Map(oss_halted) = rpc_call(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("super_system_seal_handoff".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("bundle_id".into()), MsgValue::Str("oss-halted".into())),
+                (MsgValue::Str("quorum_proposal_id".into()), MsgValue::Str(qprop_id)),
+                (MsgValue::Str("policy_digest".into()), MsgValue::Str("c".repeat(64))),
+                (
+                    MsgValue::Str("artifacts".into()),
+                    MsgValue::Array(vec![MsgValue::Map(vec![
+                        (MsgValue::Str("kind".into()), MsgValue::Str("firmware".into())),
+                        (MsgValue::Str("rel_path".into()), MsgValue::Str("flight_fw.bin".into())),
+                    ])]),
+                ),
+            ]),
+        ) else {
+            panic!("oss_halted");
+        };
+        assert_eq!(as_str(map_get(&oss_halted, "code")), Some("POLICY_BLOCKED"), "{oss_halted:?}");
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&sock);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_m28_frontier_pq_tls_secdef_cicd_mde_and_oss_closed_loop() {
+        let sb = H21Sandbox::new("frontier_pq_mde");
+        let sb_peer = H21Sandbox::new("frontier_pq_peer");
+        let ws_str = sb.root.to_string_lossy().into_owned();
+        let peer_ws_str = sb_peer.root.to_string_lossy().into_owned();
+        fs::write(sb.root.join("flight_fw.bin"), b"\x7fELF-frontier-v4").unwrap();
+        fs::write(sb.root.join("artifact.txt"), b"frontier-cicd-payload-v4\n").unwrap();
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        fs::write(
+            sb.root.join(".wright/ci.json"),
+            r#"{
+  "name": "frontier-ci",
+  "version": "4.0.0",
+  "default_deploy_dir": ".wright/releases",
+  "stages": [
+    { "id": "prem", "phase": "VERIFY_PREMISE", "depends_on": [] },
+    { "id": "seccomp_probe", "phase": "TEST", "depends_on": ["prem"], "command": "python3", "args": ["-c", "import ctypes, errno, socket\ntry:\n s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n raise SystemExit(2)\nexcept PermissionError:\n pass\nlibc = ctypes.CDLL('libc.so.6', use_errno=True)\nassert libc.ptrace(0, 0, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM\nprint('SECCOMP_FRONTIER_OK')\n"] },
+    { "id": "pkg", "phase": "PACKAGE", "depends_on": ["seccomp_probe"], "artifacts": ["artifact.txt"] },
+    { "id": "dep", "phase": "DEPLOY_LOCAL", "depends_on": ["pkg"] }
+  ]
+}"#,
+        )
+        .unwrap();
+
+        let (sock, shared, stop, handle) = spawn_h21_server(&sb, "frontier_mde");
+        let mut client = UnixStream::connect(&sock).expect("connect");
+        let tok = shared.rbac.bootstrap_operator_token();
+
+        let call_op = |cli: &mut UnixStream, mut fields: Vec<(MsgValue, MsgValue)>| -> Vec<(MsgValue, MsgValue)> {
+            fields.push((MsgValue::Str("session_token".into()), MsgValue::Str(tok.clone())));
+            match rpc_call_raw(cli, &MsgValue::Map(fields)) {
+                MsgValue::Map(m) => m,
+                other => panic!("expected map response, got {other:?}"),
+            }
+        };
+
+        // 1. PQ Posture + ML-DSA-65 Audit Chain Checkpoint Sign & Verify (+ tamper negative)
+        let posture = call_op(
+            &mut client,
+            vec![(MsgValue::Str("method".into()), MsgValue::Str("pq_posture_status".into()))],
+        );
+        assert_eq!(map_get(&posture, "backend_verified"), Some(&MsgValue::Bool(true)), "{posture:?}");
+        assert_eq!(as_str(map_get(&posture, "signature_alg")), Some("ML-DSA-65"));
+        assert_eq!(as_str(map_get(&posture, "tls_protocol")), Some("TLSv1.3"));
+        assert_eq!(as_str(map_get(&posture, "tls_hybrid_group")), Some("X25519MLKEM768"));
+        assert_eq!(map_get(&posture, "spki_pinning"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&posture, "zero_rtt_disabled"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&posture, "cicd_airgap_seccomp"), Some(&MsgValue::Bool(true)));
+
+        let ckpt = call_op(
+            &mut client,
+            vec![(MsgValue::Str("method".into()), MsgValue::Str("pq_sign_audit_checkpoint".into()))],
+        );
+        assert_eq!(map_get(&ckpt, "ok"), Some(&MsgValue::Bool(true)), "{ckpt:?}");
+        let ck_alg = as_str(map_get(&ckpt, "alg")).unwrap().to_string();
+        let ck_dom = as_str(map_get(&ckpt, "domain")).unwrap().to_string();
+        let ck_root = as_str(map_get(&ckpt, "root")).unwrap().to_string();
+        let ck_sig = as_str(map_get(&ckpt, "signature_hex")).unwrap().to_string();
+        let ck_pub = as_str(map_get(&ckpt, "public_pem")).unwrap().to_string();
+        assert_eq!(ck_alg, "ML-DSA-65");
+        assert_eq!(ck_sig.len(), 3309 * 2);
+
+        let v_ok = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("pq_verify_receipt".into())),
+                (MsgValue::Str("alg".into()), MsgValue::Str(ck_alg.clone())),
+                (MsgValue::Str("domain".into()), MsgValue::Str(ck_dom.clone())),
+                (MsgValue::Str("root".into()), MsgValue::Str(ck_root.clone())),
+                (MsgValue::Str("signature_hex".into()), MsgValue::Str(ck_sig.clone())),
+                (MsgValue::Str("public_pem".into()), MsgValue::Str(ck_pub.clone())),
+            ],
+        );
+        assert_eq!(map_get(&v_ok, "valid"), Some(&MsgValue::Bool(true)), "{v_ok:?}");
+
+        let v_bad = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("pq_verify_receipt".into())),
+                (MsgValue::Str("alg".into()), MsgValue::Str(ck_alg)),
+                (MsgValue::Str("domain".into()), MsgValue::Str(ck_dom)),
+                (MsgValue::Str("root".into()), MsgValue::Str("00".repeat(32))),
+                (MsgValue::Str("signature_hex".into()), MsgValue::Str(ck_sig)),
+                (MsgValue::Str("public_pem".into()), MsgValue::Str(ck_pub)),
+            ],
+        );
+        assert_eq!(map_get(&v_bad, "valid"), Some(&MsgValue::Bool(false)), "{v_bad:?}");
+
+        // 2. Frontier CI/CD: Seccomp socket+ptrace EPERM + ML-DSA-65 Provenance + cicd_verify_release
+        let run_start = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("cicd_run_start".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("deploy".into()), MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&run_start, "ok"), Some(&MsgValue::Bool(true)), "{run_start:?}");
+        let run_id = as_str(map_get(&run_start, "run_id")).unwrap().to_string();
+        let snap = shared
+            .cicd
+            .wait_run_finished(&run_id, Duration::from_secs(20))
+            .expect("ci run finished");
+        assert_eq!(snap.status, "PASSED", "stages={:?}", snap.stages);
+        assert_eq!(snap.pq_alg, "ML-DSA-65");
+        assert!(!snap.release_id.is_empty());
+
+        let ver_rel = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("cicd_verify_release".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("release_id".into()), MsgValue::Str(snap.release_id.clone())),
+            ],
+        );
+        assert_eq!(map_get(&ver_rel, "verified"), Some(&MsgValue::Bool(true)), "{ver_rel:?}");
+        assert_eq!(map_get(&ver_rel, "pq_valid"), Some(&MsgValue::Bool(true)), "{ver_rel:?}");
+        assert_eq!(as_str(map_get(&ver_rel, "pq_alg")), Some("ML-DSA-65"));
+
+        // Verify rm -rf CI stage is blocked at supervisor boundary.
+        fs::write(
+            sb.root.join(".wright/bad_rm.json"),
+            r#"{"name":"bad-rm","stages":[{"id":"evil","phase":"TEST","depends_on":[],"command":"/bin/sh","args":["-c","rm -rf /tmp/nonexistent"]}]}"#,
+        )
+        .unwrap();
+        let bad_rm = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("cicd_run_start".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("spec_rel".into()), MsgValue::Str(".wright/bad_rm.json".into())),
+                (MsgValue::Str("deploy".into()), MsgValue::Bool(false)),
+            ],
+        );
+        let bad_rm_id = as_str(map_get(&bad_rm, "run_id")).unwrap().to_string();
+        let bad_rm_snap = shared
+            .cicd
+            .wait_run_finished(&bad_rm_id, Duration::from_secs(10))
+            .expect("bad_rm finished");
+        assert_eq!(bad_rm_snap.status, "FAILED");
+        assert!(bad_rm_snap.stages[0].error.contains("POLICY_BLOCKED"), "{:?}", bad_rm_snap.stages);
+
+        // 3. Live PQ-TLS 1.3 Mesh Peering (State A blocked -> State B TLSv1.3|X25519MLKEM768|ML-DSA-65)
+        let peer_fp = blake3_hex(b"frontier-peer-key-fp");
+        for root_s in [&ws_str, &peer_ws_str] {
+            let rp = call_op(
+                &mut client,
+                vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("sync_register_peer".into())),
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(root_s.clone())),
+                    (MsgValue::Str("peer_id".into()), MsgValue::Str("peer-b".into())),
+                    (MsgValue::Str("org_id".into()), MsgValue::Str("org-alpha".into())),
+                    (MsgValue::Str("key_fingerprint".into()), MsgValue::Str(peer_fp.clone())),
+                    (
+                        MsgValue::Str("allowed_kinds".into()),
+                        MsgValue::Array(vec![MsgValue::Str("MerkleAstDelta".into())]),
+                    ),
+                ],
+            );
+            assert_eq!(map_get(&rp, "ok"), Some(&MsgValue::Bool(true)), "{rp:?}");
+        }
+        let qd = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("sync_queue_delta".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("peer_id".into()), MsgValue::Str("peer-b".into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("MerkleAstDelta".into())),
+                (MsgValue::Str("base_root_blake3".into()), MsgValue::Str("a".repeat(64))),
+                (MsgValue::Str("target_root_blake3".into()), MsgValue::Str("b".repeat(64))),
+                (MsgValue::Str("summary_json".into()), MsgValue::Str("{\"nodes\":3}".into())),
+            ],
+        );
+        assert_eq!(map_get(&qd, "ok"), Some(&MsgValue::Bool(true)), "{qd:?}");
+
+        // State A must refuse PQ-TLS exchange
+        let tls_a = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("sync_mesh_tls_exchange".into())),
+                (MsgValue::Str("source_workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("target_workspace_root".into()), MsgValue::Str(ws_str.clone())),
+            ],
+        );
+        assert_eq!(as_str(map_get(&tls_a, "code")), Some("POLICY_BLOCKED"), "{tls_a:?}");
+
+        // Transition to State B -> live PQ-TLS 1.3 exchange succeeds!
+        let _ = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("sync_set_state".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("state".into()), MsgValue::Str("PeeredMeshStateB".into())),
+            ],
+        );
+        let tls_b = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("sync_mesh_tls_exchange".into())),
+                (MsgValue::Str("source_workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("target_workspace_root".into()), MsgValue::Str(ws_str.clone())),
+            ],
+        );
+        assert_eq!(map_get(&tls_b, "ok"), Some(&MsgValue::Bool(true)), "{tls_b:?}");
+        assert!(
+            as_str(map_get(&tls_b, "tls_client_posture"))
+                .is_some_and(|s| s.starts_with("TLSv1.3|X25519MLKEM768|ML-DSA-65|")),
+            "{tls_b:?}"
+        );
+        assert_eq!(map_get(&tls_b, "deltas_applied"), Some(&MsgValue::Uint(1)));
+
+        // Return to State A for DO-178C air-gap compliance
+        let _ = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("sync_set_state".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("state".into()), MsgValue::Str("AirGappedStateA".into())),
+            ],
+        );
+
+        // 4. Closed-Loop Operational Super System + Flight Recorder + MDE Compliance + ML-DSA-65
+        let fr = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("flight_record_event".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("run_id".into()), MsgValue::Str("flight-frontier-1".into())),
+                (MsgValue::Str("stage".into()), MsgValue::Str("verify_and_build".into())),
+                (MsgValue::Str("input_blake3".into()), MsgValue::Str("1".repeat(64))),
+                (MsgValue::Str("output_blake3".into()), MsgValue::Str("2".repeat(64))),
+                (MsgValue::Str("exit_code".into()), MsgValue::Int(0)),
+            ],
+        );
+        assert_eq!(map_get(&fr, "ok"), Some(&MsgValue::Bool(true)), "{fr:?}");
+
+        let ov = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("vcs_overlay_open".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("actor_id".into()), MsgValue::Str("human-m".into())),
+            ],
+        );
+        let ov_id = as_str(map_get(&ov, "overlay_id")).unwrap().to_string();
+        let _ = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("vcs_overlay_put".into())),
+                (MsgValue::Str("overlay_id".into()), MsgValue::Str(ov_id.clone())),
+                (MsgValue::Str("rel_path".into()), MsgValue::Str("release_note.txt".into())),
+                (MsgValue::Str("content".into()), MsgValue::Str("frontier-v4\n".into())),
+            ],
+        );
+        let qp = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("quorum_propose".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("MultiFilePatch".into())),
+                (MsgValue::Str("overlay_ids".into()), MsgValue::Array(vec![MsgValue::Str(ov_id)])),
+                (MsgValue::Str("required_m".into()), MsgValue::Uint(1)),
+                (MsgValue::Str("eligible_n".into()), MsgValue::Uint(1)),
+                (MsgValue::Str("require_human_signer".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("summary".into()), MsgValue::Str("frontier release".into())),
+            ],
+        );
+        let qprop_id = as_str(map_get(&qp, "proposal_id")).unwrap().to_string();
+        let _ = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("quorum_attest".into())),
+                (MsgValue::Str("proposal_id".into()), MsgValue::Str(qprop_id.clone())),
+                (MsgValue::Str("decision".into()), MsgValue::Str("APPROVE".into())),
+                (MsgValue::Str("reason".into()), MsgValue::Str("human-ok".into())),
+            ],
+        );
+        let qc = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("quorum_commit".into())),
+                (MsgValue::Str("proposal_id".into()), MsgValue::Str(qprop_id.clone())),
+            ],
+        );
+        assert_eq!(map_get(&qc, "committed"), Some(&MsgValue::Bool(true)), "{qc:?}");
+
+        // Enroll MDE org + verify provenance + register DO-178C rule + issue PQ-signed cert
+        let ver_sess = shared
+            .rbac
+            .open_session("ver-frontier", "VerifierNode", 2, "org-prime", false)
+            .unwrap();
+        let _ = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_federation_enroll_org".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("org_id".into()), MsgValue::Str("org-prime".into())),
+                (MsgValue::Str("display_name".into()), MsgValue::Str("Prime Aerospace".into())),
+                (MsgValue::Str("trust_domain".into()), MsgValue::Str("prime.local".into())),
+                (MsgValue::Str("key_fingerprint".into()), MsgValue::Str(ver_sess.key_fingerprint)),
+                (MsgValue::Str("max_tier".into()), MsgValue::Uint(3)),
+            ],
+        );
+        let _ = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_federation_propose".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("record_id".into()), MsgValue::Str("oss-frontier-v4".into())),
+                (MsgValue::Str("artifact_name".into()), MsgValue::Str("flight_fw.bin".into())),
+                (MsgValue::Str("sbom_blake3".into()), MsgValue::Str("e".repeat(64))),
+                (MsgValue::Str("origin_org_id".into()), MsgValue::Str("org-prime".into())),
+                (MsgValue::Str("required_org_quorum".into()), MsgValue::Uint(1)),
+            ],
+        );
+        let MsgValue::Map(att_m) = rpc_call_raw(
+            &mut client,
+            &MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_federation_attest".into())),
+                (MsgValue::Str("session_token".into()), MsgValue::Str(ver_sess.session_token)),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("record_id".into()), MsgValue::Str("oss-frontier-v4".into())),
+                (MsgValue::Str("org_id".into()), MsgValue::Str("org-prime".into())),
+                (MsgValue::Str("approve".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("note".into()), MsgValue::Str("pq-verified".into())),
+            ]),
+        ) else {
+            panic!("mde_federation_attest");
+        };
+        assert_eq!(as_str(map_get(&att_m, "state")), Some("VERIFIED"), "{att_m:?}");
+        assert_eq!(as_str(map_get(&att_m, "pq_alg")), Some("ML-DSA-65"), "{att_m:?}");
+
+        let _ = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_policy_register_rule".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("rule_id".into()), MsgValue::Str("frontier-rule".into())),
+                (MsgValue::Str("framework".into()), MsgValue::Str("DO-178C".into())),
+                (MsgValue::Str("domain_modality".into()), MsgValue::Str("*".into())),
+                (MsgValue::Str("requirement".into()), MsgValue::Str("Human + Airgap".into())),
+                (MsgValue::Str("requires_human_signoff".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("requires_airgap".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("max_unresolved_maia".into()), MsgValue::Uint(0)),
+                (MsgValue::Str("min_resilience_score".into()), MsgValue::Str("80.0".into())),
+            ],
+        );
+        let cert = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_policy_evaluate".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("cert_id".into()), MsgValue::Str("cert-frontier-1".into())),
+                (MsgValue::Str("framework".into()), MsgValue::Str("DO-178C".into())),
+                (MsgValue::Str("subject_id".into()), MsgValue::Str("oss-frontier-v4".into())),
+                (MsgValue::Str("quorum_proposal_id".into()), MsgValue::Str(qprop_id.clone())),
+            ],
+        );
+        assert_eq!(map_get(&cert, "passed"), Some(&MsgValue::Bool(true)), "{cert:?}");
+        assert_eq!(as_str(map_get(&cert, "pq_alg")), Some("ML-DSA-65"), "{cert:?}");
+
+        // Seal Operational Super System bundle bound to Flight Recorder + Compliance Cert + Quorum + ML-DSA-65!
+        let oss = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("super_system_seal_handoff".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("bundle_id".into()), MsgValue::Str("oss-frontier-v4".into())),
+                (MsgValue::Str("target_system".into()), MsgValue::Str("flight-ctrl-01".into())),
+                (MsgValue::Str("quorum_proposal_id".into()), MsgValue::Str(qprop_id)),
+                (MsgValue::Str("flight_run_id".into()), MsgValue::Str("flight-frontier-1".into())),
+                (MsgValue::Str("compliance_cert_id".into()), MsgValue::Str("cert-frontier-1".into())),
+                (MsgValue::Str("policy_digest".into()), MsgValue::Str("d".repeat(64))),
+                (
+                    MsgValue::Str("artifacts".into()),
+                    MsgValue::Array(vec![MsgValue::Map(vec![
+                        (MsgValue::Str("kind".into()), MsgValue::Str("firmware".into())),
+                        (MsgValue::Str("rel_path".into()), MsgValue::Str("flight_fw.bin".into())),
+                    ])]),
+                ),
+            ],
+        );
+        assert_eq!(map_get(&oss, "ok"), Some(&MsgValue::Bool(true)), "{oss:?}");
+        assert_eq!(as_str(map_get(&oss, "pq_alg")), Some("ML-DSA-65"));
+        assert_eq!(as_str(map_get(&oss, "flight_run_id")), Some("flight-frontier-1"));
+        assert_eq!(as_str(map_get(&oss, "compliance_cert_id")), Some("cert-frontier-1"));
+
+        let oss_v = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("super_system_verify_handoff".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("bundle_id".into()), MsgValue::Str("oss-frontier-v4".into())),
+            ],
+        );
+        assert_eq!(map_get(&oss_v, "verified"), Some(&MsgValue::Bool(true)), "{oss_v:?}");
+        assert_eq!(map_get(&oss_v, "mac_valid"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&oss_v, "pq_valid"), Some(&MsgValue::Bool(true)));
+
+        // 5. Engage Sovereignty Kill-Switch -> blocks CI/CD deploy AND CI/CD rollback!
+        let ks = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("mde_policy_kill_switch".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("active".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("reason".into()), MsgValue::Str("frontier-halt-drill".into())),
+            ],
+        );
+        assert_eq!(map_get(&ks, "kill_switch_active"), Some(&MsgValue::Bool(true)));
+
+        let deploy_blocked = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("cicd_run_start".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("deploy".into()), MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(as_str(map_get(&deploy_blocked, "code")), Some("POLICY_BLOCKED"), "{deploy_blocked:?}");
+
+        let rb_blocked = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("cicd_rollback".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("release_id".into()), MsgValue::Str(snap.release_id)),
+            ],
+        );
+        assert_eq!(as_str(map_get(&rb_blocked, "code")), Some("POLICY_BLOCKED"), "{rb_blocked:?}");
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&sock);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_m29_daily_driver_frontier_e2e() {
+        let sb = H21Sandbox::new("m29_daily_driver");
+        let ws_str = sb.root.to_string_lossy().into_owned();
+        fs::write(sb.root.join("AGENTS.md"), "# M29 Frontier Rules\n").unwrap();
+        fs::create_dir_all(sb.root.join(".agents/skills/m29-verify")).unwrap();
+        fs::write(
+            sb.root.join(".agents/skills/m29-verify/SKILL.md"),
+            "---\nname: m29-verify\ndescription: \"M29 verification skill\"\n---\n# Skill\n",
+        )
+        .unwrap();
+        fs::create_dir_all(sb.root.join(".wright")).unwrap();
+        fs::write(sb.root.join(".wright/premise.conf"), "mode=strict\n").unwrap();
+
+        let (sock, shared, stop, handle) = spawn_h21_server(&sb, "m29_daily_driver");
+        let mut client = UnixStream::connect(&sock).expect("connect");
+        let tok = shared.rbac.bootstrap_operator_token();
+
+        let call_op = |cli: &mut UnixStream, mut fields: Vec<(MsgValue, MsgValue)>| -> Vec<(MsgValue, MsgValue)> {
+            fields.push((MsgValue::Str("session_token".into()), MsgValue::Str(tok.clone())));
+            match rpc_call_raw(cli, &MsgValue::Map(fields)) {
+                MsgValue::Map(m) => m,
+                other => panic!("expected map response, got {other:?}"),
+            }
+        };
+
+        // 1. Sealed Artifact Plane: upsert -> verify PQ -> OCC stale rev rejected -> Tier 3 approve
+        let up = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("artifact_upsert".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("artifact_id".into()), MsgValue::Str("m29-plan".into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("PLAN".into())),
+                (MsgValue::Str("title".into()), MsgValue::Str("M29 Plan".into())),
+                (MsgValue::Str("run_id".into()), MsgValue::Str("run-m29".into())),
+                (MsgValue::Str("content_md".into()), MsgValue::Str("# M29\n- Sealed\n".into())),
+                (MsgValue::Str("request_review".into()), MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&up, "ok"), Some(&MsgValue::Bool(true)), "{up:?}");
+        let ver = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("artifact_verify".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("artifact_id".into()), MsgValue::Str("m29-plan".into())),
+            ],
+        );
+        assert_eq!(map_get(&ver, "verified"), Some(&MsgValue::Bool(true)), "{ver:?}");
+        assert_eq!(map_get(&ver, "mac_valid"), Some(&MsgValue::Bool(true)));
+        assert_eq!(map_get(&ver, "pq_valid"), Some(&MsgValue::Bool(true)));
+
+        let stale = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("artifact_review".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("artifact_id".into()), MsgValue::Str("m29-plan".into())),
+                (MsgValue::Str("expected_rev".into()), MsgValue::Uint(99)),
+                (MsgValue::Str("approve".into()), MsgValue::Bool(true)),
+            ],
+        );
+        assert_eq!(map_get(&stale, "ok"), Some(&MsgValue::Bool(false)), "{stale:?}");
+
+        let appr = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("artifact_review".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("artifact_id".into()), MsgValue::Str("m29-plan".into())),
+                (MsgValue::Str("expected_rev".into()), MsgValue::Uint(1)),
+                (MsgValue::Str("approve".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("note".into()), MsgValue::Str("Approved by M".into())),
+            ],
+        );
+        assert_eq!(map_get(&appr, "ok"), Some(&MsgValue::Bool(true)), "{appr:?}");
+
+        // 2. Monotonic Policy-as-Data: Ring 0 .env DENY + illegal ALLOW blocked + tighten curl* DENY
+        let env_r = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("policy_matrix_resolve".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("target_kind".into()), MsgValue::Str("FilePath".into())),
+                (MsgValue::Str("target".into()), MsgValue::Str(".env".into())),
+            ],
+        );
+        assert_eq!(as_str(map_get(&env_r, "decision")), Some("DENY"), "{env_r:?}");
+        assert_eq!(as_str(map_get(&env_r, "winning_scope")), Some("Ring0Invariant"));
+
+        let bad_allow = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("policy_matrix_set_override".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("rule_id".into()), MsgValue::Str("bad-allow".into())),
+                (MsgValue::Str("target_kind".into()), MsgValue::Str("FilePath".into())),
+                (MsgValue::Str("pattern".into()), MsgValue::Str(".env".into())),
+                (MsgValue::Str("decision".into()), MsgValue::Str("ALLOW".into())),
+                (MsgValue::Str("reason".into()), MsgValue::Str("try-relax".into())),
+            ],
+        );
+        assert_eq!(map_get(&bad_allow, "ok"), Some(&MsgValue::Bool(false)), "{bad_allow:?}");
+
+        let tighten = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("policy_matrix_set_override".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("rule_id".into()), MsgValue::Str("deny-curl".into())),
+                (MsgValue::Str("target_kind".into()), MsgValue::Str("ToolCommand".into())),
+                (MsgValue::Str("pattern".into()), MsgValue::Str("curl*".into())),
+                (MsgValue::Str("decision".into()), MsgValue::Str("DENY".into())),
+                (MsgValue::Str("reason".into()), MsgValue::Str("airgap-tighten".into())),
+            ],
+        );
+        assert_eq!(map_get(&tighten, "ok"), Some(&MsgValue::Bool(true)), "{tighten:?}");
+
+        let curl_r = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("policy_matrix_resolve".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("target_kind".into()), MsgValue::Str("ToolCommand".into())),
+                (MsgValue::Str("target".into()), MsgValue::Str("curl".into())),
+            ],
+        );
+        assert_eq!(as_str(map_get(&curl_r, "decision")), Some("DENY"), "{curl_r:?}");
+        assert_eq!(as_str(map_get(&curl_r, "winning_scope")), Some("WorkspaceOverride"));
+
+        // 3. Tools Inventory Search
+        let tools = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("tools_inventory_search".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("query".into()), MsgValue::Str("sh".into())),
+                (MsgValue::Str("max_tier".into()), MsgValue::Uint(3)),
+            ],
+        );
+        assert_eq!(map_get(&tools, "ok"), Some(&MsgValue::Bool(true)), "{tools:?}");
+
+        // 4. Deterministic Scheduled Tasks (Tier 3 upsert -> list -> due -> record_run)
+        let st_up = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("scheduled_task_upsert".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("task_id".into()), MsgValue::Str("nightly-audit".into())),
+                (MsgValue::Str("label".into()), MsgValue::Str("Nightly Posture Audit".into())),
+                (MsgValue::Str("action".into()), MsgValue::Str("PolicyPostureAudit".into())),
+                (MsgValue::Str("trigger_spec".into()), MsgValue::Str("once:1000".into())),
+                (MsgValue::Str("enabled".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("max_runs".into()), MsgValue::Uint(1)),
+            ],
+        );
+        assert_eq!(map_get(&st_up, "ok"), Some(&MsgValue::Bool(true)), "{st_up:?}");
+        let st_due = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("scheduled_task_due".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("now_epoch_ms".into()), MsgValue::Uint(2000)),
+            ],
+        );
+        assert_eq!(map_get(&st_due, "ok"), Some(&MsgValue::Bool(true)), "{st_due:?}");
+        let st_run = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("scheduled_task_record_run".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("task_id".into()), MsgValue::Str("nightly-audit".into())),
+            ],
+        );
+        assert_eq!(map_get(&st_run, "ok"), Some(&MsgValue::Bool(true)), "{st_run:?}");
+
+        // 5. File-Based Workspace Customizations Discovery
+        let cust = call_op(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_customizations_discover".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str)),
+            ],
+        );
+        assert_eq!(map_get(&cust, "ok"), Some(&MsgValue::Bool(true)), "{cust:?}");
+        assert_eq!(map_get(&cust, "total_count"), Some(&MsgValue::Uint(3)), "{cust:?}");
+        assert_eq!(map_get(&cust, "truncated"), Some(&MsgValue::Bool(false)), "{cust:?}");
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&sock);
+        let _ = handle.join();
+    }
 }
 
 impl SharedKernelContext {
@@ -11592,13 +20999,19 @@ impl SharedKernelContext {
                 let mut worker = KernelWorkerState::new(shared.clone());
                 let req_slot = arena.req_slot();
                 let mut expected_seq = 1u64;
+                let mut payload = Vec::with_capacity(4096);
+                let mut resp_bytes = Vec::with_capacity(4096);
                 while !stop_c.load(Ordering::Acquire) {
                     match arena.wait_slot(req_slot, expected_seq) {
                         Some(seq) => {
                             let t_slot = Instant::now();
                             let expected_crc = req_slot.payload_crc32c;
+                            let req_kernel_ns = req_slot.kernel_ns;
+                            let expected_mac = req_slot.frame_mac;
                             let len = req_slot.payload_len as usize;
-                            let payload = arena.req_payload(len).to_vec();
+                            // Copy out of shared memory BEFORE CRC/MAC checks to prevent TOCTOU double-fetch.
+                            payload.clear();
+                            payload.extend_from_slice(arena.req_payload(len));
                             let actual_crc = crc32c_hw(&payload);
                             let seq_for_resp = seq;
                             {
@@ -11606,6 +21019,7 @@ impl SharedKernelContext {
                                 mux.record_rx(slot_id, 1);
                                 mux.record_crc_checked(slot_id, 1);
                             }
+                            let mac_key_opt = arena.mac_key();
                             let resp = if expected_crc != actual_crc {
                                 arena.record_crc32c_error();
                                 lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).record_crc_error(slot_id);
@@ -11621,6 +21035,36 @@ impl SharedKernelContext {
                                     (MsgValue::Str("kernel_us".into()), MsgValue::Uint(0)),
                                     (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(0)),
                                 ])
+                            } else if let Some(mac_key) = mac_key_opt
+                                && !ct_eq_24(
+                                    &expected_mac,
+                                    &compute_shm_frame_mac(
+                                        &mac_key,
+                                        SHM_MAC_DIR_REQ,
+                                        seq,
+                                        payload.len() as u32,
+                                        req_kernel_ns,
+                                        expected_crc,
+                                        &payload,
+                                    ),
+                                )
+                            {
+                                arena.record_mac_error();
+                                lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries)
+                                    .record_mac_error(slot_id);
+                                MsgValue::Map(vec![
+                                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                                    (MsgValue::Str("code".into()), MsgValue::Str("SHM_MAC_MISMATCH".into())),
+                                    (
+                                        MsgValue::Str("error".into()),
+                                        MsgValue::Str(
+                                            "SHM_MAC_MISMATCH: keyed BLAKE3 frame MAC verification failed"
+                                                .into(),
+                                        ),
+                                    ),
+                                    (MsgValue::Str("kernel_us".into()), MsgValue::Uint(0)),
+                                    (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(0)),
+                                ])
                             } else {
                                 match wright_kerneld::wire::decode_raw(&payload) {
                                     Err(e) => MsgValue::Map(vec![
@@ -11630,25 +21074,70 @@ impl SharedKernelContext {
                                         (MsgValue::Str("kernel_us".into()), MsgValue::Uint(0)),
                                         (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(0)),
                                     ]),
-                                    Ok(req) => {
-                                        let expected_tok_hash = lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries)
-                                            .slot_token_hash(slot_id)
-                                            .map(str::to_string);
-                                        let token_ok = match expected_tok_hash {
-                                            Some(ref eh) => {
-                                                let tok = match &req {
-                                                    MsgValue::Map(root) => as_str(map_get(root, "session_token")).or_else(|| {
-                                                        match map_get(root, "params") {
-                                                            Some(MsgValue::Map(p)) => as_str(map_get(p, "session_token")),
-                                                            _ => None,
-                                                        }
-                                                    }),
+                                    Ok(mut req) => {
+                                        let (expected_tok_hash, bound_tok, client_attached) = {
+                                            let mux = lock_or_recover(
+                                                &shared.shm_mux,
+                                                &shared.lock_poison_recoveries,
+                                            );
+                                            (
+                                                mux.slot_token_hash(slot_id).map(str::to_string),
+                                                mux.bound_session_token(slot_id).map(str::to_string),
+                                                mux.client_attached(slot_id),
+                                            )
+                                        };
+                                        let supplied_tok = match &req {
+                                            MsgValue::Map(root) => as_str(map_get(root, "session_token"))
+                                                .or_else(|| match map_get(root, "params") {
+                                                    Some(MsgValue::Map(p)) => {
+                                                        as_str(map_get(p, "session_token"))
+                                                    }
                                                     _ => None,
-                                                };
-                                                tok.filter(|t| !t.is_empty())
-                                                    .is_some_and(|t| blake3_hex(t.as_bytes()) == *eh)
+                                                })
+                                                .filter(|t| !t.is_empty())
+                                                .map(str::to_string),
+                                            _ => None,
+                                        };
+                                        let token_ok = match (expected_tok_hash.as_deref(), mac_key_opt.is_some()) {
+                                            (Some(eh), true) => {
+                                                // MAC-authenticated sealed memfd slot: bearer token does NOT need
+                                                // to traverse SHM. If omitted, Ring 0 injects the slot's bound token;
+                                                // if supplied, it MUST match this slot's bound token hash.
+                                                match supplied_tok {
+                                                    Some(ref t) => {
+                                                        let h = blake3_hex(t.as_bytes());
+                                                        let a = h.as_bytes();
+                                                        let b = eh.as_bytes();
+                                                        let mut diff = (a.len() != b.len()) as u8;
+                                                        for i in 0..a.len().min(b.len()) {
+                                                            diff |= a[i] ^ b[i];
+                                                        }
+                                                        std::hint::black_box(diff) == 0
+                                                    }
+                                                    None if client_attached => {
+                                                        // The descriptor was handed off to this client over
+                                                        // SCM_RIGHTS on the authenticated UDS connection, so the
+                                                        // slot binding (not a bearer token in SHM) establishes
+                                                        // identity. Ring 0 injects the session's bound token.
+                                                        if let (Some(bt), MsgValue::Map(root)) =
+                                                            (bound_tok, &mut req)
+                                                        {
+                                                            root.push((
+                                                                MsgValue::Str("session_token".into()),
+                                                                MsgValue::Str(bt),
+                                                            ));
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    }
+                                                    None => false,
+                                                }
                                             }
-                                            None => true,
+                                            (Some(eh), false) => supplied_tok
+                                                .as_deref()
+                                                .is_some_and(|t| blake3_hex(t.as_bytes()) == eh),
+                                            (None, _) => false,
                                         };
                                         if !token_ok {
                                             policy_blocked_response(
@@ -11663,13 +21152,21 @@ impl SharedKernelContext {
                                 }
                             };
                             let kernel_ns = t_slot.elapsed().as_nanos() as u64;
-                            let resp_bytes = encode_shm_bounded_response(&resp, t_slot);
+                            encode_shm_bounded_response_into(&resp, t_slot, &mut resp_bytes);
                             let _ = arena.publish_resp(seq_for_resp, &resp_bytes, kernel_ns);
                             if stop_c.load(Ordering::Acquire) {
                                 break;
                             }
                             lock_or_recover(&shared.shm_mux, &shared.lock_poison_recoveries).record_tx(slot_id, 1);
                             expected_seq = seq.wrapping_add(1);
+                            if payload.capacity() > 65536 {
+                                payload.clear();
+                                payload.shrink_to(4096);
+                            }
+                            if resp_bytes.capacity() > 65536 {
+                                resp_bytes.clear();
+                                resp_bytes.shrink_to(4096);
+                            }
                         }
                         None => {
                             // Shutdown / reset; loop re-checks stop flag. No busy-spin.

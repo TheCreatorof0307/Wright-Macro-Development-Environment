@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QColor>
+#include <QElapsedTimer>
 #include <QFont>
 #include <QPoint>
 #include <QString>
@@ -40,12 +41,22 @@ public:
 
     void feedRawBytes(const QByteArray& bytes);
     void clearScreenAndScrollback();
+    void resetTerminal();
+    void selectAll();
     void copySelection();
     void pasteClipboard();
+    void adjustFontSize(int deltaPt);
+    void resetFontSize();
 
     [[nodiscard]] uint16_t cols() const { return cols_; }
     [[nodiscard]] uint16_t rows() const { return rows_; }
     [[nodiscard]] bool isAltScreen() const { return altScreen_; }
+    [[nodiscard]] bool hasSelection() const { return hasSelection_; }
+    [[nodiscard]] bool isPtyMouseActive() const {
+        return mousePressRelease_ || mouseButtonMotion_ || mouseAnyMotion_;
+    }
+    [[nodiscard]] bool isSgrMouseMode() const { return mouseSgrMode_; }
+    [[nodiscard]] QString selectedText() const;
     [[nodiscard]] const QString& terminalTitle() const { return termTitle_; }
     [[nodiscard]] QString plainScreenText() const;
     [[nodiscard]] TermCell cellAt(int row, int col) const;
@@ -60,8 +71,10 @@ protected:
     void paintEvent(QPaintEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     bool focusNextPrevChild(bool next) override;
@@ -97,10 +110,16 @@ private:
     }
     [[nodiscard]] TermCell blankCell() const;
     [[nodiscard]] QColor resolve256Color(int idx) const;
+    [[nodiscard]] char32_t absCellChar(int absRow, int col) const;
     [[nodiscard]] std::pair<int, int> pointToAbsCell(const QPoint& pos) const;
+    [[nodiscard]] std::pair<int, int> pointToVisibleCell1Based(const QPoint& pos) const;
     [[nodiscard]] bool isCellSelected(int absRow, int col) const;
+    void sendMouseSequence(int buttonCode, int col1, int row1, Qt::KeyboardModifiers mods, bool release);
+    void syncPrimarySelection() const;
+    void pasteSelectionOrClipboard();
 
     QFont font_;
+    int fontPt_{10};
     std::array<QFont, 8> fontVariants_;
     double cellW_{8.0};
     double cellH_{16.0};
@@ -125,6 +144,13 @@ private:
     bool altScreen_{false};
     bool appCursorKeys_{false};
     bool bracketedPaste_{false};
+    bool mousePressRelease_{false};
+    bool mouseButtonMotion_{false};
+    bool mouseAnyMotion_{false};
+    bool mouseSgrMode_{false};
+    int ptyMouseButton_{-1};
+    int lastPtyMouseCol_{0};
+    int lastPtyMouseRow_{0};
 
     QColor defaultFg_{0xE2, 0xE8, 0xF0};
     QColor defaultBg_{0x07, 0x0B, 0x12};
@@ -139,12 +165,15 @@ private:
 
     // Incremental UTF-8 accumulator across chunk boundaries
     uint32_t utf8Code_{0};
+    uint32_t utf8Min_{0};
     int utf8Need_{0};
 
     bool selecting_{false};
     bool hasSelection_{false};
     std::pair<int, int> selAnchor_{0, 0};
     std::pair<int, int> selEnd_{0, 0};
+    QElapsedTimer lastDoubleClickTimer_;
+    QPoint lastDoubleClickPos_;
 };
 
 }  // namespace wright::term

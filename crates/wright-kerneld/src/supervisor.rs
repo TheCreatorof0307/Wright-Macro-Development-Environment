@@ -31,6 +31,19 @@ unsafe extern "C" {
         out_master_or_stdout_fd: *mut c_int,
         out_stdin_fd: *mut c_int,
     ) -> c_int;
+    pub fn wright_spawn_job_ex(
+        exec_path: *const c_char,
+        argv: *const *const c_char,
+        envp: *const *const c_char,
+        cwd: *const c_char,
+        use_pty: c_int,
+        airgap_seccomp: c_int,
+        cols: u16,
+        rows: u16,
+        out_pid: *mut c_int,
+        out_master_or_stdout_fd: *mut c_int,
+        out_stdin_fd: *mut c_int,
+    ) -> c_int;
     pub fn wright_pty_resize(master_fd: c_int, pgid: c_int, cols: u16, rows: u16) -> c_int;
     pub fn wright_kill_pgroup(pgid: c_int, sig: c_int) -> c_int;
     pub fn wright_waitpid_nohang(
@@ -1015,7 +1028,7 @@ impl JobSupervisor {
             )));
         }
 
-        let canon_path = resolve_cicd_executable(command)?;
+        let canon_path = resolve_cicd_executable(command, args)?;
         let base_name = canon_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1077,14 +1090,17 @@ impl JobSupervisor {
             return Err(SupervisorError::Syscall(-unsafe { *libc::__errno_location() }));
         }
 
-        // SAFETY: All C strings remain alive and NUL-terminated across `wright_spawn_job`.
+        // SAFETY: All C strings remain alive and NUL-terminated across `wright_spawn_job_ex`.
+        // `airgap_seccomp = 1` installs PR_SET_NO_NEW_PRIVS + x86_64 cBPF filter returning EPERM
+        // on all network socket syscalls inside the CI/CD stage child and its descendants.
         let rc = unsafe {
-            wright_spawn_job(
+            wright_spawn_job_ex(
                 exec_c.as_ptr(),
                 argv_ptrs.as_ptr(),
                 env_ptrs.as_ptr(),
                 cwd_c.as_ptr(),
                 0,
+                1,
                 120,
                 32,
                 &mut pid,
@@ -1453,7 +1469,7 @@ fn poll_reap_pid(pid: i32) -> (bool, i32, i32) {
     (exited != 0, code, sig)
 }
 
-fn resolve_cicd_executable(command: &str) -> Result<PathBuf, SupervisorError> {
+fn resolve_cicd_executable(command: &str, args: &[String]) -> Result<PathBuf, SupervisorError> {
     let trimmed = command.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(SupervisorError::InvalidArg("empty CI/CD command".into()));
@@ -1463,11 +1479,29 @@ fn resolve_cicd_executable(command: &str) -> Result<PathBuf, SupervisorError> {
             .map_err(|_| SupervisorError::NotFound(format!("executable not found: {trimmed}")))?;
         let meta = fs::metadata(&canon)
             .map_err(|_| SupervisorError::NotFound(format!("executable unreadable: {trimmed}")))?;
-        if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        let mode = meta.permissions().mode();
+        if !meta.is_file() || (mode & 0o111) == 0 {
             return Err(SupervisorError::InvalidArg(format!(
                 "CI/CD command is not an executable file: {}",
                 canon.display()
             )));
+        }
+        if (mode & 0o002) != 0 {
+            return Err(SupervisorError::PolicyDenied(format!(
+                "POLICY_BLOCKED: refusing world-writable CI/CD executable: {}",
+                canon.display()
+            )));
+        }
+        if let Some(parent) = canon.parent()
+            && let Ok(pmeta) = fs::metadata(parent)
+        {
+            let pmode = pmeta.permissions().mode();
+            if (pmode & 0o002) != 0 && (pmode & 0o1000) == 0 {
+                return Err(SupervisorError::PolicyDenied(format!(
+                    "POLICY_BLOCKED: refusing CI/CD executable in world-writable non-sticky directory: {}",
+                    parent.display()
+                )));
+            }
         }
         let base = canon
             .file_name()
@@ -1476,11 +1510,85 @@ fn resolve_cicd_executable(command: &str) -> Result<PathBuf, SupervisorError> {
             .to_ascii_lowercase();
         if matches!(
             base.as_str(),
-            "curl" | "wget" | "ssh" | "scp" | "sftp" | "nc" | "netcat" | "ncat" | "socat" | "telnet"
+            "curl"
+                | "wget"
+                | "ssh"
+                | "scp"
+                | "sftp"
+                | "nc"
+                | "netcat"
+                | "ncat"
+                | "socat"
+                | "telnet"
+                | "ftp"
+                | "rsync"
+                | "nmap"
+                | "dig"
+                | "nslookup"
+                | "ping"
         ) {
             return Err(SupervisorError::PolicyDenied(format!(
                 "AIRGAP_BLOCKED: network tool '{base}' is prohibited in air-gapped CI/CD stages"
             )));
+        }
+        if matches!(
+            base.as_str(),
+            "sudo" | "su" | "doas" | "pkexec" | "iptables" | "nft" | "mount" | "umount"
+        ) {
+            return Err(SupervisorError::PolicyDenied(format!(
+                "POLICY_BLOCKED: privileged binary '{base}' is prohibited in CI/CD stages"
+            )));
+        }
+        let mut has_r_flag = false;
+        let mut has_f_flag = false;
+        for a in args {
+            let low = a.to_ascii_lowercase();
+            if low == "--recursive" {
+                has_r_flag = true;
+            } else if low == "--force" {
+                has_f_flag = true;
+            } else if low.starts_with('-') && !low.starts_with("--") {
+                if low.contains('r') {
+                    has_r_flag = true;
+                }
+                if low.contains('f') {
+                    has_f_flag = true;
+                }
+            }
+        }
+        if has_r_flag && has_f_flag && (base == "rm" || args.iter().any(|a| a == "rm")) {
+            return Err(SupervisorError::PolicyDenied(
+                "POLICY_BLOCKED: rm -rf / --recursive --force is strictly prohibited in CI/CD stages"
+                    .into(),
+            ));
+        }
+        // Also block shell inline scripts embedding `rm -rf`, privileged wrappers, or network tools.
+        if matches!(base.as_str(), "sh" | "bash" | "dash" | "zsh" | "fish") {
+            for a in args {
+                let low = a.to_ascii_lowercase();
+                if low.contains("rm -rf")
+                    || low.contains("rm -fr")
+                    || low.contains("rm -r -f")
+                    || low.contains("rm -f -r")
+                    || (low.contains("rm ") && low.contains("--recursive") && low.contains("--force"))
+                    || low.contains("sudo ")
+                    || low.contains("doas ")
+                    || low.contains("pkexec ")
+                {
+                    return Err(SupervisorError::PolicyDenied(
+                        "POLICY_BLOCKED: destructive or privileged command inside shell CI/CD stage is prohibited"
+                            .into(),
+                    ));
+                }
+                for net_tool in ["curl ", "wget ", "nc ", "ncat ", "socat ", "ssh ", "scp "] {
+                    if low.contains(net_tool) {
+                        return Err(SupervisorError::PolicyDenied(format!(
+                            "AIRGAP_BLOCKED: network tool '{}' inside shell CI/CD stage is prohibited",
+                            net_tool.trim()
+                        )));
+                    }
+                }
+            }
         }
         Ok(canon)
     };

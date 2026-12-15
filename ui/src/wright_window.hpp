@@ -1,7 +1,11 @@
 #pragma once
 
 #include "wright_rde_panel.hpp"
+#include "wright_mde_panel.hpp"
 #include "wright_cicd_panel.hpp"
+#include "wright_artifacts_panel.hpp"
+#include "wright_policy_panel.hpp"
+#include "wright_tools_panel.hpp"
 
 #include "kernel_client.hpp"
 #include "wright_docking.hpp"
@@ -14,6 +18,7 @@
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QDialog>
 #include <QElapsedTimer>
 #include <QEvent>
@@ -42,6 +47,7 @@
 #include <QTimer>
 #include <QTreeView>
 #include <QTreeWidget>
+#include <QWheelEvent>
 #include <QWidget>
 
 #include <atomic>
@@ -50,6 +56,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -84,6 +91,7 @@ public:
 protected:
     void paintEvent(QPaintEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
 
 private:
     MmapCodeView* editor_;
@@ -96,8 +104,10 @@ public:
     explicit MmapCodeView(QWidget* parent = nullptr);
 
     [[nodiscard]] int lineNumberAreaWidth() const;
+    [[nodiscard]] uint32_t lineNumberAtGutterY(int y) const;
     void lineNumberAreaPaintEvent(QPaintEvent* event);
     void lineNumberAreaMousePressEvent(QMouseEvent* event);
+    void lineNumberAreaContextMenuEvent(QContextMenuEvent* event);
 
     bool loadBuffer(const QString& path, ipc::WrightKernelClient& client, ipc::OpenBufferResult& outBuf);
     void loadUntitled(const QString& displayTitle);
@@ -163,12 +173,21 @@ signals:
     void hoverRequested();
     void diagnosticsDebounced(const QString& path, const QString& content, const QString& baseline);
     void breakpointToggleRequested(const QString& path, uint32_t line);
+    void blameToggleRequested();
     void extraCursorsChanged(int totalCursors);
+    void navigationJumpOccurred(
+        const QString& path,
+        uint32_t fromLine,
+        uint32_t fromCol,
+        uint32_t toLine,
+        uint32_t toCol);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
 
 private slots:
@@ -236,11 +255,15 @@ public:
 
 protected:
     void resizeEvent(QResizeEvent* ev) override;
+    void contextMenuEvent(QContextMenuEvent* event) override;
 
 private:
     QLabel* pathLabel_{nullptr};
     QLabel* metaLabel_{nullptr};
     QLabel* premisePill_{nullptr};
+    QString absPath_;
+    QString relPath_;
+    QString sha256_;
 };
 
 class EditorTabPage final : public QWidget {
@@ -333,6 +356,9 @@ public:
     [[nodiscard]] QPushButton* gitButton() const { return gitBtn_; }
     [[nodiscard]] QPushButton* debugButton() const { return debugBtn_; }
     [[nodiscard]] QPushButton* cicdButton() const { return cicdBtn_; }
+    [[nodiscard]] QPushButton* artifactsButton() const { return artifactsBtn_; }
+    [[nodiscard]] QPushButton* policyButton() const { return policyBtn_; }
+    [[nodiscard]] QPushButton* toolsButton() const { return toolsBtn_; }
 
 signals:
     void leftTabClicked(int index);
@@ -347,6 +373,9 @@ private:
     QPushButton* gitBtn_{nullptr};
     QPushButton* debugBtn_{nullptr};
     QPushButton* cicdBtn_{nullptr};
+    QPushButton* artifactsBtn_{nullptr};
+    QPushButton* policyBtn_{nullptr};
+    QPushButton* toolsBtn_{nullptr};
     QPushButton* bottomToggleBtn_{nullptr};
     QPushButton* rightToggleBtn_{nullptr};
     QPushButton* probeBtn_{nullptr};
@@ -419,6 +448,7 @@ public:
     static constexpr int kRoleIsDir   = Qt::UserRole + 2;
 
     explicit WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent = nullptr);
+    ~WorkspacePanel() override;
 
     void setWorkspaceRoot(const QString& root);
     void setWorkspaceRootAsync(const QString& root, const QString& socketPath);
@@ -528,6 +558,7 @@ private:
     std::atomic<uint64_t> indexGen_{0};
     std::atomic<uint64_t> scanGen_{0};
     std::shared_ptr<std::atomic<bool>> scanCancel_;
+    std::thread scanThread_;
     std::shared_ptr<std::atomic<bool>> indexCancelFlag_;
     bool indexing_{false};
 };
@@ -1098,6 +1129,7 @@ public:
     bool openFileInViewport(const QString& path, bool splitRight = false);
     bool saveCurrentFile(const QString& commitMessage = QStringLiteral("Wright RDE verified save"));
     [[nodiscard]] wright::rde::RdeSessionsPanel* rdePanel() const { return rdeSessionsPanel_; }
+    [[nodiscard]] wright::mde::WrightMdePanel* mdePanel() const { return mdePanel_; }
     [[nodiscard]] wright::cicd::CiCdPanel* cicdPanel() const { return cicdPanel_; }
 
     // M22 System 1 — Atomic Transactional Surface Lifecycle (Tabs, Panels & Detached Windows)
@@ -1120,8 +1152,20 @@ public:
     [[nodiscard]] const QString& windowId() const { return windowId_; }
     [[nodiscard]] bool isSecondaryWindow() const { return isSecondaryWindow_; }
     [[nodiscard]] const QString& lastDeletedTombstoneId() const { return lastDeletedTombstoneId_; }
+    struct NavLocation {
+        QString path;
+        uint32_t line{1};
+        uint32_t col{1};
+    };
+
     void showBannerWithUndo(const QString& text, const QString& tombstoneId);
     bool navigateToLocation(const QString& path, uint32_t line, uint32_t col);
+    bool navigateBack();
+    bool navigateForward();
+    [[nodiscard]] bool canNavigateBack() const;
+    [[nodiscard]] bool canNavigateForward() const;
+    [[nodiscard]] std::size_t navHistorySize() const { return navHistory_.size(); }
+    void recordNavigationPoint(const QString& path, uint32_t line, uint32_t col);
     ipc::ProximityResult refreshProximity(const QString& path, uint32_t byteOffset);
     void updateStatusBar(uint64_t transportKernelUs, uint64_t transportRttUs);
     void recordOperationDuration(const QString& opName, uint64_t durationUs);
@@ -1142,6 +1186,10 @@ public:
     [[nodiscard]] dock::DockWorkspaceHost* dockHost() const { return dockHost_; }
     [[nodiscard]] WelcomeSurface* welcomeSurface() const { return welcomeSurface_; }
     [[nodiscard]] ActivityRail* activityRail() const { return activityRail_; }
+    [[nodiscard]] wright::daily::WrightArtifactsPanel* artifactsPanel() const { return artifactsPanel_; }
+    [[nodiscard]] wright::daily::WrightPolicyPanel* policyPanel() const { return policyPanel_; }
+    [[nodiscard]] wright::daily::WrightToolsPanel* toolsPanel() const { return toolsPanel_; }
+    bool openMarkdownPreviewTab(const QString& title, const QString& markdown);
     [[nodiscard]] CommandHeader* commandHeader() const { return commandHeader_; }
     [[nodiscard]] WorkspacePanel* workspacePanel() const { return workspacePanel_; }
     [[nodiscard]] AstProximityPanel* astPanel() const { return astPanel_; }
@@ -1228,10 +1276,13 @@ private:
     [[nodiscard]] EditorTabPage* editorPageForPanel(const QString& panelId) const;
     void ensureWelcomePanelSync();
     void syncUiToActivePanel();
+    void updateNavigationActions();
     void refreshWelcomeDashboard();
     void dispatchPaletteAction(const QString& actionId);
     [[nodiscard]] QString resolveWorkspacePath(const QString& path) const;
+public:
     [[nodiscard]] static QString findKernelBinaryPath();
+private:
 
     QString socketPath_;
     QString workspaceRoot_;
@@ -1245,7 +1296,11 @@ private:
     std::map<QString, QString> surfaceIdToPanelId_;           // surfaceId -> panelId
     std::vector<QPointer<WrightMainWindow>> secondaryWindows_;
     wright::rde::RdeSessionsPanel* rdeSessionsPanel_{nullptr};
+    wright::mde::WrightMdePanel* mdePanel_{nullptr};
     wright::cicd::CiCdPanel* cicdPanel_{nullptr};
+    wright::daily::WrightArtifactsPanel* artifactsPanel_{nullptr};
+    wright::daily::WrightPolicyPanel* policyPanel_{nullptr};
+    wright::daily::WrightToolsPanel* toolsPanel_{nullptr};
     QString kernelVersion_{QStringLiteral("unknown")};
     ipc::WrightKernelClient client_;
     QProcess* ownedDaemon_{nullptr};
@@ -1317,6 +1372,13 @@ private:
     QAction* gotoDefAct_{nullptr};
     QAction* peekDefAct_{nullptr};
     QAction* quickFixAct_{nullptr};
+    QAction* navBackAct_{nullptr};
+    QAction* navForwardAct_{nullptr};
+
+    std::vector<NavLocation> navHistory_;
+    int navHistoryIdx_{-1};
+    bool navInProgress_{false};
+    static constexpr std::size_t kMaxNavHistory = 128;
 
     wright::intel::CompletionPopup* completionPopup_{nullptr};
     wright::intel::HoverCard* hoverCard_{nullptr};

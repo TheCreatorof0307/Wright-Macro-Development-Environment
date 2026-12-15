@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(wright_sde VERSION 2.3.0 LANGUAGES C CXX)
+project(wright_sde VERSION 4.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,11 +8,20 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(WRIGHT_ENABLE_AGENTS "Enable optional synthesis plugin loader" OFF)
 
-add_link_options(-fuse-ld=lld)
+add_link_options(-fuse-ld=lld -Wl,-z,relro,-z,now -Wl,-z,noexecstack)
+
+set(WRIGHT_HARDENING_FLAGS
+    -fstack-protector-strong
+    -fstack-clash-protection
+    -fcf-protection=full
+    $<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-D_FORTIFY_SOURCE=3>
+)
 
 find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Widgets Network Sql)
 find_package(Qt6 6.12 QUIET COMPONENTS Svg)
 find_package(Qt6 6.12 QUIET COMPONENTS Pdf)
+find_path(BLAKE3_INCLUDE_DIR NAMES blake3.h REQUIRED)
+find_library(BLAKE3_LIBRARY NAMES blake3 REQUIRED)
 set(CMAKE_AUTOMOC ON)
 
 add_library(wright_abi INTERFACE)
@@ -26,17 +35,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.hpp"
     )
-    target_include_directories(wright_ipc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui/src")
-    target_compile_options(wright_ipc PRIVATE -Wall -Wextra -Werror)
-    target_link_libraries(wright_ipc PUBLIC wright_abi Qt6::Core Qt6::Network)
+    target_include_directories(wright_ipc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/ui/src" "${BLAKE3_INCLUDE_DIR}")
+    target_compile_options(wright_ipc PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
+    target_link_libraries(wright_ipc PUBLIC wright_abi Qt6::Core Qt6::Network "${BLAKE3_LIBRARY}")
 
     add_executable(wright-ipc-test
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/kernel_client.hpp"
     )
     target_compile_definitions(wright-ipc-test PRIVATE WRIGHT_IPC_TEST_MAIN=1)
-    target_compile_options(wright-ipc-test PRIVATE -Wall -Wextra -Werror)
-    target_link_libraries(wright-ipc-test PRIVATE wright_abi Qt6::Core Qt6::Network)
+    target_include_directories(wright-ipc-test PRIVATE "${BLAKE3_INCLUDE_DIR}")
+    target_compile_options(wright-ipc-test PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
+    target_link_libraries(wright-ipc-test PRIVATE wright_abi Qt6::Core Qt6::Network "${BLAKE3_LIBRARY}")
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
@@ -53,13 +63,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_rde_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_rde_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_mde_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_mde_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_artifacts_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_artifacts_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_policy_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_policy_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_tools_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_tools_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cicd_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cicd_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
     )
-    target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror)
+    target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
     target_compile_definitions(wright-ui PRIVATE
         WRIGHT_HAS_QT_SVG=$<BOOL:${Qt6Svg_FOUND}>
         WRIGHT_HAS_QT_PDF=$<BOOL:${Qt6Pdf_FOUND}>

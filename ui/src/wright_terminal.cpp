@@ -2,8 +2,10 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QFontMetricsF>
 #include <QKeyEvent>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWheelEvent>
@@ -24,6 +26,11 @@ constexpr std::array<uint32_t, 16> kAnsi16Rgb = {
 
 QColor rgbColor(uint32_t rgb) {
     return QColor((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+}
+
+bool isTermWordChar(char32_t cp) {
+    if (cp == U'_' || cp == U'-' || cp == U'.') return true;
+    return QChar::isLetterOrNumber(cp);
 }
 
 std::vector<int> splitCsiParams(const QString& raw, bool& outPrivate, char32_t& outInter) {
@@ -57,7 +64,7 @@ WrightTerminalWidget::WrightTerminalWidget(QWidget* parent)
     setAttribute(Qt::WA_OpaquePaintEvent);
     setMouseTracking(true);
 
-    font_ = QFont(QStringLiteral("JetBrains Mono"), 10);
+    font_ = QFont(QStringLiteral("JetBrains Mono"), fontPt_);
     font_.setStyleHint(QFont::Monospace);
     updateMetrics();
 
@@ -91,7 +98,7 @@ TermCell WrightTerminalWidget::blankCell() const {
 }
 
 QColor WrightTerminalWidget::resolve256Color(int idx) const {
-    if (idx < 0) return defaultFg_;
+    if (idx < 0 || idx > 255) return defaultFg_;
     if (idx < 16) return rgbColor(kAnsi16Rgb[static_cast<std::size_t>(idx)]);
     if (idx < 232) {
         const int n = idx - 16;
@@ -101,7 +108,7 @@ QColor WrightTerminalWidget::resolve256Color(int idx) const {
         auto lvl = [](int v) { return v == 0 ? 0 : 55 + v * 40; };
         return QColor(lvl(r), lvl(g), lvl(b));
     }
-    const int gray = 8 + (idx - 232) * 10;
+    const int gray = std::clamp(8 + (idx - 232) * 10, 0, 255);
     return QColor(gray, gray, gray);
 }
 
@@ -148,24 +155,31 @@ void WrightTerminalWidget::feedRawBytes(const QByteArray& bytes) {
                 utf8Code_ = (utf8Code_ << 6) | (ub & 0x3Fu);
                 --utf8Need_;
                 if (utf8Need_ == 0) {
-                    processCodePoint(static_cast<char32_t>(utf8Code_));
+                    const uint32_t cp = utf8Code_;
+                    const bool valid =
+                        cp >= utf8Min_ && cp <= 0x10FFFFu && !(cp >= 0xD800u && cp <= 0xDFFFu);
+                    processCodePoint(valid ? static_cast<char32_t>(cp) : static_cast<char32_t>(0xFFFD));
                 }
                 continue;
             }
             // Malformed continuation: reset and process current byte normally
             utf8Need_ = 0;
+            utf8Min_ = 0;
             processCodePoint(0xFFFD);
         }
         if (ub < 0x80u) {
             processCodePoint(static_cast<char32_t>(ub));
-        } else if ((ub & 0xE0u) == 0xC0u) {
+        } else if (ub >= 0xC2u && ub <= 0xDFu) {
             utf8Code_ = ub & 0x1Fu;
+            utf8Min_ = 0x80u;
             utf8Need_ = 1;
         } else if ((ub & 0xF0u) == 0xE0u) {
             utf8Code_ = ub & 0x0Fu;
+            utf8Min_ = 0x800u;
             utf8Need_ = 2;
-        } else if ((ub & 0xF8u) == 0xF0u) {
+        } else if (ub >= 0xF0u && ub <= 0xF4u) {
             utf8Code_ = ub & 0x07u;
+            utf8Min_ = 0x10000u;
             utf8Need_ = 3;
         } else {
             processCodePoint(0xFFFD);
@@ -238,7 +252,7 @@ void WrightTerminalWidget::processCodePoint(char32_t cp) {
                 lineFeed();
                 parseState_ = ParseState::Normal;
             } else if (cp == U'c') {
-                clearScreenAndScrollback();
+                resetTerminal();
                 parseState_ = ParseState::Normal;
             } else {
                 parseState_ = ParseState::Normal;
@@ -418,7 +432,18 @@ void WrightTerminalWidget::dispatchCsi(char32_t finalCh) {
                 if (mode == 25) cursorVisible_ = set;
                 else if (mode == 1) appCursorKeys_ = set;
                 else if (mode == 2004) bracketedPaste_ = set;
-                else if (mode == 1049 || mode == 47 || mode == 1047) {
+                else if (mode == 1000) {
+                    mousePressRelease_ = set;
+                    if (!isPtyMouseActive()) ptyMouseButton_ = -1;
+                } else if (mode == 1002) {
+                    mouseButtonMotion_ = set;
+                    if (!isPtyMouseActive()) ptyMouseButton_ = -1;
+                } else if (mode == 1003) {
+                    mouseAnyMotion_ = set;
+                    if (!isPtyMouseActive()) ptyMouseButton_ = -1;
+                } else if (mode == 1006) {
+                    mouseSgrMode_ = set;
+                } else if (mode == 1049 || mode == 47 || mode == 1047) {
                     if (mode == 1049 && set) {
                         savedRow_ = curRow_;
                         savedCol_ = curCol_;
@@ -430,55 +455,80 @@ void WrightTerminalWidget::dispatchCsi(char32_t finalCh) {
         return;
     }
 
+    // Enforce grid invariants before any cursor arithmetic or cell indexing.
+    const int maxRow = std::max(0, static_cast<int>(rows_) - 1);
+    const int maxCol = std::max(0, static_cast<int>(cols_) - 1);
+    curRow_ = std::clamp(curRow_, 0, maxRow);
+    curCol_ = std::clamp(curCol_, 0, maxCol);
+    scrollTop_ = std::clamp(scrollTop_, 0, maxRow);
+    scrollBottom_ = std::clamp(scrollBottom_, scrollTop_, maxRow);
+
+    auto pClamped = [&](std::size_t idx, int def, int cap) -> int {
+        const int v = p(idx, def);
+        return std::clamp(v, 1, std::max(1, cap));
+    };
+
     switch (finalCh) {
-        case U'A':
-            curRow_ = std::max(scrollTop_, curRow_ - p(0, 1));
+        case U'A': {
+            const int64_t next = static_cast<int64_t>(curRow_) - pClamped(0, 1, static_cast<int>(rows_));
+            curRow_ = static_cast<int>(std::clamp<int64_t>(next, scrollTop_, maxRow));
             wrapPending_ = false;
             break;
-        case U'B':
-            curRow_ = std::min(scrollBottom_, curRow_ + p(0, 1));
+        }
+        case U'B': {
+            const int64_t next = static_cast<int64_t>(curRow_) + pClamped(0, 1, static_cast<int>(rows_));
+            curRow_ = static_cast<int>(std::clamp<int64_t>(next, 0, scrollBottom_));
             wrapPending_ = false;
             break;
-        case U'C':
-            curCol_ = std::min<int>(static_cast<int>(cols_) - 1, curCol_ + p(0, 1));
+        }
+        case U'C': {
+            const int64_t next = static_cast<int64_t>(curCol_) + pClamped(0, 1, static_cast<int>(cols_));
+            curCol_ = static_cast<int>(std::clamp<int64_t>(next, 0, maxCol));
             wrapPending_ = false;
             break;
-        case U'D':
-            curCol_ = std::max(0, curCol_ - p(0, 1));
+        }
+        case U'D': {
+            const int64_t next = static_cast<int64_t>(curCol_) - pClamped(0, 1, static_cast<int>(cols_));
+            curCol_ = static_cast<int>(std::clamp<int64_t>(next, 0, maxCol));
             wrapPending_ = false;
             break;
-        case U'E':
+        }
+        case U'E': {
             curCol_ = 0;
-            curRow_ = std::min(scrollBottom_, curRow_ + p(0, 1));
+            const int64_t next = static_cast<int64_t>(curRow_) + pClamped(0, 1, static_cast<int>(rows_));
+            curRow_ = static_cast<int>(std::clamp<int64_t>(next, 0, scrollBottom_));
             wrapPending_ = false;
             break;
-        case U'F':
+        }
+        case U'F': {
             curCol_ = 0;
-            curRow_ = std::max(scrollTop_, curRow_ - p(0, 1));
+            const int64_t next = static_cast<int64_t>(curRow_) - pClamped(0, 1, static_cast<int>(rows_));
+            curRow_ = static_cast<int>(std::clamp<int64_t>(next, scrollTop_, maxRow));
             wrapPending_ = false;
             break;
+        }
         case U'G':
-            curCol_ = std::clamp(p(0, 1) - 1, 0, static_cast<int>(cols_) - 1);
+            curCol_ = std::clamp(pClamped(0, 1, static_cast<int>(cols_)) - 1, 0, maxCol);
             wrapPending_ = false;
             break;
         case U'd':
-            curRow_ = std::clamp(p(0, 1) - 1, 0, static_cast<int>(rows_) - 1);
+            curRow_ = std::clamp(pClamped(0, 1, static_cast<int>(rows_)) - 1, 0, maxRow);
             wrapPending_ = false;
             break;
         case U'H':
         case U'f':
-            curRow_ = std::clamp(p(0, 1) - 1, 0, static_cast<int>(rows_) - 1);
-            curCol_ = std::clamp(p(1, 1) - 1, 0, static_cast<int>(cols_) - 1);
+            curRow_ = std::clamp(pClamped(0, 1, static_cast<int>(rows_)) - 1, 0, maxRow);
+            curCol_ = std::clamp(pClamped(1, 1, static_cast<int>(cols_)) - 1, 0, maxCol);
             wrapPending_ = false;
             break;
         case U'J': {
             const int mode = params.empty() ? 0 : params[0];
             if (mode == 0) {
-                clearCells(curRow_, curCol_, static_cast<int>(rows_) - 1, static_cast<int>(cols_) - 1);
+                clearCells(curRow_, curCol_, maxRow, maxCol);
             } else if (mode == 1) {
                 clearCells(0, 0, curRow_, curCol_);
             } else if (mode == 2 || mode == 3) {
-                clearCells(0, 0, static_cast<int>(rows_) - 1, static_cast<int>(cols_) - 1);
+                clearCells(0, 0, maxRow, maxCol);
                 if (mode == 3) scrollback_.clear();
                 wrapPending_ = false;
             }
@@ -490,53 +540,68 @@ void WrightTerminalWidget::dispatchCsi(char32_t finalCh) {
             TermCell blank;
             blank.fg = defaultFg_;
             blank.bg = curBg_;
-            const int cs = (mode == 1 || mode == 2) ? 0 : curCol_;
-            const int ce = (mode == 0 || mode == 2) ? static_cast<int>(cols_) - 1 : curCol_;
+            const int cs = std::clamp((mode == 1 || mode == 2) ? 0 : curCol_, 0, maxCol);
+            const int ce = std::clamp((mode == 0 || mode == 2) ? maxCol : curCol_, 0, maxCol);
+            const std::size_t rowOff = static_cast<std::size_t>(curRow_) * cols_;
             for (int c = cs; c <= ce; ++c) {
-                grid[static_cast<std::size_t>(curRow_) * cols_ + static_cast<std::size_t>(c)] = blank;
+                const std::size_t idx = rowOff + static_cast<std::size_t>(c);
+                if (idx < grid.size()) {
+                    grid[idx] = blank;
+                }
             }
             break;
         }
         case U'L':
-            scrollDownRegion(curRow_, scrollBottom_, p(0, 1));
+            scrollDownRegion(curRow_, scrollBottom_, pClamped(0, 1, static_cast<int>(rows_)));
             break;
         case U'M':
-            scrollUpRegion(curRow_, scrollBottom_, p(0, 1));
+            scrollUpRegion(curRow_, scrollBottom_, pClamped(0, 1, static_cast<int>(rows_)));
             break;
         case U'S':
-            scrollUpRegion(scrollTop_, scrollBottom_, p(0, 1));
+            scrollUpRegion(scrollTop_, scrollBottom_, pClamped(0, 1, static_cast<int>(rows_)));
             break;
         case U'T':
-            scrollDownRegion(scrollTop_, scrollBottom_, p(0, 1));
+            scrollDownRegion(scrollTop_, scrollBottom_, pClamped(0, 1, static_cast<int>(rows_)));
             break;
         case U'P': {
-            const int n = std::clamp(p(0, 1), 1, static_cast<int>(cols_) - curCol_);
+            const int remain = std::max(1, static_cast<int>(cols_) - curCol_);
+            const int n = std::clamp(pClamped(0, 1, remain), 1, remain);
             auto& grid = activeGrid();
+            const std::size_t rowOff = static_cast<std::size_t>(curRow_) * cols_;
             for (int c = curCol_; c < static_cast<int>(cols_) - n; ++c) {
-                grid[static_cast<std::size_t>(curRow_) * cols_ + static_cast<std::size_t>(c)] =
-                    grid[static_cast<std::size_t>(curRow_) * cols_ + static_cast<std::size_t>(c + n)];
+                const std::size_t dst = rowOff + static_cast<std::size_t>(c);
+                const std::size_t src = rowOff + static_cast<std::size_t>(c + n);
+                if (dst < grid.size() && src < grid.size()) {
+                    grid[dst] = grid[src];
+                }
             }
-            clearCells(curRow_, static_cast<int>(cols_) - n, curRow_, static_cast<int>(cols_) - 1);
+            clearCells(curRow_, static_cast<int>(cols_) - n, curRow_, maxCol);
             break;
         }
         case U'@': {
-            const int n = std::clamp(p(0, 1), 1, static_cast<int>(cols_) - curCol_);
+            const int remain = std::max(1, static_cast<int>(cols_) - curCol_);
+            const int n = std::clamp(pClamped(0, 1, remain), 1, remain);
             auto& grid = activeGrid();
-            for (int c = static_cast<int>(cols_) - 1; c >= curCol_ + n; --c) {
-                grid[static_cast<std::size_t>(curRow_) * cols_ + static_cast<std::size_t>(c)] =
-                    grid[static_cast<std::size_t>(curRow_) * cols_ + static_cast<std::size_t>(c - n)];
+            const std::size_t rowOff = static_cast<std::size_t>(curRow_) * cols_;
+            for (int c = maxCol; c >= curCol_ + n; --c) {
+                const std::size_t dst = rowOff + static_cast<std::size_t>(c);
+                const std::size_t src = rowOff + static_cast<std::size_t>(c - n);
+                if (dst < grid.size() && src < grid.size()) {
+                    grid[dst] = grid[src];
+                }
             }
-            clearCells(curRow_, curCol_, curRow_, curCol_ + n - 1);
+            clearCells(curRow_, curCol_, curRow_, std::min(maxCol, curCol_ + n - 1));
             break;
         }
         case U'X': {
-            const int n = std::clamp(p(0, 1), 1, static_cast<int>(cols_) - curCol_);
-            clearCells(curRow_, curCol_, curRow_, curCol_ + n - 1);
+            const int remain = std::max(1, static_cast<int>(cols_) - curCol_);
+            const int n = std::clamp(pClamped(0, 1, remain), 1, remain);
+            clearCells(curRow_, curCol_, curRow_, std::min(maxCol, curCol_ + n - 1));
             break;
         }
         case U'r':
-            scrollTop_ = std::clamp(p(0, 1) - 1, 0, static_cast<int>(rows_) - 1);
-            scrollBottom_ = std::clamp(p(1, static_cast<int>(rows_)) - 1, scrollTop_, static_cast<int>(rows_) - 1);
+            scrollTop_ = std::clamp(pClamped(0, 1, static_cast<int>(rows_)) - 1, 0, maxRow);
+            scrollBottom_ = std::clamp(pClamped(1, static_cast<int>(rows_), static_cast<int>(rows_)) - 1, scrollTop_, maxRow);
             curRow_ = 0;
             curCol_ = 0;
             wrapPending_ = false;
@@ -546,8 +611,8 @@ void WrightTerminalWidget::dispatchCsi(char32_t finalCh) {
             savedCol_ = curCol_;
             break;
         case U'u':
-            curRow_ = std::clamp(savedRow_, 0, static_cast<int>(rows_) - 1);
-            curCol_ = std::clamp(savedCol_, 0, static_cast<int>(cols_) - 1);
+            curRow_ = std::clamp(savedRow_, 0, maxRow);
+            curCol_ = std::clamp(savedCol_, 0, maxCol);
             break;
         case U'm':
             applySgr(params);
@@ -627,7 +692,65 @@ void WrightTerminalWidget::clearScreenAndScrollback() {
     scrollOffset_ = 0;
     wrapPending_ = false;
     hasSelection_ = false;
+    selecting_ = false;
     update();
+}
+
+void WrightTerminalWidget::resetTerminal() {
+    curFg_ = defaultFg_;
+    curBg_ = defaultBg_;
+    curAttrs_ = AttrNone;
+    cursorVisible_ = true;
+    altScreen_ = false;
+    appCursorKeys_ = false;
+    bracketedPaste_ = false;
+    mousePressRelease_ = false;
+    mouseButtonMotion_ = false;
+    mouseAnyMotion_ = false;
+    mouseSgrMode_ = false;
+    ptyMouseButton_ = -1;
+    lastPtyMouseCol_ = 0;
+    lastPtyMouseRow_ = 0;
+    scrollTop_ = 0;
+    scrollBottom_ = std::max(0, static_cast<int>(rows_) - 1);
+    savedRow_ = 0;
+    savedCol_ = 0;
+    parseState_ = ParseState::Normal;
+    csiBuf_.clear();
+    oscBuf_.clear();
+    utf8Code_ = 0;
+    utf8Min_ = 0;
+    utf8Need_ = 0;
+    lastDoubleClickTimer_.invalidate();
+    clearScreenAndScrollback();
+}
+
+void WrightTerminalWidget::selectAll() {
+    const int totalHist = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
+    const int lastAbsRow = std::max(0, totalHist + static_cast<int>(rows_) - 1);
+    const int lastCol = std::max(0, static_cast<int>(cols_) - 1);
+    selAnchor_ = {0, 0};
+    selEnd_ = {lastAbsRow, lastCol};
+    selecting_ = false;
+    hasSelection_ = true;
+    syncPrimarySelection();
+    update();
+}
+
+void WrightTerminalWidget::adjustFontSize(int deltaPt) {
+    const int nextPt = std::clamp(fontPt_ + deltaPt, 7, 22);
+    if (nextPt == fontPt_) return;
+    fontPt_ = nextPt;
+    font_.setPointSize(fontPt_);
+    updateMetrics();
+    const uint16_t nc = static_cast<uint16_t>(std::max(20, static_cast<int>((width() - 12.0) / cellW_)));
+    const uint16_t nr = static_cast<uint16_t>(std::max(8, static_cast<int>((height() - 8.0) / cellH_)));
+    resizeGrid(nc, nr);
+    update();
+}
+
+void WrightTerminalWidget::resetFontSize() {
+    adjustFontSize(10 - fontPt_);
 }
 
 TermCell WrightTerminalWidget::cellAt(int row, int col) const {
@@ -654,12 +777,38 @@ QString WrightTerminalWidget::plainScreenText() const {
     return out;
 }
 
+char32_t WrightTerminalWidget::absCellChar(int absRow, int col) const {
+    if (absRow < 0 || col < 0 || col >= static_cast<int>(cols_)) {
+        return U' ';
+    }
+    const int totalHist = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
+    if (absRow < totalHist) {
+        const auto& histRow = scrollback_[static_cast<std::size_t>(absRow)];
+        if (col < static_cast<int>(histRow.size())) {
+            return histRow[static_cast<std::size_t>(col)].ch;
+        }
+        return U' ';
+    }
+    const int gr = absRow - totalHist;
+    const auto& grid = activeGrid();
+    if (gr >= 0 && gr < static_cast<int>(rows_)) {
+        return grid[static_cast<std::size_t>(gr) * cols_ + static_cast<std::size_t>(col)].ch;
+    }
+    return U' ';
+}
+
 std::pair<int, int> WrightTerminalWidget::pointToAbsCell(const QPoint& pos) const {
     const int c = std::clamp(static_cast<int>((pos.x() - 6.0) / cellW_), 0, static_cast<int>(cols_) - 1);
     const int visR = std::clamp(static_cast<int>((pos.y() - 4.0) / cellH_), 0, static_cast<int>(rows_) - 1);
     const int totalHist = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
     const int absRow = std::max(0, totalHist - scrollOffset_ + visR);
     return {absRow, c};
+}
+
+std::pair<int, int> WrightTerminalWidget::pointToVisibleCell1Based(const QPoint& pos) const {
+    const int col1 = std::clamp(static_cast<int>((pos.x() - 6.0) / cellW_) + 1, 1, static_cast<int>(cols_));
+    const int row1 = std::clamp(static_cast<int>((pos.y() - 4.0) / cellH_) + 1, 1, static_cast<int>(rows_));
+    return {col1, row1};
 }
 
 bool WrightTerminalWidget::isCellSelected(int absRow, int col) const {
@@ -671,49 +820,113 @@ bool WrightTerminalWidget::isCellSelected(int absRow, int col) const {
     return cur >= a && cur <= b;
 }
 
-void WrightTerminalWidget::copySelection() {
-    if (!hasSelection_) return;
+QString WrightTerminalWidget::selectedText() const {
+    if (!hasSelection_) return {};
     auto a = selAnchor_;
     auto b = selEnd_;
     if (a > b) std::swap(a, b);
-    const int totalHist = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
-    const auto& grid = activeGrid();
     QString text;
     for (int r = a.first; r <= b.first; ++r) {
         const int cs = (r == a.first) ? a.second : 0;
         const int ce = (r == b.first) ? b.second : static_cast<int>(cols_) - 1;
         QString line;
         for (int c = cs; c <= ce; ++c) {
-            char32_t ch = U' ';
-            if (r < totalHist) {
-                const auto& histRow = scrollback_[static_cast<std::size_t>(r)];
-                if (c < static_cast<int>(histRow.size())) ch = histRow[static_cast<std::size_t>(c)].ch;
-            } else {
-                const int gr = r - totalHist;
-                if (gr >= 0 && gr < static_cast<int>(rows_) && c < static_cast<int>(cols_)) {
-                    ch = grid[static_cast<std::size_t>(gr) * cols_ + static_cast<std::size_t>(c)].ch;
-                }
-            }
+            const char32_t ch = absCellChar(r, c);
             line.append(QString::fromUcs4(&ch, 1));
         }
         while (line.endsWith(QLatin1Char(' '))) line.chop(1);
         text.append(line);
         if (r < b.first) text.append(QLatin1Char('\n'));
     }
+    return text;
+}
+
+void WrightTerminalWidget::syncPrimarySelection() const {
+    if (!hasSelection_) return;
     if (QClipboard* cb = QApplication::clipboard()) {
-        cb->setText(text);
+        if (cb->supportsSelection()) {
+            const QString text = selectedText();
+            if (!text.isEmpty()) {
+                cb->setText(text, QClipboard::Selection);
+            }
+        }
+    }
+}
+
+void WrightTerminalWidget::copySelection() {
+    if (!hasSelection_) return;
+    const QString text = selectedText();
+    if (QClipboard* cb = QApplication::clipboard()) {
+        cb->setText(text, QClipboard::Clipboard);
+        if (cb->supportsSelection() && !text.isEmpty()) {
+            cb->setText(text, QClipboard::Selection);
+        }
     }
 }
 
 void WrightTerminalWidget::pasteClipboard() {
     if (QClipboard* cb = QApplication::clipboard()) {
-        const QByteArray payload = cb->text().toUtf8();
+        const QByteArray payload = cb->text(QClipboard::Clipboard).toUtf8();
         if (payload.isEmpty()) return;
         if (bracketedPaste_) {
             emit bytesInput("\x1b[200~" + payload + "\x1b[201~");
         } else {
             emit bytesInput(payload);
         }
+    }
+}
+
+void WrightTerminalWidget::pasteSelectionOrClipboard() {
+    if (QClipboard* cb = QApplication::clipboard()) {
+        QString text;
+        if (cb->supportsSelection()) {
+            text = cb->text(QClipboard::Selection);
+        }
+        if (text.isEmpty()) {
+            text = cb->text(QClipboard::Clipboard);
+        }
+        const QByteArray payload = text.toUtf8();
+        if (payload.isEmpty()) return;
+        if (bracketedPaste_) {
+            emit bytesInput("\x1b[200~" + payload + "\x1b[201~");
+        } else {
+            emit bytesInput(payload);
+        }
+    }
+}
+
+void WrightTerminalWidget::sendMouseSequence(
+    int buttonCode,
+    int col1,
+    int row1,
+    Qt::KeyboardModifiers mods,
+    bool release) {
+    int cb = buttonCode;
+    if (mods & Qt::ShiftModifier) cb |= 4;
+    if (mods & Qt::AltModifier) cb |= 8;
+    if (mods & Qt::ControlModifier) cb |= 16;
+
+    if (mouseSgrMode_) {
+        QByteArray seq("\x1b[<", 3);
+        seq.append(QByteArray::number(cb));
+        seq.append(';');
+        seq.append(QByteArray::number(col1));
+        seq.append(';');
+        seq.append(QByteArray::number(row1));
+        seq.append(release ? 'm' : 'M');
+        emit bytesInput(seq);
+        return;
+    }
+
+    if (release) {
+        cb = (cb & ~3) | 3;
+    }
+    if (col1 >= 1 && col1 <= 223 && row1 >= 1 && row1 <= 223) {
+        QByteArray seq("\x1b[M", 3);
+        seq.append(static_cast<char>(32 + (cb & 0x7F)));
+        seq.append(static_cast<char>(32 + col1));
+        seq.append(static_cast<char>(32 + row1));
+        emit bytesInput(seq);
     }
 }
 
@@ -885,15 +1098,97 @@ bool WrightTerminalWidget::focusNextPrevChild(bool) {
 
 void WrightTerminalWidget::mousePressEvent(QMouseEvent* event) {
     setFocus(Qt::MouseFocusReason);
+    const auto mods = event->modifiers();
+
+    if (isPtyMouseActive() && !(mods & Qt::ShiftModifier)) {
+        int btn = -1;
+        if (event->button() == Qt::LeftButton) btn = 0;
+        else if (event->button() == Qt::MiddleButton) btn = 1;
+        else if (event->button() == Qt::RightButton) btn = 2;
+        if (btn >= 0) {
+            const auto [col1, row1] = pointToVisibleCell1Based(event->pos());
+            ptyMouseButton_ = btn;
+            lastPtyMouseCol_ = col1;
+            lastPtyMouseRow_ = row1;
+            sendMouseSequence(btn, col1, row1, mods, false);
+            event->accept();
+            return;
+        }
+    }
+
     if (event->button() == Qt::LeftButton) {
+        if (lastDoubleClickTimer_.isValid() &&
+            lastDoubleClickTimer_.elapsed() <= QApplication::doubleClickInterval() &&
+            (event->pos() - lastDoubleClickPos_).manhattanLength() <= std::max(8, QApplication::startDragDistance() * 2)) {
+            const int absRow = pointToAbsCell(event->pos()).first;
+            selAnchor_ = {absRow, 0};
+            selEnd_ = {absRow, std::max(0, static_cast<int>(cols_) - 1)};
+            selecting_ = false;
+            hasSelection_ = true;
+            lastDoubleClickTimer_.invalidate();
+            syncPrimarySelection();
+            update();
+            event->accept();
+            return;
+        }
         selecting_ = true;
         hasSelection_ = false;
         selAnchor_ = pointToAbsCell(event->pos());
         selEnd_ = selAnchor_;
         update();
-    } else if (event->button() == Qt::MiddleButton) {
-        pasteClipboard();
+        event->accept();
+        return;
     }
+    if (event->button() == Qt::MiddleButton) {
+        pasteSelectionOrClipboard();
+        event->accept();
+        return;
+    }
+    if (event->button() == Qt::BackButton || event->button() == Qt::ForwardButton) {
+        event->ignore();
+        return;
+    }
+    QWidget::mousePressEvent(event);
+}
+
+void WrightTerminalWidget::mouseDoubleClickEvent(QMouseEvent* event) {
+    setFocus(Qt::MouseFocusReason);
+    if (event->button() != Qt::LeftButton) {
+        QWidget::mouseDoubleClickEvent(event);
+        return;
+    }
+    const auto mods = event->modifiers();
+    if (isPtyMouseActive() && !(mods & Qt::ShiftModifier)) {
+        const auto [col1, row1] = pointToVisibleCell1Based(event->pos());
+        ptyMouseButton_ = 0;
+        lastPtyMouseCol_ = col1;
+        lastPtyMouseRow_ = row1;
+        sendMouseSequence(0, col1, row1, mods, false);
+        event->accept();
+        return;
+    }
+
+    const auto [absRow, clickCol] = pointToAbsCell(event->pos());
+    const int maxCol = std::max(0, static_cast<int>(cols_) - 1);
+    const char32_t target = absCellChar(absRow, clickCol);
+    int c0 = clickCol;
+    int c1 = clickCol;
+    if (target == U' ') {
+        while (c0 > 0 && absCellChar(absRow, c0 - 1) == U' ') --c0;
+        while (c1 < maxCol && absCellChar(absRow, c1 + 1) == U' ') ++c1;
+    } else if (isTermWordChar(target)) {
+        while (c0 > 0 && isTermWordChar(absCellChar(absRow, c0 - 1))) --c0;
+        while (c1 < maxCol && isTermWordChar(absCellChar(absRow, c1 + 1))) ++c1;
+    }
+    selAnchor_ = {absRow, c0};
+    selEnd_ = {absRow, c1};
+    selecting_ = false;
+    hasSelection_ = true;
+    lastDoubleClickTimer_.start();
+    lastDoubleClickPos_ = event->pos();
+    syncPrimarySelection();
+    update();
+    event->accept();
 }
 
 void WrightTerminalWidget::mouseMoveEvent(QMouseEvent* event) {
@@ -901,27 +1196,125 @@ void WrightTerminalWidget::mouseMoveEvent(QMouseEvent* event) {
         selEnd_ = pointToAbsCell(event->pos());
         hasSelection_ = (selEnd_ != selAnchor_);
         update();
+        event->accept();
+        return;
     }
+    if (isPtyMouseActive() && !(event->modifiers() & Qt::ShiftModifier)) {
+        const auto [col1, row1] = pointToVisibleCell1Based(event->pos());
+        if (col1 != lastPtyMouseCol_ || row1 != lastPtyMouseRow_) {
+            if (ptyMouseButton_ >= 0 && (mouseButtonMotion_ || mouseAnyMotion_)) {
+                lastPtyMouseCol_ = col1;
+                lastPtyMouseRow_ = row1;
+                sendMouseSequence(ptyMouseButton_ | 32, col1, row1, event->modifiers(), false);
+            } else if (ptyMouseButton_ < 0 && mouseAnyMotion_) {
+                lastPtyMouseCol_ = col1;
+                lastPtyMouseRow_ = row1;
+                sendMouseSequence(35, col1, row1, event->modifiers(), false);
+            }
+        }
+        event->accept();
+        return;
+    }
+    QWidget::mouseMoveEvent(event);
 }
 
 void WrightTerminalWidget::mouseReleaseEvent(QMouseEvent* event) {
+    if (ptyMouseButton_ >= 0) {
+        int btn = -1;
+        if (event->button() == Qt::LeftButton) btn = 0;
+        else if (event->button() == Qt::MiddleButton) btn = 1;
+        else if (event->button() == Qt::RightButton) btn = 2;
+        if (btn == ptyMouseButton_) {
+            const auto [col1, row1] = pointToVisibleCell1Based(event->pos());
+            ptyMouseButton_ = -1;
+            sendMouseSequence(btn, col1, row1, event->modifiers(), true);
+            event->accept();
+            return;
+        }
+    }
     if (event->button() == Qt::LeftButton && selecting_) {
         selecting_ = false;
         selEnd_ = pointToAbsCell(event->pos());
         hasSelection_ = (selEnd_ != selAnchor_);
+        if (hasSelection_) {
+            syncPrimarySelection();
+        }
         update();
+        event->accept();
+        return;
     }
+    QWidget::mouseReleaseEvent(event);
+}
+
+void WrightTerminalWidget::contextMenuEvent(QContextMenuEvent* event) {
+    if (event->reason() == QContextMenuEvent::Mouse &&
+        isPtyMouseActive() &&
+        !(event->modifiers() & Qt::ShiftModifier)) {
+        event->accept();
+        return;
+    }
+
+    QMenu menu(this);
+    QAction* copyAct = menu.addAction(QStringLiteral("Copy (Ctrl+Shift+C)"), this, &WrightTerminalWidget::copySelection);
+    copyAct->setEnabled(hasSelection_);
+
+    QAction* pasteAct = menu.addAction(QStringLiteral("Paste (Ctrl+Shift+V)"), this, &WrightTerminalWidget::pasteClipboard);
+    if (const QClipboard* cb = QApplication::clipboard()) {
+        pasteAct->setEnabled(!cb->text(QClipboard::Clipboard).isEmpty());
+    } else {
+        pasteAct->setEnabled(false);
+    }
+
+    menu.addAction(QStringLiteral("Select All"), this, &WrightTerminalWidget::selectAll);
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Send Interrupt (Ctrl+C)"), this, [this]() {
+        emit bytesInput(QByteArray("\x03", 1));
+    });
+    menu.addAction(QStringLiteral("Clear Screen && Scrollback"), this, &WrightTerminalWidget::clearScreenAndScrollback);
+    menu.addAction(QStringLiteral("Reset Terminal"), this, &WrightTerminalWidget::resetTerminal);
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Zoom In (Ctrl+Wheel Up)"), this, [this]() { adjustFontSize(1); });
+    menu.addAction(QStringLiteral("Zoom Out (Ctrl+Wheel Down)"), this, [this]() { adjustFontSize(-1); });
+    menu.addAction(QStringLiteral("Reset Zoom"), this, &WrightTerminalWidget::resetFontSize);
+
+    menu.exec(event->globalPos());
+    event->accept();
 }
 
 void WrightTerminalWidget::wheelEvent(QWheelEvent* event) {
-    if (altScreen_) return;
     const int delta = event->angleDelta().y();
+    if (delta == 0) {
+        event->ignore();
+        return;
+    }
+    const auto mods = event->modifiers();
+    if (mods & Qt::ControlModifier) {
+        adjustFontSize(delta > 0 ? 1 : -1);
+        event->accept();
+        return;
+    }
+    if (isPtyMouseActive() && !(mods & Qt::ShiftModifier)) {
+        const auto [col1, row1] = pointToVisibleCell1Based(event->position().toPoint());
+        sendMouseSequence(delta > 0 ? 64 : 65, col1, row1, mods, false);
+        event->accept();
+        return;
+    }
+    if (altScreen_) {
+        // Alternate-scroll mode: translate wheel notches to Up/Down cursor keys for pagers (less/man/etc.)
+        const QByteArray step = (delta > 0)
+                                    ? (appCursorKeys_ ? QByteArray("\x1bOA", 3) : QByteArray("\x1b[A", 3))
+                                    : (appCursorKeys_ ? QByteArray("\x1bOB", 3) : QByteArray("\x1b[B", 3));
+        emit bytesInput(step + step + step);
+        event->accept();
+        return;
+    }
     if (delta > 0) {
         scrollOffset_ = std::min<int>(static_cast<int>(scrollback_.size()), scrollOffset_ + 3);
-    } else if (delta < 0) {
+    } else {
         scrollOffset_ = std::max(0, scrollOffset_ - 3);
     }
     update();
+    event->accept();
 }
 
 void WrightTerminalWidget::resizeEvent(QResizeEvent* event) {
