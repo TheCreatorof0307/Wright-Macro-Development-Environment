@@ -11,6 +11,26 @@ development, operations and cognition environment of the Mallard Company
 stack. It pairs a Rust kernel daemon (`wright-kerneld`), a Qt6 operator
 interface and a Python session toolbox behind one policy and audit model.
 
+## The journey: SDE -> RDE -> MDE
+
+One environment, three eras - all visible in this repository's history:
+
+- **Wright SDE** (v1.x - v2.0.0): the developer-environment era - native
+  GDB/MI debugger, visual Git workbench, VT100 terminal grid, multi-cursor
+  editing, workspace search/replace and custom keymaps.
+- **Wright RDE** (v2.2.0 - v2.3.0, milestones M22/M23): the systems era -
+  atomic surface lifecycle (open/close/force-kill), sovereign transactional
+  CRUD with OCC and trash restore, a full-scale air-gapped CI/CD DAG engine
+  with eventfd wake-up, a vertical control bus, a bare-metal hardware lease
+  allocator, a 10-actor Swarm Merkle-AST WrightVCS and an isolated Ring-1
+  co-processor.
+- **Wright MDE** (v4.0.0): the macro-development era - everything as one
+  governed environment: post-quantum security, the Maia language host,
+  federation and policy, and the Frontier operator interface.
+
+Each era kept the previous one's power and added a layer: tools, then
+systems, then environment.
+
 ## Architecture
 
 ```mermaid
@@ -18,10 +38,8 @@ flowchart LR
     KD[wright-kerneld<br/>Rust daemon]
     UI[Qt6 operator UI<br/>Frontier widgets]
     TB[Session toolbox<br/>Python]
-    BR[Sovereign bridge<br/>COM2 wire]
     KD --> UI
     KD --> TB
-    TB --> BR
     KD -- "policy / intent" --> UI
 ```
 
@@ -38,7 +56,7 @@ flowchart LR
 - **Policy & federation:** `mde_policy.rs`, `mde_twin.rs`,
   `mde_federation.rs`, `workspace_customizations.rs`.
 - **Kernel integration:** `oss_fleet.rs`, `oss_ecosystem.rs`,
-  `oss_vm_bridge.rs` (sovereign bridge engine), `oss_adaptive_env.rs`,
+  `oss_adaptive_env.rs`,
   `oss_metrics_export.rs`, `oss_intent_capability.rs`,
   `oss_state_continuum.rs`, `oss_cognitive_scheduler.rs`,
   `oss_compute_mesh.rs`, `oss_kinematics.rs`.
@@ -54,8 +72,6 @@ flowchart LR
 
 ## Session toolbox (`oss-session/`)
 
-- `wright_oss_com2_bridge.py` - host reference for the sovereign COM2
-  wire protocol (self-test; `--socket` path).
 - `wright_oss_preflight_audit.py` - preflight checks before a session.
 - `wright_oss_doctor.py` - environment diagnostics.
 - `wright_oss_sovereignty_gate.py` - fail-closed sovereignty screening.
