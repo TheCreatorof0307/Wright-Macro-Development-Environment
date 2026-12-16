@@ -235,4 +235,4 @@ VERSION                  Release line
 
 ## License
 
-MIT - see `LICENSE`. Copyright (c) 2026 David Mallard.
+MIT - see `LICENSE`. Copyright (c) 2026 Marius Chua.
