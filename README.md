@@ -9,10 +9,15 @@
 Wright Macro Development Environment (MDE) v4.0.0 is the sovereign
 development, operations and cognition environment of the Mallard Company
 stack. It is not an editor with plugins bolted on: it is a governed system
-in which a long-running Rust daemon owns policy and state, a Qt6 operator
-surface renders it, and a Python toolbox performs field work - all behind
-one audit model. Everything it does is recorded; nothing it does is
-silently best-effort.
+in which a long-running Rust daemon (`wright-kerneld`) owns policy and
+state, a Qt6 operator surface (`wright-ui`) renders it, and a Python
+toolbox performs field work - all behind one audit model. Everything it
+does is recorded; nothing it does is silently best-effort.
+
+The daemon alone is 116,000 lines of Rust across 61 modules; the operator
+UI is 49,000 lines of C++20/Qt6; the session toolbox is 27,000 lines of
+Python. Every layer is real code with real tests, verified by the same
+gate a release must pass.
 
 ## The journey: SDE → RDE → MDE
 
@@ -54,9 +59,9 @@ repository's history contains all three eras.
 
 ```mermaid
 flowchart LR
-    SDE["SDE<br/>System Development Environment<br/><i>an enhanced IDE experience with<br/>deterministic tooling systems,<br/>seamless and powerful logic -<br/>proving grounds</i>"]
-    RDE["RDE<br/>Recursive Development Environment<br/><i>inter-user work<br/>on multiple fields</i>"]
-    MDE["MDE<br/>Macro Development Environment<br/><i>all of that and so much more -<br/>built to handle scale</i>"]
+    SDE["SDE<br/>System Development Environment<br/><i>the proving grounds</i>"]
+    RDE["RDE<br/>Recursive Development Environment<br/><i>inter-user, multi-field</i>"]
+    MDE["MDE<br/>Macro Development Environment<br/><i>built to handle scale</i>"]
     SDE --> RDE --> MDE
 ```
 
@@ -77,38 +82,42 @@ short-context model with retrieval could not hold together in one pass.
 
 ```mermaid
 flowchart TD
-    CLI[Operator CLI / UI launch] --> CFG[Config resolution<br/>explicit path > env > default]
-    CFG --> SUP[Daemon supervisor]
-    SUP --> MON[Monitor fleet<br/>process / ports / connections / filesystem /<br/>users / kernel / resources / logs / cloud edges]
-    SUP --> SOC[Control socket server<br/>peer-credential gated]
-    SUP --> WAL[WAL writer<br/>hash-chain verify on start<br/>append + retention]
-    SUP --> SHM[SHM status writer]
-    SUP --> PGS[PG sync<br/>deprecated - disabled by policy]
-    SOC --> CMD[CLI commands<br/>status / monitors / tail / wal]
-    MON --> SNAP[Monitor snapshots]
-    WAL --> STATE[State + telemetry]
-    SHM --> STATE
-    SNAP --> STATE
-    STATE --> UI[Qt6 operator UI<br/>Frontier widgets]
-    STATE --> POLICY[Policy engine<br/>sovereignty gate]
-    POLICY --> AUD[Audit chain]
-    CMD --> AUD
-    AUD --> RECEIPT[Receipts / manifests]
-    SUP -- "SIGTERM" --> DOWN([Graceful shutdown])
+    CLI[Operator CLI / UI launch] --> RES["Path resolution<br/>flags > XDG runtime + data > checkout data/"]
+    RES --> IDX[Capability indexer<br/>tools classified into tiers<br/>capabilities.db]
+    IDX --> REC[Transaction recovery<br/>replay incomplete .wright/tx]
+    REC --> SHM[Sealed memfd SHM arena<br/>keyed BLAKE3 MAC]
+    SHM --> UDS[Unix-socket RPC server<br/>peer credentials]
+    UDS --> RBAC[RBAC broker<br/>4 actor tiers<br/>keyed BLAKE3 audit chain]
+    RBAC --> WRK[Kernel worker<br/>per-connection state]
+    WRK --> SURF[Surface registry<br/>atomic lifecycle + reaper]
+    WRK --> BUS[Control bus<br/>eventfd zero-poll push]
+    WRK --> SUP[Job supervisor<br/>PTY process groups]
+    WRK --> VCS[WrightVCS<br/>+ 10-actor swarm overlays]
+    WRK --> CI[Air-gapped CI/CD<br/>topological DAG]
+    WRK --> PQ[PQ trust<br/>ML-DSA-65 + TLS 1.3 mesh]
+    WRK --> SENT[Audit sentinel<br/>policy matrix]
+    CI --> WD[--ci-run headless dogfood<br/>receipts + artifacts]
+    UDS -- "SIGTERM / SIGINT / --once" --> DOWN([Graceful shutdown])
 ```
 
-The lifecycle in words: an operator starts the daemon (or the UI, which
-talks to it). Configuration resolves in a fixed order - explicit path
-first, then the environment variable, then the compiled default - so a
-deployment can always be pinned. The supervisor then owns everything:
-it spawns the monitor fleet, the control socket, the append-only WAL
-writer (which verifies its hash chain before accepting a single new
-entry and prunes only after a successful verification), the shared-memory
-status writer, and the PostgreSQL sync loop, which is disabled by policy
-on this deployment. Monitors feed snapshots into shared state; state
-feeds both the operator UI and the policy engine; the policy engine and
-every command line land in the audit chain, whose receipts are the
-record of what happened. SIGTERM unwinds the supervisor gracefully.
+The lifecycle in words: an operator starts the daemon from the CLI or the
+UI. Every path resolves in a fixed order - explicit flag first, then the
+XDG runtime/data directories, then the checkout's own `data/` - so a
+deployment can always be pinned and nothing is tied to one home
+directory. On start the capability indexer classifies the available
+tools into RBAC tiers inside `capabilities.db` (re-indexed when the index
+is stale, or on `--reindex`/`--index-only`), incomplete `.wright/tx`
+transactions from a previous crash are replayed, and the daemon creates a
+sealed memfd shared-memory arena with a per-boot keyed BLAKE3 MAC.
+It then serves a Unix-domain socket: each connection is admitted through
+the RBAC broker, whose audit ledger is a keyed hash chain over every
+event. Workers expose the surface registry (atomic open/close/force-kill
+with a deterministic reaper), the eventfd control bus, the PTY job
+supervisor, the WrightVCS and swarm overlays, the air-gapped CI/CD DAG
+engine, post-quantum trust and the audit sentinel. The CI engine can also
+run headless via `wright-kerneld --ci-run <workspace>`, which is how the
+repository gates itself. `SIGTERM`, `SIGINT` or `--once` unwind the
+server gracefully.
 
 ## Architecture
 
@@ -124,57 +133,160 @@ flowchart LR
 
 | Layer | Path | Language | Role |
 |---|---|---|---|
-| Daemon core | `crates/wright-kerneld/` | Rust (+ `pq_shim.c`) | Long-running supervisor: policy, federation, kernel integration, audit |
-| Operator UI | `ui/` | C++20 / Qt6 | Live Frontier widgets, tools panels, event-bus inspector |
-| Session toolbox | `oss-session/` | Python 3 | Probes, preflight audits, benchmarks, doctor |
-| Automation | `scripts/` | Python / shell | Release verification, artifact checks |
-| CI/CD | `.github/` | YAML | Frontier CI/CD workflows |
+| Daemon core | `crates/wright-kerneld/` | Rust (+ `pq_shim.c`) | Long-running supervisor: RBAC, policy, VCS, CI/CD, PQ trust, audit |
+| Operator UI | `ui/` | C++20 / Qt6 | Live Frontier widgets, tools panels, docking, terminal, event-bus inspector |
+| Session toolbox | `oss-session/` | Python 3 (stdlib) | Probes, preflight audits, benchmarks, doctor, desktop/container launchers |
+| Automation | `scripts/` | Python / shell | CI gate, release build and verification |
+| CI/CD | `.github/` | YAML | Frontier CI and tag-driven release workflows |
 
 The daemon is the brain stem: every other component either reads its
 state or asks it to act. The UI is a pure view-plus-intent surface - it
 renders Frontier widgets (zero-poll live views of the event bus,
-metrics, paradigms and workspaces) and sends intents back. The session
-toolbox is the field kit: probes that ask live services what they think,
-preflight audits that refuse to start a session in a bad state, benches
-that keep performance honest.
+metrics, paradigms and workspaces) and sends intents back over the
+framed Unix-socket protocol. The session toolbox is the field kit:
+probes that ask live services what they think, preflight audits that
+refuse to start a session in a bad state, benches that keep performance
+honest.
 
 ## `wright-kerneld` module map (verified inventory)
 
-- **Policy & federation:** `mde_policy.rs` (the policy engine that every
-  action passes through), `mde_twin.rs` (digital twin of the deployment -
-  a model of reality kept in step), `mde_federation.rs` (multi-node
-  federation), `workspace_customizations.rs` (per-workspace settings).
-- **Kernel integration:** `oss_fleet.rs` (the fleet model),
-  `oss_ecosystem.rs` (component wiring), `oss_adaptive_env.rs` (adaptive
-  environment profiles; the operator-model stream), `oss_metrics_export.rs`,
-  `oss_intent_capability.rs` (intent -> capability mapping),
-  `oss_state_continuum.rs`, `oss_cognitive_scheduler.rs`,
-  `oss_compute_mesh.rs`, `oss_kinematics.rs`.
-- **SEI interface:** `oss_konektika_feeder.rs` (credential-blocking
-  ingest with quality gates), `oss_konektika_stream_telemetry.rs`.
-- **Security & audit:** `integrity.rs` (artifact integrity),
-  `oss_audit_sentinel.rs` (stub/secret sentinel), `mesh_tls.rs` (mesh
-  transport security), `pq_shim.c` (post-quantum shim: ML-DSA-65 /
-  X25519MLKEM768 via the system crypto backend).
-- **Tooling:** `maia_compiler.rs` + `maia_ir.rs` (Maia front-end host),
-  `lsp_mux.rs` (language-server multiplexing), `debugger.rs`,
-  `flight_recorder.rs` (ring-buffer event capture), `git_workbench.rs`,
-  `artifacts.rs`, `cicd.rs`, `modalities.rs`, `crud.rs`, `supervisor.rs`
-  (process supervision), `cli.rs` (command surface; session auth via
-  `WRIGHT_SESSION_TOKEN`).
+61 modules (plus the nested `vcs::bridge` and the inline `wire` codec), grouped by the job they do. Every one is compiled into the
+daemon (`lib.rs` declares them all).
+
+- **Governance & policy:** `mde_policy.rs` (compliance proofs; rule
+  additions, operator decisions and certificates ordered by one exclusive
+  transaction), `policy_matrix.rs` (effective policy resolution -
+  explains constraints, never mints authority), `rbac.rs` (actor identity,
+  capability-tier RBAC and the keyed BLAKE3-MAC hash-chained audit
+  ledger), `quorum.rs` (M-of-N quorum quarantine with role diversity),
+  `modalities.rs` (immutable domain packs; a switch appends an
+  authenticated selection), `workspace_customizations.rs` (read-only
+  discovery and cryptographic inventory of workspace governance rules).
+- **Federation, trust & provenance:** `mde_federation.rs` (append-only
+  SBOM provenance; eligible organizations frozen at proposal time),
+  `pq.rs` (post-quantum provenance receipts), `pq_trust.rs` (ML-DSA-65
+  trust runtime + live PQ TLS 1.3 mesh peering), `mesh_tls.rs`
+  (post-quantum TLS 1.3 transport for the peered mesh), `sync_mesh.rs`
+  (offline-first, transport-independent delta journal; State B is an
+  admission gate), `super_system.rs` (signed release-artifact and
+  telemetry handoff).
+- **Digital twin & resource planning:** `mde_twin.rs` (physical, material
+  and logistics twin with a resilience simulator), `scheduled_tasks.rs`
+  (air-gapped deterministic schedules evaluated against an explicit
+  epoch), `resource_lease.rs` (bare-metal hardware lease allocator with
+  temporal deadlines), `oss_cognitive_scheduler.rs` (thermal- and
+  pressure-adaptive scheduling decisions), `oss_kinematics.rs` (adaptive
+  kinematic primitives from live host pressure).
+- **Runtime core:** `supervisor.rs` (process supervision, PTY job ring,
+  shell-profile discovery), `surfaces.rs` (Ring 0 transactional surface
+  registry and deterministic resource reaper), `shm_mux.rs` (bounded K=16
+  SHM arena multiplexer), `shm_simd.rs` (SIMD frame helpers and MACs),
+  `wright_bus.rs` (vertical control bus with eventfd push and
+  `SCM_RIGHTS`), `ring1_core.rs` (capability-scoped, process-isolated
+  Ring 1 cognitive plane), `ffi_arena.rs` (borrowed FFI buffers and
+  universal parser arena), `registry.rs` (capability registry and
+  confirmation tokens), `workspace_scan.rs` (shared secret-safe workspace
+  scanner, ignore engine, canonical confinement).
+- **Version control & synthesis:** `vcs.rs` (WrightVCS engine),
+  `vcs_bridge.rs` (Git import/export and merge), `swarm_vcs.rs`
+  (10-actor Merkle-AST overlays, N-way structural auto-merge),
+  `swarm_pipeline.rs` (multi-actor DAG orchestrator, runaway containment),
+  `pipeline.rs` (7-stage autonomous synthesis DAG), `synthesis.rs`
+  (quarantined patches, FFI shim synthesis, sandboxed plugin workers),
+  `semantic.rs` (semantic graph and AST queries), `artifacts.rs`
+  (signed artifact heads), `flight_recorder.rs` (deterministic execution
+  journal and standby recovery).
+- **Developer surface & tooling:** `cli.rs` (the operator CLI),
+  `lsp_mux.rs` (air-gapped stdio LSP multiplexer + code intelligence),
+  `debugger.rs` (GDB/MI3 supervisor), `git_workbench.rs` (offline Git
+  workbench, blame, search/replace), `maia_compiler.rs` and
+  `maia_ir.rs` (Maia compiler, disassembler and symbol/contract graph),
+  `crud.rs` (transactional workspace CRUD with OCC and trash restore),
+  `cicd.rs` (air-gapped CI/CD DAG executor), `integrity.rs` (ECC scrub,
+  air-gap probes, type enforcement).
+- **Operator model & environment:** `oss_adaptive_env.rs` (sovereign
+  operator model and evolving desktop environment), `oss_ecosystem.rs`
+  (ecosystem intelligence aggregator), `oss_fleet.rs` (fleet + live
+  QEMU A/B OTA), `oss_intent_capability.rs` (intent-native scoped
+  capability leases), `oss_live_fabric.rs` (live local ecosystem
+  fabric), `oss_metrics_export.rs` (OpenMetrics 1.0 formatter),
+  `oss_nls.rs` and `oss_nls_v2_router.rs` (natural-language intent
+  compilation, fail-closed), `oss_sentinel.rs` (never-sleeping security
+  and resource sentinel), `oss_sovereign_workflow.rs` (multi-engine
+  intent-graph orchestrator), `oss_state_continuum.rs` (Merkle workspace
+  continuum and time-travel state), `oss_sys_governor.rs` (procfs/sysfs
+  and cgroup v2 governor), `oss_telemetry_bridge.rs` (substrate
+  telemetry), `oss_compute_mesh.rs` (cgroup-v2 compute mesh
+  orchestrator).
+- **Immune & external-system integration:** `oss_tensa_immune.rs`
+  (read-only immune posture aggregation), `oss_konektika_feeder.rs`
+  (sanctioned, credential-blocking SEI ingest), `oss_konektika_native.rs`
+  (native synthesis, NLG health, governance, SSE bridge),
+  `oss_konektika_stream_telemetry.rs` (read-only SEI telemetry),
+  `oss_saasdex_bridge.rs` (fixed-point ledger bridge),
+  `oss_audit_sentinel.rs` (anti-hallucination source auditor with a
+  tamper-evident receipt chain), `oss_wros_v2.rs` (signed handoff wire
+  image, ML-DSA-65 packer and structural verifier).
+- **Wire format:** `wire` (inside `lib.rs`): the framed message codec
+  (`MsgValue` maps/arrays/scalars) shared by daemon, CLI and UI.
+
+## Operator surfaces
+
+### CLI (`wright-kerneld <command>`)
+
+Global flags: `--socket <path>`, `--json`. Commands:
+
+| Command | Purpose |
+|---|---|
+| `ping` | Liveness and version check over the socket |
+| `vcs <init\|snapshot\|diff\|commit\|log\|restore\|merge\|git-export\|git-import\|attest\|reanchor\|reanchor-local>` | WrightVCS operations; `reanchor-local` runs without a daemon |
+| `graph <index\|nhop\|refs>` | Query the semantic/workspace graph |
+| `premise check --path <file> --before <file> --after <file>` | Validate a patch against the premise rules |
+| `enroll-principal --actor-id --role --tier` | Enroll an actor principal (local, signed) |
+| `revoke-principal --principal-id` | Revoke an actor principal through the daemon |
+| `help` / `--help` | Usage |
+
+Daemon flags (no subcommand): `--index-only`, `--reindex`, `--once`,
+`--socket <path>`, `--db <path>`, `--shm <name>`, `--ci-run <workspace>
+[--spec <id>] [--deploy]`.
+
+### Environment
+
+| Variable | Effect |
+|---|---|
+| `XDG_RUNTIME_DIR` | Where the control socket lives (`wright-sde.sock`) |
+| `WRIGHT_SDE_DATA_DIR` | Overrides the `data/` directory (capabilities DB, premise rules, grammars) |
+| `WRIGHT_SDE_DB_PATH` | Overrides the capability database path |
+| `WRIGHT_SDE_PREMISE_PATH` | Overrides the premise-rules path |
+| `WRIGHT_SESSION_TOKEN` | Session authentication token for privileged RPCs |
 
 ## Session toolbox (`oss-session/`)
 
-- `wright_oss_preflight_audit.py` - preflight checks before a session;
-  refuses bad states instead of discovering them mid-work.
-- `wright_oss_doctor.py` - environment diagnostics.
-- `wright_oss_sovereignty_gate.py` - fail-closed sovereignty screening.
-- `wright_oss_manifest.py` - artifact manifest handling.
-- `wright_oss_konektika_probe.py`, `wright_oss_bound_probe.py`,
-  `wright_oss_immune_probe.py` - live service probes.
-- `wright_oss_paradigm_bench.py`, `wright_oss_paradigm_demo.py` - benches
-  and demos.
-- `tests/` - pytest suites for every tool.
+14 standalone, stdlib-first operator tools plus their pytest suites:
+
+- `wright_oss_cli.py` - unified operator CLI (inventory, probes, reports).
+- `wright_oss_doctor.py` - sovereign ecosystem health diagnostics.
+- `wright_oss_preflight_audit.py` - fail-closed static verifier before
+  integration or release (hallucinated endpoints, honeypot dials, raw SEI
+  database writes, production stubs).
+- `wright_oss_sovereignty_gate.py` - fail-closed enforcement of the seven
+  sovereignty invariants.
+- `wright_oss_manifest.py` - artifact attestation manifest.
+- `wright_oss_chain_verify.py` - hash-chain audit verifier.
+- `wright_oss_drift_sentinel.py` - read-only cryptographic drift sentinel.
+- `wright_oss_bench.py` - UDS/IPC and ecosystem latency benchmarks.
+- `wright_oss_paradigm_bench.py` / `wright_oss_paradigm_demo.py` -
+  paradigm attestation and showcase.
+- `wright_oss_immune_probe.py` - read-only immune posture sweep.
+- `wright_oss_konektika_probe.py` - native SEI governance probe.
+- `wright_oss_bound_probe.py` - BOUND tool-gateway probe.
+- `wright_oss_ui_audit.py` - Qt6 UI consistency and decoupling auditor.
+
+Session packaging: `launch_nested_oss_session.sh` (isolated nested
+KWin session under a cgroup scope), `Containerfile` + `build_podman_oss.sh`
+(rootless Podman image), `install_desktop_entry.sh` (XDG desktop
+entries), `smoke_nested_wayland.sh`, `verify_oss_session.sh`, plus
+`maia_examples/` with the sovereign example programs.
 
 ## Security model
 
@@ -186,11 +298,33 @@ that keep performance honest.
 - **Least privilege at the boundary:** local sockets under the
   operator's runtime directory, peer-credential checks on control
   planes, capability masks on VM payloads.
+- **Tiered authority:** RBAC actor roles map onto four capability tiers;
+  unauthenticated requests are denied by default, and every allow/deny is
+  appended to the keyed audit chain.
+
+## System dependencies
+
+`wright-kerneld`'s build script verifies these via `pkg-config` at
+compile time and fails with the exact missing package:
+
+| Dependency | Minimum | Used for |
+|---|---|---|
+| `liburing` | 2.0 | io_uring async I/O |
+| `tree-sitter` | 0.22 | Incremental parsing arena |
+| `libblake3` | 1.5 | Content addressing, chain hashes |
+| `libzstd` | 1.5 | Compressed artifacts |
+| `libgit2` | 1.7 | Git import/export bridge |
+| `openssl` | 3.5 | ML-DSA-65, PQ TLS 1.3 |
+| `lld` | - | Linker (`.cargo/config.toml` passes `-fuse-ld=lld`) |
+
+The Qt6 UI additionally needs CMake >= 3.24, Ninja or Make, and Qt6
+>= 6.12 (Core, Gui, Widgets, Network, Sql; Svg and Pdf optional).
 
 ## Build
 
-Toolchain: Rust stable, CMake 3.20+, Qt6 (Widgets), Python 3.11+.
-Reference machine caps: `-j 2`.
+Toolchain: Rust stable (edition 2024), CMake 3.24+, Qt6 (Widgets),
+Python 3 (3.14 verified on the reference workstation). Reference machine
+caps: `-j 2`.
 
 ```bash
 cargo build --release -j 2                     # daemon
@@ -198,35 +332,65 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 2                       # operator UI
 ```
 
+On the reference workstation, offload build artifacts to the data disk:
+
+```bash
+CARGO_TARGET_DIR=/mnt/kira1/build/wright-sde/cargo cargo build --release -j 2
+```
+
 ## Test
 
 ```bash
-cargo test -j 2
-cd oss-session && python3 -m pytest -q
+cargo test --workspace -j 2 -- --test-threads 2   # daemon + integration tests
+cd oss-session && python3 -m pytest -q            # toolbox suites
+./scripts/ci_gate.sh                              # full offline gate (receipted)
 ```
+
+`scripts/ci_gate.sh` runs the version-consistency stage, the Rust test
+suite (with one documented flake retry), clippy under the repo's warnings
+policy, the Qt UI smoke harness (F1-F23 + H3 + H5) when the UI is built,
+and the `--ci-run` dogfood path. Every run leaves a verbatim receipt and a
+JSON summary under `~/.local/share/wright-sde/ci_receipts/`.
 
 ## Running a session
 
 ```bash
-cargo run --release -- daemon          # 1. daemon
-./build/ui/wright-ui                  # 2. operator UI
+cargo run --release -j 2                      # 1. daemon (serves the UDS)
+./build/wright-ui                             # 2. operator UI (connects to it)
+cargo run --release -- ping                   # or drive it from the CLI
 ```
+
+The UI and CLI resolve the same socket: `$XDG_RUNTIME_DIR/wright-sde.sock`
+unless `--socket` says otherwise.
+
+## CI/CD
+
+`.github/workflows/frontier-ci.yml` runs the same gate on a self-hosted
+runner (it verifies the six system libraries first and fails with the
+exact missing package). `release.yml` runs on `v*` tags: it requires the
+tag to match `VERSION`, runs the gate, builds release binaries, packages a
+deterministic tarball with `SHA256SUMS` and `provenance.json`, verifies the
+bundle, and publishes the GitHub Release. `.github/workflows/codeql.yml`
+runs CodeQL analysis for actions, C/C++, Python and Rust.
 
 ## Provenance and releases
 
-`VERSION` carries the release line (`4.0.0`). Deployment artifacts are
-tracked by SHA-256 manifests; `scripts/` holds the release verification
-that checks deployed binaries against the source that built them.
+`VERSION` carries the release line (`4.0.0`) and is enforced against the
+workspace manifest, the crate manifest and `CMakeLists.txt` by the gate's
+first stage. Deployment artifacts are tracked by SHA-256 manifests;
+`scripts/build_release.py` produces the deterministic release tarball
+(tracked + untracked-but-not-ignored files, runtime state excluded) and
+`scripts/verify_release.py` checks the bundle against its manifest.
 
 ## Repository layout
 
 ```text
-crates/wright-kerneld/   Rust daemon (module map above)
+crates/wright-kerneld/   Rust daemon (61 modules, module map above)
 ui/                      Qt6 C++ operator interface
-oss-session/             Python session tools + pytest suites
-scripts/                 Release / artifact automation
+oss-session/             Python session tools + pytest suites + launchers
+scripts/                 CI gate, release build and verification
 assets/                  Brand marks
-include/ data/           Shared headers and data assets
+include/ data/           Shared headers, premise rules, grammar manifests
 .github/                 CI/CD workflows
 Cargo.toml Cargo.lock     Rust workspace
 CMakeLists.txt           UI build

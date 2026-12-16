@@ -1,4 +1,15 @@
+# Wright MDE workspace build defaults.
+#
+# Parallelism is capped at 2: the reference workstation is a 4-core /
+# 8-thread CPU-only laptop that also runs the live stack, and uncapped
+# builds saturate thermals and starve the daemons. Override per-machine
+# with CARGO_BUILD_JOBS if your hardware allows more.
+#
+# The link step uses lld (see the system-dependencies table in README.md).
+#
+# No target-dir is pinned here: a tracked absolute path would break every
+# other checkout. On PolyARCH, offload builds with:
+#   CARGO_TARGET_DIR=/mnt/kira1/build/wright-sde/cargo cargo build -j 2
 [build]
-target-dir = "/mnt/kira1/build/wright-sde/cargo"
 jobs = 2
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]

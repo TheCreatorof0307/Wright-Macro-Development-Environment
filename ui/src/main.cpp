@@ -6226,7 +6226,7 @@ bool checkNoMnemonicLeaks(QWidget* root, const char* suiteTag) {
 }
 
 int runRealRepoFalsification(const QString& socketPath) {
-    const QString realRepo = QStringLiteral("/home/kira0/wright-sde");
+    const QString realRepo = qEnvironmentVariable("WRIGHT_REPO_ROOT", QStringLiteral("/home/kira0/wright-sde"));
     WrightMainWindow win(socketPath, realRepo);
     win.resize(1440, 900);
     win.show();

@@ -24,8 +24,8 @@ import wright_oss_ui_audit as audit  # noqa: E402
 
 WIDGET = "wright_fixture_widget"
 EMOJI_FACE = "\U0001F600"
-LIVE_UI_DIR = Path("/home/kira0/wright-sde/ui/src")
-LIVE_CMAKE = Path("/home/kira0/wright-sde/CMakeLists.txt")
+LIVE_UI_DIR = Path(__file__).resolve().parents[2] / "ui/src"
+LIVE_CMAKE = Path(__file__).resolve().parents[2] / "CMakeLists.txt"
 
 
 # ---------------------------------------------------------------------------

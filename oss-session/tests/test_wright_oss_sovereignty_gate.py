@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import wright_oss_sovereignty_gate as gate  # noqa: E402
 
-LIVE_ROOT = Path("/home/kira0/wright-sde")
+LIVE_ROOT = Path(__file__).resolve().parents[2]
 
 CLEAN_RUST = """#![forbid(unsafe_code)]
 

@@ -14,6 +14,8 @@ cmake-build-*/
 .DS_Store
 .env
 .env.*
+__pycache__/
+*.py[cod]
 
 # Runtime SQLite state & compiled grammar shared libraries
 data/capabilities.db

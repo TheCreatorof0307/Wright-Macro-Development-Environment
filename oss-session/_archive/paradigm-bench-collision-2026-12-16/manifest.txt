@@ -1,5 +1,0 @@
-17a97e389941a4033f3669b3307b03aa2b65e66f9698bc0d7bfd73391b87f511  wright_oss_paradigm_bench.py
-original_path: /home/kira0/wright-sde/oss-session/wright_oss_paradigm_bench.py
-archived_at: 2026-12-16T13:0x+0800 (collision with a concurrent paradigm worker; P19 restoring its own implementation)
-f73334eaf2a0985a73b184f3e523af2a2e549d8f60e05feca6e3f00b72bbd6f4  tests/test_wright_oss_paradigm_bench.py
-original_path: /home/kira0/wright-sde/oss-session/tests/test_wright_oss_paradigm_bench.py

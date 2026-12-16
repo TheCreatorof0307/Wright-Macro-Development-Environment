@@ -142,6 +142,10 @@ stage_version() {
     fi
     ws="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
     cr="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/wright-kerneld/Cargo.toml | head -n1)"
+    # A crate may inherit the workspace version (`version.workspace = true`).
+    if [[ -z "$cr" ]] && grep -qE '^version\.workspace *= *true' crates/wright-kerneld/Cargo.toml; then
+        cr="$ws"
+    fi
     cm="$(sed -n 's/^project(wright_sde VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n1)"
     say "  VERSION=$vf workspace=$ws crate=$cr cmake=$cm"
     if [[ -z "$vf" ]]; then
@@ -295,10 +299,10 @@ stage_smoke() {
         add_stage smoke-ui SKIP null "$((SECONDS - start))" "wright-ui binary not built"
         return
     fi
-    if [[ "$ROOT" != "/home/kira0/wright-sde" ]]; then
-        say "SKIP smoke-ui (F11 hardcodes real repo path /home/kira0/wright-sde; checkout is $ROOT)"
+    if [[ ! -d "$ROOT/crates" || ! -d "$ROOT/ui" || ! -d "$ROOT/include" ]]; then
+        say "SKIP smoke-ui (F11 needs a full checkout with crates/ ui/ include/; root is $ROOT)"
         add_stage smoke-ui SKIP null "$((SECONDS - start))" \
-            "F11 hardcodes /home/kira0/wright-sde; not runnable from $ROOT"
+            "F11 requires crates/ ui/ include/ under $ROOT"
         return
     fi
     if ! ui_kernel_discoverable "$ui"; then
@@ -307,6 +311,7 @@ stage_smoke() {
         return
     fi
     say "  binary: $ui"
+    export WRIGHT_REPO_ROOT="$ROOT"
     export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
     run_logged 1800 "$ui" --smoke-test
     local rc=$RC

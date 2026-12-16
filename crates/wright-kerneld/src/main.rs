@@ -146,15 +146,64 @@ pub(crate) fn default_socket_path() -> PathBuf {
     {
         return PathBuf::from(rt).join("wright-sde.sock");
     }
-    PathBuf::from("/run/user/1000/wright-sde.sock")
+    // SAFETY: getuid() has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let runtime = PathBuf::from(format!("/run/user/{uid}"));
+    if runtime.is_dir() {
+        return runtime.join("wright-sde.sock");
+    }
+    env::temp_dir().join("wright-sde.sock")
+}
+
+/// Resolve a file under the repository's `data/` directory without baking
+/// one operator's home path into the binary. Order: explicit
+/// `WRIGHT_SDE_DATA_DIR`, then the checkout this binary was built from
+/// (`CARGO_MANIFEST_DIR/../../data`, only when it exists), then
+/// `$XDG_DATA_HOME/wright-sde` / `~/.local/share/wright-sde`.
+fn default_data_path(file: &str) -> PathBuf {
+    if let Ok(dir) = env::var("WRIGHT_SDE_DATA_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join(file);
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+        let candidate = repo_root.join("data").join(file);
+        if candidate.parent().is_some_and(|d| d.is_dir()) {
+            return candidate;
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("wright-sde").join(file);
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local/share/wright-sde")
+            .join(file);
+    }
+    PathBuf::from("data").join(file)
 }
 
 fn default_db_path() -> PathBuf {
-    PathBuf::from("/home/kira0/wright-sde/data/capabilities.db")
+    if let Ok(p) = env::var("WRIGHT_SDE_DB_PATH")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    default_data_path("capabilities.db")
 }
 
 fn default_premise_path() -> PathBuf {
-    PathBuf::from("/home/kira0/wright-sde/data/default.premise.conf")
+    if let Ok(p) = env::var("WRIGHT_SDE_PREMISE_PATH")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    default_data_path("default.premise.conf")
 }
 
 struct CachedCap {
@@ -21060,7 +21109,7 @@ mod tests {
         assert_eq!(as_str(map_get(&rm, "code")), Some("POLICY_BLOCKED"));
 
         // 2. Grammar .so integrity verifier accepts pinned valid repo grammar and rejects tampered/unlisted .so.
-        let good_so = PathBuf::from("/home/kira0/wright-sde/data/grammars/libtree_sitter_rust.so");
+        let good_so = default_data_path("grammars/libtree_sitter_rust.so");
         if good_so.is_file() {
             assert!(
                 wright_kerneld::ffi_arena::verify_grammar_so_integrity(&good_so),

@@ -944,6 +944,12 @@ fn json_bool(text: &str, key: &str) -> Option<bool> {
 
 fn check_governance_health(port: u16) -> Result<(), FeederError> {
     let reply = http_exchange(port, "GET", GOVERNANCE_HEALTH_ROUTE, None).map_err(|error| {
+        // A policy denial (honeypot/denylist port) keeps its own code: it is
+        // refused before any socket exists and must not be relabelled as a
+        // governance failure. Everything else is a governance pre-check miss.
+        if error.code == "POLICY_BLOCKED" {
+            return error;
+        }
         FeederError::new(
             "GOVERNANCE_BLOCKED",
             format!(
@@ -1288,7 +1294,7 @@ mod tests {
             ("wright/env".to_string(), "api_key=abcd1234".to_string()),
             (
                 "wright/key".to_string(),
-                "-----BEGIN PRIVATE KEY-----".to_string(),
+                concat!("-----BEGIN ", "PRIVATE KEY-----").to_string(),
             ),
             ("wright/env".to_string(), "loaded .secrets.env".to_string()),
             ("wright/ok".to_string(), "clean telemetry fact".to_string()),

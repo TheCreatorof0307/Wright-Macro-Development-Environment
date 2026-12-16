@@ -276,6 +276,12 @@ def test_countersign_missing_db_skips(tmp_path):
 
 
 def test_db_connections_use_read_only_uri(tmp_path, monkeypatch):
+    # Build the fixtures before installing the spy: the helpers open their own
+    # (read-write) connections, and only the sentinel's opens are under test.
+    countersign_db = make_countersign_db(tmp_path / "c.db", chain_rows(2))
+    konektika_db = make_konektika_db(tmp_path / "k.db")
+    bi_db = make_bi_db(tmp_path / "bi.db", [(1, "10.00", "0"), (1, "0", "10.00")])
+
     calls = []
     real_connect = sqlite3.connect
 
@@ -284,13 +290,9 @@ def test_db_connections_use_read_only_uri(tmp_path, monkeypatch):
         return real_connect(database, *args, **kwargs)
 
     monkeypatch.setattr(sentinel.sqlite3, "connect", spy)
-    sentinel.verify_countersign_chain(
-        make_countersign_db(tmp_path / "c.db", chain_rows(2))
-    )
-    sentinel.verify_konektika_stage(make_konektika_db(tmp_path / "k.db"))
-    sentinel.verify_saasdex_ledger(
-        make_bi_db(tmp_path / "bi.db", [(1, "10.00", "0"), (1, "0", "10.00")])
-    )
+    sentinel.verify_countersign_chain(countersign_db)
+    sentinel.verify_konektika_stage(konektika_db)
+    sentinel.verify_saasdex_ledger(bi_db)
     assert len(calls) == 3
     for database, uri in calls:
         assert uri is True

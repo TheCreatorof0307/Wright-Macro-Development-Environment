@@ -17,7 +17,7 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly SCRIPT_DIR
 
 readonly DEFAULT_TARGET_DIR="$HOME/.local/share/applications"
-readonly DEFAULT_WORKSPACE="/home/kira0/wright-sde"
+readonly DEFAULT_WORKSPACE="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 
 readonly TEMPLATE_LIVE="$SCRIPT_DIR/wright-oss-v5.desktop.in"
 readonly TEMPLATE_NESTED="$SCRIPT_DIR/wright-oss-v5-nested.desktop.in"

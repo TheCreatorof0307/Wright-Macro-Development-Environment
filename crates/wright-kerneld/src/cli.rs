@@ -919,7 +919,7 @@ fn json_escape(s: &str) -> String {
 
 fn print_usage() {
     println!(
-        "Wright Kernel CLI v0.9.0-alpha\n\
+        "Wright Kernel CLI v{}\n\
          Usage:\n\
            wright-kerneld [--socket <path>] [--db <path>] [--shm <name>] [--once] [--index-only|--reindex]\n\
            wright-kerneld ping [--socket <path>] [--json]\n\
@@ -927,6 +927,7 @@ fn print_usage() {
            wright-kerneld enroll-principal --actor-id <id> --role <role> --tier <0..3> [--secret-out <path>] [--principals-db <path>] [--json]\n\
            wright-kerneld revoke-principal --principal-id <prn_...> [--reason <text>] [--offline] [--principals-db <path>] [--socket <path>] [--json]\n\
            wright-kerneld graph <index|nhop|refs> [args...] [--workspace <dir>] [--socket <path>] [--json]\n\
-           wright-kerneld premise check --path <file> --before <file> --after <file> [--query <sexpr>] [--socket <path>] [--json]"
+           wright-kerneld premise check --path <file> --before <file> --after <file> [--query <sexpr>] [--socket <path>] [--json]",
+        env!("CARGO_PKG_VERSION")
     );
 }

@@ -1,6 +1,6 @@
 //! PolyARCH Operational Substrate Telemetry Bridge (M30, Wright MDE Super System).
 //!
-//! Strictly read-only, air-gap-respecting observation of the three canonical local
+//! Strictly read-only, air-gap-respecting observation of the four canonical local
 //! operational substrates exposed by the PolyARCH control plane:
 //!
 //! | Substrate | Loopback endpoint | Health path |
@@ -8,6 +8,7 @@
 //! | `konektika-go` | `127.0.0.1:8767` | `/api/health` |
 //! | `bound-gateway` | `127.0.0.1:8792` | `/api/bound/health` |
 //! | `nii-orchestrator` | `127.0.0.1:9000` | `/api/v1/health` |
+//! | `saas-dex-enterprise` | `127.0.0.1:8089` | `/health` |
 //!
 //! Hard security invariants:
 //! 1. Read-only: only `HTTP/1.1 GET` is ever emitted, only to `127.0.0.1`, with a
@@ -51,7 +52,7 @@ pub const OSS_STATUS_OFFLINE: &str = "OFFLINE";
 pub const OSS_STATUS_AIRGAP_BLOCKED: &str = "AIRGAP_BLOCKED";
 
 /// Canonical local operational substrates: `(name, host, port, health_path)`.
-pub const OSS_CANONICAL_SUBSTRATES: [(&str, &str, u16, &str); 3] = [
+pub const OSS_CANONICAL_SUBSTRATES: [(&str, &str, u16, &str); 4] = [
     ("konektika-go", OSS_LOOPBACK_HOST, 8767, "/api/health"),
     (
         "bound-gateway",
@@ -64,6 +65,12 @@ pub const OSS_CANONICAL_SUBSTRATES: [(&str, &str, u16, &str); 3] = [
         OSS_LOOPBACK_HOST,
         9000,
         "/api/v1/health",
+    ),
+    (
+        "saas-dex-enterprise",
+        OSS_LOOPBACK_HOST,
+        8089,
+        "/health",
     ),
 ];
 
@@ -473,11 +480,12 @@ mod tests {
 
         assert_eq!(opened, 0, "air-gap mode must open zero sockets");
         assert!(snapshot.airgap_offline);
-        assert_eq!(snapshot.substrates.len(), 3);
+        assert_eq!(snapshot.substrates.len(), 4);
         let expected = [
             ("konektika-go", "127.0.0.1:8767"),
             ("bound-gateway", "127.0.0.1:8792"),
             ("nii-orchestrator", "127.0.0.1:9000"),
+            ("saas-dex-enterprise", "127.0.0.1:8089"),
         ];
         for (substrate, (name, endpoint)) in snapshot.substrates.iter().zip(expected) {
             assert_eq!(substrate.name, name);

@@ -1,7 +1,14 @@
 name: Frontier CI
 
-# Mirrors the local offline gate (scripts/ci_gate.sh) on a hosted runner.
-# The gate is the single source of truth for stage selection and receipts.
+# Mirrors the local offline gate (scripts/ci_gate.sh) on a
+# self-hosted runner. The gate is the single source of truth for stage
+# selection and receipts.
+#
+# The runner must carry the system libraries wright-kerneld's build script
+# requires (see README.md, "System dependencies"): liburing >= 2.0,
+# tree-sitter >= 0.22, libblake3 >= 1.5, libzstd >= 1.5, libgit2 >= 1.7,
+# openssl >= 3.5, plus lld. The "Verify system build dependencies" step
+# fails fast with the exact missing package instead of a build-script panic.
 
 on:
   workflow_call:
@@ -22,8 +29,8 @@ jobs:
     runs-on: self-hosted
     timeout-minutes: 90
     env:
-      # .cargo/config.toml offloads builds to /mnt/kira1 on PolyARCH; a hosted
-      # runner has no such path, so override it here.
+      # Do not inherit a target-dir override from the runner's shell profile;
+      # keep this job's artifacts inside the workspace.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_BUILD_JOBS: "2"
       CARGO_JOBS: "2"
@@ -41,21 +48,42 @@ jobs:
         with:
           workspaces: ". -> target"
 
-      - name: Install required C/C++ linker
+      - name: Install required C/C++ linker (hosted runner only)
         # .cargo/config.toml sets -C link-arg=-fuse-ld=lld.
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends lld
 
-      - name: Install Qt6 UI dependencies (best effort)
+      - name: Verify system build dependencies (self-hosted)
+        # Fails with the exact missing package instead of a build.rs panic.
+        if: runner.environment == 'self-hosted'
+        run: |
+          fail=0
+          for p in liburing tree-sitter libblake3 libzstd libgit2 openssl; do
+            if v="$(pkg-config --modversion "$p" 2>/dev/null)"; then
+              echo "ok: $p $v"
+            else
+              echo "::error::missing system library '$p' (pkg-config)"
+              fail=1
+            fi
+          done
+          command -v lld >/dev/null || { echo "::error::missing linker 'lld'"; fail=1; }
+          exit "$fail"
+
+      - name: Install Qt6 UI dependencies (hosted runner only, best effort)
         # The C++20 Qt6 UI is optional for the gate: the smoke stage records an
         # explicit SKIP when wright-ui cannot be built on this runner.
+        if: runner.environment == 'github-hosted'
         continue-on-error: true
         run: |
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build qt6-base-dev qt6-tools-dev libqt6svg6-dev libblake3-dev
 
-      - name: Warm cargo registry (network allowed during setup)
+      - name: Warm cargo registry
+        # On an air-gapped self-hosted runner the registry cache is already
+        # populated; an offline fetch succeeds when nothing is missing.
+        continue-on-error: true
         run: cargo fetch --locked
 
       - name: Build C++20 Qt6 UI when the runner has Qt >= 6.12 + blake3

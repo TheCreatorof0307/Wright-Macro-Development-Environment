@@ -21,7 +21,7 @@ import pytest
 
 CLI_DIR = Path(__file__).resolve().parent.parent
 CLI_PATH = CLI_DIR / "wright_oss_cli.py"
-LIVE_ROOT = Path("/home/kira0/wright-sde")
+LIVE_ROOT = Path(__file__).resolve().parents[2]
 
 sys.path.insert(0, str(CLI_DIR))
 

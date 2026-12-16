@@ -1,15 +1,13 @@
 # Changelog
 
-Derived from the repository history (git log).
+All notable changes to Wright MDE, derived from the repository history.
+Versions follow the SDE -> RDE -> MDE lineage; the newest section is on top.
 
 ## Unreleased
 
-- v2.x
-- Initial commit
-- Initial commit
 - Preserve remote initial commit as ancestor (tree superseded by MDE)
 - detailed README (architecture, kerneld module map, session tools, security model, build/test/run)
-- license: MIT (Copyright (c) 2026 David Mallard)
+- license: MIT
 - README visuals (banner, Mermaid architecture + WOSB sequence) and plain-language concept explanations
 - Mallard Company logo in README header (assets/mallard-logo.png)
 - correct MDE expansion to Macro Development Environment
@@ -18,6 +16,16 @@ Derived from the repository history (git log).
 - sanitize MDE repo - remove external-project bridge code and its E2E tests
 - Create codeql.yml
 - run all workflows on the self-hosted runner (full system library set present on PolyARCH)
+- derive CHANGELOG from git history
+- How this was built with SubQ Savant (long-context development record)
+- full lifecycle graph (boot -> bring-up -> subsystems -> secure-boot gate -> desktop -> bridge -> governance)
+- MDE-only lifecycle graph + SDE->RDE->MDE evolution graph with canonical definitions
+- journey bullets use canonical SDE/RDE/MDE definitions
+- MDE journey bullet uses canonical definition
+- elaborate journey narrative (SDE proving grounds -> RDE recursion -> MDE scale)
+- elaborate every README section (lifecycle in prose, daemon role, module groups, tooling, security)
+- license: copyright holder Marius Chua
+- repository cleanup, portability and verification pass
 
 ## 4.0.0
 
@@ -34,7 +42,7 @@ Derived from the repository history (git log).
 
 ## 2.1.0
 
-- hardening(v2.1.0): architectural hardening & infrastructure lock — concurrent kernel scheduler, non-blocking Qt6 UI, rollback transactions, RBAC/SHM/audit integrity & crash recovery
+- architectural hardening & infrastructure lock — concurrent kernel scheduler, non-blocking Qt6 UI, rollback transactions, RBAC/SHM/audit integrity & crash recovery
 
 ## 2.0.0
 
@@ -75,4 +83,4 @@ Derived from the repository history (git log).
 
 ## 1.1.0
 
-- release(v1.1.0): Wright SDE Milestone 14 — live Qt6 Wayland UI, kerneld v1.1.0 & verified IPC/ECC/synthesis baseline
+- Wright SDE Milestone 14 — live Qt6 Wayland UI, kerneld v1.1.0 & verified IPC/ECC/synthesis baseline
