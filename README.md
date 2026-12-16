@@ -1,14 +1,10 @@
 # Wright MDE
 
-```text
- __      __    _       _   _
- \ \    / /   (_)     | | | |
-  \ \  / /_ _ _  __ _| |_| |__
-   \ \/ / _` | |/ _` | __| '_ \
-    \  / (_| | | (_| | |_| | | |
-     \/ \__,_|_|\__, |\__|_| |_|
-                |___/  M D E  v4.0.0
-```
+<p align="center">
+  <img src="assets/mallard-logo.png" alt="Mallard Company" width="340">
+</p>
+
+<p align="center"><strong>Wright Meta Development Environment</strong> · v4.0.0</p>
 
 Wright Meta Development Environment (MDE) v4.0.0 - the development,
 operations and cognition environment for the Wright OSS stack. It pairs a
