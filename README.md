@@ -31,6 +31,19 @@ One environment, three eras - all visible in this repository's history:
 Each era kept the previous one's power and added a layer: tools, then
 systems, then environment.
 
+## How this was built with SubQ Savant
+
+This repository was developed in a single long-context session with
+**SubQ Savant** running inside OpenCode - no chunking, no RAG. Savant held
+the whole estate in one conversation (the MDE itself plus the bare-metal
+kernels, the Maia language, the defense stack and the SEI - over 1.5M
+lines across seven trees) and worked directly on it: reading source,
+patching Rust/C/C++/Python/Maia, running builds and QEMU acceptance gates,
+and auditing the results end to end. The context-dependence is real: the
+changes span module boundaries (a VM opcode touched by a checker, a code
+generator, a kernel dispatcher and a Maia program at once), which a
+short-context model with retrieval could not hold together in one pass.
+
 ## Architecture
 
 ```mermaid
