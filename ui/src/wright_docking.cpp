@@ -486,12 +486,30 @@ void DockTabGroup::resizeEvent(QResizeEvent* event) {
     updateHeaderActionButtons();
 }
 
+void DockTabGroup::syncTabStrip() {
+    // QScrollArea only recomputes its scroll range on its own resize or on its
+    // widget's resize - never when tabs are added/removed/retitled. Without
+    // this re-sync the strip keeps its old width while its layout minimum
+    // grows, which makes a starved QHBoxLayout OVERLAP the tab buttons and
+    // leaves the scroll buttons dead against a stale range.
+    if (!tabScrollArea_) return;
+    QWidget* strip = tabScrollArea_->widget();
+    if (!strip) return;
+    if (strip->layout()) strip->layout()->activate();
+    const QSize target = tabScrollArea_->viewport()->size().expandedTo(strip->minimumSizeHint());
+    if (strip->size() != target) {
+        strip->resize(target);
+    }
+    updateHeaderActionButtons();
+}
+
 void DockTabGroup::updateHeaderActionButtons() {
     const bool narrow = (width() > 0 && width() < 340);
-    const bool overflows = tabScrollArea_ &&
-        tabScrollArea_->horizontalScrollBar() &&
-        tabScrollArea_->horizontalScrollBar()->maximum() > 0;
-    const bool showScroll = overflows || panels_.size() > 3;
+    // Overflow is judged from the strip's required width, not from the
+    // scrollbar maximum (which is stale until syncTabStrip runs).
+    const bool overflows = tabScrollArea_ && tabScrollArea_->widget() &&
+        tabScrollArea_->widget()->minimumSizeHint().width() > tabScrollArea_->viewport()->width();
+    const bool showScroll = overflows;
     if (scrollLeftBtn_) scrollLeftBtn_->setVisible(showScroll);
     if (scrollRightBtn_) scrollRightBtn_->setVisible(showScroll);
     if (newTabBtn_) newTabBtn_->setVisible(true);
@@ -650,7 +668,7 @@ int DockTabGroup::addPanel(const DockPanel& panel, bool activate) {
     } else {
         refreshTabActiveStates();
     }
-    updateHeaderActionButtons();
+    syncTabStrip();
     return insertIdx;
 }
 
@@ -684,7 +702,7 @@ std::optional<DockPanel> DockTabGroup::takePanel(const QString& panelId) {
                 }
             }
             refreshTabActiveStates();
-            updateHeaderActionButtons();
+            syncTabStrip();
             if (const DockPanel* ap = activePanel()) {
                 emit currentPanelChanged(this, ap->id);
             } else {
@@ -736,6 +754,7 @@ void DockTabGroup::setPanelTitle(const QString& panelId, const QString& title, c
             panels_[i].title = title;
             if (!tooltip.isEmpty()) panels_[i].tooltip = tooltip;
             tabButtons_[i]->setPanelMeta(panels_[i].title, panels_[i].icon, panels_[i].badgeText, panels_[i].tooltip);
+            syncTabStrip();
             return;
         }
     }
@@ -770,6 +789,7 @@ void DockTabGroup::setPanelBadge(const QString& panelId, const QString& badge) {
         if (panels_[i].id == panelId) {
             panels_[i].badgeText = badge;
             tabButtons_[i]->setPanelMeta(panels_[i].title, panels_[i].icon, panels_[i].badgeText, panels_[i].tooltip);
+            syncTabStrip();
             return;
         }
     }
@@ -1658,6 +1678,12 @@ bool DockWorkspaceHost::restoreLayoutJson(const QByteArray& jsonData) {
     }
     for (FloatingDockWindow* fw : floatingWindows_) {
         if (fw) drainGroup(fw->group());
+    }
+    // Defensive: restoring onto a host with no registered panels would build
+    // empty groups and strand every panel outside the layout. Fail the restore
+    // so the caller's default layout stays intact.
+    if (pool.empty()) {
+        return false;
     }
 
     // Clear old tree/windows cleanly

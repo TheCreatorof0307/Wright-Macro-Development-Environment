@@ -2335,17 +2335,17 @@ WrightMainWindow::WrightMainWindow(
     // Restore the operator's last dock layout; test windows always start from
     // the default and never persist.
     const bool ephemeralSession = qApp->property("wright.ephemeral_session").toBool();
-    // Minimal rollback (2026-12-17): restoring a saved layout can crush panels
-    // far below their minimum sizes when the saved geometry no longer fits the
-    // current window, so restore and auto-save are disabled until the layout
-    // system validates a saved layout before applying it. The code is kept
-    // intact; re-enable by removing the `false &&`.
-    const bool layoutPersistenceEnabled = false;
-    const bool layoutRestored =
-        layoutPersistenceEnabled && !ephemeralSession &&
-        dockHost_->loadNamedLayout(QStringLiteral("last_session"));
-    if (!layoutRestored) {
-        buildDefaultBspLayout();
+    // The default layout is ALWAYS built first: it registers every panel with
+    // the dock host. restoreLayoutJson rebuilds groups only from panels it can
+    // find in its pool, so restoring onto an empty host silently dropped every
+    // unregistered panel - they stayed unmanaged main-window children at their
+    // default ~100px size and crushed their own contents (the "collisions and
+    // overflow" report). Building first, then restoring on top, re-places every
+    // panel the saved layout references and keeps the rest docked.
+    const bool layoutPersistenceEnabled = true;
+    buildDefaultBspLayout();
+    if (layoutPersistenceEnabled && !ephemeralSession) {
+        (void)dockHost_->loadNamedLayout(QStringLiteral("last_session"));
     }
     if (layoutPersistenceEnabled && !ephemeralSession) {
         auto* layoutSaveTimer = new QTimer(this);

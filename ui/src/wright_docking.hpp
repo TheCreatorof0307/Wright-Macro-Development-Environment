@@ -178,6 +178,9 @@ private:
     void showTabContextMenu(const QString& panelId, const QPoint& globalPos);
     void refreshTabActiveStates();
     void updateHeaderActionButtons();
+    /// Recompute the tab strip's scroll range after tab-set or title changes;
+    /// without it a starved strip layout overlaps buttons and scrolling dies.
+    void syncTabStrip();
 
     DockRole defaultRole_{DockRole::Tool};
     bool focused_{false};
