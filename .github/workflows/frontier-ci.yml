@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   frontier-gate:
-    runs-on: ubuntu-latest
+    runs-on: self-hosted
     timeout-minutes: 90
     env:
       # .cargo/config.toml offloads builds to /mnt/kira1 on PolyARCH; a hosted
