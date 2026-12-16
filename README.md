@@ -13,23 +13,41 @@ interface and a Python session toolbox behind one policy and audit model.
 
 ## The journey: SDE → RDE → MDE
 
-One environment, three eras - all visible in this repository's history:
+Three eras of one lineage. Each name records what the environment made
+possible, and each era kept everything the previous one earned.
 
-- **Wright SDE** (v1.x - v2.0.0): System Development Environment - an enhanced IDE experience with deterministic tooling systems, seamless and powerful logic; the proving grounds. It shipped native
-  GDB/MI debugger, visual Git workbench, VT100 terminal grid, multi-cursor
-  editing, workspace search/replace and custom keymaps.
-- **Wright RDE** (v2.2.0 - v2.3.0, milestones M22/M23): Recursive Development Environment - a Development Environment used for inter-user work on multiple fields. It shipped
-  atomic surface lifecycle (open/close/force-kill), sovereign transactional
-  CRUD with OCC and trash restore, a full-scale air-gapped CI/CD DAG engine
-  with eventfd wake-up, a vertical control bus, a bare-metal hardware lease
-  allocator, a 10-actor Swarm Merkle-AST WrightVCS and an isolated Ring-1
-  co-processor.
-- **Wright MDE** (v4.0.0): Macro Development Environment - all of that and so much more, built to handle scale: everything as one
-  governed environment: post-quantum security, the Maia language host,
-  federation and policy, and the Frontier operator interface.
+**Wright SDE (v1.x → v2.0.0) — System Development Environment.**
+The proving grounds: an enhanced IDE experience with deterministic
+tooling systems, seamless and powerful logic. Determinism came first —
+a persistent interactive shell, live diagnostics, async indexing and a
+repaired build pipeline (v1.5.1) — and by v2.0.0 the flagship release
+carried a native GDB/MI debugger, a visual Git workbench, a VT100
+terminal grid, multi-cursor editing, workspace search/replace and custom
+keymaps. The lesson of this era: a development environment must be
+reproducible before it can be powerful.
 
-Each era kept the previous one's power and added a layer: tools, then
-systems, then environment.
+**Wright RDE (v2.2.0 – v2.3.0, milestones M22/M23) — Recursive
+Development Environment.**
+Where the SDE served one operator on one machine, the RDE turned the
+environment on itself: a Development Environment used for inter-user
+work on multiple fields. M22 delivered atomic surface lifecycle
+(open/close/force-kill), sovereign transactional CRUD with optimistic
+concurrency control and trash restore, a full-scale air-gapped CI/CD DAG
+engine and eventfd-based PTY wake-up. M23 went vertical: a control bus
+with eventfd push, a bare-metal hardware lease allocator, a 10-actor
+Swarm Merkle-AST WrightVCS and an isolated Ring-1 co-processor. The
+lesson: multiple users and multiple fields demand isolation and
+concurrency primitives at every layer, not at the edges.
+
+**Wright MDE (v4.0.0) — Macro Development Environment.**
+All of that and so much more, built to handle scale. "Macro" is the
+claim that the unit of work is no longer a file, a field or a machine
+but the whole estate: a Rust kernel daemon supervising the stack, a Qt6
+operator surface, Python session tools, post-quantum security
+(ML-DSA-65 / X25519MLKEM768), the Maia language host, federation across
+nodes and policy over everything. The environment that started as an
+IDE now governs a million-line sovereign stack — and this
+repository's history contains all three eras.
 
 ```mermaid
 flowchart LR
