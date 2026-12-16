@@ -6,10 +6,13 @@
 
 <p align="center"><strong>Wright Macro Development Environment</strong> · v4.0.0</p>
 
-Wright Macro Development Environment (MDE) v4.0.0 - the sovereign
+Wright Macro Development Environment (MDE) v4.0.0 is the sovereign
 development, operations and cognition environment of the Mallard Company
-stack. It pairs a Rust kernel daemon (`wright-kerneld`), a Qt6 operator
-interface and a Python session toolbox behind one policy and audit model.
+stack. It is not an editor with plugins bolted on: it is a governed system
+in which a long-running Rust daemon owns policy and state, a Qt6 operator
+surface renders it, and a Python toolbox performs field work - all behind
+one audit model. Everything it does is recorded; nothing it does is
+silently best-effort.
 
 ## The journey: SDE → RDE → MDE
 
@@ -94,6 +97,19 @@ flowchart TD
     SUP -- "SIGTERM" --> DOWN([Graceful shutdown])
 ```
 
+The lifecycle in words: an operator starts the daemon (or the UI, which
+talks to it). Configuration resolves in a fixed order - explicit path
+first, then the environment variable, then the compiled default - so a
+deployment can always be pinned. The supervisor then owns everything:
+it spawns the monitor fleet, the control socket, the append-only WAL
+writer (which verifies its hash chain before accepting a single new
+entry and prunes only after a successful verification), the shared-memory
+status writer, and the PostgreSQL sync loop, which is disabled by policy
+on this deployment. Monitors feed snapshots into shared state; state
+feeds both the operator UI and the policy engine; the policy engine and
+every command line land in the audit chain, whose receipts are the
+record of what happened. SIGTERM unwinds the supervisor gracefully.
+
 ## Architecture
 
 ```mermaid
@@ -110,32 +126,47 @@ flowchart LR
 |---|---|---|---|
 | Daemon core | `crates/wright-kerneld/` | Rust (+ `pq_shim.c`) | Long-running supervisor: policy, federation, kernel integration, audit |
 | Operator UI | `ui/` | C++20 / Qt6 | Live Frontier widgets, tools panels, event-bus inspector |
-| Session toolbox | `oss-session/` | Python 3 | Bridges, probes, preflight audits, benchmarks, doctor |
+| Session toolbox | `oss-session/` | Python 3 | Probes, preflight audits, benchmarks, doctor |
 | Automation | `scripts/` | Python / shell | Release verification, artifact checks |
 | CI/CD | `.github/` | YAML | Frontier CI/CD workflows |
 
+The daemon is the brain stem: every other component either reads its
+state or asks it to act. The UI is a pure view-plus-intent surface - it
+renders Frontier widgets (zero-poll live views of the event bus,
+metrics, paradigms and workspaces) and sends intents back. The session
+toolbox is the field kit: probes that ask live services what they think,
+preflight audits that refuse to start a session in a bad state, benches
+that keep performance honest.
+
 ## `wright-kerneld` module map (verified inventory)
 
-- **Policy & federation:** `mde_policy.rs`, `mde_twin.rs`,
-  `mde_federation.rs`, `workspace_customizations.rs`.
-- **Kernel integration:** `oss_fleet.rs`, `oss_ecosystem.rs`,
-  `oss_adaptive_env.rs`,
-  `oss_metrics_export.rs`, `oss_intent_capability.rs`,
+- **Policy & federation:** `mde_policy.rs` (the policy engine that every
+  action passes through), `mde_twin.rs` (digital twin of the deployment -
+  a model of reality kept in step), `mde_federation.rs` (multi-node
+  federation), `workspace_customizations.rs` (per-workspace settings).
+- **Kernel integration:** `oss_fleet.rs` (the fleet model),
+  `oss_ecosystem.rs` (component wiring), `oss_adaptive_env.rs` (adaptive
+  environment profiles; the operator-model stream), `oss_metrics_export.rs`,
+  `oss_intent_capability.rs` (intent -> capability mapping),
   `oss_state_continuum.rs`, `oss_cognitive_scheduler.rs`,
   `oss_compute_mesh.rs`, `oss_kinematics.rs`.
 - **SEI interface:** `oss_konektika_feeder.rs` (credential-blocking
   ingest with quality gates), `oss_konektika_stream_telemetry.rs`.
-- **Security & audit:** `integrity.rs`, `oss_audit_sentinel.rs`,
-  `mesh_tls.rs`, `pq_shim.c` (post-quantum shim:
-  ML-DSA-65 / X25519MLKEM768 via the system crypto backend).
+- **Security & audit:** `integrity.rs` (artifact integrity),
+  `oss_audit_sentinel.rs` (stub/secret sentinel), `mesh_tls.rs` (mesh
+  transport security), `pq_shim.c` (post-quantum shim: ML-DSA-65 /
+  X25519MLKEM768 via the system crypto backend).
 - **Tooling:** `maia_compiler.rs` + `maia_ir.rs` (Maia front-end host),
-  `lsp_mux.rs`, `debugger.rs`, `flight_recorder.rs`, `git_workbench.rs`,
-  `artifacts.rs`, `cicd.rs`, `modalities.rs`, `crud.rs`, `supervisor.rs`,
-  `cli.rs` (command surface; session auth via `WRIGHT_SESSION_TOKEN`).
+  `lsp_mux.rs` (language-server multiplexing), `debugger.rs`,
+  `flight_recorder.rs` (ring-buffer event capture), `git_workbench.rs`,
+  `artifacts.rs`, `cicd.rs`, `modalities.rs`, `crud.rs`, `supervisor.rs`
+  (process supervision), `cli.rs` (command surface; session auth via
+  `WRIGHT_SESSION_TOKEN`).
 
 ## Session toolbox (`oss-session/`)
 
-- `wright_oss_preflight_audit.py` - preflight checks before a session.
+- `wright_oss_preflight_audit.py` - preflight checks before a session;
+  refuses bad states instead of discovering them mid-work.
 - `wright_oss_doctor.py` - environment diagnostics.
 - `wright_oss_sovereignty_gate.py` - fail-closed sovereignty screening.
 - `wright_oss_manifest.py` - artifact manifest handling.
@@ -149,7 +180,7 @@ flowchart LR
 
 - **Post-quantum by default:** ML-DSA-65 signatures and X25519MLKEM768 key
   exchange on the wire; BLAKE3 for content addressing and chain hashes.
-- **Fail-closed gates:** sovereignty gate and preflight audit reject
+- **Fail-closed gates:** the sovereignty gate and preflight audit reject
   before work starts; secret-bearing data is blocked at the feeder.
 - **Audit trail:** hash-chained event history; no cloud telemetry.
 - **Least privilege at the boundary:** local sockets under the
@@ -179,8 +210,6 @@ cd oss-session && python3 -m pytest -q
 ```bash
 cargo run --release -- daemon          # 1. daemon
 ./build/ui/wright-ui                  # 2. operator UI
-python3 oss-session/wright_oss_com2_bridge.py \
-  --socket /run/user/1000/wright-oss-com2.sock   # 3. host-side bridge
 ```
 
 ## Provenance and releases
