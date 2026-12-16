@@ -24,7 +24,7 @@ One environment, three eras - all visible in this repository's history:
   with eventfd wake-up, a vertical control bus, a bare-metal hardware lease
   allocator, a 10-actor Swarm Merkle-AST WrightVCS and an isolated Ring-1
   co-processor.
-- **Wright MDE** (v4.0.0): the macro-development era - everything as one
+- **Wright MDE** (v4.0.0): Macro Development Environment - all of that and so much more, built to handle scale: everything as one
   governed environment: post-quantum security, the Maia language host,
   federation and policy, and the Frontier operator interface.
 
