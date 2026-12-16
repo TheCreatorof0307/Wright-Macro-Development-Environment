@@ -44,6 +44,53 @@ changes span module boundaries (a VM opcode touched by a checker, a code
 generator, a kernel dispatcher and a Maia program at once), which a
 short-context model with retrieval could not hold together in one pass.
 
+## Full lifecycle
+
+```mermaid
+flowchart TD
+    subgraph BOOT["Boot"]
+        FW[Firmware: SeaBIOS / UEFI] --> LD[Loader: Multiboot stub / stage1+2 / BOOTX64.EFI]
+        LD --> LM[Long mode + 4 GiB identity map]
+        LM --> BI[Bootinfo handoff<br/>E820 / cmdline / WROS module]
+    end
+    subgraph BRINGUP["Kernel bring-up"]
+        BI --> PG[Paging init + self-test]
+        PG --> HP[Heap arena<br/>reserved frames]
+        HP --> AR[arch: GDT / TSS / IDT<br/>PIC / PIT 100 Hz / PS2]
+        AR --> PT[PIT tick probe]
+    end
+    subgraph SUBSYS["Subsystems (11 suites)"]
+        PT --> EB[Event bus + hash-chained ledger]
+        EB --> R3[Ring-3 hardware isolation]
+        R3 --> UN[Init units / procfs / governor / leases]
+        UN --> VF[VFS + plant + shell]
+        VF --> TG[TENSA guard / NII correlator]
+        TG --> MA[Maia VM + live runtime / UI metrics]
+    end
+    subgraph BUNDLE["Secure boot gate"]
+        BI --> WV{WROS v2 verify<br/>ML-DSA-65 + BLAKE3}
+        WV -- accept --> PL[Ring-2 payload task<br/>Maia load + OTA health]
+        WV -- reject --> RC[Recovery mode]
+    end
+    subgraph DESKTOP["Desktop lifecycle"]
+        MA --> DE[fb init -> desktop init]
+        PL --> DE
+        DE --> WM[Maia WM slot<br/>focus / drag / resize / max]
+        WM --> LOOP[100 Hz world tick<br/>~25 FPS render<br/>input drain]
+        LOOP --> WM
+    end
+    subgraph BRIDGE["Sovereign bridge"]
+        LOOP --> WB[WOSB COM2 client<br/>signed ops rotation]
+        WB --> HB[Host bridge -> kerneld]
+        HB --> AU[Audit chain append]
+    end
+    subgraph GOV["Governance"]
+        AU --> PO[Policy / sovereignty gate]
+        PO --> OP[Operator UI + receipts]
+    end
+    LOOP -- "halt / reboot" --> END([Shutdown or A/B OTA rollback])
+```
+
 ## Architecture
 
 ```mermaid
