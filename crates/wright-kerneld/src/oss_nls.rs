@@ -628,22 +628,31 @@ fn map_clause(clause: &str) -> Result<MappedIntent, String> {
 
     // Workspace layout evolution.
     if word("evolve") && (word("desktop") || word("workspace") || word("layout")) {
-        let mut target = clean_target(tail_after(clause, &lower, "for "));
-        if target.is_empty() {
-            target = if word("desktop") {
-                "desktop".to_string()
-            } else {
-                "workspace".to_string()
-            };
-        }
+        let explicit = clean_target(tail_after(clause, &lower, "for "));
+        // No explicit context evolves to the dominant one. Explicit words are
+        // resolved the same way operator signals are classified, so "for
+        // firmware audit" selects FirmwareAndOss; unknown text is kept as-is
+        // and still fails closed at execution time.
+        let target = if explicit.is_empty() {
+            String::new()
+        } else {
+            crate::oss_adaptive_env::resolve_context_hint(&explicit)
+                .map(|ctx| ctx.as_str().to_string())
+                .unwrap_or(explicit)
+        };
+        let summary = if target.is_empty() {
+            "Evolve workspace layout to the dominant context".to_string()
+        } else {
+            format!("Evolve workspace layout for '{target}'")
+        };
         return Ok(mapped(
             "workspace.evolve_layout",
             KinematicDomain::Workspace,
             1,
             true,
-            target.clone(),
+            target,
             "evolve",
-            format!("Evolve workspace layout for '{target}'"),
+            summary,
         ));
     }
 
@@ -1244,6 +1253,22 @@ mod tests {
         assert_eq!(plan.steps.len(), 1);
         assert_eq!(plan.steps[0].primitive_id, "operator.show_model");
         assert_eq!(plan.steps[0].required_tier, 0);
+    }
+
+    #[test]
+    fn evolve_targets_resolve_to_context_identifiers() {
+        // Free operator words resolve through the same classifier used for
+        // signals, so execution never receives an unparseable context name.
+        let plan = compile_ok("evolve workspace for firmware audit");
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].primitive_id, "workspace.evolve_layout");
+        assert_eq!(plan.steps[0].target_arg, "FirmwareAndOss");
+
+        // Without an explicit context the dominant one is used.
+        let plan = compile_ok("evolve desktop");
+        assert_eq!(plan.steps.len(), 1);
+        assert_eq!(plan.steps[0].primitive_id, "workspace.evolve_layout");
+        assert!(plan.steps[0].target_arg.is_empty());
     }
 
     #[test]

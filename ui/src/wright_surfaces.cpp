@@ -1,4 +1,5 @@
 #include "wright_surfaces.hpp"
+#include "wright_metrics.hpp"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -299,7 +300,7 @@ WrightSurface::WrightSurface(SurfaceKind kind, QString workspaceRoot, QWidget* p
 
     headerBar_ = new QFrame(this);
     headerBar_->setObjectName(QStringLiteral("SurfaceHeaderBar"));
-    headerBar_->setFixedHeight(32);
+    headerBar_->setFixedHeight(wright::theme::scaled(32));
     headerBar_->setStyleSheet(QStringLiteral(
         "#SurfaceHeaderBar { background: #101622; border-bottom: 1px solid #1E293B; }"));
 
@@ -366,13 +367,14 @@ QPushButton* WrightSurface::makeModePill(const QString& text, bool checkable) {
     auto* btn = new QPushButton(text, headerBar_);
     btn->setCheckable(checkable);
     btn->setCursor(Qt::PointingHandCursor);
-    btn->setFixedHeight(22);
+    btn->setFixedHeight(wright::theme::metrics().controlHeight - 2);
     btn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     btn->setStyleSheet(QStringLiteral(
         "QPushButton { background: #161F30; color: #CBD5E1; border: 1px solid #2A374C; "
-        "border-radius: 4px; padding: 1px 7px; font-size: 10px; font-weight: 600; }"
+        "border-radius: 4px; padding: 1px 7px; font-size: %1pt; font-weight: 600; }"
         "QPushButton:hover { border-color: #38BDF8; color: #F8FAFC; }"
-        "QPushButton:checked { background: #13314B; border-color: #38BDF8; color: #38BDF8; }"));
+        "QPushButton:checked { background: #13314B; border-color: #38BDF8; color: #38BDF8; }")
+        .arg(wright::theme::metrics().tinyFontPt()));
     btn->setMinimumWidth(btn->fontMetrics().horizontalAdvance(text) + 16);
     return btn;
 }
@@ -1603,11 +1605,11 @@ DataSurface::DataSurface(QString workspaceRoot, QWidget* parent)
 
     filterEdit_ = new QLineEdit(this);
     filterEdit_->setPlaceholderText(QStringLiteral("Filter..."));
-    filterEdit_->setFixedHeight(22);
-    filterEdit_->setMaximumWidth(180);
+    filterEdit_->setFixedHeight(wright::theme::metrics().controlHeight - 2);
+    filterEdit_->setMaximumWidth(wright::theme::scaled(180));
     filterEdit_->setStyleSheet(QStringLiteral(
         "QLineEdit { background: #0B0F17; color: #E2E8F0; border: 1px solid #2A374C; "
-        "border-radius: 4px; padding: 1px 7px; font-size: 11px; }"));
+        "border-radius: 4px; padding: 1px 7px; font-size: %1pt; }").arg(wright::theme::metrics().smallFontPt()));
 
     statsLabel_ = new QLabel(QStringLiteral("0 items"), this);
     statsLabel_->setTextFormat(Qt::PlainText);
@@ -2397,8 +2399,8 @@ BinaryInspectorSurface::BinaryInspectorSurface(QString workspaceRoot, QWidget* p
 
     offsetJumpEdit_ = new QLineEdit(this);
     offsetJumpEdit_->setPlaceholderText(QStringLiteral("0x0"));
-    offsetJumpEdit_->setFixedHeight(22);
-    offsetJumpEdit_->setFixedWidth(74);
+    offsetJumpEdit_->setFixedHeight(wright::theme::metrics().controlHeight - 2);
+    offsetJumpEdit_->setFixedWidth(wright::theme::scaled(74));
     offsetJumpEdit_->setFont(monoFont(9));
     offsetJumpEdit_->setStyleSheet(QStringLiteral(
         "QLineEdit { background: #0B0F17; color: #E2E8F0; border: 1px solid #2A374C; "

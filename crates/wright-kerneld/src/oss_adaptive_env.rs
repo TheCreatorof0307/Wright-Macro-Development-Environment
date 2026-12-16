@@ -507,10 +507,22 @@ fn valid_signal_kind(kind: &str) -> bool {
 /// matched from most specific (firmware, security, federation, focus) to the
 /// neutral systems/editor default.
 fn classify_signal(signal_kind: &str, subject: &str) -> OperationalContext {
+    classify_signal_opt(signal_kind, subject).unwrap_or(OperationalContext::SystemsKernel)
+}
+
+/// Map an explicit context hint (an exact identifier or free operator words
+/// such as "firmware audit") to a known context without guessing a default.
+pub fn resolve_context_hint(raw: &str) -> Option<OperationalContext> {
+    let trimmed = raw.trim();
+    OperationalContext::from_str_opt(trimmed)
+        .or_else(|| classify_signal_opt("context_hint", trimmed))
+}
+
+fn classify_signal_opt(signal_kind: &str, subject: &str) -> Option<OperationalContext> {
     match signal_kind {
-        "firmware_drill" => return OperationalContext::FirmwareAndOss,
-        "security_audit" => return OperationalContext::SecurityAndAudit,
-        "mde_action" => return OperationalContext::MacroFederation,
+        "firmware_drill" => return Some(OperationalContext::FirmwareAndOss),
+        "security_audit" => return Some(OperationalContext::SecurityAndAudit),
+        "mde_action" => return Some(OperationalContext::MacroFederation),
         _ => {}
     }
     let subject = subject.to_ascii_lowercase();
@@ -523,7 +535,7 @@ fn classify_signal(signal_kind: &str, subject: &str) -> OperationalContext {
         || has("uboot")
         || has("openocd")
     {
-        return OperationalContext::FirmwareAndOss;
+        return Some(OperationalContext::FirmwareAndOss);
     }
     if has("policy")
         || has("sentinel")
@@ -534,7 +546,7 @@ fn classify_signal(signal_kind: &str, subject: &str) -> OperationalContext {
         || has("crowdsec")
         || has("decoy")
     {
-        return OperationalContext::SecurityAndAudit;
+        return Some(OperationalContext::SecurityAndAudit);
     }
     if has("twin")
         || has("federation")
@@ -543,7 +555,7 @@ fn classify_signal(signal_kind: &str, subject: &str) -> OperationalContext {
         || has("artifact")
         || has("mde")
     {
-        return OperationalContext::MacroFederation;
+        return Some(OperationalContext::MacroFederation);
     }
     if has("zen")
         || has("focus")
@@ -551,9 +563,9 @@ fn classify_signal(signal_kind: &str, subject: &str) -> OperationalContext {
         || has("deepflow")
         || has("deep-flow")
     {
-        return OperationalContext::DeepFlowFocus;
+        return Some(OperationalContext::DeepFlowFocus);
     }
-    OperationalContext::SystemsKernel
+    None
 }
 
 fn parse_prewarm(raw: &str) -> Result<Vec<String>, Error> {
@@ -1142,5 +1154,23 @@ mod tests {
             model.evolutions_applied,
             u64::try_from(EVOLUTION_RING + 4).expect("bounded")
         );
+    }
+
+    #[test]
+    fn context_hints_resolve_exact_names_and_operator_words() {
+        assert_eq!(
+            resolve_context_hint("FirmwareAndOss"),
+            Some(OperationalContext::FirmwareAndOss)
+        );
+        assert_eq!(
+            resolve_context_hint("firmware audit"),
+            Some(OperationalContext::FirmwareAndOss)
+        );
+        assert_eq!(
+            resolve_context_hint("deep flow focus"),
+            Some(OperationalContext::DeepFlowFocus)
+        );
+        // Unknown text never guesses a default context.
+        assert_eq!(resolve_context_hint("zzzz not a context"), None);
     }
 }

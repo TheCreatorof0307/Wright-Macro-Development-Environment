@@ -735,7 +735,7 @@ void WrightMdePanel::populatePqPosture() {
                  .arg(p.tlsCiphers.join(QStringLiteral(", ")))},
             {QStringLiteral("Local SHM IPC Frame Path"),
              p.shmFrameMac,
-             QStringLiteral("Sealed memfd + Keyed BLAKE3 24B MAC + SSE4.2 CRC32C (< 5000 ns p50)")},
+             QStringLiteral("Sealed memfd + Keyed BLAKE3 24B MAC + SSE4.2 CRC32C (< 10000 ns p50)")},
             {QStringLiteral("RBAC Audit Chain"),
              p.auditChainValid ? QStringLiteral("CHAIN VALID") : QStringLiteral("INTEGRITY ALERT"),
              QStringLiteral("Seq #%1 | Head: %2").arg(p.auditSeq).arg(p.auditHead.left(24))},

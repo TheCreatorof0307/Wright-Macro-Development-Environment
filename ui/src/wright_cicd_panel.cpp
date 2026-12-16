@@ -1,4 +1,5 @@
 #include "wright_cicd_panel.hpp"
+#include "wright_metrics.hpp"
 
 #include <QAbstractItemView>
 #include <QColor>
@@ -79,19 +80,19 @@ void CiCdPanel::buildUi() {
     actionRow->setSpacing(4);
 
     runCiBtn_ = new QPushButton(QStringLiteral("Run CI"), this);
-    runCiBtn_->setFixedHeight(24);
+    runCiBtn_->setFixedHeight(wright::theme::metrics().controlHeight);
     runCiBtn_->setToolTip(QStringLiteral("Run air-gapped CI DAG (VERIFY_PREMISE -> BUILD -> TEST -> PACKAGE)"));
 
     runCiCdBtn_ = new QPushButton(QStringLiteral("Run CI+CD"), this);
-    runCiCdBtn_->setFixedHeight(24);
+    runCiCdBtn_->setFixedHeight(wright::theme::metrics().controlHeight);
     runCiCdBtn_->setToolTip(QStringLiteral("Run full CI + Tier 3 atomic local CD promotion (.wright/releases/current)"));
 
     cancelBtn_ = new QPushButton(QStringLiteral("Cancel"), this);
-    cancelBtn_->setFixedHeight(24);
+    cancelBtn_->setFixedHeight(wright::theme::metrics().controlHeight);
     cancelBtn_->setEnabled(false);
 
     forceKillBtn_ = new QPushButton(QStringLiteral("Force Kill"), this);
-    forceKillBtn_->setFixedHeight(24);
+    forceKillBtn_->setFixedHeight(wright::theme::metrics().controlHeight);
     forceKillBtn_->setEnabled(false);
     forceKillBtn_->setStyleSheet(QStringLiteral("QPushButton { color: #FCA5A5; }"));
 
@@ -166,7 +167,7 @@ void CiCdPanel::buildUi() {
 
     auto* runsOps = new QHBoxLayout();
     auto* refreshRunsBtn = new QPushButton(QStringLiteral("Refresh History"), runsPage);
-    refreshRunsBtn->setFixedHeight(24);
+    refreshRunsBtn->setFixedHeight(wright::theme::metrics().controlHeight);
     runsOps->addStretch(1);
     runsOps->addWidget(refreshRunsBtn);
     runsLay->addWidget(runsTable_, 1);
@@ -220,9 +221,9 @@ void CiCdPanel::buildUi() {
 
     auto* relOps = new QHBoxLayout();
     rollbackBtn_ = new QPushButton(QStringLiteral("Rollback to Selected"), relPage);
-    rollbackBtn_->setFixedHeight(24);
+    rollbackBtn_->setFixedHeight(wright::theme::metrics().controlHeight);
     auto* refreshRelBtn = new QPushButton(QStringLiteral("Refresh Releases"), relPage);
-    refreshRelBtn->setFixedHeight(24);
+    refreshRelBtn->setFixedHeight(wright::theme::metrics().controlHeight);
     relOps->addWidget(rollbackBtn_);
     relOps->addStretch(1);
     relOps->addWidget(refreshRelBtn);

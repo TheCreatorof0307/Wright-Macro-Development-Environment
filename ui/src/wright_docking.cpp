@@ -1,5 +1,6 @@
 #include "wright_docking.hpp"
 #include "wright_icons.hpp"
+#include "wright_metrics.hpp"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -52,18 +53,22 @@ DockTabButton::DockTabButton(const DockPanel& panel, QWidget* parent)
     setProperty("active", false);
     setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Expanding);
     setCursor(Qt::PointingHandCursor);
+    // Tabs are part of the keyboard path (focus ring in the theme).
+    setFocusPolicy(Qt::StrongFocus);
 
     auto* row = new QHBoxLayout(this);
     row->setContentsMargins(8, 2, closable_ ? 5 : 8, 2);
     row->setSpacing(5);
 
+    const auto m = theme::metrics();
+
     iconLabel_ = new QLabel(this);
     iconLabel_->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
-    iconLabel_->setFixedSize(14, 14);
+    iconLabel_->setFixedSize(m.iconSm, m.iconSm);
 
     titleLabel_ = new QLabel(this);
     titleLabel_->setTextFormat(Qt::PlainText);
-    titleLabel_->setStyleSheet(QStringLiteral("background: transparent; border: none; font-size: 11px; font-weight: 600; color: #94A3B8;"));
+    titleLabel_->setStyleSheet(QStringLiteral("background: transparent; border: none; font-size: %1pt; font-weight: 600; color: #94A3B8;").arg(m.smallFontPt()));
 
     badgeLabel_ = new QLabel(this);
     badgeLabel_->setObjectName(QStringLiteral("DockTabBadge"));
@@ -77,8 +82,9 @@ DockTabButton::DockTabButton(const DockPanel& panel, QWidget* parent)
     if (closable_) {
         closeBtn_ = new QPushButton(this);
         closeBtn_->setObjectName(QStringLiteral("TabCloseBtn"));
-        closeBtn_->setIcon(icons::makeIcon(icons::IconId::CloseX, 10, QColor(0x94, 0xa3, 0xb8)));
-        closeBtn_->setIconSize(QSize(10, 10));
+        closeBtn_->setIcon(icons::makeIcon(
+            icons::IconId::CloseX, std::max(8, m.iconSm - 4), QColor(0x94, 0xa3, 0xb8)));
+        closeBtn_->setIconSize(QSize(std::max(8, m.iconSm - 4), std::max(8, m.iconSm - 4)));
         closeBtn_->setFocusPolicy(Qt::NoFocus);
         row->addWidget(closeBtn_);
         connect(closeBtn_, &QPushButton::clicked, this, [this]() {
@@ -101,7 +107,7 @@ void DockTabButton::setPanelMeta(
         setToolTip(tooltip);
     }
     if (!icon.isNull()) {
-        iconLabel_->setPixmap(icon.pixmap(QSize(14, 14)));
+        iconLabel_->setPixmap(icon.pixmap(QSize(theme::metrics().iconSm, theme::metrics().iconSm)));
         iconLabel_->setVisible(true);
     } else {
         iconLabel_->setVisible(false);
@@ -124,13 +130,43 @@ void DockTabButton::setPanelMeta(
     setMinimumWidth(std::max(48, minW));
 }
 
+void DockTabButton::keyPressEvent(QKeyEvent* event) {
+    switch (event->key()) {
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+        case Qt::Key_Space:
+            emit clicked(panelId_);
+            event->accept();
+            return;
+        case Qt::Key_Delete:
+            if (closable_) {
+                emit closeRequested(panelId_);
+                event->accept();
+                return;
+            }
+            break;
+        case Qt::Key_Left:
+            emit navigateRequested(-1);
+            event->accept();
+            return;
+        case Qt::Key_Right:
+            emit navigateRequested(1);
+            event->accept();
+            return;
+        default:
+            break;
+    }
+    QFrame::keyPressEvent(event);
+}
+
 void DockTabButton::setActive(bool active) {
     active_ = active;
     setProperty("active", active);
     titleLabel_->setStyleSheet(
-        active
-            ? QStringLiteral("background: transparent; border: none; font-size: 11px; font-weight: 700; color: #F8FAFC;")
-            : QStringLiteral("background: transparent; border: none; font-size: 11px; font-weight: 600; color: #94A3B8;"));
+        (active
+             ? QStringLiteral("background: transparent; border: none; font-size: %1pt; font-weight: 700; color: #F8FAFC;")
+             : QStringLiteral("background: transparent; border: none; font-size: %1pt; font-weight: 600; color: #94A3B8;"))
+            .arg(theme::metrics().smallFontPt()));
     style()->unpolish(this);
     style()->polish(this);
     update();
@@ -290,16 +326,18 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
       stack_(new FlexibleStackedWidget(this)) {
     setObjectName(QStringLiteral("DockTabGroup"));
     setProperty("focused", false);
+    // Minimums scale with the font so a large-font operator is never crushed
+    // into a dock too small to read.
     if (defaultRole_ == DockRole::Explorer) {
-        setMinimumWidth(190);
+        setMinimumWidth(theme::scaled(190));
     } else if (defaultRole_ == DockRole::Inspector) {
-        setMinimumWidth(240);
+        setMinimumWidth(theme::scaled(240));
     } else if (defaultRole_ == DockRole::Editor) {
-        setMinimumWidth(260);
-        setMinimumHeight(240);
+        setMinimumWidth(theme::scaled(260));
+        setMinimumHeight(theme::scaled(240));
     } else {
-        setMinimumWidth(180);
-        setMinimumHeight(140);
+        setMinimumWidth(theme::scaled(180));
+        setMinimumHeight(theme::scaled(140));
     }
 
     auto* layout = new QVBoxLayout(this);
@@ -308,7 +346,7 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
 
     auto* hdrBar = new QFrame(this);
     hdrBar->setObjectName(QStringLiteral("DockHeaderBar"));
-    hdrBar->setFixedHeight(32);
+    hdrBar->setFixedHeight(theme::scaled(32));
 
     auto* hdrLayout = new QHBoxLayout(hdrBar);
     hdrLayout->setContentsMargins(0, 0, 6, 0);
@@ -319,7 +357,7 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
     tabScrollArea_->setFrameShape(QFrame::NoFrame);
     tabScrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     tabScrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    tabScrollArea_->setFixedHeight(31);
+    tabScrollArea_->setFixedHeight(theme::scaled(32));
     tabScrollArea_->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
     tabScrollArea_->viewport()->installEventFilter(this);
 
@@ -333,33 +371,34 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
 
     scrollLeftBtn_ = new QPushButton(QStringLiteral("<"), hdrBar);
     scrollLeftBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
-    scrollLeftBtn_->setFixedSize(18, 22);
+    scrollLeftBtn_->setFixedSize(theme::scaled(18), theme::scaled(22));
     scrollLeftBtn_->setFocusPolicy(Qt::NoFocus);
     scrollLeftBtn_->setToolTip(QStringLiteral("Scroll Tabs Left"));
     scrollLeftBtn_->setStyleSheet(
-        QStringLiteral("QPushButton { font-size: 11px; font-weight: 700; color: #94A3B8; padding: 0px; }"
-                       "QPushButton:hover { color: #38BDF8; }"));
+        QStringLiteral("QPushButton { font-size: %1pt; font-weight: 700; color: #94A3B8; padding: 0px; }"
+                       "QPushButton:hover { color: #38BDF8; }").arg(theme::metrics().smallFontPt()));
 
     scrollRightBtn_ = new QPushButton(QStringLiteral(">"), hdrBar);
     scrollRightBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
-    scrollRightBtn_->setFixedSize(18, 22);
+    scrollRightBtn_->setFixedSize(theme::scaled(18), theme::scaled(22));
     scrollRightBtn_->setFocusPolicy(Qt::NoFocus);
     scrollRightBtn_->setToolTip(QStringLiteral("Scroll Tabs Right"));
     scrollRightBtn_->setStyleSheet(
-        QStringLiteral("QPushButton { font-size: 11px; font-weight: 700; color: #94A3B8; padding: 0px; }"
-                       "QPushButton:hover { color: #38BDF8; }"));
+        QStringLiteral("QPushButton { font-size: %1pt; font-weight: 700; color: #94A3B8; padding: 0px; }"
+                       "QPushButton:hover { color: #38BDF8; }").arg(theme::metrics().smallFontPt()));
 
     newTabBtn_ = new QPushButton(QStringLiteral("+"), hdrBar);
     newTabBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
-    newTabBtn_->setFixedSize(22, 22);
+    newTabBtn_->setFixedSize(theme::scaled(22), theme::scaled(22));
     newTabBtn_->setFocusPolicy(Qt::NoFocus);
     newTabBtn_->setToolTip(
         defaultRole_ == DockRole::Tool
             ? QStringLiteral("New Terminal / Surface Tab (Ctrl+Shift+T)")
             : QStringLiteral("New Tab / Surface (Ctrl+N)"));
     newTabBtn_->setStyleSheet(
-        QStringLiteral("QPushButton { font-size: 13px; font-weight: 700; color: #94A3B8; padding: 0px; }"
-                       "QPushButton:hover { color: #38BDF8; }"));
+        QStringLiteral("QPushButton { font-size: %1pt; font-weight: 700; color: #94A3B8; padding: 0px; }"
+                       "QPushButton:hover { color: #38BDF8; }")
+            .arg(theme::metrics().fontPt()));
 
     splitRightBtn_ = new QPushButton(hdrBar);
     splitRightBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
@@ -463,12 +502,13 @@ void DockTabGroup::updateHeaderActionButtons() {
         moreBtn_->setVisible(true);
         if (panels_.size() > 2) {
             moreBtn_->setText(QString::number(static_cast<qulonglong>(panels_.size())));
-            moreBtn_->setFixedWidth(36);
+            moreBtn_->setFixedWidth(theme::scaled(36));
             moreBtn_->setStyleSheet(
-                QStringLiteral("QPushButton { font-size: 10px; font-weight: 700; color: #38BDF8; padding: 0 3px; }"));
+                QStringLiteral("QPushButton { font-size: %1pt; font-weight: 700; color: #38BDF8; padding: 0 3px; }")
+                    .arg(theme::metrics().tinyFontPt()));
         } else {
             moreBtn_->setText(QString());
-            moreBtn_->setFixedWidth(22);
+            moreBtn_->setFixedWidth(theme::scaled(22));
             moreBtn_->setStyleSheet(QString());
         }
     }
@@ -551,7 +591,20 @@ int DockTabGroup::addPanel(const DockPanel& panel, bool activate) {
     const int insertIdx = static_cast<int>(panels_.size());
     panels_.push_back(panel);
     if (panel.widget) {
-        stack_->addWidget(panel.widget);
+        // Every panel root gets a scroll path. The stack is deliberately
+        // allowed to shrink below the panels' minimums (see
+        // FlexibleStackedWidget), so without this a composite panel taller
+        // than its dock is clipped with no way to reach the hidden controls.
+        auto* scroll = new QScrollArea(this);
+        scroll->setObjectName(QStringLiteral("DockPanelScroll"));
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        scroll->setStyleSheet(
+            QStringLiteral("QScrollArea#DockPanelScroll { background: transparent; border: none; }"));
+        scroll->setWidget(panel.widget);
+        stack_->addWidget(scroll);
     }
 
     auto* btn = new DockTabButton(panel, this);
@@ -577,6 +630,20 @@ int DockTabGroup::addPanel(const DockPanel& panel, bool activate) {
     connect(btn, &DockTabButton::dragFinished, this, [this, btn](const QPoint& gp) {
         emit tabDragDropped(this, btn->panelId(), gp);
     });
+    connect(btn, &DockTabButton::navigateRequested, this, [this, btn](int delta) {
+        const auto it = std::find(tabButtons_.begin(), tabButtons_.end(), btn);
+        if (it == tabButtons_.end()) {
+            return;
+        }
+        const int next = static_cast<int>(it - tabButtons_.begin()) + delta;
+        if (next >= 0 && next < static_cast<int>(tabButtons_.size())) {
+            tabButtons_[static_cast<std::size_t>(next)]->setFocus(Qt::OtherFocusReason);
+        }
+    });
+    // Explicit keyboard order: each new tab follows the previous one.
+    if (tabButtons_.size() > 1) {
+        setTabOrder(tabButtons_[tabButtons_.size() - 2], btn);
+    }
 
     if (activate || panels_.size() == 1) {
         (void)setActiveIndex(insertIdx);
@@ -601,7 +668,20 @@ std::optional<DockPanel> DockTabGroup::takePanel(const QString& panelId) {
             btn->deleteLater();
 
             if (taken.widget) {
-                stack_->removeWidget(taken.widget);
+                bool released = false;
+                for (int s = 0; s < stack_->count(); ++s) {
+                    auto* sa = qobject_cast<QScrollArea*>(stack_->widget(s));
+                    if (sa && sa->widget() == taken.widget) {
+                        stack_->removeWidget(sa);
+                        sa->takeWidget();  // release the panel without deleting it
+                        sa->deleteLater();
+                        released = true;
+                        break;
+                    }
+                }
+                if (!released) {
+                    stack_->removeWidget(taken.widget);
+                }
             }
             refreshTabActiveStates();
             updateHeaderActionButtons();

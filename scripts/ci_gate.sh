@@ -281,6 +281,7 @@ ui_kernel_discoverable() { # ui_bin
     dir="$(dirname "$1")"
     [[ -x "$dir/wright-kerneld" ]] && return 0
     [[ -x "$dir/../cargo/release/wright-kerneld" ]] && return 0
+    [[ -x "$dir/../cargo/debug/wright-kerneld" ]] && return 0
     command -v wright-kerneld >/dev/null 2>&1
 }
 

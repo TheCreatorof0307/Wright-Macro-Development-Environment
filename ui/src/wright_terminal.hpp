@@ -60,7 +60,12 @@ public:
     [[nodiscard]] const QString& terminalTitle() const { return termTitle_; }
     [[nodiscard]] QString plainScreenText() const;
     [[nodiscard]] TermCell cellAt(int row, int col) const;
-    [[nodiscard]] QSize sizeHint() const override { return QSize(720, 220); }
+    [[nodiscard]] QSize sizeHint() const override {
+        // Natural size from the live grid and font-derived cell metrics,
+        // so the hint is correct at every DPI and font size.
+        return QSize(static_cast<int>(cols_ * cellW_) + 8,
+                     static_cast<int>(rows_ * cellH_) + 8);
+    }
 
 signals:
     void bytesInput(const QByteArray& bytes);

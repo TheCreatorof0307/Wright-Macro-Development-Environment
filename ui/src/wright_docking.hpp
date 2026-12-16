@@ -3,6 +3,7 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPoint>
@@ -73,11 +74,14 @@ signals:
     void dragStarted(const QString& panelId, const QPoint& globalPos);
     void dragMoved(const QPoint& globalPos);
     void dragFinished(const QPoint& globalPos);
+    /// Keyboard navigation between sibling tabs (+1 next, -1 previous).
+    void navigateRequested(int delta);
 
 protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
 
 private:
     QString panelId_;
@@ -133,7 +137,14 @@ public:
     [[nodiscard]] int currentIndex() const { return stack_->currentIndex(); }
     [[nodiscard]] const std::vector<DockPanel>& panels() const { return panels_; }
     [[nodiscard]] const DockPanel* activePanel() const;
-    [[nodiscard]] QWidget* activeWidget() const { return stack_->currentWidget(); }
+    [[nodiscard]] QWidget* activeWidget() const {
+        // Panels are hosted inside a scroll wrapper; callers want the panel.
+        QWidget* w = stack_->currentWidget();
+        if (auto* sa = qobject_cast<QScrollArea*>(w)) {
+            return sa->widget();
+        }
+        return w;
+    }
     [[nodiscard]] DockPanel* findPanel(const QString& panelId);
     [[nodiscard]] DockRole defaultRole() const { return defaultRole_; }
     [[nodiscard]] bool isFocusedGroup() const { return focused_; }

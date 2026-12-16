@@ -225,19 +225,19 @@ WorkspacePanel::WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent)
     openBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
     openBtn_->setIcon(icons::makeIcon(icons::IconId::Folder, 15));
     openBtn_->setToolTip(QStringLiteral("Open Workspace Folder (Ctrl+Shift+O)"));
-    openBtn_->setFixedSize(26, 26);
+    openBtn_->setFixedSize(wright::theme::metrics().controlHeight + 2, wright::theme::metrics().controlHeight + 2);
 
     refreshBtn_ = new QPushButton(this);
     refreshBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
     refreshBtn_->setIcon(icons::makeIcon(icons::IconId::Refresh, 15));
     refreshBtn_->setToolTip(QStringLiteral("Re-Index Workspace Graph"));
-    refreshBtn_->setFixedSize(26, 26);
+    refreshBtn_->setFixedSize(wright::theme::metrics().controlHeight + 2, wright::theme::metrics().controlHeight + 2);
 
     cancelIndexBtn_ = new QPushButton(this);
     cancelIndexBtn_->setObjectName(QStringLiteral("IconFlatBtn"));
     cancelIndexBtn_->setIcon(icons::makeIcon(icons::IconId::CloseX, 13));
     cancelIndexBtn_->setToolTip(QStringLiteral("Cancel Active Index / Scan"));
-    cancelIndexBtn_->setFixedSize(26, 26);
+    cancelIndexBtn_->setFixedSize(wright::theme::metrics().controlHeight + 2, wright::theme::metrics().controlHeight + 2);
     cancelIndexBtn_->setEnabled(false);
 
     ctrlRow->addWidget(filterEdit_, 1);
@@ -253,7 +253,7 @@ WorkspacePanel::WorkspacePanel(ipc::WrightKernelClient& client, QWidget* parent)
         auto* btn = new QPushButton(text, this);
         btn->setObjectName(QStringLiteral("IconFlatBtn"));
         btn->setToolTip(tip);
-        btn->setFixedHeight(22);
+        btn->setFixedHeight(wright::theme::metrics().controlHeight - 2);
         btn->setStyleSheet(
             QStringLiteral("QPushButton { font-size: 10px; font-weight: 600; padding: 1px 5px; color: #CBD5E1; }"
                            "QPushButton:hover { color: #38BDF8; }"));
@@ -2592,7 +2592,7 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     diagSummaryLabel_->setTextFormat(Qt::PlainText);
     diagSummaryLabel_->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: 11px;"));
     checkWsBtn_ = new QPushButton(QStringLiteral("Check Workspace"), diagnosticsWidget_);
-    checkWsBtn_->setFixedHeight(22);
+    checkWsBtn_->setFixedHeight(wright::theme::metrics().controlHeight - 2);
     diagBar->addWidget(diagSummaryLabel_, 1);
     diagBar->addWidget(checkWsBtn_);
 

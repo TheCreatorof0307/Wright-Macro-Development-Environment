@@ -54,7 +54,7 @@ CompletionPopup::CompletionPopup(QWidget* hostWindow)
         "QListWidget { background: transparent; color: #E2E8F0; border: none; outline: none; }"
         "QListWidget::item { padding: 3px 8px; border-radius: 4px; }"
         "QListWidget::item:selected { background: #13314B; color: #38BDF8; }"));
-    setFixedWidth(390);
+    setFixedWidth(wright::theme::scaled(390));
     hide();
 
     auto* col = new QVBoxLayout(this);
@@ -68,11 +68,15 @@ CompletionPopup::CompletionPopup(QWidget* hostWindow)
     list_ = new QListWidget(this);
     list_->setFont(theme::monoFont(9));
     list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    list_->setMaximumHeight(210);
+    list_->setMaximumHeight(wright::theme::scaled(210));
 
     col->addWidget(headerLbl_);
     col->addWidget(list_);
 
+    connect(list_, &QListWidget::itemActivated, this, [this](QListWidgetItem*) {
+        // Enter on the focused list accepts the highlighted completion.
+        (void)acceptCurrent();
+    });
     connect(list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) {
         (void)acceptCurrent();
     });
@@ -108,7 +112,10 @@ void CompletionPopup::showItems(
             .arg(items_.size())
             .arg(ffiCount)
             .arg(lspCount));
-    const int desiredH = std::min(244, 34 + static_cast<int>(items_.size()) * 22);
+    const QFontMetrics popupFm(list_->font());
+    const int desiredH = std::min(wright::theme::scaled(244),
+                                  wright::theme::scaled(34) +
+                                      static_cast<int>(items_.size()) * (popupFm.height() + 4));
     setFixedHeight(desiredH);
     placeClamped(globalAnchorPos);
     show();
@@ -239,7 +246,7 @@ PeekDefinitionOverlay::PeekDefinitionOverlay(QWidget* hostWindow)
     setFrameShape(QFrame::StyledPanel);
     setStyleSheet(QStringLiteral(
         "#IntelPeekOverlay { background: #0C1320; border: 1px solid #0284C7; border-radius: 6px; }"));
-    setFixedSize(470, 190);
+    setFixedSize(wright::theme::scaled(470), wright::theme::scaled(190));
     hide();
 
     auto* col = new QVBoxLayout(this);
@@ -334,7 +341,7 @@ QuickFixPopup::QuickFixPopup(QWidget* hostWindow)
         "QListWidget { background: transparent; color: #F8FAFC; border: none; outline: none; }"
         "QListWidget::item { padding: 4px 8px; border-radius: 4px; }"
         "QListWidget::item:selected { background: #2B1F0A; color: #FCD34D; }"));
-    setFixedWidth(540);
+    setFixedWidth(wright::theme::scaled(540));
     hide();
 
     auto* col = new QVBoxLayout(this);
@@ -358,12 +365,16 @@ QuickFixPopup::QuickFixPopup(QWidget* hostWindow)
     list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     list_->setWordWrap(true);
     list_->setTextElideMode(Qt::ElideNone);
-    list_->setMaximumHeight(165);
+    list_->setMaximumHeight(wright::theme::scaled(165));
 
     col->addLayout(topRow);
     col->addWidget(list_);
 
     connect(stageBtn_, &QPushButton::clicked, this, [this]() { (void)applySelected(); });
+    connect(list_, &QListWidget::itemActivated, this, [this](QListWidgetItem*) {
+        // Enter on the focused list applies the highlighted quick fix.
+        (void)applySelected();
+    });
     connect(list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) { (void)applySelected(); });
 }
 
@@ -382,7 +393,10 @@ void QuickFixPopup::showFixes(
         list_->addItem(QStringLiteral("[FIX] %1 — %2").arg(f.title, f.description));
     }
     list_->setCurrentRow(0);
-    setFixedHeight(std::min(220, 54 + static_cast<int>(fixes_.size()) * 42));
+    const QFontMetrics fixFm(list_->font());
+    setFixedHeight(std::min(wright::theme::scaled(220),
+                            wright::theme::scaled(54) +
+                                static_cast<int>(fixes_.size()) * (fixFm.height() * 2 + 8)));
     move(clampPopupPos(hostWindow_, this, globalAnchorPos));
     show();
     raise();

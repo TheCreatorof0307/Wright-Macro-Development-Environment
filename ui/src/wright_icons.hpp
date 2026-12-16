@@ -491,8 +491,11 @@ inline QIcon iconForFilePath(const QString& relOrAbs) {
 
 inline QPixmap loadBrandPixmap(int logicalPx = 28, qreal dpr = 2.0) {
     const int devPx = std::max(16, static_cast<int>(std::lround(logicalPx * std::max(1.0, dpr))));
+    const QString dataDir = qEnvironmentVariable(
+        "WRIGHT_SDE_DATA_DIR", QDir::homePath() + QStringLiteral("/.local/share/wright-sde"));
     const QString candidates[] = {
-        QStringLiteral("/home/kira0/wright-sde/data/wright-sde.png"),
+        dataDir + QStringLiteral("/wright-sde.png"),
+        QStringLiteral("data/wright-sde.png"),
         QDir::homePath() + QStringLiteral("/.local/share/icons/hicolor/512x512/apps/wright-sde.png"),
     };
     for (const QString& p : candidates) {

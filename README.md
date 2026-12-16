@@ -260,6 +260,29 @@ Daemon flags (no subcommand): `--index-only`, `--reindex`, `--once`,
 | `WRIGHT_SDE_PREMISE_PATH` | Overrides the premise-rules path |
 | `WRIGHT_SESSION_TOKEN` | Session authentication token for privileged RPCs |
 
+## Agent chat and the credential vault
+
+The **Agents** panel in the operator UI is provider-agnostic. It lists the
+presets from `agent_providers.rs` - OpenAI, Anthropic, Google Gemini,
+OpenRouter, Groq, DeepSeek, xAI, Mistral, local Ollama and llama-server,
+plus a custom OpenAI-compatible endpoint - and the operator supplies
+their own credential for whichever they use: an API key, a pasted OAuth
+access token, or an arbitrary header pair. Model ids are discovered from
+the provider's own model-list endpoint, and chat streams over SSE in the
+provider's dialect (OpenAI `chat/completions` or Anthropic `messages`).
+
+Credentials are never stored in plaintext. The daemon owns an encrypted
+vault at `$XDG_CONFIG_HOME/wright-sde/credentials.vault` (`0600` inside a
+`0700` directory), sealed with a scrypt-derived key and AES-256-GCM. The
+operator's passphrase is never written anywhere, and in-memory secrets
+are zeroized when the vault locks. A secret is released only over the
+peer-credential-checked local socket, to a caller holding the Tier 3
+`agent_provider_get_credential` grant.
+
+Vault RPC family: `agent_providers_list`, `agent_vault_status`,
+`agent_vault_unlock`, `agent_vault_lock`, `agent_provider_set_credential`,
+`agent_provider_clear_credential`, `agent_provider_get_credential`.
+
 ## Session toolbox (`oss-session/`)
 
 14 standalone, stdlib-first operator tools plus their pytest suites:

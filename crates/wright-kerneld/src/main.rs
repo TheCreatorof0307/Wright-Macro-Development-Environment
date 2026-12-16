@@ -118,6 +118,7 @@ use wright_kerneld::wire::{
 use wright_kerneld::wire::encode_raw;
 use wright_kerneld::workspace_scan::{IgnoreMatcher, resolve_confined_existing_or_target};
 use wright_kerneld::wright_bus::{BusEnvelope, BusTopic, WrightBus};
+use wright_kerneld::agent_providers;
 use wright_kerneld::{
     DEFAULT_PREMISE_CONF, PremiseRule, extract_patch_before_after, load_or_init_premise_rules,
     validate_patch_with_rules,
@@ -1973,6 +1974,44 @@ fn resolve_confined_path(canon_root: &Path, raw_path: &str) -> Result<(String, P
     Ok((rel_str, full))
 }
 
+fn agent_provider_error_response(e: agent_providers::AgentProviderError) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+        (MsgValue::Str("code".into()), MsgValue::Str(e.code)),
+        (MsgValue::Str("message".into()), MsgValue::Str(e.message)),
+    ])
+}
+
+fn agent_vault_status_response(st: agent_providers::VaultStatus) -> MsgValue {
+    let providers: Vec<MsgValue> = st
+        .providers
+        .iter()
+        .map(|(id, epoch)| {
+            MsgValue::Map(vec![
+                (MsgValue::Str("provider_id".into()), MsgValue::Str(id.clone())),
+                (
+                    MsgValue::Str("updated_epoch_ms".into()),
+                    MsgValue::Uint(*epoch),
+                ),
+            ])
+        })
+        .collect();
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("unlocked".into()), MsgValue::Bool(st.unlocked)),
+        (
+            MsgValue::Str("credential_count".into()),
+            MsgValue::Uint(st.credential_count as u64),
+        ),
+        (MsgValue::Str("providers".into()), MsgValue::Array(providers)),
+        (MsgValue::Str("vault_path".into()), MsgValue::Str(st.vault_path)),
+        (
+            MsgValue::Str("vault_exists".into()),
+            MsgValue::Bool(st.vault_exists),
+        ),
+    ])
+}
+
 fn dispatch_rpc(
     req: &MsgValue,
     state: &mut KernelWorkerState,
@@ -2091,6 +2130,93 @@ fn dispatch_rpc(
                     MsgValue::Uint(state.shared.fs_generation.load(Ordering::Acquire)),
                 ),
             ])
+        }
+        // Agent-agnostic provider registry & encrypted credential vault.
+        "agent_providers_list" => {
+            let rows: Vec<MsgValue> = agent_providers::provider_rows()
+                .into_iter()
+                .map(|(id, label, dialect, base_url, auth, header)| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("id".into()), MsgValue::Str(id.into())),
+                        (MsgValue::Str("label".into()), MsgValue::Str(label.into())),
+                        (MsgValue::Str("dialect".into()), MsgValue::Str(dialect.into())),
+                        (
+                            MsgValue::Str("default_base_url".into()),
+                            MsgValue::Str(base_url.into()),
+                        ),
+                        (MsgValue::Str("auth".into()), MsgValue::Str(auth.into())),
+                        (
+                            MsgValue::Str("default_header".into()),
+                            MsgValue::Str(header.into()),
+                        ),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("providers".into()), MsgValue::Array(rows)),
+            ])
+        }
+        "agent_vault_status" => agent_vault_status_response(agent_providers::status()),
+        "agent_vault_unlock" => {
+            let passphrase = as_str(map_get(params, "passphrase")).unwrap_or("");
+            match agent_providers::unlock(passphrase) {
+                Ok(st) => agent_vault_status_response(st),
+                Err(e) => agent_provider_error_response(e),
+            }
+        }
+        "agent_vault_lock" => agent_vault_status_response(agent_providers::lock()),
+        "agent_provider_set_credential" => {
+            let provider_id = as_str(map_get(params, "provider_id")).unwrap_or("");
+            let secret = as_str(map_get(params, "secret")).unwrap_or("");
+            let header_name = as_str(map_get(params, "header_name"));
+            let label = as_str(map_get(params, "label")).unwrap_or("default");
+            match agent_providers::set_credential(provider_id, secret, header_name, label) {
+                Ok(()) => MsgValue::Map(vec![(
+                    MsgValue::Str("ok".into()),
+                    MsgValue::Bool(true),
+                )]),
+                Err(e) => agent_provider_error_response(e),
+            }
+        }
+        "agent_provider_clear_credential" => {
+            let provider_id = as_str(map_get(params, "provider_id")).unwrap_or("");
+            match agent_providers::clear_credential(provider_id) {
+                Ok(removed) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("removed".into()), MsgValue::Bool(removed)),
+                ]),
+                Err(e) => agent_provider_error_response(e),
+            }
+        }
+        "agent_provider_get_credential" => {
+            let provider_id = as_str(map_get(params, "provider_id")).unwrap_or("");
+            match agent_providers::credential(provider_id) {
+                Ok(entry) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("provider_id".into()),
+                        MsgValue::Str(entry.provider_id.clone()),
+                    ),
+                    (
+                        MsgValue::Str("label".into()),
+                        MsgValue::Str(entry.label.clone()),
+                    ),
+                    (
+                        MsgValue::Str("header_name".into()),
+                        MsgValue::Str(entry.header_name.clone()),
+                    ),
+                    (
+                        MsgValue::Str("secret".into()),
+                        MsgValue::Str(entry.secret.clone()),
+                    ),
+                    (
+                        MsgValue::Str("updated_epoch_ms".into()),
+                        MsgValue::Uint(entry.updated_epoch_ms),
+                    ),
+                ]),
+                Err(e) => agent_provider_error_response(e),
+            }
         }
         // M21: `rde_session_open` (strict u64 tier check + BLAKE3 salted session token + token-bound SHM slot)
         "rde_session_open" => {
@@ -19859,6 +19985,112 @@ mod tests {
         let prem = fx.root.join("premise.conf");
         let shared = SharedKernelContext::load(db, &prem, [0x42u8; 32], None);
         KernelWorkerState::new(shared)
+    }
+
+    #[test]
+    fn test_agent_provider_vault_rpc_lifecycle() {
+        let fx = M24Fixture::new("agent-vault");
+        let vault = fx.root.join("credentials.vault");
+        // SAFETY: no other test reads or writes this variable; this test sets it
+        // for its own vault resolution and removes it before returning.
+        unsafe { std::env::set_var("WRIGHT_SDE_VAULT_PATH", &vault) };
+        let mut st = make_m24_worker(&fx);
+        let token = st.shared.rbac.bootstrap_operator_token();
+
+        let call = |st: &mut KernelWorkerState, method: &str, params: MsgValue| {
+            let req = MsgValue::Map(vec![
+                (MsgValue::Str("method".into()), MsgValue::Str(method.into())),
+                (
+                    MsgValue::Str("session_token".into()),
+                    MsgValue::Str(token.clone()),
+                ),
+                (MsgValue::Str("params".into()), params),
+            ]);
+            dispatch_rpc(&req, st, None).0
+        };
+
+        // Registry listing is read-only and returns every preset.
+        let list = call(&mut st, "agent_providers_list", MsgValue::Map(vec![]));
+        let MsgValue::Map(lm) = list else { panic!("expected map") };
+        assert_eq!(map_get(&lm, "ok"), Some(&MsgValue::Bool(true)));
+        assert!(
+            matches!(map_get(&lm, "providers"), Some(MsgValue::Array(a)) if a.len() >= 10),
+            "provider registry must expose every preset"
+        );
+
+        // The vault starts locked and hands out nothing.
+        let status = call(&mut st, "agent_vault_status", MsgValue::Map(vec![]));
+        let MsgValue::Map(sm) = status else { panic!("expected map") };
+        assert_eq!(map_get(&sm, "unlocked"), Some(&MsgValue::Bool(false)));
+
+        let denied = call(
+            &mut st,
+            "agent_provider_get_credential",
+            MsgValue::Map(vec![(
+                MsgValue::Str("provider_id".into()),
+                MsgValue::Str("openai".into()),
+            )]),
+        );
+        let MsgValue::Map(dm) = denied else { panic!("expected map") };
+        assert_eq!(map_get(&dm, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&dm, "code")), Some("VAULT_LOCKED"));
+
+        // Unlock, store, read back, lock: the secret round-trips and is sealed on disk.
+        let unlocked = call(
+            &mut st,
+            "agent_vault_unlock",
+            MsgValue::Map(vec![(
+                MsgValue::Str("passphrase".into()),
+                MsgValue::Str("m24-test-pass".into()),
+            )]),
+        );
+        let MsgValue::Map(um) = unlocked else { panic!("expected map") };
+        assert_eq!(map_get(&um, "unlocked"), Some(&MsgValue::Bool(true)));
+        assert!(vault.is_file(), "unlock must initialize the vault file");
+        let raw = fs::read(&vault).unwrap();
+        assert!(
+            !raw.windows(13).any(|w| w == b"sk-test-value"),
+            "the vault file must never contain the plaintext secret"
+        );
+
+        let saved = call(
+            &mut st,
+            "agent_provider_set_credential",
+            MsgValue::Map(vec![
+                (
+                    MsgValue::Str("provider_id".into()),
+                    MsgValue::Str("openai".into()),
+                ),
+                (
+                    MsgValue::Str("secret".into()),
+                    MsgValue::Str("sk-test-value".into()),
+                ),
+                (MsgValue::Str("label".into()), MsgValue::Str("ci".into())),
+            ]),
+        );
+        let MsgValue::Map(sv) = saved else { panic!("expected map") };
+        assert_eq!(map_get(&sv, "ok"), Some(&MsgValue::Bool(true)));
+
+        let got = call(
+            &mut st,
+            "agent_provider_get_credential",
+            MsgValue::Map(vec![(
+                MsgValue::Str("provider_id".into()),
+                MsgValue::Str("openai".into()),
+            )]),
+        );
+        let MsgValue::Map(gm) = got else { panic!("expected map") };
+        assert_eq!(as_str(map_get(&gm, "secret")), Some("sk-test-value"));
+
+        let locked = call(&mut st, "agent_vault_lock", MsgValue::Map(vec![]));
+        let MsgValue::Map(lk) = locked else { panic!("expected map") };
+        assert_eq!(map_get(&lk, "unlocked"), Some(&MsgValue::Bool(false)));
+
+        // SAFETY: see the set_var above.
+        unsafe { std::env::remove_var("WRIGHT_SDE_VAULT_PATH") };
+        st.shared.ring1.shutdown();
+        st.shared.bus.shutdown_all();
+        st.shared.supervisor.shutdown_all();
     }
 
     fn seed_m24_rust_kernel(root: &Path) -> String {

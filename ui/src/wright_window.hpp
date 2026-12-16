@@ -7,6 +7,7 @@
 #include "wright_policy_panel.hpp"
 #include "wright_tools_panel.hpp"
 #include "wright_oss_panel.hpp"
+#include "wright_agent_chat_panel.hpp"
 
 #include "kernel_client.hpp"
 #include "wright_docking.hpp"
@@ -1308,6 +1309,7 @@ private:
     wright::daily::WrightPolicyPanel* policyPanel_{nullptr};
     wright::daily::WrightToolsPanel* toolsPanel_{nullptr};
     wright::oss::WrightOssPanel* ossPanel_{nullptr};
+    wright::agents::WrightAgentChatPanel* agentChatPanel_{nullptr};
     QString kernelVersion_{QStringLiteral("unknown")};
     ipc::WrightKernelClient client_;
     QProcess* ownedDaemon_{nullptr};

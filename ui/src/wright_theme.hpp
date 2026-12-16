@@ -1,5 +1,7 @@
 #pragma once
 
+#include "wright_metrics.hpp"
+
 #include <QColor>
 #include <QFont>
 #include <QPalette>
@@ -90,8 +92,38 @@ inline QPalette buildDarkPalette() {
     return pal;
 }
 
+/// Rewrite the stylesheet's hard-coded pixel geometry into font-relative
+/// values from `Metrics`, so the UI scales with the operator's font settings
+/// instead of clipping (KDE HIG accessibility: verify at 14pt).
+inline QString scaleQss(const QString& raw) {
+    const Metrics& m = metrics();
+    QString qss = raw;
+    // Typography: the current stylesheet pinned 12/11/10px, all smaller than
+    // the 10pt application font. Map them onto the font-derived scale.
+    qss.replace(QStringLiteral("font-size: 12px;"),
+                QStringLiteral("font-size: %1pt;").arg(m.fontPt()));
+    qss.replace(QStringLiteral("font-size: 11px;"),
+                QStringLiteral("font-size: %1pt;").arg(m.smallFontPt()));
+    qss.replace(QStringLiteral("font-size: 10px;"),
+                QStringLiteral("font-size: %1pt;").arg(m.tinyFontPt()));
+    // Interactive geometry.
+    qss.replace(QStringLiteral("min-width: 22px"), QStringLiteral("min-width: %1px").arg(m.controlHeight - 2));
+    qss.replace(QStringLiteral("max-width: 22px"), QStringLiteral("max-width: %1px").arg(m.controlHeight - 2));
+    qss.replace(QStringLiteral("min-height: 22px"), QStringLiteral("min-height: %1px").arg(m.controlHeight - 2));
+    qss.replace(QStringLiteral("max-height: 22px"), QStringLiteral("max-height: %1px").arg(m.controlHeight - 2));
+    qss.replace(QStringLiteral("min-width: 16px"), QStringLiteral("min-width: %1px").arg(m.iconSm));
+    qss.replace(QStringLiteral("max-width: 16px"), QStringLiteral("max-width: %1px").arg(m.iconSm));
+    qss.replace(QStringLiteral("min-height: 16px"), QStringLiteral("min-height: %1px").arg(m.iconSm));
+    qss.replace(QStringLiteral("max-height: 16px"), QStringLiteral("max-height: %1px").arg(m.iconSm));
+    // Slim scrollbars and the status bar.
+    qss.replace(QStringLiteral("width: 6px;"), QStringLiteral("width: %1px;").arg(m.scrollBar));
+    qss.replace(QStringLiteral("height: 6px;"), QStringLiteral("height: %1px;").arg(m.scrollBar));
+    qss.replace(QStringLiteral("min-height: 28px;"), QStringLiteral("min-height: %1px;").arg(m.tabBarHeight));
+    return qss;
+}
+
 inline QString buildArchitecturalQss() {
-    return QStringLiteral(R"QSS(
+    return scaleQss(QStringLiteral(R"QSS(
 QMainWindow, QDialog {
     background: #0F141E;
     color: #E2E8F0;
@@ -277,6 +309,9 @@ QFrame#DockTabButton:hover {
 QFrame#DockTabButton[active="true"] {
     background: #111722;
     border-bottom: 2px solid #38BDF8;
+}
+QFrame#DockTabButton:focus {
+    border: 1px solid #38BDF8;
 }
 QLabel#DockTabBadge {
     background: #1E293B;
@@ -517,7 +552,7 @@ QLabel#StatusSegment {
     padding: 0px 6px;
     background: transparent;
 }
-)QSS");
+)QSS"));
 }
 
 }  // namespace wright::theme

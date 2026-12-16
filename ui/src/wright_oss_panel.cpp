@@ -764,6 +764,24 @@ int WrightOssPanel::nlsStepRowCount() const {
     return nlsStepsTable_ ? nlsStepsTable_->rowCount() : 0;
 }
 
+QString WrightOssPanel::nlsStepStatusSummary() const {
+    if (!nlsStepsTable_) {
+        return {};
+    }
+    QStringList parts;
+    for (int i = 0; i < nlsStepsTable_->rowCount(); ++i) {
+        const auto cell = [this, i](int col) {
+            const auto* item = nlsStepsTable_->item(i, col);
+            return item ? item->text() : QString();
+        };
+        const QString primitive = cell(2);
+        const QString status = cell(3);
+        const QString detail = cell(5);
+        parts << QStringLiteral("%1=%2(%3)").arg(primitive, status, detail);
+    }
+    return parts.join(QStringLiteral("; "));
+}
+
 QString WrightOssPanel::selectedTargetId() const {
     if (!targetsTable_) return {};
     const int row = targetsTable_->currentRow();
@@ -1078,6 +1096,10 @@ void WrightOssPanel::deploySelected(bool simulateCapFault, bool simulateTamper, 
     renderDeploy(res, drillLabel);
     // Preserve the deploy error banner: the follow-up target refresh must not wipe it on success.
     refreshInternal(!res.ok);
+}
+
+QString WrightOssPanel::lastDeployLog() const {
+    return telemetryConsole_ ? telemetryConsole_->toPlainText() : QString();
 }
 
 void WrightOssPanel::deployCleanToSelected() {
@@ -1880,6 +1902,35 @@ void WrightOssPanel::ensureFrontierTabLoaded(int tabIndex) {
                 this, [renderWorkflowIntentOnCanvas](const QString& prompt, bool allowLoopback) {
                     renderWorkflowIntentOnCanvas(prompt, allowLoopback, false);
                 });
+        // The catalog is fed from the kernel's own builtin list: without this
+        // the template table stays empty and Dry-run/Execute/Tier-3 stay
+        // permanently disabled.
+        const auto populateTemplates = [this]() {
+            if (!client_ || !client_->isConnected() || !workflowWidget_) {
+                return;
+            }
+            const auto rpc = client_->ossWorkflowBuiltins();
+            if (!rpc.ok) {
+                return;
+            }
+            std::vector<wright::ui::WorkflowTemplateInfo> templates;
+            templates.reserve(rpc.workflows.size());
+            for (const auto& w : rpc.workflows) {
+                wright::ui::WorkflowTemplateInfo t;
+                t.templateId = w.workflowId;
+                t.title = w.intent;
+                t.description = QStringLiteral("%1 node(s) - plan %2")
+                                    .arg(w.nodeCount)
+                                    .arg(w.planBlake3.left(12));
+                t.maxTier = w.maxRequiredTier;
+                t.requiresLoopback = false;
+                templates.push_back(std::move(t));
+            }
+            workflowWidget_->setTemplates(templates);
+        };
+        connect(workflowWidget_, &wright::ui::WrightSovereignWorkflowWidget::refreshTemplatesRequested,
+                this, populateTemplates);
+        populateTemplates();
         return;
     }
 

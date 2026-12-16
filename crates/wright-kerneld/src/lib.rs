@@ -1,3 +1,4 @@
+pub mod agent_providers;
 pub mod artifacts;
 pub mod cicd;
 pub mod crud;

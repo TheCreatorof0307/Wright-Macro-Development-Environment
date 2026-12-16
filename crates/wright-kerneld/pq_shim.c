@@ -20,6 +20,7 @@
 #include <openssl/evp.h>
 #include <openssl/objects.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <stdint.h>
@@ -316,6 +317,204 @@ int wright_pq_verify(
 
 void wright_pq_free(void *p) {
     free(p);
+}
+
+/* --------------------------------------------------------------------------
+ * Operator credential vault.
+ *
+ * Sealed blob layout: "WVLT1" | salt(16) | iv(12) | ciphertext | tag(16)
+ * Key: scrypt(passphrase, salt, N=2^15, r=8, p=1) -> 32 bytes.
+ * Cipher: AES-256-GCM with the 5-byte magic as additional authenticated data,
+ * so a truncated, reordered or version-swapped blob fails authentication.
+ * -------------------------------------------------------------------------- */
+#define WVLT_MAGIC "WVLT1"
+#define WVLT_MAGIC_LEN 5
+#define WVLT_SALT_LEN 16
+#define WVLT_IV_LEN 12
+#define WVLT_TAG_LEN 16
+#define WVLT_KEY_LEN 32
+#define WVLT_SCRYPT_N 32768
+#define WVLT_SCRYPT_R 8
+#define WVLT_SCRYPT_P 1
+#define WVLT_SCRYPT_MAXMEM (128ull * 1024 * 1024)
+
+static int wq_vault_key(
+    const char *passphrase,
+    const unsigned char *salt,
+    unsigned char key[WVLT_KEY_LEN],
+    char *err,
+    size_t err_cap
+) {
+    if (!passphrase || passphrase[0] == '\0') {
+        if (err && err_cap) {
+            snprintf(err, err_cap, "vault passphrase must not be empty");
+        }
+        return -1;
+    }
+    if (EVP_PBE_scrypt(
+            passphrase,
+            strlen(passphrase),
+            salt,
+            WVLT_SALT_LEN,
+            WVLT_SCRYPT_N,
+            WVLT_SCRYPT_R,
+            WVLT_SCRYPT_P,
+            WVLT_SCRYPT_MAXMEM,
+            key,
+            WVLT_KEY_LEN
+        ) != 1) {
+        wq_err(err, err_cap, "scrypt key derivation failed");
+        return -1;
+    }
+    return 0;
+}
+
+int wright_vault_seal(
+    const char *passphrase,
+    const unsigned char *plain,
+    size_t plain_len,
+    unsigned char **out_blob,
+    size_t *out_len,
+    char *err,
+    size_t err_cap
+) {
+    if (!out_blob || !out_len || (!plain && plain_len)) {
+        wq_err(err, err_cap, "invalid argument");
+        return -1;
+    }
+    *out_blob = NULL;
+    *out_len = 0;
+    if (plain_len > (size_t)64 * 1024 * 1024) {
+        wq_err(err, err_cap, "vault plaintext exceeds the 64 MiB cap");
+        return -1;
+    }
+    ERR_clear_error();
+    const size_t total =
+        WVLT_MAGIC_LEN + WVLT_SALT_LEN + WVLT_IV_LEN + plain_len + WVLT_TAG_LEN;
+    unsigned char *blob = (unsigned char *)malloc(total);
+    if (!blob) {
+        wq_err(err, err_cap, "out of memory");
+        return -1;
+    }
+    memcpy(blob, WVLT_MAGIC, WVLT_MAGIC_LEN);
+    unsigned char *salt = blob + WVLT_MAGIC_LEN;
+    unsigned char *iv = salt + WVLT_SALT_LEN;
+    unsigned char *ct = iv + WVLT_IV_LEN;
+    unsigned char *tag = ct + plain_len;
+    unsigned char key[WVLT_KEY_LEN];
+    int rc = -1;
+    EVP_CIPHER_CTX *ctx = NULL;
+    if (RAND_bytes(salt, WVLT_SALT_LEN) != 1 || RAND_bytes(iv, WVLT_IV_LEN) != 1) {
+        wq_err(err, err_cap, "entropy source failed");
+        goto done;
+    }
+    if (wq_vault_key(passphrase, salt, key, err, err_cap) != 0) {
+        goto done;
+    }
+    ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        wq_err(err, err_cap, "cipher context allocation failed");
+        goto done;
+    }
+    int outl = 0;
+    int fl = 0;
+    if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1
+        || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, WVLT_IV_LEN, NULL) != 1
+        || EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv) != 1
+        || EVP_EncryptUpdate(ctx, NULL, &outl, blob, WVLT_MAGIC_LEN) != 1
+        || EVP_EncryptUpdate(ctx, ct, &outl, plain, (int)plain_len) != 1
+        || (size_t)outl != plain_len
+        || EVP_EncryptFinal_ex(ctx, ct + outl, &fl) != 1
+        || fl != 0
+        || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, WVLT_TAG_LEN, tag) != 1) {
+        wq_err(err, err_cap, "vault seal failed");
+        goto done;
+    }
+    *out_blob = blob;
+    *out_len = total;
+    blob = NULL;
+    rc = 0;
+done:
+    OPENSSL_cleanse(key, sizeof(key));
+    EVP_CIPHER_CTX_free(ctx);
+    free(blob);
+    return rc;
+}
+
+int wright_vault_open(
+    const char *passphrase,
+    const unsigned char *blob,
+    size_t blob_len,
+    unsigned char **out_plain,
+    size_t *out_len,
+    char *err,
+    size_t err_cap
+) {
+    if (!blob || !out_plain || !out_len) {
+        wq_err(err, err_cap, "invalid argument");
+        return -1;
+    }
+    *out_plain = NULL;
+    *out_len = 0;
+    const size_t overhead = WVLT_MAGIC_LEN + WVLT_SALT_LEN + WVLT_IV_LEN + WVLT_TAG_LEN;
+    if (blob_len < overhead) {
+        wq_err(err, err_cap, "vault blob is truncated");
+        return -1;
+    }
+    ERR_clear_error();
+    if (memcmp(blob, WVLT_MAGIC, WVLT_MAGIC_LEN) != 0) {
+        wq_err(err, err_cap, "vault blob has an unknown format version");
+        return -1;
+    }
+    const unsigned char *salt = blob + WVLT_MAGIC_LEN;
+    const unsigned char *iv = salt + WVLT_SALT_LEN;
+    const unsigned char *ct = iv + WVLT_IV_LEN;
+    const size_t ct_len = blob_len - overhead;
+    const unsigned char *tag = ct + ct_len;
+    unsigned char key[WVLT_KEY_LEN];
+    int rc = -1;
+    EVP_CIPHER_CTX *ctx = NULL;
+    unsigned char *plain = NULL;
+    if (wq_vault_key(passphrase, salt, key, err, err_cap) != 0) {
+        goto done;
+    }
+    plain = (unsigned char *)malloc(ct_len ? ct_len : 1);
+    ctx = EVP_CIPHER_CTX_new();
+    if (!plain || !ctx) {
+        wq_err(err, err_cap, "out of memory");
+        goto done;
+    }
+    int outl = 0;
+    int fl = 0;
+    if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1
+        || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, WVLT_IV_LEN, NULL) != 1
+        || EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) != 1
+        || EVP_DecryptUpdate(ctx, NULL, &outl, blob, WVLT_MAGIC_LEN) != 1
+        || EVP_DecryptUpdate(ctx, plain, &outl, ct, (int)ct_len) != 1
+        || (size_t)outl != ct_len
+        || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, WVLT_TAG_LEN, (void *)tag) != 1) {
+        wq_err(err, err_cap, "vault open failed");
+        goto done;
+    }
+    if (EVP_DecryptFinal_ex(ctx, plain + outl, &fl) != 1) {
+        ERR_clear_error();
+        if (err && err_cap) {
+            snprintf(err, err_cap, "vault authentication failed (wrong passphrase or tampered blob)");
+        }
+        goto done;
+    }
+    *out_plain = plain;
+    *out_len = ct_len;
+    plain = NULL;
+    rc = 0;
+done:
+    OPENSSL_cleanse(key, sizeof(key));
+    EVP_CIPHER_CTX_free(ctx);
+    if (plain) {
+        OPENSSL_cleanse(plain, ct_len ? ct_len : 1);
+        free(plain);
+    }
+    return rc;
 }
 
 int wright_pq_spki_pin(

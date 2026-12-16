@@ -50,7 +50,11 @@ public:
     [[nodiscard]] int targetRowCount() const;
     [[nodiscard]] int substrateRowCount() const;
     [[nodiscard]] int nlsStepRowCount() const;
+    /// Joined status column of the NLS step table (for diagnostics and tests).
+    [[nodiscard]] QString nlsStepStatusSummary() const;
     [[nodiscard]] QString lastHaltReason() const { return lastHaltReason_; }
+    /// Full deploy console text (target, halt, PQ identity, guest COM1 lines).
+    [[nodiscard]] QString lastDeployLog() const;
     [[nodiscard]] bool lastRollbackTriggered() const { return lastRollback_; }
     [[nodiscard]] QString lastPqAlg() const { return lastPqAlg_; }
     [[nodiscard]] QString lastSentinelPosture() const { return lastSentinelPosture_; }

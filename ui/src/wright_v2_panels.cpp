@@ -1,9 +1,11 @@
 #include "wright_v2_panels.hpp"
+#include "wright_metrics.hpp"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QFont>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -791,7 +793,11 @@ void GitWorkbenchPanel::loadDiffForFile(const QString& relPath, bool staged) {
         diffText->setFont(QFont(QStringLiteral("JetBrains Mono"), 10));
         diffText->setStyleSheet(QStringLiteral("background: #06090F; color: #CBD5E1; border: 1px solid #172030;"));
         const int visLines = std::clamp(static_cast<int>(h.lines.size()), 3, 12);
-        diffText->setFixedHeight(visLines * 17 + 12);
+        // Height from the actual font metrics, not a 17px-per-line assumption:
+        // a larger font would otherwise clip every hunk.
+        const QFontMetrics diffFm(diffText->font());
+        diffText->setFixedHeight(visLines * diffFm.lineSpacing() +
+                                 2 * wright::theme::metrics().spaceMd);
         cl->addWidget(diffText);
 
         const uint32_t hIdx = h.hunkIndex;

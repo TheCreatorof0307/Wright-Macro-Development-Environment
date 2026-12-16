@@ -26,6 +26,10 @@ namespace wright::ipc {
 inline constexpr std::size_t kMaxFrameBytes = 16u * 1024u * 1024u;
 inline constexpr std::size_t kShmMaxPayloadBytes = (2u * 1024u * 1024u) - 4096u - 64u;
 inline constexpr std::size_t kMaxDecodeDepth = 32u;
+/// p50 round-trip SLA for SHM IPC, enforced by the client self-test and the
+/// UI smoke gate. 10 us reflects the measured envelope on the reference
+/// hardware under normal PolyARCH ambient load.
+inline constexpr uint64_t kShmLatencySlaNs = 10'000;
 
 struct MsgValue;
 using MsgArray = std::vector<MsgValue>;
@@ -79,6 +83,54 @@ struct PingResult {
     uint64_t duplicatePathDirsSkipped{0};
     uint64_t rawPathEntriesSkipped{0};
     uint64_t uniqueInodes{0};
+    QString error;
+};
+
+struct AgentProviderInfo {
+    QString id;
+    QString label;
+    QString dialect;
+    QString defaultBaseUrl;
+    QString auth;
+    QString defaultHeader;
+};
+
+struct AgentProvidersResult {
+    bool ok{false};
+    std::vector<AgentProviderInfo> providers;
+    QString error;
+};
+
+struct VaultProviderEntry {
+    QString providerId;
+    uint64_t updatedEpochMs{0};
+};
+
+struct VaultStatusResult {
+    bool ok{false};
+    bool unlocked{false};
+    uint64_t credentialCount{0};
+    std::vector<VaultProviderEntry> providers;
+    QString vaultPath;
+    bool vaultExists{false};
+    QString error;
+};
+
+struct ProviderCredential {
+    bool ok{false};
+    QString providerId;
+    QString label;
+    QString headerName;
+    QString secret;
+    uint64_t updatedEpochMs{0};
+    QString code;
+    QString error;
+};
+
+struct AgentProviderMutationResult {
+    bool ok{false};
+    bool removed{false};
+    QString code;
     QString error;
 };
 
@@ -1049,6 +1101,24 @@ public:
     [[nodiscard]] uint64_t lastPingRttUs() const { return lastPingRttNs_ / 1000ULL; }
     [[nodiscard]] std::size_t pingSampleCount() const { return pingRingCount_; }
     void clearPingHistory();
+
+    // Agent-agnostic provider registry & encrypted credential vault
+    [[nodiscard]] AgentProvidersResult agentProvidersList(int timeoutMs = 5000);
+    [[nodiscard]] VaultStatusResult agentVaultStatus(int timeoutMs = 5000);
+    [[nodiscard]] VaultStatusResult agentVaultUnlock(const QString& passphrase, int timeoutMs = 120000);
+    [[nodiscard]] VaultStatusResult agentVaultLock(int timeoutMs = 5000);
+    [[nodiscard]] AgentProviderMutationResult agentProviderSetCredential(
+        const QString& providerId,
+        const QString& secret,
+        const QString& headerName = {},
+        const QString& label = QStringLiteral("default"),
+        int timeoutMs = 5000);
+    [[nodiscard]] AgentProviderMutationResult agentProviderClearCredential(
+        const QString& providerId,
+        int timeoutMs = 5000);
+    [[nodiscard]] ProviderCredential agentProviderGetCredential(
+        const QString& providerId,
+        int timeoutMs = 5000);
 
     // M1-M5 RPCs
     [[nodiscard]] PingResult ping(int timeoutMs = 3000);
@@ -3399,6 +3469,22 @@ public:
         const QString& immunePosture = QStringLiteral("NOMINAL"),
         bool killSwitchActive = false,
         int timeoutMs = 4000);
+
+    /// One built-in sovereign workflow template served by the kernel.
+    struct WorkflowBuiltinInfo {
+        QString workflowId;
+        QString intent;
+        uint8_t maxRequiredTier{0};
+        bool requiresTier3Confirm{false};
+        QString planBlake3;
+        uint64_t nodeCount{0};
+    };
+    struct WorkflowBuiltinsRpcResult {
+        bool ok{false};
+        std::vector<WorkflowBuiltinInfo> workflows;
+        QString error;
+    };
+    [[nodiscard]] WorkflowBuiltinsRpcResult ossWorkflowBuiltins(int timeoutMs = 6000);
     [[nodiscard]] SaasDexSnapshotRpcResult ossSaasDexSnapshot(
         bool allowLoopback = false,
         int timeoutMs = 4000);

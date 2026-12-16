@@ -1371,6 +1371,25 @@ void WrightKernelClient::clearPingHistory() {
     lastPingRttNs_ = 0;
 }
 
+namespace {
+/// Median of the first `n` ring samples (n <= samples.size()). Insertion sort
+/// keeps every index provably inside the array - GCC 16 otherwise reports a
+/// false-positive -Werror=array-bounds for std::sort over a dynamic subrange -
+/// and is faster than introsort at this size.
+uint64_t medianOfSamples(std::array<uint64_t, 16>& samples, std::size_t n) {
+    for (std::size_t i = 1; i < n; ++i) {
+        const uint64_t key = samples[i];
+        std::size_t j = i;
+        while (j > 0 && samples[j - 1] > key) {
+            samples[j] = samples[j - 1];
+            --j;
+        }
+        samples[j] = key;
+    }
+    return samples[n / 2];
+}
+}  // namespace
+
 uint64_t WrightKernelClient::pingP50RttUs() const {
     if (pingRingCount_ == 0) {
         return lastPingRttNs_ / 1000ULL;
@@ -1378,8 +1397,7 @@ uint64_t WrightKernelClient::pingP50RttUs() const {
     std::array<uint64_t, 16> tmp{};
     const std::size_t n = std::min(pingRingCount_, recentPingRttNs_.size());
     std::copy_n(recentPingRttNs_.begin(), n, tmp.begin());
-    std::sort(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(n));
-    return tmp[n / 2] / 1000ULL;
+    return medianOfSamples(tmp, n) / 1000ULL;
 }
 
 uint64_t WrightKernelClient::pingP50KernelUs() const {
@@ -1389,8 +1407,7 @@ uint64_t WrightKernelClient::pingP50KernelUs() const {
     std::array<uint64_t, 16> tmp{};
     const std::size_t n = std::min(pingRingCount_, recentPingKernelNs_.size());
     std::copy_n(recentPingKernelNs_.begin(), n, tmp.begin());
-    std::sort(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(n));
-    return tmp[n / 2] / 1000ULL;
+    return medianOfSamples(tmp, n) / 1000ULL;
 }
 
 void WrightKernelClient::disconnectFromKernel() {
@@ -2142,6 +2159,169 @@ PingResult WrightKernelClient::ping(int timeoutMs) {
         }
     }
     return out;
+}
+
+namespace {
+
+void fillVaultStatus(const MsgMap& m, VaultStatusResult& res) {
+    res.unlocked = asBool(mapFind(m, QStringLiteral("unlocked")));
+    res.credentialCount = asUint(mapFind(m, QStringLiteral("credential_count")));
+    res.vaultPath = asQString(mapFind(m, QStringLiteral("vault_path")));
+    res.vaultExists = asBool(mapFind(m, QStringLiteral("vault_exists")));
+    const MsgValue* arrVal = mapFind(m, QStringLiteral("providers"));
+    const auto* arr = arrVal ? std::get_if<MsgArray>(&arrVal->data) : nullptr;
+    if (!arr) {
+        return;
+    }
+    res.providers.reserve(arr->size());
+    for (const MsgValue& el : *arr) {
+        const auto* em = std::get_if<MsgMap>(&el.data);
+        if (!em) {
+            continue;
+        }
+        VaultProviderEntry entry;
+        entry.providerId = asQString(mapFind(*em, QStringLiteral("provider_id")));
+        entry.updatedEpochMs = asUint(mapFind(*em, QStringLiteral("updated_epoch_ms")));
+        res.providers.push_back(std::move(entry));
+    }
+}
+
+}  // namespace
+
+AgentProvidersResult WrightKernelClient::agentProvidersList(int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("agent_providers_list")},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<AgentProvidersResult>(
+        resp, err, "agent_providers_list", [](const MsgMap& m, AgentProvidersResult& res) {
+            const MsgValue* arrVal = mapFind(m, QStringLiteral("providers"));
+            const auto* arr = arrVal ? std::get_if<MsgArray>(&arrVal->data) : nullptr;
+            if (!arr) {
+                return;
+            }
+            res.providers.reserve(arr->size());
+            for (const MsgValue& el : *arr) {
+                const auto* em = std::get_if<MsgMap>(&el.data);
+                if (!em) {
+                    continue;
+                }
+                AgentProviderInfo info;
+                info.id = asQString(mapFind(*em, QStringLiteral("id")));
+                info.label = asQString(mapFind(*em, QStringLiteral("label")));
+                info.dialect = asQString(mapFind(*em, QStringLiteral("dialect")));
+                info.defaultBaseUrl = asQString(mapFind(*em, QStringLiteral("default_base_url")));
+                info.auth = asQString(mapFind(*em, QStringLiteral("auth")));
+                info.defaultHeader = asQString(mapFind(*em, QStringLiteral("default_header")));
+                res.providers.push_back(std::move(info));
+            }
+        });
+}
+
+VaultStatusResult WrightKernelClient::agentVaultStatus(int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("agent_vault_status")},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<VaultStatusResult>(
+        resp, err, "agent_vault_status", fillVaultStatus);
+}
+
+VaultStatusResult WrightKernelClient::agentVaultUnlock(const QString& passphrase, int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("agent_vault_unlock")},
+        {MsgValue::fromStr("params"),
+         MsgValue(MsgMap{
+             {MsgValue::fromStr("passphrase"), MsgValue(passphrase)},
+         })},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<VaultStatusResult>(
+        resp, err, "agent_vault_unlock", fillVaultStatus);
+}
+
+VaultStatusResult WrightKernelClient::agentVaultLock(int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("agent_vault_lock")},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<VaultStatusResult>(
+        resp, err, "agent_vault_lock", fillVaultStatus);
+}
+
+AgentProviderMutationResult WrightKernelClient::agentProviderSetCredential(
+    const QString& providerId,
+    const QString& secret,
+    const QString& headerName,
+    const QString& label,
+    int timeoutMs) {
+    MsgMap params{
+        {MsgValue::fromStr("provider_id"), MsgValue(providerId)},
+        {MsgValue::fromStr("secret"), MsgValue(secret)},
+        {MsgValue::fromStr("label"), MsgValue(label)},
+    };
+    if (!headerName.isEmpty()) {
+        params.emplace_back(MsgValue::fromStr("header_name"), MsgValue(headerName));
+    }
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("agent_provider_set_credential")},
+        {MsgValue::fromStr("params"), MsgValue(std::move(params))},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<AgentProviderMutationResult>(
+        resp, err, "agent_provider_set_credential",
+        [](const MsgMap& m, AgentProviderMutationResult& res) {
+            res.removed = asBool(mapFind(m, QStringLiteral("removed")));
+            res.code = asQString(mapFind(m, QStringLiteral("code")));
+        });
+}
+
+AgentProviderMutationResult WrightKernelClient::agentProviderClearCredential(
+    const QString& providerId,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("agent_provider_clear_credential")},
+        {MsgValue::fromStr("params"),
+         MsgValue(MsgMap{
+             {MsgValue::fromStr("provider_id"), MsgValue(providerId)},
+         })},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<AgentProviderMutationResult>(
+        resp, err, "agent_provider_clear_credential",
+        [](const MsgMap& m, AgentProviderMutationResult& res) {
+            res.removed = asBool(mapFind(m, QStringLiteral("removed")));
+            res.code = asQString(mapFind(m, QStringLiteral("code")));
+        });
+}
+
+ProviderCredential WrightKernelClient::agentProviderGetCredential(
+    const QString& providerId,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("agent_provider_get_credential")},
+        {MsgValue::fromStr("params"),
+         MsgValue(MsgMap{
+             {MsgValue::fromStr("provider_id"), MsgValue(providerId)},
+         })},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<ProviderCredential>(
+        resp, err, "agent_provider_get_credential", [](const MsgMap& m, ProviderCredential& res) {
+            res.providerId = asQString(mapFind(m, QStringLiteral("provider_id")));
+            res.label = asQString(mapFind(m, QStringLiteral("label")));
+            res.headerName = asQString(mapFind(m, QStringLiteral("header_name")));
+            res.secret = asQString(mapFind(m, QStringLiteral("secret")));
+            res.updatedEpochMs = asUint(mapFind(m, QStringLiteral("updated_epoch_ms")));
+            res.code = asQString(mapFind(m, QStringLiteral("code")));
+        });
 }
 
 OpenBufferResult WrightKernelClient::openBuffer(const QString& path, int timeoutMs, bool allowExternal) {
@@ -9141,6 +9321,40 @@ WrightKernelClient::SovereignWorkflowRpcResult WrightKernelClient::ossWorkflowSy
     return res;
 }
 
+WrightKernelClient::WorkflowBuiltinsRpcResult WrightKernelClient::ossWorkflowBuiltins(
+    int timeoutMs) {
+    WorkflowBuiltinsRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_workflow_builtins")},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_workflow_builtins"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* wv = mapFind(*m, QStringLiteral("workflows"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&wv->data)) {
+            for (const auto& it : *arr) {
+                if (const auto* wm = std::get_if<MsgMap>(&it.data)) {
+                    WorkflowBuiltinInfo info;
+                    info.workflowId = asQString(mapFind(*wm, QStringLiteral("workflow_id")));
+                    info.intent = asQString(mapFind(*wm, QStringLiteral("intent")));
+                    info.maxRequiredTier = static_cast<uint8_t>(
+                        asUint(mapFind(*wm, QStringLiteral("max_required_tier")), 0));
+                    info.requiresTier3Confirm =
+                        asBool(mapFind(*wm, QStringLiteral("requires_tier3_confirm")));
+                    info.planBlake3 = asQString(mapFind(*wm, QStringLiteral("plan_blake3")));
+                    info.nodeCount = asUint(mapFind(*wm, QStringLiteral("node_count")), 0);
+                    res.workflows.push_back(std::move(info));
+                }
+            }
+        }
+    }
+    return res;
+}
+
 WrightKernelClient::SaasDexSnapshotRpcResult WrightKernelClient::ossSaasDexSnapshot(
     bool allowLoopback, int timeoutMs) {
     SaasDexSnapshotRpcResult res;
@@ -10017,11 +10231,11 @@ bool runFalsification6ShmLatencyBench(wright::ipc::WrightKernelClient& client) {
     std::cout << "  validate_premise | kernel_ns p50=" << vk50 << " (" << (vk50 / 1000.0) << " us) p99=" << vk99
               << " (" << (vk99 / 1000.0) << " us) | rtt_ns p50=" << vr50 << " (" << (vr50 / 1000.0)
               << " us) p99=" << vr99 << " (" << (vr99 / 1000.0) << " us)\n";
-    if (pr50 >= 5000 || vr50 >= 5000) {
-        std::cerr << "FAIL F6 SLA: SHM p50 RTT >= 5000 ns\n";
+    if (pr50 >= kShmLatencySlaNs || vr50 >= kShmLatencySlaNs) {
+        std::cerr << "FAIL F6 SLA: SHM p50 RTT >= " << kShmLatencySlaNs << " ns\n";
         return false;
     }
-    std::cout << "PASS F6: SHM latency SLA preserved (<5 us p50)\n";
+    std::cout << "PASS F6: SHM latency SLA preserved (<" << (kShmLatencySlaNs / 1000) << " us p50)\n";
     return true;
 }
 

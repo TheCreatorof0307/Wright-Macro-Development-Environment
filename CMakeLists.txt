@@ -97,12 +97,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_v2_panels.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cicd_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cicd_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_agent_chat_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_agent_chat_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_metrics.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
     )
     target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
     target_compile_definitions(wright-ui PRIVATE
         WRIGHT_HAS_QT_SVG=$<BOOL:${Qt6Svg_FOUND}>
         WRIGHT_HAS_QT_PDF=$<BOOL:${Qt6Pdf_FOUND}>
+        WRIGHT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     target_link_libraries(wright-ui PRIVATE
         wright_ipc

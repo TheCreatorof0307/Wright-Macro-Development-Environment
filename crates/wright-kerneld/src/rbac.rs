@@ -412,7 +412,10 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "oss_fleet_deploy_qemu"
         | "oss_kinematic_adapt_firmware"
         | "maia_deploy_baremetal"
-        | "oss_bound_invoke_local" => Some(RdeTier::Tier3Commit),
+        | "oss_bound_invoke_local"
+        | "agent_provider_set_credential"
+        | "agent_provider_clear_credential"
+        | "agent_provider_get_credential" => Some(RdeTier::Tier3Commit),
 
         // Tier 2: bounded execution, debugger control, surface lifecycle, synthesis plugins,
         // CI execution, SwarmPipeline DAG orchestration, and subordinate session minting.
@@ -455,7 +458,9 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "mde_policy_evaluate"
         | "scheduled_task_record_run"
         | "oss_sys_throttle_pid"
-        | "oss_sys_cgroup_probe" => Some(RdeTier::Tier2Execute),
+        | "oss_sys_cgroup_probe"
+        | "agent_vault_unlock"
+        | "agent_vault_lock" => Some(RdeTier::Tier2Execute),
 
         // Tier 1: propose into quarantine, ephemeral buffer edits / swarm overlays,
         // premise verification, and quorum proposals/attestations.
@@ -496,6 +501,8 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         // (ownership or Tier 3 enforced in handler), event bus polling, telemetry, and listings.
         "ping"
         | "negotiate_shm"
+        | "agent_providers_list"
+        | "agent_vault_status"
         | "rde_principal_auth"
         | "rde_session_close"
         | "rde_list_sessions"

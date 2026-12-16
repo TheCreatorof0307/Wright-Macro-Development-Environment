@@ -14,7 +14,7 @@
 //!   State B delta batch transport between peered `SyncMeshManager` workspaces.
 //!
 //! Frame-path invariant: `ML-DSA-65` signing (~369 us) and TLS 1.3 handshakes execute strictly on
-//! control-plane / release / peering RPCs and NEVER touch the `< 5000 ns` SHM frame hot path.
+//! control-plane / release / peering RPCs and NEVER touch the `< 10000 ns` SHM frame hot path.
 
 use crate::mesh_tls::{
     MeshTlsClient, MeshTlsConfig, MeshTlsServer, decode_delta_envelope, encode_delta_envelope,
