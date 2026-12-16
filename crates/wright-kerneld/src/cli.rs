@@ -639,15 +639,15 @@ fn run_revoke_principal(args: &[String], socket: &Path, json: bool) -> i32 {
                 }
                 0
             }
-            Err(msg) => {
+            Err(_msg) => {
                 if json {
                     println!(
                         "{{\"ok\":false,\"mode\":\"live_rpc\",\"error\":{}}}",
-                        json_escape(&format!("{msg}; pass --offline for DB-only revocation when daemon is stopped"))
+                        json_escape("live daemon RPC unreachable; pass --offline for DB-only revocation when daemon is stopped")
                     );
                 } else {
                     eprintln!(
-                        "error: live daemon RPC unreachable ({msg}); pass --offline if daemon is stopped and you intend DB-only revocation"
+                        "error: live daemon RPC unreachable; pass --offline if daemon is stopped and you intend DB-only revocation"
                     );
                 }
                 1
