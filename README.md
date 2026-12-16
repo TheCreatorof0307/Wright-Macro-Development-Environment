@@ -1,7 +1,7 @@
 # Wright MDE
 
 <p align="center">
-  <img src="assets/mallard-logo.png" alt="Mallard Company" width="340">
+  <img src="assets/mallard-company-cover.png" alt="Mallard Company" width="100%">
 </p>
 
 <p align="center"><strong>Wright Macro Development Environment</strong> · v4.0.0</p>
