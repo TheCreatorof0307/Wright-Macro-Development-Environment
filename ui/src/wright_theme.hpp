@@ -35,10 +35,10 @@ inline constexpr const char* kTextDim      = "#64748B";
 }  // namespace tokens
 
 inline QFont uiFont(int pt = 10, QFont::Weight weight = QFont::Normal) {
-    QFont f(QStringLiteral("Inter"), pt);
+    QFont f(QStringLiteral("IBM Plex Sans"), pt);
     f.setFamilies({
-        QStringLiteral("Inter"),
         QStringLiteral("IBM Plex Sans"),
+        QStringLiteral("Inter"),
         QStringLiteral("Noto Sans"),
         QStringLiteral("DejaVu Sans"),
     });
@@ -48,8 +48,9 @@ inline QFont uiFont(int pt = 10, QFont::Weight weight = QFont::Normal) {
 }
 
 inline QFont monoFont(int pt = 10, bool tabular = true) {
-    QFont f(QStringLiteral("JetBrains Mono"), pt);
+    QFont f(QStringLiteral("IBM Plex Mono"), pt);
     f.setFamilies({
+        QStringLiteral("IBM Plex Mono"),
         QStringLiteral("JetBrains Mono"),
         QStringLiteral("Fira Code"),
         QStringLiteral("Cascadia Code"),
@@ -553,6 +554,90 @@ QLabel#StatusSegment {
     background: transparent;
 }
 )QSS"));
+}
+
+/// Liquid-glass atelier overlay: translucent obsidian material, hairline
+/// specular borders, a single brass accent, and the iridescent dispersion
+/// reserved for active states only. Appended AFTER the base stylesheet so it
+/// wins on the selectors it redefines; disabling the setting simply drops it.
+inline QString buildAtelierGlassQss() {
+    return QStringLiteral(R"QSS(
+/* Atelier / liquid glass overlay */
+QMainWindow, QDialog {
+    background: #05070A;
+    color: #E8E6DF;
+}
+QMenuBar {
+    background: rgba(10, 13, 18, 0.88);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    color: #E8E6DF;
+}
+QMenuBar::item:selected, QMenu::item:selected {
+    background: rgba(201, 162, 39, 0.18);
+    color: #F4EBD0;
+}
+QMenu {
+    background: rgba(12, 16, 22, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-top: 1px solid rgba(255, 255, 255, 0.16);
+    color: #E8E6DF;
+}
+QFrame#DockTabGroup {
+    background: rgba(13, 17, 24, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+}
+QFrame#DockHeaderBar {
+    background: rgba(18, 23, 31, 0.66);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+}
+QFrame#DockTabButton[active="true"] {
+    background: rgba(24, 30, 40, 0.85);
+    border-bottom: 2px solid qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0 #38BDF8, stop: 0.5 #A78BFA, stop: 1 #C9A227);
+    color: #F4EBD0;
+}
+QFrame#DockTabButton:focus {
+    border: 1px solid rgba(201, 162, 39, 0.65);
+}
+QStatusBar {
+    background: rgba(10, 13, 18, 0.85);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    color: #C9CDD2;
+}
+QPushButton#HeaderPrimaryBtn {
+    background: rgba(201, 162, 39, 0.16);
+    border: 1px solid rgba(201, 162, 39, 0.45);
+    color: #F4EBD0;
+}
+QPushButton#HeaderPrimaryBtn:hover {
+    background: rgba(201, 162, 39, 0.28);
+}
+QLineEdit, QComboBox, QSpinBox {
+    background: rgba(8, 11, 15, 0.85);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 5px;
+    selection-background-color: rgba(201, 162, 39, 0.35);
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {
+    border: 1px solid rgba(201, 162, 39, 0.55);
+}
+QToolTip {
+    background: rgba(12, 16, 22, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #E8E6DF;
+}
+QLabel#WelcomeTitle, QLabel#WelcomeSubtitle {
+    font-family: 'Newsreader', 'Noto Serif', serif;
+}
+QLabel#WelcomeSubtitle {
+    font-style: italic;
+}
+)QSS");
 }
 
 }  // namespace wright::theme

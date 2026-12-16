@@ -1,7 +1,9 @@
 #include "wright_settings.hpp"
 
+#include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QFont>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
@@ -45,12 +47,34 @@ Store& Store::instance() {
 Store::Store() {
     path_ = QDir::homePath() + QStringLiteral("/.config/wright-sde/settings.json");
 
+    int defaultUiFontPt = 10;
+    if (qApp) {
+        const int systemPt = QApplication::font().pointSize();
+        if (systemPt > 0) {
+            defaultUiFontPt = systemPt;
+        }
+    }
+
     defs_.push_back(intDef(
         QStringLiteral("appearance.uiFontPt"), QStringLiteral("Appearance"),
         QStringLiteral("UI font size (pt)"),
         QStringLiteral("Application font size. Text and newly created surfaces update "
                        "immediately; fixed chrome geometry is fully recomputed on restart."),
-        10, 8, 24));
+        defaultUiFontPt, 8, 24));
+    defs_.push_back(boolDef(
+        QStringLiteral("appearance.atelierGlass"), QStringLiteral("Appearance"),
+        QStringLiteral("Liquid glass atelier chrome"),
+        QStringLiteral("Translucent obsidian surfaces, hairline specular borders, brass "
+                       "accents and an iridescent active-tab underline. Disable for the "
+                       "classic solid chrome."),
+        true));
+    defs_.push_back(boolDef(
+        QStringLiteral("editor.atelierCommentFont"), QStringLiteral("Editor"),
+        QStringLiteral("Atelier italic comment face"),
+        QStringLiteral("Render comments in Victor Mono italic (falling back to IBM Plex "
+                       "Mono / JetBrains Mono) for the handwritten margin-note feel. "
+                       "Disable for the plain monospace italic."),
+        true));
     defs_.push_back(boolDef(
         QStringLiteral("layout.persistenceEnabled"), QStringLiteral("Layout & Docking"),
         QStringLiteral("Restore and save dock layout"),

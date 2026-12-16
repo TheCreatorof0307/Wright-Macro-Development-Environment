@@ -105,6 +105,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/fonts.qrc"
     )
     target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
     target_compile_definitions(wright-ui PRIVATE

@@ -73,6 +73,9 @@ class WrightSyntaxHighlighter final : public QSyntaxHighlighter {
 
 public:
     explicit WrightSyntaxHighlighter(QTextDocument* parent);
+    /// Rebuild token rules (e.g. after the comment-face setting changes) and
+    /// re-highlight the document.
+    void rebuildRules();
 
 protected:
     void highlightBlock(const QString& text) override;
@@ -127,6 +130,7 @@ public:
         const std::vector<ipc::ProximitySpan>& localBody,
         const std::vector<ipc::ProximitySpan>& moduleSig);
     void setInlineDiagnostics(const std::vector<ipc::InlineDiagnostic>& diags);
+    void refreshSyntaxHighlighting();
     [[nodiscard]] const std::vector<ipc::InlineDiagnostic>& inlineDiagnostics() const {
         return inlineDiagnostics_;
     }

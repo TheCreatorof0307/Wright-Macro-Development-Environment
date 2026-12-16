@@ -11,6 +11,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDir>
+#include <QFontDatabase>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
@@ -75,6 +76,17 @@ QString formatOpDuration(uint64_t us) {
     return QStringLiteral("%1 ms").arg(static_cast<double>(us) / 1000.0, 0, 'f', 1);
 }
 
+void applyApplicationStyleSheet() {
+    if (!qApp) {
+        return;
+    }
+    QString qss = theme::buildArchitecturalQss();
+    if (wright::settings::Store::instance().boolValue(QStringLiteral("appearance.atelierGlass"))) {
+        qss += theme::buildAtelierGlassQss();
+    }
+    qApp->setStyleSheet(qss);
+}
+
 QString inferLanguageLabel(const QString& path) {
     const QString ext = QFileInfo(path).suffix().toLower();
     if (ext == QStringLiteral("rs")) return QStringLiteral("Rust");
@@ -101,12 +113,28 @@ QString inferLanguageLabel(const QString& path) {
 
 WrightSyntaxHighlighter::WrightSyntaxHighlighter(QTextDocument* parent)
     : QSyntaxHighlighter(parent) {
-    auto addRule = [this](const QString& pattern, const QColor& color, bool bold = false, bool italic = false) {
+    rebuildRules();
+}
+
+void WrightSyntaxHighlighter::rebuildRules() {
+    rules_.clear();
+    const bool atelierComments =
+        wright::settings::Store::instance().boolValue(QStringLiteral("editor.atelierCommentFont"));
+    auto addRule = [this, atelierComments](const QString& pattern, const QColor& color, bool bold = false, bool italic = false) {
         Rule r;
         r.pattern = QRegularExpression(pattern);
         r.format.setForeground(QBrush(color));
         if (bold) r.format.setFontWeight(QFont::Bold);
-        if (italic) r.format.setFontItalic(true);
+        if (italic) {
+            r.format.setFontItalic(true);
+            // Only comment rules are italic: give them the atelier cursive
+            // face while keeping keywords and identifiers upright.
+            if (atelierComments) {
+                r.format.setFontFamilies({QStringLiteral("Victor Mono"),
+                                          QStringLiteral("IBM Plex Mono"),
+                                          QStringLiteral("JetBrains Mono")});
+            }
+        }
         rules_.push_back(std::move(r));
     };
 
@@ -128,6 +156,7 @@ WrightSyntaxHighlighter::WrightSyntaxHighlighter(QTextDocument* parent)
             QColor(0x64, 0x74, 0x8b), false, true);
     addRule(QStringLiteral(R"(/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)"),
             QColor(0x64, 0x74, 0x8b), false, true);
+    rehighlight();
 }
 
 void WrightSyntaxHighlighter::highlightBlock(const QString& text) {
@@ -306,6 +335,12 @@ MmapCodeView::MmapCodeView(QWidget* parent)
 
     updateLineNumberAreaWidth(0);
     rebuildExtraSelections();
+}
+
+void MmapCodeView::refreshSyntaxHighlighting() {
+    if (highlighter_) {
+        highlighter_->rebuildRules();
+    }
 }
 
 int MmapCodeView::lineNumberAreaWidth() const {
@@ -1389,9 +1424,11 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
     auto* titleLbl = new QLabel(QStringLiteral("WRIGHT MDE  v4.0.0"), centerBox);
+    titleLbl->setObjectName(QStringLiteral("WelcomeTitle"));
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: %1pt; font-weight: 700; letter-spacing: 0.8px; background: transparent;").arg(theme::metrics().fontPt() + 5));
     auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
+    subLbl->setObjectName(QStringLiteral("WelcomeSubtitle"));
     subLbl->setTextFormat(Qt::PlainText);
     subLbl->setWordWrap(true);
     subLbl->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: %1pt; background: transparent;").arg(theme::metrics().smallFontPt()));
@@ -2575,11 +2612,17 @@ WrightMainWindow::WrightMainWindow(
     });
     // Live application of settings that affect the whole shell.
     connect(&wright::settings::Store::instance(), &wright::settings::Store::changed, this,
-            [](const QString& key, const QVariant& value) {
+            [this](const QString& key, const QVariant& value) {
                 if (key == QLatin1String("appearance.uiFontPt")) {
                     QApplication::setFont(wright::theme::uiFont(value.toInt()));
                     wright::theme::refreshMetrics();
-                    qApp->setStyleSheet(wright::theme::buildArchitecturalQss());
+                    applyApplicationStyleSheet();
+                } else if (key == QLatin1String("appearance.atelierGlass")) {
+                    applyApplicationStyleSheet();
+                } else if (key == QLatin1String("editor.atelierCommentFont")) {
+                    for (auto* view : findChildren<MmapCodeView*>(QString(), Qt::FindChildrenRecursively)) {
+                        view->refreshSyntaxHighlighting();
+                    }
                 }
             });
 
@@ -10545,12 +10588,21 @@ int main(int argc, char** argv) {
         QApplication::setStyle(fusion);
     }
     app.setPalette(wright::theme::buildDarkPalette());
-    // Honor the operator's configured font size (KDE HIG accessibility): the
-    // font is set before the stylesheet because every metric derives from it.
-    const int systemPt =
-        QApplication::font().pointSize() > 0 ? QApplication::font().pointSize() : 10;
-    app.setFont(wright::theme::uiFont(systemPt));
-    app.setStyleSheet(wright::theme::buildArchitecturalQss());
+    // Atelier typefaces bundled as Qt resources (OFL). Registration failure
+    // is harmless: the requested families fall back to system fonts.
+    for (const auto& face : {QStringLiteral(":/fonts/IBMPlexSans-Variable.ttf"),
+                             QStringLiteral(":/fonts/IBMPlexMono-Regular.ttf"),
+                             QStringLiteral(":/fonts/IBMPlexMono-Italic.ttf"),
+                             QStringLiteral(":/fonts/VictorMono-Italic-Variable.ttf"),
+                             QStringLiteral(":/fonts/Newsreader-Variable.ttf")}) {
+        (void)QFontDatabase::addApplicationFont(face);
+    }
+    // The stored UI font size wins; on first run its default is the system
+    // font (KDE HIG accessibility). Set it before the stylesheet because
+    // every metric derives from it.
+    app.setFont(wright::theme::uiFont(
+        wright::settings::Store::instance().intValue(QStringLiteral("appearance.uiFontPt"))));
+    wright::ui::applyApplicationStyleSheet();
     app.setWindowIcon(wright::icons::loadBrandIcon());
     QGuiApplication::setDesktopFileName(QStringLiteral("wright-sde"));
 
