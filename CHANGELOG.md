@@ -1,20 +1,78 @@
 # Changelog
 
+Derived from the repository history (git log).
+
+## Unreleased
+
+- v2.x
+- Initial commit
+- Initial commit
+- Preserve remote initial commit as ancestor (tree superseded by MDE)
+- detailed README (architecture, kerneld module map, session tools, security model, build/test/run)
+- license: MIT (Copyright (c) 2026 David Mallard)
+- README visuals (banner, Mermaid architecture + WOSB sequence) and plain-language concept explanations
+- Mallard Company logo in README header (assets/mallard-logo.png)
+- correct MDE expansion to Macro Development Environment
+- README scoped to Wright MDE only (remove other project references)
+- README tells the SDE -> RDE -> MDE journey; remove bridge references
+- sanitize MDE repo - remove external-project bridge code and its E2E tests
+- Create codeql.yml
+- run all workflows on the self-hosted runner (full system library set present on PolyARCH)
+
 ## 4.0.0
 
-Wright MDE: Super Kernel integration, post-quantum cryptography
-(ML-DSA-65 / X25519MLKEM768), and the M29 Daily-Driver Frontier Suite.
+- Wright MDE v4.0.0: Super Kernel, Post-Quantum ML-DSA-65/X25519MLKEM768, M29 Daily-Driver Frontier Suite
+- Wright MDE v4.0.0: complete documentation (README, CHANGELOG) + session work: WOSB COM2 bridge, event fabric, desktop composer, Qt6 Frontier widgets, audit sentinel sweep
 
-- WROS v2 (3525 B ML-DSA-65) verified end-to-end against the bare-metal
-  bundle path (`oss_fleet.rs`, `oss_frontier_v5_e2e.rs`).
-- WOSB v1 COM2 Sovereign Intelligence Bridge: Rust engine
-  (`oss_vm_bridge.rs`) and Python relay (`wright_oss_com2_bridge.py`),
-  frozen wire spec in the MDE research series.
-- Qt6 Frontier widget suite: zero-poll widgets, lazy tabs, sparkline
-  strip, event-bus inspector, paradigm deck.
-- Event fabric: OSS v5 domains, BLAKE3 hash-chained history, bounded
-  subscriber queues, deterministic reactive rules.
-- Desktop composer: sovereign workspaces with integer-permille
-  zero-overlap tiling, pin guard, reactive morph and undo.
-- `oss_audit_sentinel` self-flag elimination; placeholder sweep across
-  the session tools (markers preserved byte-identically).
+## 2.3.0
+
+- Wright RDE M23 — vertical control bus with eventfd push, bare-metal hardware lease allocator, 10-actor Swarm Merkle-AST WrightVCS & isolated Ring 1 co-processor
+
+## 2.2.0
+
+- Wright RDE M22 — atomic surface lifecycle (open/close/force-kill), sovereign transactional CRUD with OCC & trash restore, full-scale air-gapped CI/CD DAG engine & eventfd PTY wake-up
+
+## 2.1.0
+
+- hardening(v2.1.0): architectural hardening & infrastructure lock — concurrent kernel scheduler, non-blocking Qt6 UI, rollback transactions, RBAC/SHM/audit integrity & crash recovery
+
+## 2.0.0
+
+- Wright SDE v2.0.0 flagship release — native GDB/MI debugger, visual Git workbench, VT100 terminal grid, multi-cursor, workspace search/replace & custom keymaps
+
+## 1.6.0
+
+- Wright SDE v1.6.0 language-agnostic code intelligence, air-gapped LSP mux & inline quick-fixes
+
+## 1.5.1
+
+- v1.5.1 persistent interactive shell, live diagnostics, async indexing & pipeline repair
+
+## 1.5.0
+
+- Wright SDE v1.5.0 autonomous synthesis DAG pipeline and NMI SHM bridge
+
+## 1.4.0
+
+- Wright SDE v1.4.0 universal format-agnostic rendering engine & 3D CAD viewport
+
+## 1.3.1
+
+- v1.3.1 ground-truth hwmon thermal, host RAM & canonical PATH telemetry
+- v1.3.1 ground-truth telemetry and adaptive layout
+
+## 1.3.0
+
+- Release v1.3.0 (Milestone 16): BSP spatial docking engine, hierarchical Explorer & decoupled telemetry
+
+## 1.2.0
+
+- v1.2.0 Frontier Architectural Shell, kernel hardening & visual overhaul
+
+## 1.1.1
+
+- survive EACCES dirs in semantic/VCS walks, guard binary files, fix tab close & dock mnemonics
+
+## 1.1.0
+
+- release(v1.1.0): Wright SDE Milestone 14 — live Qt6 Wayland UI, kerneld v1.1.0 & verified IPC/ECC/synthesis baseline
