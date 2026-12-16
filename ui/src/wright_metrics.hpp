@@ -51,28 +51,42 @@ struct Metrics {
 /// Process-wide metrics, computed once from the application font.
 ///
 /// Call after `QApplication::setFont()`; the value is cached on first use.
-inline const Metrics& metrics() {
-    static const Metrics m = [] {
-        Metrics t{};
-        const QFontMetrics fm(QApplication::font());
-        t.base = std::max(14, fm.height());
-        t.spaceXs = std::max(2, t.base / 8);
-        t.spaceSm = std::max(4, t.base / 4);
-        t.spaceMd = std::max(6, t.base / 2);
-        t.spaceLg = t.base;
-        t.spaceXl = t.base * 3 / 2;
-        t.controlHeight = std::max(24, t.base * 3 / 2);
-        t.tabBarHeight = t.controlHeight + t.spaceSm;
-        t.iconSm = std::max(12, t.base);
-        t.iconMd = std::max(14, t.base * 5 / 4);
-        t.iconLg = std::max(16, t.base * 3 / 2);
-        t.radiusSm = t.spaceSm;
-        t.radiusMd = t.spaceMd;
-        t.scrollBar = std::max(6, t.base / 3);
-        t.scale = static_cast<double>(t.base) / 16.0;
-        return t;
-    }();
+inline Metrics computeMetrics() {
+    Metrics t{};
+    const QFontMetrics fm(QApplication::font());
+    t.base = std::max(14, fm.height());
+    t.spaceXs = std::max(2, t.base / 8);
+    t.spaceSm = std::max(4, t.base / 4);
+    t.spaceMd = std::max(6, t.base / 2);
+    t.spaceLg = t.base;
+    t.spaceXl = t.base * 3 / 2;
+    t.controlHeight = std::max(24, t.base * 3 / 2);
+    t.tabBarHeight = t.controlHeight + t.spaceSm;
+    t.iconSm = std::max(12, t.base);
+    t.iconMd = std::max(14, t.base * 5 / 4);
+    t.iconLg = std::max(16, t.base * 3 / 2);
+    t.radiusSm = t.spaceSm;
+    t.radiusMd = t.spaceMd;
+    t.scrollBar = std::max(6, t.base / 3);
+    t.scale = static_cast<double>(t.base) / 16.0;
+    return t;
+}
+
+inline Metrics& mutableMetrics() {
+    static Metrics m = computeMetrics();
     return m;
+}
+
+/// Process-wide metrics, computed once from the application font.
+///
+/// Call after `QApplication::setFont()`; the value is cached on first use.
+inline const Metrics& metrics() {
+    return mutableMetrics();
+}
+
+/// Recompute after a live application-font change (Settings -> UI font size).
+inline void refreshMetrics() {
+    mutableMetrics() = computeMetrics();
 }
 
 /// Scale a legacy pixel literal by the font scale factor (rounded).

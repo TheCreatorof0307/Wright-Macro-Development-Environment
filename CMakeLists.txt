@@ -100,6 +100,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_agent_chat_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_agent_chat_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_metrics.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
     )
     target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})

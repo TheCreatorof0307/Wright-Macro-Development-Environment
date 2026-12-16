@@ -1,5 +1,7 @@
 #include "wright_window.hpp"
 #include "wright_icons.hpp"
+#include "wright_settings.hpp"
+#include "wright_settings_panel.hpp"
 #include "wright_theme.hpp"
 
 #include <QAbstractEventDispatcher>
@@ -33,6 +35,7 @@
 #include <QTextBlock>
 #include <QTextFormat>
 #include <QTimer>
+#include <QDialog>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -2342,17 +2345,21 @@ WrightMainWindow::WrightMainWindow(
     // default ~100px size and crushed their own contents (the "collisions and
     // overflow" report). Building first, then restoring on top, re-places every
     // panel the saved layout references and keeps the rest docked.
-    const bool layoutPersistenceEnabled = true;
+    const bool layoutPersistenceEnabled =
+        wright::settings::Store::instance().boolValue(QStringLiteral("layout.persistenceEnabled"));
     buildDefaultBspLayout();
     if (layoutPersistenceEnabled && !ephemeralSession) {
         (void)dockHost_->loadNamedLayout(QStringLiteral("last_session"));
     }
-    if (layoutPersistenceEnabled && !ephemeralSession) {
+    if (!ephemeralSession) {
         auto* layoutSaveTimer = new QTimer(this);
         layoutSaveTimer->setSingleShot(true);
         layoutSaveTimer->setInterval(800);
         connect(layoutSaveTimer, &QTimer::timeout, this, [this]() {
-            (void)dockHost_->saveNamedLayout(QStringLiteral("last_session"));
+            if (wright::settings::Store::instance().boolValue(
+                    QStringLiteral("layout.persistenceEnabled"))) {
+                (void)dockHost_->saveNamedLayout(QStringLiteral("last_session"));
+            }
         });
         connect(dockHost_, &dock::DockWorkspaceHost::layoutChanged, this,
                 [layoutSaveTimer]() { layoutSaveTimer->start(); });
@@ -2551,6 +2558,30 @@ WrightMainWindow::WrightMainWindow(
     layoutMenu->addAction(QStringLiteral("Zen Focus"), this, [this]() { applyLayoutPreset(QStringLiteral("zen_focus")); });
     layoutMenu->addSeparator();
     layoutMenu->addAction(QStringLiteral("Reset Default Layout"), this, &WrightMainWindow::resetLayout);
+
+    auto* settingsAct = viewMenu->addAction(QStringLiteral("Settings..."));
+    settingsAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
+    connect(settingsAct, &QAction::triggered, this, [this]() {
+        auto* dialog = new QDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(QStringLiteral("Wright MDE - Settings"));
+        dialog->resize(780, 560);
+        auto* layout = new QVBoxLayout(dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(new wright::settings::SettingsPanel(dialog));
+        dialog->show();
+        dialog->raise();
+        dialog->activateWindow();
+    });
+    // Live application of settings that affect the whole shell.
+    connect(&wright::settings::Store::instance(), &wright::settings::Store::changed, this,
+            [](const QString& key, const QVariant& value) {
+                if (key == QLatin1String("appearance.uiFontPt")) {
+                    QApplication::setFont(wright::theme::uiFont(value.toInt()));
+                    wright::theme::refreshMetrics();
+                    qApp->setStyleSheet(wright::theme::buildArchitecturalQss());
+                }
+            });
 
     auto* rdeAct = viewMenu->addAction(QStringLiteral("Wright RDE Sessions (M21)"));
     connect(rdeAct, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("panel.rde")); });
@@ -10531,6 +10562,7 @@ int main(int argc, char** argv) {
     bool interactiveTest = false;
     int explicitKernelPid = -1;
     QString captureLayoutPath;
+    QString captureSettingsPath;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
@@ -10538,6 +10570,8 @@ int main(int argc, char** argv) {
             explicitSocket = true;
         } else if (std::strcmp(argv[i], "--capture-layout") == 0 && i + 1 < argc) {
             captureLayoutPath = QString::fromLocal8Bit(argv[++i]);
+        } else if (std::strcmp(argv[i], "--capture-settings") == 0 && i + 1 < argc) {
+            captureSettingsPath = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--workspace") == 0 && i + 1 < argc) {
             workspaceRoot = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
@@ -10582,6 +10616,21 @@ int main(int argc, char** argv) {
         qApp->setProperty("wright.ephemeral_session", true);
     }
     wright::ui::WrightMainWindow win(socketPath, workspaceRoot);
+    if (!captureSettingsPath.isEmpty()) {
+        // Debug aid: render the Settings surface offscreen for visual review.
+        QDialog dialog;
+        dialog.resize(780, 560);
+        auto* layout = new QVBoxLayout(&dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(new wright::settings::SettingsPanel(&dialog));
+        dialog.show();
+        for (int i = 0; i < 10; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        }
+        const bool saved = dialog.grab().save(captureSettingsPath, "PNG");
+        std::cerr << "capture-settings: saved=" << saved << "\n";
+        return saved ? 0 : 1;
+    }
     if (!captureLayoutPath.isEmpty()) {
         // Debug aid: render the restored (non-ephemeral) operator layout at a
         // fixed size and exit, so layout regressions can be inspected without
