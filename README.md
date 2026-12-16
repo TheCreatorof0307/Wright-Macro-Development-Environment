@@ -11,14 +11,14 @@ development, operations and cognition environment of the Mallard Company
 stack. It pairs a Rust kernel daemon (`wright-kerneld`), a Qt6 operator
 interface and a Python session toolbox behind one policy and audit model.
 
-## The journey: SDE -> RDE -> MDE
+## The journey: SDE → RDE → MDE
 
 One environment, three eras - all visible in this repository's history:
 
-- **Wright SDE** (v1.x - v2.0.0): the developer-environment era - native
+- **Wright SDE** (v1.x - v2.0.0): System Development Environment - an enhanced IDE experience with deterministic tooling systems, seamless and powerful logic; the proving grounds. It shipped native
   GDB/MI debugger, visual Git workbench, VT100 terminal grid, multi-cursor
   editing, workspace search/replace and custom keymaps.
-- **Wright RDE** (v2.2.0 - v2.3.0, milestones M22/M23): the systems era -
+- **Wright RDE** (v2.2.0 - v2.3.0, milestones M22/M23): Recursive Development Environment - a Development Environment used for inter-user work on multiple fields. It shipped
   atomic surface lifecycle (open/close/force-kill), sovereign transactional
   CRUD with OCC and trash restore, a full-scale air-gapped CI/CD DAG engine
   with eventfd wake-up, a vertical control bus, a bare-metal hardware lease
