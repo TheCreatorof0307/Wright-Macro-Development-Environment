@@ -128,4 +128,4 @@ VERSION                  Release line
 
 ## License
 
-TBD by the operator before external distribution.
+MIT - see `LICENSE`. Copyright (c) 2026 David Mallard.
