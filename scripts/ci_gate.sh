@@ -173,10 +173,40 @@ stage_version() {
 }
 
 # -----------------------------------------------------------------------------
+# Rust system library preflight
+# -----------------------------------------------------------------------------
+# Mirrors the pkg-config minimums enforced by crates/wright-kerneld/build.rs.
+# GitHub-hosted runners cannot satisfy several of these (e.g. OpenSSL 3.5);
+# when unavailable the Rust stages SKIP with the exact reason instead of
+# failing the gate. The self-hosted workflow verifies the same dependencies
+# and fails hard before the gate ever runs, so a real workstation problem is
+# never masked as a SKIP.
+RUST_SYS_DEPS="liburing:2.0 tree-sitter:0.22 libblake3:1.5 libzstd:1.5 libgit2:1.7 openssl:3.5"
+
+rust_deps_missing() {
+    local missing="" entry pkg min
+    for entry in $RUST_SYS_DEPS; do
+        pkg="${entry%%:*}"
+        min="${entry##*:}"
+        if ! pkg-config --atleast-version="$min" "$pkg" 2>/dev/null; then
+            missing+="${missing:+, }$pkg>=$min"
+        fi
+    done
+    printf '%s' "$missing"
+}
+
+# -----------------------------------------------------------------------------
 # Stage: Rust test suite (single documented flake retry)
 # -----------------------------------------------------------------------------
 stage_tests() {
     local start=$SECONDS summary=""
+    local missing
+    missing="$(rust_deps_missing)"
+    if [[ -n "$missing" ]]; then
+        say "SKIP rust-tests (missing system libraries: $missing)"
+        add_stage rust-tests SKIP null "$((SECONDS - start))" "missing system libraries: $missing"
+        return
+    fi
     banner "STAGE rust-tests: cargo test --workspace -j $CARGO_JOBS -- --test-threads $TEST_THREADS"
     run_logged 3600 cargo test --workspace -j "$CARGO_JOBS" -- --test-threads "$TEST_THREADS"
     local rc=$RC
@@ -220,6 +250,13 @@ stage_clippy() {
     if [[ "$MODE" == "fast" ]]; then
         say "SKIP clippy (mode=fast)"
         add_stage clippy SKIP null "$((SECONDS - start))" "mode=fast"
+        return
+    fi
+    local missing
+    missing="$(rust_deps_missing)"
+    if [[ -n "$missing" ]]; then
+        say "SKIP clippy (missing system libraries: $missing)"
+        add_stage clippy SKIP null "$((SECONDS - start))" "missing system libraries: $missing"
         return
     fi
     banner "STAGE clippy: cargo clippy --workspace --all-targets -j $CARGO_JOBS"
@@ -360,6 +397,13 @@ stage_dogfood() {
     if [[ "$MODE" == "fast" ]]; then
         say "SKIP dogfood (mode=fast)"
         add_stage dogfood SKIP null "$((SECONDS - start))" "mode=fast"
+        return
+    fi
+    local missing
+    missing="$(rust_deps_missing)"
+    if [[ -n "$missing" ]]; then
+        say "SKIP dogfood (missing system libraries: $missing)"
+        add_stage dogfood SKIP null "$((SECONDS - start))" "missing system libraries: $missing"
         return
     fi
     banner "STAGE dogfood: wright-kerneld --ci-run (writes .wright/ runtime state, no deploy)"
