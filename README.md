@@ -1,5 +1,15 @@
 # Wright MDE
 
+```text
+ __      __    _       _   _
+ \ \    / /   (_)     | | | |
+  \ \  / /_ _ _  __ _| |_| |__
+   \ \/ / _` | |/ _` | __| '_ \
+    \  / (_| | | (_| | |_| | | |
+     \/ \__,_|_|\__, |\__|_| |_|
+                |___/  M D E  v4.0.0
+```
+
 Wright Meta Development Environment (MDE) v4.0.0 - the development,
 operations and cognition environment for the Wright OSS stack. It pairs a
 Rust kernel daemon (`wright-kerneld`), a Qt6 operator interface and a
@@ -9,6 +19,61 @@ The MDE is the workbench where the sovereign stack is built, observed and
 governed: it hosts the Maia toolchain, talks to the bare-metal Wright OSS
 kernels over the WOSB bridge, feeds the Konektika SEI, and keeps a
 hash-chained record of what happened.
+
+## How the pieces fit
+
+```mermaid
+flowchart LR
+    subgraph Guest["Wright OSS guest (bare metal / QEMU)"]
+        K[Kernel 32/64-bit]
+        M[Maia VM + WM]
+        S[Shell / desktop]
+    end
+    subgraph Host["Host machine"]
+        B[oss-session<br/>WOSB COM2 bridge]
+        KD[wright-kerneld<br/>Rust daemon]
+        UI[Qt6 operator UI]
+        SEI[Konektika SEI<br/>:8767]
+    end
+    K -- "int 0x80" --> M
+    K --> S
+    S -- "COM2 0x2F8<br/>WOSB1 frames" --> B
+    B --> KD
+    KD --> UI
+    KD --> SEI
+    KD -- "policy / intent" --> UI
+```
+
+## What each piece is
+
+| Piece | Plain-language explanation |
+|---|---|
+| **wright-kerneld** | The always-on Rust daemon. It owns policy, supervises the stack, integrates with the OSS kernels and the Konektika SEI, and keeps the audit trail. Everything else talks to it or through it. |
+| **WOSB** | "Wright OSS Sovereign Bridge": a signed, framed serial protocol over COM2. The guest kernel and a host agent exchange capability-checked requests (`PING`, `IMMUNE_STATUS`, `MESH_STATUS`, `SEI_TELEMETRY`, ...) with BLAKE3 MACs and strictly increasing sequence numbers. No network needed - it is a wire, not a cloud. |
+| **WROS** | "Wright OSS signed bundle": the boot artifact format. ML-DSA-65 post-quantum signature plus BLAKE3 hashes; the kernel refuses to run anything unsigned. |
+| **Maia** | The Wright systems language and VM. The desktop window manager itself is a Maia program driving capability-gated host calls. |
+| **Frontier widgets** | The Qt6 widget suite in `ui/`: zero-poll live views of the event bus, metrics, paradigms and workspaces. |
+| **Sovereignty gate** | A fail-closed screen that rejects a session or request before work starts when it would cross a sovereignty boundary. |
+| **Audit sentinel** | Scans for stubs and credential-bearing content so neither enters the tree silently. |
+
+## The WOSB conversation
+
+```mermaid
+sequenceDiagram
+    participant G as Guest kernel
+    participant H as Host bridge
+    participant D as wright-kerneld
+    G->>H: WOSB1 REQ <seq> PING 00000000 payload <mac16>
+    H-->>G: WOSB1 RSP <seq> OK HOST payload <mac16>
+    G->>H: WOSB1 REQ <seq> IMMUNE_STATUS 00000000 - <mac16>
+    H-->>G: WOSB1 RSP <seq> OK TENSA - <mac16>
+    H->>D: verified events
+    D->>D: audit chain append
+```
+
+Both directions MAC every frame; a tampered byte is rejected, a
+replayed sequence is refused, and a silent host is a timeout the guest
+survives.
 
 ## Architecture
 
