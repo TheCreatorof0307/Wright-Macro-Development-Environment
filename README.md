@@ -31,6 +31,14 @@ One environment, three eras - all visible in this repository's history:
 Each era kept the previous one's power and added a layer: tools, then
 systems, then environment.
 
+```mermaid
+flowchart LR
+    SDE["SDE<br/>System Development Environment<br/><i>an enhanced IDE experience with<br/>deterministic tooling systems,<br/>seamless and powerful logic -<br/>proving grounds</i>"]
+    RDE["RDE<br/>Recursive Development Environment<br/><i>inter-user work<br/>on multiple fields</i>"]
+    MDE["MDE<br/>Macro Development Environment<br/><i>all of that and so much more -<br/>built to handle scale</i>"]
+    SDE --> RDE --> MDE
+```
+
 ## How this was built with SubQ Savant
 
 This repository was developed in a single long-context session with
@@ -44,51 +52,28 @@ changes span module boundaries (a VM opcode touched by a checker, a code
 generator, a kernel dispatcher and a Maia program at once), which a
 short-context model with retrieval could not hold together in one pass.
 
-## Full lifecycle
+## Full lifecycle (Wright MDE)
 
 ```mermaid
 flowchart TD
-    subgraph BOOT["Boot"]
-        FW[Firmware: SeaBIOS / UEFI] --> LD[Loader: Multiboot stub / stage1+2 / BOOTX64.EFI]
-        LD --> LM[Long mode + 4 GiB identity map]
-        LM --> BI[Bootinfo handoff<br/>E820 / cmdline / WROS module]
-    end
-    subgraph BRINGUP["Kernel bring-up"]
-        BI --> PG[Paging init + self-test]
-        PG --> HP[Heap arena<br/>reserved frames]
-        HP --> AR[arch: GDT / TSS / IDT<br/>PIC / PIT 100 Hz / PS2]
-        AR --> PT[PIT tick probe]
-    end
-    subgraph SUBSYS["Subsystems (11 suites)"]
-        PT --> EB[Event bus + hash-chained ledger]
-        EB --> R3[Ring-3 hardware isolation]
-        R3 --> UN[Init units / procfs / governor / leases]
-        UN --> VF[VFS + plant + shell]
-        VF --> TG[TENSA guard / NII correlator]
-        TG --> MA[Maia VM + live runtime / UI metrics]
-    end
-    subgraph BUNDLE["Secure boot gate"]
-        BI --> WV{WROS v2 verify<br/>ML-DSA-65 + BLAKE3}
-        WV -- accept --> PL[Ring-2 payload task<br/>Maia load + OTA health]
-        WV -- reject --> RC[Recovery mode]
-    end
-    subgraph DESKTOP["Desktop lifecycle"]
-        MA --> DE[fb init -> desktop init]
-        PL --> DE
-        DE --> WM[Maia WM slot<br/>focus / drag / resize / max]
-        WM --> LOOP[100 Hz world tick<br/>~25 FPS render<br/>input drain]
-        LOOP --> WM
-    end
-    subgraph BRIDGE["Sovereign bridge"]
-        LOOP --> WB[WOSB COM2 client<br/>signed ops rotation]
-        WB --> HB[Host bridge -> kerneld]
-        HB --> AU[Audit chain append]
-    end
-    subgraph GOV["Governance"]
-        AU --> PO[Policy / sovereignty gate]
-        PO --> OP[Operator UI + receipts]
-    end
-    LOOP -- "halt / reboot" --> END([Shutdown or A/B OTA rollback])
+    CLI[Operator CLI / UI launch] --> CFG[Config resolution<br/>explicit path > env > default]
+    CFG --> SUP[Daemon supervisor]
+    SUP --> MON[Monitor fleet<br/>process / ports / connections / filesystem /<br/>users / kernel / resources / logs / cloud edges]
+    SUP --> SOC[Control socket server<br/>peer-credential gated]
+    SUP --> WAL[WAL writer<br/>hash-chain verify on start<br/>append + retention]
+    SUP --> SHM[SHM status writer]
+    SUP --> PGS[PG sync<br/>deprecated - disabled by policy]
+    SOC --> CMD[CLI commands<br/>status / monitors / tail / wal]
+    MON --> SNAP[Monitor snapshots]
+    WAL --> STATE[State + telemetry]
+    SHM --> STATE
+    SNAP --> STATE
+    STATE --> UI[Qt6 operator UI<br/>Frontier widgets]
+    STATE --> POLICY[Policy engine<br/>sovereignty gate]
+    POLICY --> AUD[Audit chain]
+    CMD --> AUD
+    AUD --> RECEIPT[Receipts / manifests]
+    SUP -- "SIGTERM" --> DOWN([Graceful shutdown])
 ```
 
 ## Architecture
