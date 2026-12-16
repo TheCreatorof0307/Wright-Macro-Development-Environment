@@ -2335,12 +2335,19 @@ WrightMainWindow::WrightMainWindow(
     // Restore the operator's last dock layout; test windows always start from
     // the default and never persist.
     const bool ephemeralSession = qApp->property("wright.ephemeral_session").toBool();
+    // Minimal rollback (2026-12-17): restoring a saved layout can crush panels
+    // far below their minimum sizes when the saved geometry no longer fits the
+    // current window, so restore and auto-save are disabled until the layout
+    // system validates a saved layout before applying it. The code is kept
+    // intact; re-enable by removing the `false &&`.
+    const bool layoutPersistenceEnabled = false;
     const bool layoutRestored =
-        !ephemeralSession && dockHost_->loadNamedLayout(QStringLiteral("last_session"));
+        layoutPersistenceEnabled && !ephemeralSession &&
+        dockHost_->loadNamedLayout(QStringLiteral("last_session"));
     if (!layoutRestored) {
         buildDefaultBspLayout();
     }
-    if (!ephemeralSession) {
+    if (layoutPersistenceEnabled && !ephemeralSession) {
         auto* layoutSaveTimer = new QTimer(this);
         layoutSaveTimer->setSingleShot(true);
         layoutSaveTimer->setInterval(800);
@@ -10523,11 +10530,14 @@ int main(int argc, char** argv) {
     bool smokeTest = false;
     bool interactiveTest = false;
     int explicitKernelPid = -1;
+    QString captureLayoutPath;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
             socketPath = QString::fromLocal8Bit(argv[++i]);
             explicitSocket = true;
+        } else if (std::strcmp(argv[i], "--capture-layout") == 0 && i + 1 < argc) {
+            captureLayoutPath = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--workspace") == 0 && i + 1 < argc) {
             workspaceRoot = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
@@ -10572,6 +10582,42 @@ int main(int argc, char** argv) {
         qApp->setProperty("wright.ephemeral_session", true);
     }
     wright::ui::WrightMainWindow win(socketPath, workspaceRoot);
+    if (!captureLayoutPath.isEmpty()) {
+        // Debug aid: render the restored (non-ephemeral) operator layout at a
+        // fixed size and exit, so layout regressions can be inspected without
+        // taking over the operator's screen. Never persists anything itself.
+        win.resize(1366, 704);
+        win.show();
+        for (int i = 0; i < 20; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        }
+        const bool saved = win.grab().save(captureLayoutPath, "PNG");
+        std::cerr << "capture-layout: saved=" << saved << " path="
+                  << captureLayoutPath.toStdString() << "\n";
+        // Geometry dump: every dock-related widget plus any visible widget
+        // squeezed below 24 px, so collapsed/overlapping panels are explicit.
+        std::function<void(QWidget*, int)> dump = [&dump](QWidget* w, int depth) {
+            const QString cls = QString::fromLatin1(w->metaObject()->className());
+            const QString name = w->objectName();
+            const QRect g = w->geometry();
+            const bool squeeze = w->isVisible() && (g.width() < 24 || g.height() < 24);
+            if (cls.contains(QStringLiteral("Dock")) || !name.isEmpty() || squeeze) {
+                std::cerr << QString(depth * 2, QLatin1Char(' ')).toStdString() << cls.toStdString()
+                          << " name='" << name.toStdString() << "' geom=" << g.x() << "," << g.y()
+                          << " " << g.width() << "x" << g.height()
+                          << " visible=" << (w->isVisible() ? 1 : 0)
+                          << " minHint=" << w->minimumSizeHint().width() << "x"
+                          << w->minimumSizeHint().height() << "\n";
+            }
+            for (QObject* child : w->children()) {
+                if (auto* cw = qobject_cast<QWidget*>(child)) {
+                    dump(cw, depth + 1);
+                }
+            }
+        };
+        dump(&win, 0);
+        return saved ? 0 : 1;
+    }
     if (smokeTest || interactiveTest) {
         const int rc = smoke_test_helpers::runSmokeTest(win, explicitKernelPid, interactiveTest || explicitKernelPid <= 0);
         win.stopOwnedDaemon();
