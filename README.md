@@ -4,9 +4,9 @@
   <img src="assets/mallard-logo.png" alt="Mallard Company" width="340">
 </p>
 
-<p align="center"><strong>Wright Meta Development Environment</strong> · v4.0.0</p>
+<p align="center"><strong>Wright Macro Development Environment</strong> · v4.0.0</p>
 
-Wright Meta Development Environment (MDE) v4.0.0 - the development,
+Wright Macro Development Environment (MDE) v4.0.0 - the development,
 operations and cognition environment for the Wright OSS stack. It pairs a
 Rust kernel daemon (`wright-kerneld`), a Qt6 operator interface and a
 Python session toolbox behind one policy and audit model.
