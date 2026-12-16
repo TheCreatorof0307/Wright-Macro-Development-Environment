@@ -8,6 +8,7 @@
 #include <QPoint>
 #include <QPushButton>
 #include <QRect>
+#include <QScrollArea>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QString>
@@ -157,6 +158,7 @@ signals:
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
     void showOverflowMenu();
@@ -168,8 +170,11 @@ private:
 
     DockRole defaultRole_{DockRole::Tool};
     bool focused_{false};
+    QScrollArea* tabScrollArea_{nullptr};
     QHBoxLayout* tabStripLayout_{nullptr};
     QStackedWidget* stack_{nullptr};
+    QPushButton* scrollLeftBtn_{nullptr};
+    QPushButton* scrollRightBtn_{nullptr};
     QPushButton* newTabBtn_{nullptr};
     QPushButton* splitRightBtn_{nullptr};
     QPushButton* splitDownBtn_{nullptr};
@@ -236,6 +241,8 @@ public:
     void updatePanelBadge(const QString& panelId, const QString& badge);
 
     [[nodiscard]] DockTabGroup* findGroupForPanel(const QString& panelId) const;
+    // Alias used by layout-morph call sites: the group hosting `panelId` (dock or floating).
+    [[nodiscard]] DockTabGroup* findPanelGroup(const QString& panelId) const;
     [[nodiscard]] DockPanel* findPanel(const QString& panelId) const;
     [[nodiscard]] std::vector<DockTabGroup*> allGroups() const;
     [[nodiscard]] const std::vector<FloatingDockWindow*>& floatingWindows() const { return floatingWindows_; }

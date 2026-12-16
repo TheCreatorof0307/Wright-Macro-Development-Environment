@@ -5,45 +5,83 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDateTime>
-#include <QFont>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSplitter>
-#include <QStringList>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
-#include <QVariant>
-
-#include <cstddef>
 
 namespace wright::daily {
 
 namespace {
 
+constexpr int kColId = 0;
+constexpr int kColKind = 1;
+constexpr int kColTitle = 2;
+constexpr int kColRev = 3;
+constexpr int kColState = 4;
+constexpr int kColPq = 5;
+constexpr int kColBlake3 = 6;
+
+constexpr const char* kMonoFont = "'JetBrains Mono', 'Fira Code', 'DejaVu Sans Mono', monospace";
+
+/// Canonicalizes kernel approval-state wire values ("AWAITING_REVIEW", "Approved",
+/// legacy "PendingApproval", ...) into one comparable token.
+QString normalizedState(const QString& state) {
+    QString n = state.trimmed().toUpper();
+    n.remove(QLatin1Char('_'));
+    n.remove(QLatin1Char(' '));
+    n.remove(QLatin1Char('-'));
+    if (n == QStringLiteral("PENDINGAPPROVAL")) return QStringLiteral("AWAITINGREVIEW");
+    return n;
+}
+
+QString stateDisplay(const QString& state) {
+    const QString n = normalizedState(state);
+    if (n == QStringLiteral("DRAFT")) return QStringLiteral("Draft");
+    if (n == QStringLiteral("AWAITINGREVIEW")) return QStringLiteral("PendingApproval");
+    if (n == QStringLiteral("APPROVED")) return QStringLiteral("Approved");
+    if (n == QStringLiteral("REJECTED")) return QStringLiteral("Rejected");
+    return state.isEmpty() ? QStringLiteral("--") : state;
+}
+
 QColor stateColor(const QString& state) {
-    const QString up = state.toUpper();
-    if (up == QStringLiteral("APPROVED")) return QColor(QStringLiteral("#34D399"));
-    if (up == QStringLiteral("AWAITING_REVIEW")) return QColor(QStringLiteral("#F59E0B"));
-    if (up == QStringLiteral("REJECTED")) return QColor(QStringLiteral("#F87171"));
-    return QColor(QStringLiteral("#38BDF8"));
+    const QString n = normalizedState(state);
+    if (n == QStringLiteral("APPROVED")) return QColor(0x34, 0xD3, 0x99);
+    if (n == QStringLiteral("AWAITINGREVIEW")) return QColor(0xFB, 0xBF, 0x24);
+    if (n == QStringLiteral("REJECTED")) return QColor(0xF8, 0x71, 0x71);
+    if (n == QStringLiteral("DRAFT")) return QColor(0x94, 0xA3, 0xB8);
+    return QColor(0xE2, 0xE8, 0xF0);
 }
 
-QString shortHex(const QString& hex, int n = 12) {
-    if (hex.size() <= n) return hex;
-    return hex.left(n);
+QString kindDisplay(const QString& kind) {
+    const QString k = kind.trimmed().toUpper();
+    if (k == QStringLiteral("PLAN")) return QStringLiteral("Plan");
+    if (k == QStringLiteral("TASK_CHECKLIST") || k == QStringLiteral("TASKCHECKLIST")) {
+        return QStringLiteral("Checklist");
+    }
+    if (k == QStringLiteral("WALKTHROUGH")) return QStringLiteral("Walkthrough");
+    if (k == QStringLiteral("REVIEW")) return QStringLiteral("Review");
+    if (k == QStringLiteral("AUDIT_RECEIPT") || k == QStringLiteral("AUDITRECEIPT")) {
+        return QStringLiteral("AuditReceipt");
+    }
+    if (k == QStringLiteral("ARCHITECTURE_SPEC")) return QStringLiteral("ArchitectureSpec");
+    return kind.isEmpty() ? QStringLiteral("--") : kind;
 }
 
-QTableWidgetItem* makeCell(const QString& text, const QString& tooltip = {}) {
-    auto* item = new QTableWidgetItem(text);
-    item->setFlags(item->flags() & ~Qt::ItemIsEditable);
-    if (!tooltip.isEmpty()) item->setToolTip(tooltip);
-    return item;
+QString shortHash(const QString& hash, int len = 12) {
+    return hash.isEmpty() ? QStringLiteral("--") : hash.left(len);
+}
+
+QString captionSheet() {
+    return QStringLiteral("color: #94A3B8; font-family: %1; font-size: 11px;")
+        .arg(QLatin1String(kMonoFont));
 }
 
 }  // namespace
@@ -51,6 +89,9 @@ QTableWidgetItem* makeCell(const QString& text, const QString& tooltip = {}) {
 WrightArtifactsPanel::WrightArtifactsPanel(wright::ipc::WrightKernelClient* client, QWidget* parent)
     : QWidget(parent), client_(client) {
     buildUi();
+    updateSummaryLabel();
+    updateMetadataStrip();
+    updateActionStates();
 }
 
 void WrightArtifactsPanel::buildUi() {
@@ -58,114 +99,128 @@ void WrightArtifactsPanel::buildUi() {
     root->setContentsMargins(6, 6, 6, 6);
     root->setSpacing(6);
 
-    auto* topRow = new QHBoxLayout();
-    summaryLabel_ = new QLabel(QStringLiteral("Sealed Artifacts: 0 | Anchor: -"), this);
+    summaryLabel_ = new QLabel(this);
     summaryLabel_->setTextFormat(Qt::PlainText);
+    summaryLabel_->setWordWrap(true);
     summaryLabel_->setStyleSheet(
-        QStringLiteral("QLabel { background: #0F1D2E; color: #38BDF8; border: 1px solid #0284C7; "
-                       "border-radius: 4px; padding: 4px 8px; font-family: monospace; font-size: 11px; "
-                       "font-weight: 600; }"));
+        QStringLiteral("QLabel { background: #141923; color: #E2E8F0; border: 1px solid #2A3446; "
+                       "border-radius: 4px; padding: 6px 8px; font-family: %1; font-size: 11px; }")
+            .arg(QLatin1String(kMonoFont)));
+    root->addWidget(summaryLabel_);
 
     errorBanner_ = new QLabel(this);
     errorBanner_->setTextFormat(Qt::PlainText);
     errorBanner_->setWordWrap(true);
-    errorBanner_->setVisible(false);
     errorBanner_->setStyleSheet(
-        QStringLiteral("QLabel { background: #2A1215; color: #F87171; border: 1px solid #7F1D1D; "
-                       "border-radius: 4px; padding: 5px 8px; font-family: monospace; font-size: 11px; "
-                       "font-weight: 700; }"));
-
-    topRow->addWidget(summaryLabel_);
-    topRow->addWidget(errorBanner_, 1);
-    root->addLayout(topRow);
+        QStringLiteral("QLabel { background: #2A0F12; color: #F87171; border: 1px solid #7F1D1D; "
+                       "border-radius: 4px; padding: 5px 8px; font-family: %1; font-size: 11px; "
+                       "font-weight: 700; }")
+            .arg(QLatin1String(kMonoFont)));
+    errorBanner_->hide();
+    root->addWidget(errorBanner_);
 
     auto* filterRow = new QHBoxLayout();
-    kindFilterCombo_ = new QComboBox(this);
-    kindFilterCombo_->addItem(QStringLiteral("All Kinds"), QString());
-    kindFilterCombo_->addItem(QStringLiteral("Plan"), QStringLiteral("PLAN"));
-    kindFilterCombo_->addItem(QStringLiteral("Task Checklist"), QStringLiteral("TASK_CHECKLIST"));
-    kindFilterCombo_->addItem(QStringLiteral("Walkthrough"), QStringLiteral("WALKTHROUGH"));
-    kindFilterCombo_->addItem(QStringLiteral("Review"), QStringLiteral("REVIEW"));
-    kindFilterCombo_->addItem(QStringLiteral("Audit Receipt"), QStringLiteral("AUDIT_RECEIPT"));
+    filterRow->setSpacing(6);
+    auto* kindCaption = new QLabel(QStringLiteral("Kind:"), this);
+    kindCaption->setStyleSheet(captionSheet());
+    kindCombo_ = new QComboBox(this);
+    kindCombo_->addItem(QStringLiteral("All"), QString());
+    kindCombo_->addItem(QStringLiteral("Plan"), QStringLiteral("PLAN"));
+    kindCombo_->addItem(QStringLiteral("Checklist"), QStringLiteral("TASK_CHECKLIST"));
+    kindCombo_->addItem(QStringLiteral("Walkthrough"), QStringLiteral("WALKTHROUGH"));
+    kindCombo_->addItem(QStringLiteral("Review"), QStringLiteral("REVIEW"));
+    kindCombo_->addItem(QStringLiteral("AuditReceipt"), QStringLiteral("AUDIT_RECEIPT"));
 
-    stateFilterCombo_ = new QComboBox(this);
-    stateFilterCombo_->addItem(QStringLiteral("All States"), QString());
-    stateFilterCombo_->addItem(QStringLiteral("Draft"), QStringLiteral("DRAFT"));
-    stateFilterCombo_->addItem(QStringLiteral("Awaiting Review"), QStringLiteral("AWAITING_REVIEW"));
-    stateFilterCombo_->addItem(QStringLiteral("Approved"), QStringLiteral("APPROVED"));
-    stateFilterCombo_->addItem(QStringLiteral("Rejected"), QStringLiteral("REJECTED"));
+    auto* stateCaption = new QLabel(QStringLiteral("State:"), this);
+    stateCaption->setStyleSheet(captionSheet());
+    stateCombo_ = new QComboBox(this);
+    stateCombo_->addItem(QStringLiteral("All"), QString());
+    stateCombo_->addItem(QStringLiteral("Draft"), QStringLiteral("DRAFT"));
+    stateCombo_->addItem(QStringLiteral("PendingApproval"), QStringLiteral("AWAITING_REVIEW"));
+    stateCombo_->addItem(QStringLiteral("Approved"), QStringLiteral("APPROVED"));
+    stateCombo_->addItem(QStringLiteral("Rejected"), QStringLiteral("REJECTED"));
 
     searchEdit_ = new QLineEdit(this);
-    searchEdit_->setPlaceholderText(QStringLiteral("Filter artifacts by ID, title, or BLAKE3"));
+    searchEdit_->setPlaceholderText(
+        QStringLiteral("Search artifact ID, title, kind or BLAKE3 (Enter refreshes)"));
     searchEdit_->setClearButtonEnabled(true);
 
+    filterRow->addWidget(kindCaption);
+    filterRow->addWidget(kindCombo_);
+    filterRow->addWidget(stateCaption);
+    filterRow->addWidget(stateCombo_);
+    filterRow->addWidget(searchEdit_, 1);
+    root->addLayout(filterRow);
+
+    auto* toolbar = new QHBoxLayout();
+    toolbar->setSpacing(6);
     refreshBtn_ = new QPushButton(QStringLiteral("Refresh"), this);
     newPlanBtn_ = new QPushButton(QStringLiteral("New Plan"), this);
     verifyBtn_ = new QPushButton(QStringLiteral("Verify PQ"), this);
     approveBtn_ = new QPushButton(QStringLiteral("Approve (T3)"), this);
+    approveBtn_->setStyleSheet(
+        QStringLiteral("QPushButton { background: #0A1B16; color: #4ADE80; border: 1px solid #166534; "
+                       "border-radius: 5px; padding: 4px 10px; font-weight: 600; }"
+                       "QPushButton:hover { background: #0F2A20; border-color: #22C55E; }"
+                       "QPushButton:disabled { background: #0C1018; color: #475569; "
+                       "border-color: #1B2434; }"));
     rejectBtn_ = new QPushButton(QStringLiteral("Reject (T3)"), this);
+    rejectBtn_->setStyleSheet(
+        QStringLiteral("QPushButton { background: #2A0F12; color: #F87171; border: 1px solid #7F1D1D; "
+                       "border-radius: 5px; padding: 4px 10px; font-weight: 600; }"
+                       "QPushButton:hover { background: #3A1519; border-color: #EF4444; }"
+                       "QPushButton:disabled { background: #0C1018; color: #475569; "
+                       "border-color: #1B2434; }"));
     openEditorBtn_ = new QPushButton(QStringLiteral("Open in Editor"), this);
+    toolbar->addWidget(refreshBtn_);
+    toolbar->addWidget(newPlanBtn_);
+    toolbar->addWidget(verifyBtn_);
+    toolbar->addWidget(approveBtn_);
+    toolbar->addWidget(rejectBtn_);
+    toolbar->addWidget(openEditorBtn_);
+    toolbar->addStretch(1);
+    root->addLayout(toolbar);
 
-    filterRow->addWidget(kindFilterCombo_);
-    filterRow->addWidget(stateFilterCombo_);
-    filterRow->addWidget(searchEdit_, 1);
-    filterRow->addWidget(refreshBtn_);
-    filterRow->addWidget(newPlanBtn_);
-    filterRow->addWidget(verifyBtn_);
-    filterRow->addWidget(approveBtn_);
-    filterRow->addWidget(rejectBtn_);
-    filterRow->addWidget(openEditorBtn_);
-    root->addLayout(filterRow);
+    auto* split = new QSplitter(Qt::Vertical, this);
+    split->setChildrenCollapsible(false);
 
-    auto* split = new QSplitter(Qt::Horizontal, this);
+    artifactsTable_ = new QTableWidget(0, 7, split);
+    artifactsTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("ID"), QStringLiteral("Kind"), QStringLiteral("Title"), QStringLiteral("Rev"),
+         QStringLiteral("Approval State"), QStringLiteral("PQ ML-DSA-65"), QStringLiteral("BLAKE3")});
+    artifactsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    artifactsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    artifactsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    artifactsTable_->setWordWrap(false);
+    artifactsTable_->verticalHeader()->setVisible(false);
+    artifactsTable_->verticalHeader()->setDefaultSectionSize(22);
+    artifactsTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    artifactsTable_->horizontalHeader()->setSectionResizeMode(kColTitle, QHeaderView::Stretch);
+    artifactsTable_->horizontalHeader()->setStretchLastSection(false);
+    split->addWidget(artifactsTable_);
 
-    table_ = new QTableWidget(this);
-    table_->setColumnCount(7);
-    table_->setHorizontalHeaderLabels(QStringList{
-        QStringLiteral("ID"),
-        QStringLiteral("Kind"),
-        QStringLiteral("Title"),
-        QStringLiteral("Rev"),
-        QStringLiteral("State"),
-        QStringLiteral("PQ Seal"),
-        QStringLiteral("BLAKE3"),
-    });
-    table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setSelectionMode(QAbstractItemView::SingleSelection);
-    table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    table_->setAlternatingRowColors(true);
-    table_->verticalHeader()->setVisible(false);
-    table_->horizontalHeader()->setStretchLastSection(true);
-    table_->setStyleSheet(
-        QStringLiteral("QTableWidget { background: #0A0E14; alternate-background-color: #0F141C; "
-                       "color: #E2E8F0; gridline-color: #1E293B; border: 1px solid #2A3446; "
-                       "font-family: monospace; font-size: 11px; } "
-                       "QHeaderView::section { background: #141923; color: #94A3B8; border: 0px; "
-                       "border-bottom: 1px solid #2A3446; padding: 4px 6px; font-weight: 600; }"));
-
-    auto* rightPane = new QWidget(this);
-    auto* rightLay = new QVBoxLayout(rightPane);
-    rightLay->setContentsMargins(0, 0, 0, 0);
-    rightLay->setSpacing(4);
-
-    metaLabel_ = new QLabel(QStringLiteral("Select an artifact to inspect its sealed Markdown and ML-DSA-65 proof."), rightPane);
-    metaLabel_->setTextFormat(Qt::PlainText);
-    metaLabel_->setWordWrap(true);
-    metaLabel_->setStyleSheet(
-        QStringLiteral("QLabel { background: #111827; color: #CBD5E1; border: 1px solid #2A3446; "
-                       "border-radius: 4px; padding: 6px; font-family: monospace; font-size: 11px; }"));
-
-    previewEdit_ = new QPlainTextEdit(rightPane);
+    auto* previewBox = new QWidget(split);
+    auto* previewLay = new QVBoxLayout(previewBox);
+    previewLay->setContentsMargins(0, 0, 0, 0);
+    previewLay->setSpacing(4);
+    metadataLabel_ = new QLabel(previewBox);
+    metadataLabel_->setTextFormat(Qt::PlainText);
+    metadataLabel_->setWordWrap(true);
+    metadataLabel_->setStyleSheet(
+        QStringLiteral("color: #94A3B8; font-family: %1; font-size: 11px;")
+            .arg(QLatin1String(kMonoFont)));
+    previewLay->addWidget(metadataLabel_);
+    previewEdit_ = new QPlainTextEdit(previewBox);
     previewEdit_->setReadOnly(true);
+    previewEdit_->setPlaceholderText(
+        QStringLiteral("Select an artifact row to load its sealed Markdown content."));
     previewEdit_->setStyleSheet(
-        QStringLiteral("QPlainTextEdit { background: #0A0E14; color: #E2E8F0; border: 1px solid #2A3446; "
-                       "font-family: monospace; font-size: 11px; padding: 6px; }"));
-
-    rightLay->addWidget(metaLabel_);
-    rightLay->addWidget(previewEdit_, 1);
-
-    split->addWidget(table_);
-    split->addWidget(rightPane);
+        QStringLiteral("QPlainTextEdit { background: #0A0E14; color: #E2E8F0; "
+                       "border: 1px solid #283548; font-family: %1; font-size: 11px; "
+                       "padding: 6px; }")
+            .arg(QLatin1String(kMonoFont)));
+    previewLay->addWidget(previewEdit_, 1);
+    split->addWidget(previewBox);
     split->setStretchFactor(0, 3);
     split->setStretchFactor(1, 2);
     root->addWidget(split, 1);
@@ -176,231 +231,307 @@ void WrightArtifactsPanel::buildUi() {
     connect(approveBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::approveSelected);
     connect(rejectBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::rejectSelected);
     connect(openEditorBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::openSelectedInEditor);
-    connect(kindFilterCombo_, &QComboBox::currentIndexChanged, this, [this](int) { refresh(); });
-    connect(stateFilterCombo_, &QComboBox::currentIndexChanged, this, [this](int) { refresh(); });
-    connect(searchEdit_, &QLineEdit::returnPressed, this, &WrightArtifactsPanel::applyFilterAndRender);
-    connect(searchEdit_, &QLineEdit::textChanged, this, [this](const QString&) { applyFilterAndRender(); });
-    connect(table_, &QTableWidget::currentCellChanged, this,
-            [this](int currentRow, int, int, int) {
-                if (currentRow < 0 || static_cast<std::size_t>(currentRow) >= visibleArtifacts_.size()) {
-                    return;
-                }
-                loadSelectedArtifact(visibleArtifacts_[static_cast<std::size_t>(currentRow)].artifactId);
-            });
+    connect(artifactsTable_, &QTableWidget::itemSelectionChanged, this,
+            &WrightArtifactsPanel::onRowSelectionChanged);
+    connect(kindCombo_, &QComboBox::currentIndexChanged, this, &WrightArtifactsPanel::onFilterChanged);
+    connect(stateCombo_, &QComboBox::currentIndexChanged, this, &WrightArtifactsPanel::onFilterChanged);
+    connect(searchEdit_, &QLineEdit::textChanged, this, &WrightArtifactsPanel::onFilterChanged);
+    connect(searchEdit_, &QLineEdit::returnPressed, this, &WrightArtifactsPanel::refresh);
 }
 
 int WrightArtifactsPanel::artifactRowCount() const {
-    return table_ ? table_->rowCount() : 0;
+    return artifactsTable_ ? artifactsTable_->rowCount() : 0;
 }
 
 QString WrightArtifactsPanel::selectedArtifactId() const {
-    if (!table_) return {};
-    const int row = table_->currentRow();
-    if (row < 0 || static_cast<std::size_t>(row) >= visibleArtifacts_.size()) {
-        return {};
-    }
-    return visibleArtifacts_[static_cast<std::size_t>(row)].artifactId;
+    return selectedArtifactId_;
 }
 
 QString WrightArtifactsPanel::summaryText() const {
     return summaryLabel_ ? summaryLabel_->text() : QString();
 }
 
-bool WrightArtifactsPanel::selectArtifact(const QString& artifactId) {
-    if (!table_ || artifactId.isEmpty()) return false;
-    for (std::size_t i = 0; i < visibleArtifacts_.size(); ++i) {
-        if (visibleArtifacts_[i].artifactId == artifactId) {
-            table_->selectRow(static_cast<int>(i));
-            loadSelectedArtifact(artifactId);
-            return currentRecord_.ok && currentRecord_.summary.artifactId == artifactId;
-        }
+QString WrightArtifactsPanel::currentKindFilter() const {
+    return kindCombo_ ? kindCombo_->currentData().toString() : QString();
+}
+
+QString WrightArtifactsPanel::currentStateFilter() const {
+    return stateCombo_ ? stateCombo_->currentData().toString() : QString();
+}
+
+QString WrightArtifactsPanel::searchText() const {
+    return searchEdit_ ? searchEdit_->text() : QString();
+}
+
+const wright::ipc::WrightKernelClient::ArtifactSummaryInfo* WrightArtifactsPanel::artifactById(
+    const QString& artifactId) const {
+    for (const auto& a : artifacts_) {
+        if (a.artifactId == artifactId) return &a;
     }
-    return false;
+    return nullptr;
 }
 
-void WrightArtifactsPanel::setErrorBanner(const QString& msg) {
-    if (!errorBanner_) return;
-    errorBanner_->setText(msg);
-    errorBanner_->setVisible(true);
+int WrightArtifactsPanel::rowForArtifactId(const QString& artifactId) const {
+    if (!artifactsTable_ || artifactId.isEmpty()) return -1;
+    for (int row = 0; row < artifactsTable_->rowCount(); ++row) {
+        const QTableWidgetItem* item = artifactsTable_->item(row, kColId);
+        if (!item) continue;
+        const QString id = item->data(Qt::UserRole).toString();
+        if (id == artifactId || item->text() == artifactId) return row;
+    }
+    return -1;
 }
 
-void WrightArtifactsPanel::clearErrorBanner() {
-    if (!errorBanner_) return;
-    errorBanner_->clear();
-    errorBanner_->setVisible(false);
+void WrightArtifactsPanel::populateTable() {
+    if (!artifactsTable_) return;
+
+    const QString keepId = selectedArtifactId_;
+    const QString kindFilter = currentKindFilter();
+    const QString stateFilter = currentStateFilter();
+    const QString needle = searchText().trimmed();
+
+    const QSignalBlocker blocker(artifactsTable_);
+    artifactsTable_->setRowCount(0);
+
+    int row = 0;
+    for (const auto& a : artifacts_) {
+        if (!kindFilter.isEmpty() && a.kind.compare(kindFilter, Qt::CaseInsensitive) != 0) continue;
+        if (!stateFilter.isEmpty() &&
+            normalizedState(a.approvalState) != normalizedState(stateFilter)) {
+            continue;
+        }
+        if (!needle.isEmpty()) {
+            const bool hit = a.artifactId.contains(needle, Qt::CaseInsensitive) ||
+                             a.title.contains(needle, Qt::CaseInsensitive) ||
+                             a.kind.contains(needle, Qt::CaseInsensitive) ||
+                             a.contentBlake3.contains(needle, Qt::CaseInsensitive);
+            if (!hit) continue;
+        }
+
+        artifactsTable_->insertRow(row);
+
+        auto* idItem = new QTableWidgetItem(a.artifactId);
+        idItem->setData(Qt::UserRole, a.artifactId);
+        const QString updated = a.updatedEpochMs == 0
+                                    ? QStringLiteral("--")
+                                    : QDateTime::fromMSecsSinceEpoch(
+                                          static_cast<qint64>(a.updatedEpochMs))
+                                          .toString(Qt::ISODate);
+        idItem->setToolTip(QStringLiteral("%1\nsession=%2 run=%3\nupdated=%4\nrevision MAC=%5")
+                               .arg(a.artifactId, a.sessionId, a.runId, updated, a.revisionMac));
+        artifactsTable_->setItem(row, kColId, idItem);
+
+        auto* kindItem = new QTableWidgetItem(kindDisplay(a.kind));
+        kindItem->setToolTip(a.kind);
+        artifactsTable_->setItem(row, kColKind, kindItem);
+
+        auto* titleItem = new QTableWidgetItem(a.title);
+        titleItem->setToolTip(a.title);
+        artifactsTable_->setItem(row, kColTitle, titleItem);
+
+        auto* revItem = new QTableWidgetItem(QString::number(static_cast<qulonglong>(a.revision)));
+        revItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        artifactsTable_->setItem(row, kColRev, revItem);
+
+        auto* stateItem = new QTableWidgetItem(stateDisplay(a.approvalState));
+        stateItem->setForeground(QBrush(stateColor(a.approvalState)));
+        stateItem->setToolTip(a.reviewedBy.isEmpty()
+                                  ? a.approvalState
+                                  : QStringLiteral("%1 (reviewed by %2)")
+                                        .arg(a.approvalState, a.reviewedBy));
+        artifactsTable_->setItem(row, kColState, stateItem);
+
+        const bool pqSealed = a.pqAlg.contains(QStringLiteral("ML-DSA"), Qt::CaseInsensitive);
+        auto* pqItem = new QTableWidgetItem(
+            pqSealed ? QStringLiteral("%1 %2").arg(a.pqAlg, shortHash(a.pqPublicFingerprint, 8))
+                     : QStringLiteral("PQ_PENDING"));
+        pqItem->setForeground(QBrush(pqSealed ? QColor(0x34, 0xD3, 0x99) : QColor(0xFB, 0xBF, 0x24)));
+        pqItem->setToolTip(
+            QStringLiteral("%1\npublic fingerprint: %2")
+                .arg(pqSealed ? a.pqAlg : QStringLiteral("PQ_PENDING"),
+                     a.pqPublicFingerprint.isEmpty() ? QStringLiteral("--") : a.pqPublicFingerprint));
+        artifactsTable_->setItem(row, kColPq, pqItem);
+
+        auto* blakeItem = new QTableWidgetItem(shortHash(a.contentBlake3, 12));
+        blakeItem->setToolTip(a.contentBlake3);
+        artifactsTable_->setItem(row, kColBlake3, blakeItem);
+
+        ++row;
+    }
+
+    const int keepRow = rowForArtifactId(keepId);
+    if (keepRow >= 0) {
+        artifactsTable_->setCurrentCell(keepRow, kColId);
+        artifactsTable_->selectRow(keepRow);
+    }
+}
+
+void WrightArtifactsPanel::onFilterChanged() {
+    if (suppressFilters_) return;
+    populateTable();
+}
+
+void WrightArtifactsPanel::resetFilters() {
+    suppressFilters_ = true;
+    if (kindCombo_) kindCombo_->setCurrentIndex(0);
+    if (stateCombo_) stateCombo_->setCurrentIndex(0);
+    if (searchEdit_) searchEdit_->clear();
+    suppressFilters_ = false;
+    populateTable();
+}
+
+void WrightArtifactsPanel::onRowSelectionChanged() {
+    if (!artifactsTable_) return;
+    const int row = artifactsTable_->currentRow();
+    if (row < 0) return;
+    const QTableWidgetItem* item = artifactsTable_->item(row, kColId);
+    if (!item) return;
+    const QString id = item->data(Qt::UserRole).toString();
+    if (id.isEmpty()) return;
+    loadArtifact(id);
+}
+
+bool WrightArtifactsPanel::selectArtifact(const QString& artifactId) {
+    if (artifactId.isEmpty()) return false;
+    int row = rowForArtifactId(artifactId);
+    if (row < 0) {
+        resetFilters();
+        row = rowForArtifactId(artifactId);
+    }
+    if (row < 0) return false;
+    {
+        const QSignalBlocker blocker(artifactsTable_);
+        artifactsTable_->setCurrentCell(row, kColId);
+        artifactsTable_->selectRow(row);
+    }
+    loadArtifact(artifactId);
+    return true;
+}
+
+bool WrightArtifactsPanel::loadArtifact(const QString& artifactId) {
+    selectedArtifactId_ = artifactId;
+    currentRecord_ = {};
+
+    if (!client_) {
+        showError(QStringLiteral("Kernel client unavailable; artifact preview is fail-closed."));
+        if (previewEdit_) previewEdit_->clear();
+        updateMetadataStrip();
+        updateActionStates();
+        return false;
+    }
+    if (!client_->isConnected()) {
+        showError(QStringLiteral("Kernel transport disconnected; artifact preview is fail-closed."));
+        if (previewEdit_) previewEdit_->clear();
+        updateMetadataStrip();
+        updateActionStates();
+        return false;
+    }
+    if (workspaceRoot_.isEmpty()) {
+        showError(QStringLiteral("Workspace root is not set; cannot fetch artifact content."));
+        if (previewEdit_) previewEdit_->clear();
+        updateMetadataStrip();
+        updateActionStates();
+        return false;
+    }
+
+    currentRecord_ = client_->artifactGet(workspaceRoot_, artifactId);
+    if (!currentRecord_.ok) {
+        showError(QStringLiteral("artifactGet(%1) failed (fail-closed): %2")
+                      .arg(artifactId, currentRecord_.error));
+        if (previewEdit_) previewEdit_->clear();
+    } else {
+        clearError();
+        if (previewEdit_) previewEdit_->setPlainText(currentRecord_.contentMd);
+    }
+    updateSummaryLabel();
+    updateMetadataStrip();
+    updateActionStates();
+    return currentRecord_.ok;
 }
 
 void WrightArtifactsPanel::refresh() {
-    if (!client_ || workspaceRoot_.isEmpty()) {
-        setErrorBanner(QStringLiteral("FAIL-CLOSED: kernel client or workspace root unavailable."));
+    if (!client_) {
+        showError(QStringLiteral("Kernel client unavailable; artifact plane is fail-closed."));
+        emit statusMessage(QStringLiteral("Artifacts refresh failed: no kernel client"), true);
         return;
     }
-    const QString kindFilter = kindFilterCombo_ ? kindFilterCombo_->currentData().toString() : QString();
-    const QString stateFilter = stateFilterCombo_ ? stateFilterCombo_->currentData().toString() : QString();
-    const auto res = client_->artifactList(workspaceRoot_, kindFilter, stateFilter);
-    if (!res.ok) {
-        allArtifacts_.clear();
-        visibleArtifacts_.clear();
-        if (table_) table_->setRowCount(0);
-        setErrorBanner(QStringLiteral("ARTIFACT STORE ERROR: %1").arg(res.error));
-        emit statusMessage(res.error, true);
+    if (workspaceRoot_.isEmpty()) {
+        showError(QStringLiteral("Workspace root is not set; artifact plane is fail-closed."));
+        emit statusMessage(QStringLiteral("Artifacts refresh failed: workspace root not set"), true);
         return;
     }
-    clearErrorBanner();
-    anchorMac_ = res.anchorMac;
-    allArtifacts_ = res.artifacts;
-    const QString prevId = selectedArtifactId();
-    applyFilterAndRender();
-    if (!prevId.isEmpty()) {
-        (void)selectArtifact(prevId);
-    } else if (!visibleArtifacts_.empty()) {
-        table_->selectRow(0);
-        loadSelectedArtifact(visibleArtifacts_.front().artifactId);
+    if (!client_->isConnected()) {
+        showError(QStringLiteral("Kernel transport disconnected; artifact plane is fail-closed."));
+        emit statusMessage(QStringLiteral("Artifacts refresh failed: kernel not connected"), true);
+        return;
     }
-}
 
-void WrightArtifactsPanel::applyFilterAndRender() {
-    visibleArtifacts_.clear();
-    const QString q = searchEdit_ ? searchEdit_->text().trimmed().toLower() : QString();
-    for (const auto& a : allArtifacts_) {
-        if (!q.isEmpty()) {
-            const bool match = a.artifactId.toLower().contains(q) ||
-                               a.title.toLower().contains(q) ||
-                               a.kind.toLower().contains(q) ||
-                               a.contentBlake3.toLower().contains(q);
-            if (!match) continue;
-        }
-        visibleArtifacts_.push_back(a);
+    const auto result = client_->artifactList(workspaceRoot_);
+    if (!result.ok) {
+        artifacts_.clear();
+        anchorMac_.clear();
+        populateTable();
+        updateSummaryLabel();
+        updateActionStates();
+        showError(QStringLiteral("artifactList failed (fail-closed): %1").arg(result.error));
+        emit statusMessage(QStringLiteral("Artifact list failed: %1").arg(result.error), true);
+        return;
     }
-    if (!table_) return;
-    table_->blockSignals(true);
-    table_->setRowCount(static_cast<int>(visibleArtifacts_.size()));
-    for (std::size_t i = 0; i < visibleArtifacts_.size(); ++i) {
-        const auto& a = visibleArtifacts_[i];
-        const int r = static_cast<int>(i);
-        table_->setItem(r, 0, makeCell(a.artifactId, a.artifactId));
-        table_->setItem(r, 1, makeCell(a.kind));
-        table_->setItem(r, 2, makeCell(a.title, a.title));
-        table_->setItem(r, 3, makeCell(QString::number(static_cast<qulonglong>(a.revision))));
 
-        auto* stItem = makeCell(a.approvalState, a.reviewedBy);
-        stItem->setForeground(QBrush(stateColor(a.approvalState)));
-        QFont f = stItem->font();
-        f.setBold(true);
-        stItem->setFont(f);
-        table_->setItem(r, 4, stItem);
-
-        const QString pqBadge = a.pqAlg.isEmpty()
-            ? QStringLiteral("UNVERIFIED")
-            : QStringLiteral("%1 (%2)").arg(a.pqAlg, shortHex(a.pqPublicFingerprint, 8));
-        auto* pqItem = makeCell(pqBadge, a.pqPublicFingerprint);
-        pqItem->setForeground(QBrush(a.pqAlg.isEmpty() ? QColor(QStringLiteral("#F87171")) : QColor(QStringLiteral("#34D399"))));
-        table_->setItem(r, 5, pqItem);
-
-        table_->setItem(r, 6, makeCell(shortHex(a.contentBlake3, 14), a.contentBlake3));
-    }
-    table_->blockSignals(false);
-    table_->resizeColumnsToContents();
-    if (summaryLabel_) {
-        summaryLabel_->setText(
-            QStringLiteral("Sealed Artifacts: %1/%2 | Anchor: %3")
-                .arg(static_cast<qulonglong>(visibleArtifacts_.size()))
-                .arg(static_cast<qulonglong>(allArtifacts_.size()))
-                .arg(anchorMac_.isEmpty() ? QStringLiteral("-") : shortHex(anchorMac_, 12)));
-    }
-}
-
-void WrightArtifactsPanel::loadSelectedArtifact(const QString& artifactId) {
-    if (!client_ || workspaceRoot_.isEmpty() || artifactId.isEmpty()) return;
-    currentRecord_ = client_->artifactGet(workspaceRoot_, artifactId);
-    if (!currentRecord_.ok) {
-        setErrorBanner(QStringLiteral("INTEGRITY/READ ERROR: %1").arg(currentRecord_.error));
+    artifacts_ = result.artifacts;
+    anchorMac_ = result.anchorMac;
+    clearError();
+    if (!selectedArtifactId_.isEmpty() && artifactById(selectedArtifactId_) == nullptr) {
+        selectedArtifactId_.clear();
+        currentRecord_ = {};
         if (previewEdit_) previewEdit_->clear();
-        emit statusMessage(currentRecord_.error, true);
-        return;
+        updateMetadataStrip();
     }
-    clearErrorBanner();
-    const auto& s = currentRecord_.summary;
-    const QString ts = s.updatedEpochMs > 0
-        ? QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(s.updatedEpochMs)).toUTC().toString(Qt::ISODate)
-        : QStringLiteral("-");
-    if (metaLabel_) {
-        metaLabel_->setText(
-            QStringLiteral("ID: %1 | Kind: %2 | Rev: %3 | State: %4\n"
-                           "Reviewed By: %5 | Note: %6\n"
-                           "PQ: %7 fp=%8 | BLAKE3: %9 | UTC: %10")
-                .arg(s.artifactId, s.kind)
-                .arg(static_cast<qulonglong>(s.revision))
-                .arg(s.approvalState,
-                     s.reviewedBy.isEmpty() ? QStringLiteral("-") : s.reviewedBy,
-                     currentRecord_.reviewNote.isEmpty() ? QStringLiteral("-") : currentRecord_.reviewNote,
-                     s.pqAlg,
-                     shortHex(s.pqPublicFingerprint, 16),
-                     shortHex(s.contentBlake3, 16),
-                     ts));
-    }
-    if (previewEdit_) {
-        previewEdit_->setPlainText(currentRecord_.contentMd);
-    }
+    populateTable();
+    updateSummaryLabel();
+    updateActionStates();
+    emit statusMessage(
+        QStringLiteral("Loaded %1 artifact(s) from the sealed artifact plane")
+            .arg(static_cast<int>(artifacts_.size())),
+        false);
 }
 
 void WrightArtifactsPanel::createDraftArtifact() {
-    if (!client_ || workspaceRoot_.isEmpty()) return;
-    bool ok = false;
-    const QString title = QInputDialog::getText(
-        this,
-        QStringLiteral("New Sealed Plan Artifact"),
-        QStringLiteral("Plan title:"),
-        QLineEdit::Normal,
-        QStringLiteral("Implementation Plan"),
-        &ok);
-    if (!ok || title.trimmed().isEmpty()) return;
+    if (!client_ || !client_->isConnected() || workspaceRoot_.isEmpty()) {
+        showError(QStringLiteral("Cannot create a draft plan: kernel transport or workspace root "
+                                 "is unavailable."));
+        emit statusMessage(QStringLiteral("New plan failed: kernel/workspace unavailable"), true);
+        return;
+    }
 
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    const QString id = QStringLiteral("plan-%1").arg(static_cast<qlonglong>(nowMs));
-    const QString body = QStringLiteral("# %1\n\n- Scope:\n- Verification Receipts:\n").arg(title.trimmed());
-    const auto res = client_->artifactUpsert(
-        workspaceRoot_, id, QStringLiteral("Plan"), title.trimmed(), QStringLiteral("manual"), body, true);
+    const QString stamp =
+        QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+    const QString artifactId = QStringLiteral("plan-draft-%1").arg(stamp);
+    const QString title = QStringLiteral("M29 Draft Plan %1").arg(stamp);
+    const QString content =
+        QStringLiteral("# %1\n\n"
+                       "- Objective: (describe the frontier objective)\n"
+                       "- Scope: (files, subsystems, boundaries)\n"
+                       "- Verification: (commands and raw receipts)\n\n"
+                       "## Steps\n\n"
+                       "1. Inspect the current state.\n"
+                       "2. Implement the change.\n"
+                       "3. Verify and record receipts.\n")
+            .arg(title);
+
+    const auto res = client_->artifactUpsert(workspaceRoot_, artifactId, QStringLiteral("PLAN"),
+                                             title, QStringLiteral("ui-draft"), content, false);
     if (!res.ok) {
-        setErrorBanner(QStringLiteral("CREATE FAILED: %1").arg(res.error));
-        emit statusMessage(res.error, true);
+        showError(QStringLiteral("artifactUpsert(%1) failed: %2").arg(artifactId, res.error));
+        emit statusMessage(QStringLiteral("New plan failed: %1").arg(res.error), true);
         return;
     }
-    clearErrorBanner();
+    clearError();
     refresh();
-    (void)selectArtifact(id);
-    emit statusMessage(QStringLiteral("Created sealed artifact %1 (rev %2)").arg(id).arg(static_cast<qulonglong>(res.summary.revision)), false);
-}
-
-void WrightArtifactsPanel::reviewSelected(bool approve) {
-    if (!client_ || workspaceRoot_.isEmpty()) return;
-    const QString id = selectedArtifactId();
-    if (id.isEmpty()) {
-        emit statusMessage(QStringLiteral("Select an artifact first."), true);
-        return;
-    }
-    if (!currentRecord_.ok || currentRecord_.summary.artifactId != id) {
-        loadSelectedArtifact(id);
-    }
-    if (!currentRecord_.ok) return;
-
-    const QString note = approve ? QStringLiteral("Approved via Atelier Artifacts panel")
-                                 : QStringLiteral("Rejected via Atelier Artifacts panel");
-    const auto res = client_->artifactReview(
-        workspaceRoot_, id, currentRecord_.summary.revision, approve, note);
-    if (!res.ok) {
-        setErrorBanner(QStringLiteral("TIER-3 REVIEW REJECTED: %1").arg(res.error));
-        emit statusMessage(res.error, true);
-        return;
-    }
-    clearErrorBanner();
-    refresh();
-    (void)selectArtifact(id);
+    selectArtifact(artifactId);
     emit statusMessage(
-        QStringLiteral("Artifact %1 rev %2 -> %3")
-            .arg(id)
-            .arg(static_cast<qulonglong>(res.summary.revision))
-            .arg(res.summary.approvalState),
+        QStringLiteral("Created draft plan %1 (rev %2)")
+            .arg(artifactId, QString::number(static_cast<qulonglong>(res.summary.revision))),
         false);
 }
 
@@ -412,47 +543,188 @@ void WrightArtifactsPanel::rejectSelected() {
     reviewSelected(false);
 }
 
-void WrightArtifactsPanel::verifySelectedPq() {
-    if (!client_ || workspaceRoot_.isEmpty()) return;
-    const QString id = selectedArtifactId();
-    if (id.isEmpty()) {
-        emit statusMessage(QStringLiteral("Select an artifact to verify."), true);
+void WrightArtifactsPanel::reviewSelected(bool approve) {
+    const QString artifactId = selectedArtifactId_;
+    if (artifactId.isEmpty()) {
+        emit statusMessage(QStringLiteral("Select an artifact before reviewing it"), true);
         return;
     }
-    const auto ver = client_->artifactVerify(workspaceRoot_, id);
-    if (!ver.ok || !ver.verified || !ver.macValid || !ver.pqValid) {
-        const QString msg = QStringLiteral("PQ VERIFICATION FAILED (%1): mac=%2 pq=%3 err=%4")
-                                .arg(id)
-                                .arg(ver.macValid ? QStringLiteral("OK") : QStringLiteral("FAIL"))
-                                .arg(ver.pqValid ? QStringLiteral("OK") : QStringLiteral("FAIL"))
-                                .arg(ver.error);
-        setErrorBanner(msg);
-        emit statusMessage(msg, true);
+    if (!client_ || !client_->isConnected() || workspaceRoot_.isEmpty()) {
+        showError(QStringLiteral("Cannot review %1: kernel transport or workspace root is "
+                                 "unavailable.")
+                      .arg(artifactId));
+        emit statusMessage(QStringLiteral("Review failed: kernel/workspace unavailable"), true);
         return;
     }
-    clearErrorBanner();
+
+    const auto* summary = artifactById(artifactId);
+    const uint64_t expectedRev = summary ? summary->revision : currentRecord_.summary.revision;
+    const QString note = approve ? QStringLiteral("Approved via M29 Artifacts panel")
+                                 : QStringLiteral("Rejected via M29 Artifacts panel");
+    const auto res =
+        client_->artifactReview(workspaceRoot_, artifactId, expectedRev, approve, note);
+    if (!res.ok) {
+        showError(QStringLiteral("artifactReview(%1, rev %2, %3) failed: %4")
+                      .arg(artifactId, QString::number(static_cast<qulonglong>(expectedRev)),
+                           approve ? QStringLiteral("approve") : QStringLiteral("reject"), res.error));
+        emit statusMessage(QStringLiteral("Artifact review failed: %1").arg(res.error), true);
+        return;
+    }
+
+    clearError();
+    currentRecord_ = res;
+    if (previewEdit_) previewEdit_->setPlainText(res.contentMd);
+    updateMetadataStrip();
+    refresh();
+    selectArtifact(artifactId);
     emit statusMessage(
-        QStringLiteral("PQ VERIFIED: %1 rev %2 (%3 fp=%4, MAC=OK, PQ=OK)")
-            .arg(ver.artifactId)
-            .arg(static_cast<qulonglong>(ver.revision))
-            .arg(ver.pqAlg, shortHex(ver.pqPublicFingerprint, 12)),
+        QStringLiteral("%1 %2 at revision %3")
+            .arg(approve ? QStringLiteral("Approved") : QStringLiteral("Rejected"), artifactId,
+                 QString::number(static_cast<qulonglong>(res.summary.revision))),
         false);
 }
 
-void WrightArtifactsPanel::openSelectedInEditor() {
-    const QString id = selectedArtifactId();
-    if (id.isEmpty()) {
-        emit statusMessage(QStringLiteral("Select an artifact to open in editor."), true);
+void WrightArtifactsPanel::verifySelectedPq() {
+    const QString artifactId = selectedArtifactId_;
+    if (artifactId.isEmpty()) {
+        emit statusMessage(QStringLiteral("Select an artifact before verifying PQ"), true);
         return;
     }
-    if (!currentRecord_.ok || currentRecord_.summary.artifactId != id) {
-        loadSelectedArtifact(id);
+    if (!client_ || !client_->isConnected() || workspaceRoot_.isEmpty()) {
+        showError(QStringLiteral("Cannot verify %1: kernel transport or workspace root is "
+                                 "unavailable.")
+                      .arg(artifactId));
+        emit statusMessage(QStringLiteral("PQ verify failed: kernel/workspace unavailable"), true);
+        return;
     }
-    if (!currentRecord_.ok) return;
-    const QString tabTitle = QStringLiteral("[Artifact] %1 (r%2)")
-                                 .arg(currentRecord_.summary.title.isEmpty() ? id : currentRecord_.summary.title)
-                                 .arg(static_cast<qulonglong>(currentRecord_.summary.revision));
-    emit openArtifactInEditor(tabTitle, currentRecord_.contentMd);
+
+    const auto ver = client_->artifactVerify(workspaceRoot_, artifactId);
+    if (!ver.ok) {
+        showError(QStringLiteral("artifactVerify(%1) failed: %2").arg(artifactId, ver.error));
+        emit statusMessage(QStringLiteral("PQ verify failed: %1").arg(ver.error), true);
+        return;
+    }
+
+    const bool good = ver.verified && ver.macValid && ver.pqValid;
+    if (good) {
+        clearError();
+    } else {
+        showError(QStringLiteral("ML-DSA-65 verification FAILED for %1: verified=%2 mac=%3 pq=%4")
+                      .arg(artifactId, ver.verified ? QStringLiteral("true") : QStringLiteral("false"),
+                           ver.macValid ? QStringLiteral("true") : QStringLiteral("false"),
+                           ver.pqValid ? QStringLiteral("true") : QStringLiteral("false")));
+    }
+    if (metadataLabel_) {
+        metadataLabel_->setText(
+            QStringLiteral("Artifact: %1 | Rev %2 | PQ VERIFY: %3 | alg: %4 | fp: %5 | BLAKE3: %6")
+                .arg(artifactId, QString::number(static_cast<qulonglong>(ver.revision)),
+                     good ? QStringLiteral("PASSED") : QStringLiteral("FAILED"),
+                     ver.pqAlg.isEmpty() ? QStringLiteral("--") : ver.pqAlg,
+                     ver.pqPublicFingerprint.isEmpty() ? QStringLiteral("--")
+                                                      : ver.pqPublicFingerprint.left(16),
+                     shortHash(ver.contentBlake3, 16)));
+    }
+    emit statusMessage(
+        good ? QStringLiteral("ML-DSA-65 PQ verification PASSED for %1").arg(artifactId)
+             : QStringLiteral("ML-DSA-65 PQ verification FAILED for %1").arg(artifactId),
+        !good);
+}
+
+void WrightArtifactsPanel::openSelectedInEditor() {
+    const QString artifactId = selectedArtifactId_;
+    if (artifactId.isEmpty()) {
+        emit statusMessage(QStringLiteral("Select an artifact to open in the editor"), true);
+        return;
+    }
+    if (!currentRecord_.ok || currentRecord_.summary.artifactId != artifactId) {
+        if (!loadArtifact(artifactId)) {
+            emit statusMessage(
+                QStringLiteral("Cannot open %1: sealed content unavailable").arg(artifactId), true);
+            return;
+        }
+    }
+    const QString title = currentRecord_.summary.title.isEmpty() ? artifactId
+                                                                : currentRecord_.summary.title;
+    emit openArtifactInEditor(title, currentRecord_.contentMd);
+    emit statusMessage(QStringLiteral("Opened %1 in the editor preview").arg(artifactId), false);
+}
+
+void WrightArtifactsPanel::showError(const QString& message) {
+    if (!errorBanner_) return;
+    errorBanner_->setText(QStringLiteral("FAIL-CLOSED: %1").arg(message));
+    errorBanner_->setVisible(true);
+}
+
+void WrightArtifactsPanel::clearError() {
+    if (!errorBanner_) return;
+    errorBanner_->clear();
+    errorBanner_->hide();
+}
+
+void WrightArtifactsPanel::updateSummaryLabel() {
+    if (!summaryLabel_) return;
+    int draft = 0;
+    int pending = 0;
+    int approved = 0;
+    int rejected = 0;
+    int pqSealed = 0;
+    for (const auto& a : artifacts_) {
+        const QString n = normalizedState(a.approvalState);
+        if (n == QStringLiteral("DRAFT")) {
+            ++draft;
+        } else if (n == QStringLiteral("AWAITINGREVIEW")) {
+            ++pending;
+        } else if (n == QStringLiteral("APPROVED")) {
+            ++approved;
+        } else if (n == QStringLiteral("REJECTED")) {
+            ++rejected;
+        }
+        if (a.pqAlg.contains(QStringLiteral("ML-DSA"), Qt::CaseInsensitive)) ++pqSealed;
+    }
+    summaryLabel_->setText(
+        QStringLiteral("M29 Sealed Artifact Plane: %1 artifacts | Draft %2 / Pending %3 / "
+                       "Approved %4 / Rejected %5 | PQ sealed: %6 | Anchor: %7 | Selected: %8")
+            .arg(static_cast<int>(artifacts_.size()))
+            .arg(draft)
+            .arg(pending)
+            .arg(approved)
+            .arg(rejected)
+            .arg(pqSealed)
+            .arg(shortHash(anchorMac_, 16))
+            .arg(selectedArtifactId_.isEmpty() ? QStringLiteral("none") : selectedArtifactId_));
+}
+
+void WrightArtifactsPanel::updateActionStates() {
+    const bool hasSelection = !selectedArtifactId_.isEmpty();
+    const bool live = client_ && client_->isConnected() && !workspaceRoot_.isEmpty();
+    if (refreshBtn_) refreshBtn_->setEnabled(client_ != nullptr && !workspaceRoot_.isEmpty());
+    if (newPlanBtn_) newPlanBtn_->setEnabled(live);
+    if (verifyBtn_) verifyBtn_->setEnabled(hasSelection && live);
+    if (approveBtn_) approveBtn_->setEnabled(hasSelection && live);
+    if (rejectBtn_) rejectBtn_->setEnabled(hasSelection && live);
+    if (openEditorBtn_) openEditorBtn_->setEnabled(hasSelection);
+}
+
+void WrightArtifactsPanel::updateMetadataStrip() {
+    if (!metadataLabel_) return;
+    if (selectedArtifactId_.isEmpty()) {
+        metadataLabel_->setText(QStringLiteral(
+            "Artifact: (none selected) | Rev -- | Kind: -- | Approval: -- | PQ: -- | BLAKE3: --"));
+        return;
+    }
+    const auto& s = currentRecord_.summary;
+    const QString state = s.approvalState.isEmpty() ? QStringLiteral("UNKNOWN")
+                                                    : stateDisplay(s.approvalState);
+    const QString reviewer = s.reviewedBy.isEmpty()
+                                 ? QString()
+                                 : QStringLiteral(" by %1").arg(s.reviewedBy);
+    const QString pq = s.pqAlg.isEmpty() ? QStringLiteral("PQ_PENDING") : s.pqAlg;
+    metadataLabel_->setText(
+        QStringLiteral("Artifact: %1 | Rev %2 | Kind: %3 | Approval: %4%5 | PQ: %6 fp=%7 | "
+                       "BLAKE3: %8 | PQ root: %9")
+            .arg(selectedArtifactId_, QString::number(static_cast<qulonglong>(s.revision)),
+                 kindDisplay(s.kind), state, reviewer, pq, shortHash(s.pqPublicFingerprint, 16),
+                 shortHash(s.contentBlake3, 16), shortHash(currentRecord_.pqRoot, 16)));
 }
 
 }  // namespace wright::daily

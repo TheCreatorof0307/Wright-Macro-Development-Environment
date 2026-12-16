@@ -7805,6 +7805,28 @@ WrightKernelClient::ArtifactVerifyResult WrightKernelClient::artifactVerify(
     return res;
 }
 
+WrightKernelClient::MdeSimpleResult WrightKernelClient::artifactDelete(
+    const QString& workspaceRoot,
+    const QString& artifactId,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("artifact_delete")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("artifact_id"), MsgValue(artifactId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed artifact_delete"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = artifactId;
+    res.state = asBool(mapFind(*m, QStringLiteral("deleted"))) ? QStringLiteral("DELETED") : QStringLiteral("NOT_FOUND");
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
 WrightKernelClient::PolicyResolveResult WrightKernelClient::policyMatrixResolve(
     const QString& workspaceRoot,
     const QString& targetKind,
@@ -7963,6 +7985,9 @@ WrightKernelClient::MdeSimpleResult WrightKernelClient::policyMatrixRemoveOverri
     if (!m) { res.error = QStringLiteral("malformed policy_matrix_remove_override"); return res; }
     res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
     res.id = ruleId;
+    res.state = asBool(mapFind(*m, QStringLiteral("removed")))
+                    ? QStringLiteral("REMOVED")
+                    : QStringLiteral("NOT_FOUND");
     res.error = asQString(mapFind(*m, QStringLiteral("error")));
     return res;
 }
@@ -8015,6 +8040,1258 @@ WrightKernelClient::ToolsInventoryResult WrightKernelClient::toolsInventorySearc
             }
         }
     }
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::ossTargetRegister(
+    const QString& workspaceRoot,
+    const QString& targetId,
+    const QString& kind,
+    const QString& kernelElfPath,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_target_register")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("target_id"), MsgValue(targetId)},
+        {MsgValue::fromStr("kind"), MsgValue(kind)},
+        {MsgValue::fromStr("kernel_elf_path"), MsgValue(kernelElfPath)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_target_register"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = asQString(mapFind(*m, QStringLiteral("target_id")));
+    res.state = asQString(mapFind(*m, QStringLiteral("kind")));
+    res.mac = asQString(mapFind(*m, QStringLiteral("entry_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::ossTargetRemove(
+    const QString& workspaceRoot,
+    const QString& targetId,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_target_remove")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("target_id"), MsgValue(targetId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_target_remove"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.id = targetId;
+    res.state = asBool(mapFind(*m, QStringLiteral("removed"))) ? QStringLiteral("REMOVED") : QStringLiteral("NOT_FOUND");
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::OssTargetListResult WrightKernelClient::ossTargetList(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    OssTargetListResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_target_list")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_target_list"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("targets"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            res.targets.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* tm = std::get_if<MsgMap>(&item.data)) {
+                    OssTargetInfo t;
+                    t.targetId = asQString(mapFind(*tm, QStringLiteral("target_id")));
+                    t.kind = asQString(mapFind(*tm, QStringLiteral("kind")));
+                    t.kernelElfPath = asQString(mapFind(*tm, QStringLiteral("kernel_elf_path")));
+                    t.activeSlot = static_cast<uint32_t>(asUint(mapFind(*tm, QStringLiteral("active_slot")), 0));
+                    t.rollbackTriggered = asBool(mapFind(*tm, QStringLiteral("rollback_triggered")));
+                    t.lastBundleId = asQString(mapFind(*tm, QStringLiteral("last_bundle_id")));
+                    t.lastStatus = asQString(mapFind(*tm, QStringLiteral("last_status")));
+                    t.lastContainedCount = static_cast<uint32_t>(asUint(mapFind(*tm, QStringLiteral("last_contained_count")), 0));
+                    t.pqAlg = asQString(mapFind(*tm, QStringLiteral("pq_alg")));
+                    t.pqPublicFingerprint = asQString(mapFind(*tm, QStringLiteral("pq_public_fingerprint")));
+                    t.updatedEpochMs = asUint(mapFind(*tm, QStringLiteral("updated_epoch_ms")), 0);
+                    t.entryMac = asQString(mapFind(*tm, QStringLiteral("entry_mac")));
+                    res.targets.push_back(std::move(t));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::OssDeployResult WrightKernelClient::ossFleetDeployQemu(
+    const QString& workspaceRoot,
+    const QString& targetId,
+    const QString& bundleId,
+    const QString& payloadText,
+    uint32_t slot,
+    bool simulateCapFault,
+    bool simulateTamper,
+    int timeoutMs) {
+    OssDeployResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_fleet_deploy_qemu")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("target_id"), MsgValue(targetId)},
+        {MsgValue::fromStr("bundle_id"), MsgValue(bundleId)},
+        {MsgValue::fromStr("payload_text"), MsgValue(payloadText)},
+        {MsgValue::fromStr("slot"), MsgValue(static_cast<uint64_t>(slot))},
+        {MsgValue::fromStr("simulate_cap_fault"), MsgValue(simulateCapFault)},
+        {MsgValue::fromStr("simulate_tamper"), MsgValue(simulateTamper)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_fleet_deploy_qemu"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.targetId = asQString(mapFind(*m, QStringLiteral("target_id")));
+    res.bundleId = asQString(mapFind(*m, QStringLiteral("bundle_id")));
+    res.qemuExitCode = static_cast<int32_t>(asInt(mapFind(*m, QStringLiteral("qemu_exit_code")), -1));
+    res.activeSlot = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("active_slot")), 0));
+    res.rollbackTriggered = asBool(mapFind(*m, QStringLiteral("rollback_triggered")));
+    res.activeTasks = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("active_tasks")), 0));
+    res.containedTasks = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("contained_tasks")), 0));
+    res.haltReason = asQString(mapFind(*m, QStringLiteral("halt_reason")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.pqRoot = asQString(mapFind(*m, QStringLiteral("pq_root")));
+    res.pqPublicFingerprint = asQString(mapFind(*m, QStringLiteral("pq_public_fingerprint")));
+    res.pqSignatureHex = asQString(mapFind(*m, QStringLiteral("pq_signature_hex")));
+    res.wrosBlake3 = asQString(mapFind(*m, QStringLiteral("wros_blake3")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("telemetry_lines"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            res.telemetryLines.reserve(arr->size());
+            for (const auto& item : *arr) {
+                res.telemetryLines.push_back(asQString(&item));
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::OssTelemetryBridgeResult WrightKernelClient::ossTelemetryBridgeSnapshot(
+    const QString& workspaceRoot,
+    bool allowLoopbackProbe,
+    int timeoutMs) {
+    OssTelemetryBridgeResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_telemetry_bridge_snapshot")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("allow_loopback_probe"), MsgValue(allowLoopbackProbe)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_telemetry_bridge_snapshot"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.airgapOffline = asBool(mapFind(*m, QStringLiteral("airgap_offline")));
+    res.snapshotBlake3 = asQString(mapFind(*m, QStringLiteral("snapshot_blake3")));
+    res.capturedEpochMs = asUint(mapFind(*m, QStringLiteral("captured_epoch_ms")), 0);
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("substrates"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            res.substrates.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* sm = std::get_if<MsgMap>(&item.data)) {
+                    OssSubstrateProbeInfo s;
+                    s.name = asQString(mapFind(*sm, QStringLiteral("name")));
+                    s.endpoint = asQString(mapFind(*sm, QStringLiteral("endpoint")));
+                    s.status = asQString(mapFind(*sm, QStringLiteral("status")));
+                    s.latencyUs = asUint(mapFind(*sm, QStringLiteral("latency_us")), 0);
+                    s.detail = asQString(mapFind(*sm, QStringLiteral("detail")));
+                    res.substrates.push_back(std::move(s));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+namespace {
+WrightKernelClient::OssLayoutMorphInfo parseLayoutMorph(const MsgValue* v) {
+    WrightKernelClient::OssLayoutMorphInfo out;
+    if (!v) return out;
+    const auto* mm = std::get_if<MsgMap>(&v->data);
+    if (!mm) return out;
+    out.valid = true;
+    out.context = asQString(mapFind(*mm, QStringLiteral("context")));
+    out.leftPct = static_cast<uint32_t>(asUint(mapFind(*mm, QStringLiteral("left_pct")), 18));
+    out.centerPct = static_cast<uint32_t>(asUint(mapFind(*mm, QStringLiteral("center_pct")), 58));
+    out.rightPct = static_cast<uint32_t>(asUint(mapFind(*mm, QStringLiteral("right_pct")), 24));
+    out.bottomPct = static_cast<uint32_t>(asUint(mapFind(*mm, QStringLiteral("bottom_pct")), 28));
+    out.primaryLeftPanel = asQString(mapFind(*mm, QStringLiteral("primary_left_panel")));
+    out.primaryBottomPanel = asQString(mapFind(*mm, QStringLiteral("primary_bottom_panel")));
+    out.primaryRightPanel = asQString(mapFind(*mm, QStringLiteral("primary_right_panel")));
+    out.rationale = asQString(mapFind(*mm, QStringLiteral("rationale")));
+    if (const auto* pwV = mapFind(*mm, QStringLiteral("prewarm_targets"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&pwV->data)) {
+            for (const auto& item : *arr) out.prewarmTargets.push_back(asQString(&item));
+        }
+    }
+    return out;
+}
+}  // namespace
+
+WrightKernelClient::OssNlsPlanResult WrightKernelClient::ossNlsCompile(
+    const QString& sequence,
+    int timeoutMs) {
+    OssNlsPlanResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_nls_compile")},
+        {MsgValue::fromStr("sequence"), MsgValue(sequence)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_nls_compile"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.planId = asQString(mapFind(*m, QStringLiteral("plan_id")));
+    res.rawSequence = asQString(mapFind(*m, QStringLiteral("raw_sequence")));
+    res.normalizedSequence = asQString(mapFind(*m, QStringLiteral("normalized_sequence")));
+    res.compilerMode = asQString(mapFind(*m, QStringLiteral("compiler_mode")));
+    res.maxRequiredTier = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("max_required_tier")), 0));
+    res.requiresTier3Confirm = asBool(mapFind(*m, QStringLiteral("requires_tier3_confirm")));
+    res.planBlake3 = asQString(mapFind(*m, QStringLiteral("plan_blake3")));
+    res.rationale = asQString(mapFind(*m, QStringLiteral("rationale")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* rcV = mapFind(*m, QStringLiteral("rejected_clauses"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&rcV->data)) {
+            for (const auto& item : *arr) res.rejectedClauses.push_back(asQString(&item));
+        }
+    }
+    if (const auto* stV = mapFind(*m, QStringLiteral("steps"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&stV->data)) {
+            res.steps.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* sm = std::get_if<MsgMap>(&item.data)) {
+                    OssNlsStepInfo s;
+                    s.stepIndex = static_cast<uint32_t>(asUint(mapFind(*sm, QStringLiteral("step_index")), 0));
+                    s.clause = asQString(mapFind(*sm, QStringLiteral("clause")));
+                    s.primitiveId = asQString(mapFind(*sm, QStringLiteral("primitive_id")));
+                    s.domain = asQString(mapFind(*sm, QStringLiteral("domain")));
+                    s.requiredTier = static_cast<uint32_t>(asUint(mapFind(*sm, QStringLiteral("required_tier")), 0));
+                    s.reversible = asBool(mapFind(*sm, QStringLiteral("reversible")));
+                    s.summary = asQString(mapFind(*sm, QStringLiteral("summary")));
+                    s.targetArg = asQString(mapFind(*sm, QStringLiteral("target_arg")));
+                    s.paramArg = asQString(mapFind(*sm, QStringLiteral("param_arg")));
+                    res.steps.push_back(std::move(s));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::OssNlsExecuteResult WrightKernelClient::ossNlsExecute(
+    const QString& workspaceRoot,
+    const QString& sequence,
+    bool confirmTier3,
+    int timeoutMs) {
+    OssNlsExecuteResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_nls_execute")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("sequence"), MsgValue(sequence)},
+        {MsgValue::fromStr("confirm_tier3"), MsgValue(confirmTier3)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_nls_execute"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.code = asQString(mapFind(*m, QStringLiteral("code")));
+    res.planId = asQString(mapFind(*m, QStringLiteral("plan_id")));
+    res.planBlake3 = asQString(mapFind(*m, QStringLiteral("plan_blake3")));
+    res.requiresTier3Confirm = asBool(mapFind(*m, QStringLiteral("requires_tier3_confirm")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.layoutMorph = parseLayoutMorph(mapFind(*m, QStringLiteral("layout_morph")));
+    if (const auto* ocV = mapFind(*m, QStringLiteral("outcomes"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ocV->data)) {
+            res.outcomes.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* om = std::get_if<MsgMap>(&item.data)) {
+                    OssNlsOutcomeInfo o;
+                    o.stepIndex = static_cast<uint32_t>(asUint(mapFind(*om, QStringLiteral("step_index")), 0));
+                    o.primitiveId = asQString(mapFind(*om, QStringLiteral("primitive_id")));
+                    o.status = asQString(mapFind(*om, QStringLiteral("status")));
+                    o.detail = asQString(mapFind(*om, QStringLiteral("detail")));
+                    res.outcomes.push_back(std::move(o));
+                }
+            }
+        }
+    }
+    if (const auto* uaV = mapFind(*m, QStringLiteral("ui_actions"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&uaV->data)) {
+            for (const auto& item : *arr) res.uiActions.push_back(asQString(&item));
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::MdeSimpleResult WrightKernelClient::ossOperatorObserve(
+    const QString& workspaceRoot,
+    const QString& signalKind,
+    const QString& subject,
+    uint64_t durationMs,
+    int timeoutMs) {
+    MdeSimpleResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_operator_observe")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("signal_kind"), MsgValue(signalKind)},
+        {MsgValue::fromStr("subject"), MsgValue(subject)},
+        {MsgValue::fromStr("duration_ms"), MsgValue(durationMs)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_operator_observe"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.state = asQString(mapFind(*m, QStringLiteral("dominant_context")));
+    res.mac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::OssOperatorModelResult WrightKernelClient::ossOperatorModelSnapshot(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    OssOperatorModelResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_operator_model_snapshot")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_operator_model_snapshot"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.dominantContext = asQString(mapFind(*m, QStringLiteral("dominant_context")));
+    res.confidencePct = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("confidence_pct")), 20));
+    res.totalObservations = asUint(mapFind(*m, QStringLiteral("total_observations")), 0);
+    res.evolutionsApplied = asUint(mapFind(*m, QStringLiteral("evolutions_applied")), 0);
+    res.evolutionsReverted = asUint(mapFind(*m, QStringLiteral("evolutions_reverted")), 0);
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.recommendedMorph = parseLayoutMorph(mapFind(*m, QStringLiteral("recommended_morph")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* scV = mapFind(*m, QStringLiteral("scores"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&scV->data)) {
+            for (const auto& item : *arr) {
+                if (const auto* sm = std::get_if<MsgMap>(&item.data)) {
+                    OssContextScoreInfo cs;
+                    cs.context = asQString(mapFind(*sm, QStringLiteral("context")));
+                    cs.weightMilli = static_cast<uint32_t>(asUint(mapFind(*sm, QStringLiteral("weight_milli")), 200));
+                    cs.observations = asUint(mapFind(*sm, QStringLiteral("observations")), 0);
+                    cs.accepts = asUint(mapFind(*sm, QStringLiteral("accepts")), 0);
+                    cs.rejects = asUint(mapFind(*sm, QStringLiteral("rejects")), 0);
+                    res.scores.push_back(std::move(cs));
+                }
+            }
+        }
+    }
+    if (const auto* ttV = mapFind(*m, QStringLiteral("top_tools"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ttV->data)) {
+            for (const auto& item : *arr) res.topTools.push_back(asQString(&item));
+        }
+    }
+    if (const auto* riV = mapFind(*m, QStringLiteral("recent_intents"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&riV->data)) {
+            for (const auto& item : *arr) res.recentIntents.push_back(asQString(&item));
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::OssEvolutionResult WrightKernelClient::ossWorkspaceEvolve(
+    const QString& workspaceRoot,
+    const QString& explicitContext,
+    int timeoutMs) {
+    OssEvolutionResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_workspace_evolve")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    if (!explicitContext.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("context"), MsgValue(explicitContext));
+    }
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_workspace_evolve"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.evolutionId = asQString(mapFind(*m, QStringLiteral("evolution_id")));
+    res.context = asQString(mapFind(*m, QStringLiteral("context")));
+    res.previousContext = asQString(mapFind(*m, QStringLiteral("previous_context")));
+    res.reverted = asBool(mapFind(*m, QStringLiteral("reverted")));
+    res.entryMac = asQString(mapFind(*m, QStringLiteral("entry_mac")));
+    res.morph = parseLayoutMorph(mapFind(*m, QStringLiteral("morph")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::OssEvolutionResult WrightKernelClient::ossWorkspaceRevertEvolution(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    OssEvolutionResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_workspace_revert_evolution")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_workspace_revert_evolution"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.evolutionId = asQString(mapFind(*m, QStringLiteral("evolution_id")));
+    res.context = asQString(mapFind(*m, QStringLiteral("context")));
+    res.previousContext = asQString(mapFind(*m, QStringLiteral("previous_context")));
+    res.reverted = asBool(mapFind(*m, QStringLiteral("reverted")));
+    res.entryMac = asQString(mapFind(*m, QStringLiteral("entry_mac")));
+    res.morph = parseLayoutMorph(mapFind(*m, QStringLiteral("morph")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::OssRebalanceResult WrightKernelClient::ossKinematicRebalance(
+    const QString& workspaceRoot,
+    uint32_t activeBackgroundJobs,
+    int timeoutMs) {
+    OssRebalanceResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_kinematic_rebalance")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("active_background_jobs"), MsgValue(static_cast<uint64_t>(activeBackgroundJobs))},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_kinematic_rebalance"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.thermalCMilli = static_cast<int32_t>(asInt(mapFind(*m, QStringLiteral("thermal_c_milli")), 0));
+    res.hostMemAvailPct = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("host_mem_avail_pct")), 50));
+    res.laneAProtected = asBool(mapFind(*m, QStringLiteral("lane_a_protected")));
+    res.laneBMaxJobs = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("lane_b_max_jobs")), 2));
+    res.indexerPacingMs = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("indexer_pacing_ms")), 0));
+    res.cacheTrimRecommended = asBool(mapFind(*m, QStringLiteral("cache_trim_recommended")));
+    res.posture = asQString(mapFind(*m, QStringLiteral("posture")));
+    res.rationale = asQString(mapFind(*m, QStringLiteral("rationale")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    return res;
+}
+
+WrightKernelClient::OssAdaptFirmwareResult WrightKernelClient::ossKinematicAdaptFirmware(
+    const QString& workspaceRoot,
+    const QString& targetId,
+    const QString& note,
+    int timeoutMs) {
+    OssAdaptFirmwareResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_kinematic_adapt_firmware")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("target_id"), MsgValue(targetId)},
+        {MsgValue::fromStr("note"), MsgValue(note)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_kinematic_adapt_firmware"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.targetId = asQString(mapFind(*m, QStringLiteral("target_id")));
+    res.bundleId = asQString(mapFind(*m, QStringLiteral("bundle_id")));
+    res.chosenSlot = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("chosen_slot")), 0));
+    res.capMask = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("cap_mask")), 0));
+    res.dutyCyclePct = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("duty_cycle_pct")), 100));
+    res.adaptationReason = asQString(mapFind(*m, QStringLiteral("adaptation_reason")));
+    res.haltReason = asQString(mapFind(*m, QStringLiteral("halt_reason")));
+    res.pqAlg = asQString(mapFind(*m, QStringLiteral("pq_alg")));
+    res.wrosBlake3 = asQString(mapFind(*m, QStringLiteral("wros_blake3")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("telemetry_lines"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            for (const auto& item : *arr) res.telemetryLines.push_back(asQString(&item));
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::OssKinematicLedgerResult WrightKernelClient::ossKinematicLedgerList(
+    const QString& workspaceRoot,
+    uint32_t limit,
+    int timeoutMs) {
+    OssKinematicLedgerResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_kinematic_ledger_list")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("limit"), MsgValue(static_cast<uint64_t>(limit))},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_kinematic_ledger_list"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.anchorMac = asQString(mapFind(*m, QStringLiteral("anchor_mac")));
+    res.totalExecutions = asUint(mapFind(*m, QStringLiteral("total_executions")), 0);
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("records"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            res.records.reserve(arr->size());
+            for (const auto& item : *arr) {
+                if (const auto* rm = std::get_if<MsgMap>(&item.data)) {
+                    OssKinematicRecordInfo r;
+                    r.execId = asQString(mapFind(*rm, QStringLiteral("exec_id")));
+                    r.primitiveId = asQString(mapFind(*rm, QStringLiteral("primitive_id")));
+                    r.domain = asQString(mapFind(*rm, QStringLiteral("domain")));
+                    r.actorId = asQString(mapFind(*rm, QStringLiteral("actor_id")));
+                    r.reversible = asBool(mapFind(*rm, QStringLiteral("reversible")));
+                    r.rollbackToken = asQString(mapFind(*rm, QStringLiteral("rollback_token")));
+                    r.status = asQString(mapFind(*rm, QStringLiteral("status")));
+                    r.detail = asQString(mapFind(*rm, QStringLiteral("detail")));
+                    r.epochMs = asUint(mapFind(*rm, QStringLiteral("epoch_ms")), 0);
+                    r.entryMac = asQString(mapFind(*rm, QStringLiteral("entry_mac")));
+                    res.records.push_back(std::move(r));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::OssSentinelResult WrightKernelClient::ossSentinelSnapshot(
+    const QString& workspaceRoot,
+    bool allowLoopbackProbe,
+    int timeoutMs) {
+    OssSentinelResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_sentinel_snapshot")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("allow_loopback_probe"), MsgValue(allowLoopbackProbe)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_sentinel_snapshot"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.posture = asQString(mapFind(*m, QStringLiteral("posture")));
+    res.securityScore = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("security_score")), 100));
+    res.resourceEfficiencyScore = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("resource_efficiency_score")), 100));
+    res.laneAProtected = asBool(mapFind(*m, QStringLiteral("lane_a_protected")));
+    res.laneBConcurrencyCap = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("lane_b_concurrency_cap")), 2));
+    res.airgapOffline = asBool(mapFind(*m, QStringLiteral("airgap_offline")));
+    res.substrateOnlineCount = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("substrate_online_count")), 0));
+    res.substrateTotalCount = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("substrate_total_count")), 3));
+    res.snapshotBlake3 = asQString(mapFind(*m, QStringLiteral("snapshot_blake3")));
+    res.capturedEpochMs = asUint(mapFind(*m, QStringLiteral("captured_epoch_ms")), 0);
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* arrV = mapFind(*m, QStringLiteral("alerts"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+            for (const auto& item : *arr) {
+                if (const auto* am = std::get_if<MsgMap>(&item.data)) {
+                    OssSentinelAlertInfo a;
+                    a.severity = asQString(mapFind(*am, QStringLiteral("severity")));
+                    a.code = asQString(mapFind(*am, QStringLiteral("code")));
+                    a.message = asQString(mapFind(*am, QStringLiteral("message")));
+                    a.recommendedKinematic = asQString(mapFind(*am, QStringLiteral("recommended_kinematic")));
+                    res.alerts.push_back(std::move(a));
+                }
+            }
+        }
+    }
+    if (const auto* mitV = mapFind(*m, QStringLiteral("active_mitigations"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&mitV->data)) {
+            for (const auto& item : *arr) res.activeMitigations.push_back(asQString(&item));
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::MaiaCompileRpcResult WrightKernelClient::maiaCompileVerify(
+    const QString& source,
+    uint32_t grantedCaps,
+    int timeoutMs) {
+    MaiaCompileRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("maia_compile_verify")},
+        {MsgValue::fromStr("source"), MsgValue(source)},
+        {MsgValue::fromStr("granted_caps"), MsgValue(static_cast<uint64_t>(grantedCaps))},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed maia_compile_verify"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.errorLine = static_cast<int>(asUint(mapFind(*m, QStringLiteral("line")), 0));
+    res.bytecodeHex = asQString(mapFind(*m, QStringLiteral("bytecode_hex")));
+    res.bytecodeBlake3 = asQString(mapFind(*m, QStringLiteral("bytecode_blake3")));
+    res.opCount = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("op_count")), 0));
+    res.dataBytes = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("data_bytes")), 0));
+    res.requiredCapsMask = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("required_caps_mask")), 0));
+    res.hostRan = asBool(mapFind(*m, QStringLiteral("host_ran")));
+    res.hostHalted = asBool(mapFind(*m, QStringLiteral("host_halted")));
+    res.hostContained = asBool(mapFind(*m, QStringLiteral("host_contained")));
+    res.hostSteps = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("host_steps")), 0));
+    res.hostLastValue = static_cast<int32_t>(asInt(mapFind(*m, QStringLiteral("host_last_value")), 0));
+    res.hostFaults = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("host_faults")), 0));
+    if (const auto* dv = mapFind(*m, QStringLiteral("disassembly"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&dv->data)) {
+            for (const auto& it : *arr) res.disassembly.push_back(asQString(&it));
+        }
+    }
+    if (const auto* ev = mapFind(*m, QStringLiteral("host_emitted_values"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ev->data)) {
+            for (const auto& it : *arr) res.hostEmittedValues.push_back(asQString(&it));
+        }
+    }
+    if (const auto* lv = mapFind(*m, QStringLiteral("host_log_lines"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&lv->data)) {
+            for (const auto& it : *arr) res.hostLogLines.push_back(asQString(&it));
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::MaiaDeployRpcResult WrightKernelClient::maiaDeployBareMetal(
+    const QString& workspaceRoot,
+    const QString& targetId,
+    const QString& bundleId,
+    const QString& source,
+    uint32_t grantedCaps,
+    int timeoutMs) {
+    MaiaDeployRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("maia_deploy_baremetal")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+        {MsgValue::fromStr("target_id"), MsgValue(targetId)},
+        {MsgValue::fromStr("bundle_id"), MsgValue(bundleId)},
+        {MsgValue::fromStr("source"), MsgValue(source)},
+        {MsgValue::fromStr("granted_caps"), MsgValue(static_cast<uint64_t>(grantedCaps))},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed maia_deploy_baremetal"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.targetId = asQString(mapFind(*m, QStringLiteral("target_id")));
+    res.bundleId = asQString(mapFind(*m, QStringLiteral("bundle_id")));
+    res.wrosBlake3 = asQString(mapFind(*m, QStringLiteral("wros_blake3")));
+    res.bytecodeBlake3 = asQString(mapFind(*m, QStringLiteral("bytecode_blake3")));
+    res.qemuExitCode = static_cast<int>(asInt(mapFind(*m, QStringLiteral("qemu_exit_code")), -1));
+    res.rollbackTriggered = asBool(mapFind(*m, QStringLiteral("rollback_triggered")));
+    if (const auto* tv = mapFind(*m, QStringLiteral("telemetry_lines"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&tv->data)) {
+            for (const auto& it : *arr) res.telemetryLines.push_back(asQString(&it));
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::SysTelemetryRpcResult WrightKernelClient::ossSysTelemetrySnapshot(
+    uint32_t topN,
+    int timeoutMs) {
+    SysTelemetryRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_sys_telemetry_snapshot")},
+        {MsgValue::fromStr("top_n"), MsgValue(static_cast<uint64_t>(topN))},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_sys_telemetry_snapshot"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.memTotalMib = asUint(mapFind(*m, QStringLiteral("mem_total_mib")), 0);
+    res.memAvailMib = asUint(mapFind(*m, QStringLiteral("mem_avail_mib")), 0);
+    res.avgCpuMhz = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("avg_cpu_mhz")), 0));
+    res.peakTempMilliC = static_cast<int32_t>(asInt(mapFind(*m, QStringLiteral("peak_temp_millic")), 0));
+    res.cgroupControllers = asQString(mapFind(*m, QStringLiteral("cgroup_controllers")));
+    res.snapshotBlake3 = asQString(mapFind(*m, QStringLiteral("snapshot_blake3")));
+    if (const auto* pv = mapFind(*m, QStringLiteral("processes"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&pv->data)) {
+            for (const auto& item : *arr) {
+                if (const auto* pm = std::get_if<MsgMap>(&item.data)) {
+                    SysProcSampleInfo p;
+                    p.pid = static_cast<uint32_t>(asUint(mapFind(*pm, QStringLiteral("pid")), 0));
+                    p.comm = asQString(mapFind(*pm, QStringLiteral("comm")));
+                    p.cmdline = asQString(mapFind(*pm, QStringLiteral("cmdline")));
+                    p.rssKib = asUint(mapFind(*pm, QStringLiteral("rss_kib")), 0);
+                    p.cpuTicks = asUint(mapFind(*pm, QStringLiteral("cpu_ticks")), 0);
+                    p.niceVal = static_cast<int32_t>(asInt(mapFind(*pm, QStringLiteral("nice")), 0));
+                    p.laneClass = asQString(mapFind(*pm, QStringLiteral("lane_class")));
+                    p.throttleEligible = asBool(mapFind(*pm, QStringLiteral("throttle_eligible")));
+                    res.processes.push_back(std::move(p));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::SysThrottleRpcResult WrightKernelClient::ossSysThrottlePid(
+    uint32_t pid,
+    int32_t niceLevel,
+    bool idleIo,
+    int timeoutMs) {
+    SysThrottleRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_sys_throttle_pid")},
+        {MsgValue::fromStr("pid"), MsgValue(static_cast<uint64_t>(pid))},
+        {MsgValue::fromStr("nice_level"), MsgValue(static_cast<int64_t>(niceLevel))},
+        {MsgValue::fromStr("idle_io"), MsgValue(idleIo)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_sys_throttle_pid"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.pid = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("pid")), 0));
+    res.comm = asQString(mapFind(*m, QStringLiteral("comm")));
+    res.previousNice = static_cast<int32_t>(asInt(mapFind(*m, QStringLiteral("previous_nice")), 0));
+    res.appliedNice = static_cast<int32_t>(asInt(mapFind(*m, QStringLiteral("applied_nice")), 0));
+    res.idleIoApplied = asBool(mapFind(*m, QStringLiteral("idle_io_applied")));
+    res.receiptBlake3 = asQString(mapFind(*m, QStringLiteral("receipt_blake3")));
+    return res;
+}
+
+WrightKernelClient::LiveFabricRpcResult WrightKernelClient::ossLiveFabricSnapshot(
+    bool allowLoopback,
+    const QString& queryHint,
+    int timeoutMs) {
+    LiveFabricRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_live_fabric_snapshot")},
+        {MsgValue::fromStr("allow_loopback"), MsgValue(allowLoopback)},
+        {MsgValue::fromStr("query_hint"), MsgValue(queryHint)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_live_fabric_snapshot"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.airgapOffline = asBool(mapFind(*m, QStringLiteral("airgap_offline")));
+    res.konektikaOnline = asBool(mapFind(*m, QStringLiteral("konektika_online")));
+    res.konektikaConnections = asUint(mapFind(*m, QStringLiteral("konektika_connections")), 0);
+    res.konektikaStage = asQString(mapFind(*m, QStringLiteral("konektika_stage")));
+    if (const auto* kv = mapFind(*m, QStringLiteral("konektika_memory_hits"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&kv->data)) {
+            for (const auto& it : *arr) res.konektikaMemoryHits.push_back(asQString(&it));
+        }
+    }
+    res.boundOnline = asBool(mapFind(*m, QStringLiteral("bound_online")));
+    res.boundHealthy = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("bound_healthy")), 0));
+    res.boundTotal = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("bound_total")), 0));
+    res.boundBackendsSummary = asQString(mapFind(*m, QStringLiteral("bound_backends_summary")));
+    if (const auto* bv = mapFind(*m, QStringLiteral("bound_matches"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&bv->data)) {
+            for (const auto& item : *arr) {
+                if (const auto* bm = std::get_if<MsgMap>(&item.data)) {
+                    BoundToolMatchInfo info;
+                    info.name = asQString(mapFind(*bm, QStringLiteral("name")));
+                    info.backend = asQString(mapFind(*bm, QStringLiteral("backend")));
+                    info.description = asQString(mapFind(*bm, QStringLiteral("description")));
+                    res.boundMatches.push_back(std::move(info));
+                }
+            }
+        }
+    }
+    res.niiOnline = asBool(mapFind(*m, QStringLiteral("nii_online")));
+    res.niiStatus = asQString(mapFind(*m, QStringLiteral("nii_status")));
+    res.niiUptime = asQString(mapFind(*m, QStringLiteral("nii_uptime")));
+    res.niiHighCritical = asUint(mapFind(*m, QStringLiteral("nii_high_critical")), 0);
+    res.niiTopics = asQString(mapFind(*m, QStringLiteral("nii_topics")));
+    if (const auto* nv = mapFind(*m, QStringLiteral("nii_recent_events"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&nv->data)) {
+            for (const auto& it : *arr) res.niiRecentEvents.push_back(asQString(&it));
+        }
+    }
+    res.saasDexOnline = asBool(mapFind(*m, QStringLiteral("saasdex_online")));
+    res.saasDexCompany = asQString(mapFind(*m, QStringLiteral("saasdex_company")));
+    res.saasDexDbBackend = asQString(mapFind(*m, QStringLiteral("saasdex_db_backend")));
+    res.saasDexJournalHash = asQString(mapFind(*m, QStringLiteral("saasdex_journal_hash")));
+    res.fabricBlake3 = asQString(mapFind(*m, QStringLiteral("fabric_blake3")));
+    return res;
+}
+
+WrightKernelClient::BoundInvokeRpcResult WrightKernelClient::ossBoundInvokeLocal(
+    const QString& toolName,
+    const QString& argsJson,
+    bool allowLoopback,
+    bool tier3Confirmed,
+    int timeoutMs) {
+    BoundInvokeRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_bound_invoke_local")},
+        {MsgValue::fromStr("tool_name"), MsgValue(toolName)},
+        {MsgValue::fromStr("args_json"), MsgValue(argsJson)},
+        {MsgValue::fromStr("allow_loopback"), MsgValue(allowLoopback)},
+        {MsgValue::fromStr("tier3_confirmed"), MsgValue(tier3Confirmed)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_bound_invoke_local"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.toolName = asQString(mapFind(*m, QStringLiteral("tool_name")));
+    res.httpStatus = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("http_status")), 0));
+    res.latencyUs = asUint(mapFind(*m, QStringLiteral("latency_us")), 0);
+    res.approveCloud = asBool(mapFind(*m, QStringLiteral("approve_cloud")));
+    res.responseExcerpt = asQString(mapFind(*m, QStringLiteral("response_excerpt")));
+    res.receiptBlake3 = asQString(mapFind(*m, QStringLiteral("receipt_blake3")));
+    return res;
+}
+
+WrightKernelClient::KonektikaNativeHealthRpcResult WrightKernelClient::ossKonektikaNativeHealth(
+    bool allowLoopback, int timeoutMs) {
+    KonektikaNativeHealthRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_konektika_native_health")},
+        {MsgValue::fromStr("allow_loopback"), MsgValue(allowLoopback)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_konektika_native_health"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.airgapOffline = asBool(mapFind(*m, QStringLiteral("airgap_offline")));
+    res.nlgOnline = asBool(mapFind(*m, QStringLiteral("nlg_online")));
+    res.kreFirst = asBool(mapFind(*m, QStringLiteral("kre_first")));
+    res.priorityChain = asQString(mapFind(*m, QStringLiteral("priority_chain")));
+    res.govOnline = asBool(mapFind(*m, QStringLiteral("gov_online")));
+    res.govEnabled = asBool(mapFind(*m, QStringLiteral("gov_enabled")));
+    res.govFailClosed = asBool(mapFind(*m, QStringLiteral("gov_fail_closed")));
+    res.seiFloorPct = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("sei_floor_pct")), 0));
+    res.latencyUs = asUint(mapFind(*m, QStringLiteral("latency_us")), 0);
+    return res;
+}
+
+WrightKernelClient::KonektikaNativeAskRpcResult WrightKernelClient::ossKonektikaNativeAsk(
+    const QString& prompt, bool allowLoopback, int timeoutMs) {
+    KonektikaNativeAskRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_konektika_native_ask")},
+        {MsgValue::fromStr("prompt"), MsgValue(prompt)},
+        {MsgValue::fromStr("allow_loopback"), MsgValue(allowLoopback)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_konektika_native_ask"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.airgapOffline = asBool(mapFind(*m, QStringLiteral("airgap_offline")));
+    res.responseText = asQString(mapFind(*m, QStringLiteral("response_text")));
+    res.synthesisSource = asQString(mapFind(*m, QStringLiteral("synthesis_source")));
+    res.epistemicHonest = asBool(mapFind(*m, QStringLiteral("epistemic_honest")));
+    if (const auto* mv = mapFind(*m, QStringLiteral("memory_hits"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&mv->data)) {
+            for (const auto& it : *arr) res.memoryHits.push_back(asQString(&it));
+        }
+    }
+    if (const auto* cv = mapFind(*m, QStringLiteral("concept_links"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&cv->data)) {
+            for (const auto& it : *arr) res.conceptLinks.push_back(asQString(&it));
+        }
+    }
+    res.latencyUs = asUint(mapFind(*m, QStringLiteral("latency_us")), 0);
+    res.replyBlake3 = asQString(mapFind(*m, QStringLiteral("reply_blake3")));
+    return res;
+}
+
+WrightKernelClient::KonektikaFeedRpcResult WrightKernelClient::ossKonektikaFeedWorkspace(
+    const QString& workspaceTag, bool liveDispatch, int timeoutMs) {
+    KonektikaFeedRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_konektika_feed_workspace")},
+        {MsgValue::fromStr("workspace_tag"), MsgValue(workspaceTag)},
+        {MsgValue::fromStr("live_dispatch"), MsgValue(liveDispatch)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_konektika_feed_workspace"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.dryRun = asBool(mapFind(*m, QStringLiteral("dry_run")));
+    res.governanceOk = asBool(mapFind(*m, QStringLiteral("governance_ok")));
+    res.memoriesSent = asUint(mapFind(*m, QStringLiteral("memories_sent")), 0);
+    res.connectionsSent = asUint(mapFind(*m, QStringLiteral("connections_sent")), 0);
+    res.duplicatesDropped = asUint(mapFind(*m, QStringLiteral("duplicates_dropped")), 0);
+    res.secretsBlocked = asUint(mapFind(*m, QStringLiteral("secrets_blocked")), 0);
+    res.batchBlake3 = asQString(mapFind(*m, QStringLiteral("batch_blake3")));
+    res.receiptBlake3 = asQString(mapFind(*m, QStringLiteral("receipt_blake3")));
+    res.detail = asQString(mapFind(*m, QStringLiteral("detail")));
+    return res;
+}
+
+WrightKernelClient::TensaImmuneRpcResult WrightKernelClient::ossTensaImmuneSnapshot(
+    bool allowLoopbackNii, int timeoutMs) {
+    TensaImmuneRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_tensa_immune_snapshot")},
+        {MsgValue::fromStr("allow_loopback_nii"), MsgValue(allowLoopbackNii)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_tensa_immune_snapshot"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.postureLevel = asQString(mapFind(*m, QStringLiteral("posture_level")));
+    res.tensaShmAvailable = asBool(mapFind(*m, QStringLiteral("tensa_shm_available")));
+    res.tensaStatus = asQString(mapFind(*m, QStringLiteral("tensa_status")));
+    res.monitorsActive = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("monitors_active")), 0));
+    res.peakSeverity = asQString(mapFind(*m, QStringLiteral("peak_severity")));
+    res.activeCampaigns = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("active_campaigns")), 0));
+    res.campaignEventsTotal = asUint(mapFind(*m, QStringLiteral("campaign_events_total")), 0);
+    res.blockedCount = asUint(mapFind(*m, QStringLiteral("blocked_count")), 0);
+    res.quarantinedCount = asUint(mapFind(*m, QStringLiteral("quarantined_count")), 0);
+    res.countersignEntries = asUint(mapFind(*m, QStringLiteral("countersign_entries")), 0);
+    res.countersignClaims = asUint(mapFind(*m, QStringLiteral("countersign_claims")), 0);
+    res.countersignVerdicts = asUint(mapFind(*m, QStringLiteral("countersign_verdicts")), 0);
+    res.decoyAlertCount = asUint(mapFind(*m, QStringLiteral("decoy_alert_count")), 0);
+    res.decoyHighCritical = asUint(mapFind(*m, QStringLiteral("decoy_high_critical")), 0);
+    if (const auto* dl = mapFind(*m, QStringLiteral("decoy_recent_lines"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&dl->data)) {
+            for (const auto& it : *arr) res.decoyRecentLines.push_back(asQString(&it));
+        }
+    }
+    res.niiHighCritical = asUint(mapFind(*m, QStringLiteral("nii_high_critical")), 0);
+    if (const auto* ne = mapFind(*m, QStringLiteral("nii_recent_events"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ne->data)) {
+            for (const auto& it : *arr) res.niiRecentEvents.push_back(asQString(&it));
+        }
+    }
+    res.immuneBlake3 = asQString(mapFind(*m, QStringLiteral("immune_blake3")));
+    return res;
+}
+
+WrightKernelClient::ComputeMeshRpcResult WrightKernelClient::ossComputeMeshSnapshot(
+    bool allowLoopbackGateway, int timeoutMs) {
+    ComputeMeshRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_compute_mesh_snapshot")},
+        {MsgValue::fromStr("allow_loopback_gateway"), MsgValue(allowLoopbackGateway)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_compute_mesh_snapshot"); return res; }
+    auto parseArtifacts = [&](const QString& key) {
+        std::vector<ComputeArtifactRpcInfo> out;
+        if (const auto* av = mapFind(*m, key)) {
+            if (const auto* arr = std::get_if<MsgArray>(&av->data)) {
+                for (const auto& it : *arr) {
+                    if (const auto* am = std::get_if<MsgMap>(&it.data)) {
+                        ComputeArtifactRpcInfo row;
+                        row.name = asQString(mapFind(*am, QStringLiteral("name")));
+                        row.path = asQString(mapFind(*am, QStringLiteral("path")));
+                        row.present = asBool(mapFind(*am, QStringLiteral("present")));
+                        row.sizeBytes = asUint(mapFind(*am, QStringLiteral("size_bytes")), 0);
+                        row.precisionClass = asQString(mapFind(*am, QStringLiteral("precision_class")));
+                        out.push_back(std::move(row));
+                    }
+                }
+            }
+        }
+        return out;
+    };
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.wheatmlReady = asBool(mapFind(*m, QStringLiteral("wheatml_ready")));
+    res.openblasVenvPresent = asBool(mapFind(*m, QStringLiteral("openblas_venv_present")));
+    res.cpuOnlyVerified = asBool(mapFind(*m, QStringLiteral("cpu_only_verified")));
+    res.recommendedThreads = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("recommended_threads")), 2));
+    res.wheatmlArtifacts = parseArtifacts(QStringLiteral("wheatml_artifacts"));
+    res.mantaRayReady = asBool(mapFind(*m, QStringLiteral("manta_ray_ready")));
+    res.mantaGatewayAddr = asQString(mapFind(*m, QStringLiteral("manta_gateway_addr")));
+    res.mantaGatewayOnline = asBool(mapFind(*m, QStringLiteral("manta_gateway_online")));
+    res.mantaMcpPresent = asBool(mapFind(*m, QStringLiteral("manta_mcp_present")));
+    res.mantaEvidenceEntries = asUint(mapFind(*m, QStringLiteral("manta_evidence_entries")), 0);
+    res.mantaArtifacts = parseArtifacts(QStringLiteral("manta_artifacts"));
+    res.meshBlake3 = asQString(mapFind(*m, QStringLiteral("mesh_blake3")));
+    return res;
+}
+
+WrightKernelClient::ComputeJobPlanRpcResult WrightKernelClient::ossComputeMeshPlanJob(
+    const QString& engine, const QString& mode, uint32_t cpuQuotaPct, uint32_t memoryHighMib, int timeoutMs) {
+    ComputeJobPlanRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_compute_mesh_plan_job")},
+        {MsgValue::fromStr("engine"), MsgValue(engine)},
+        {MsgValue::fromStr("mode"), MsgValue(mode)},
+        {MsgValue::fromStr("cpu_quota_pct"), MsgValue(static_cast<uint64_t>(cpuQuotaPct))},
+        {MsgValue::fromStr("memory_high_mib"), MsgValue(static_cast<uint64_t>(memoryHighMib))},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_compute_mesh_plan_job"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.engine = asQString(mapFind(*m, QStringLiteral("engine")));
+    res.unitPrefix = asQString(mapFind(*m, QStringLiteral("unit_prefix")));
+    res.cpuQuotaPct = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("cpu_quota_pct")), 0));
+    res.memoryHighMib = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("memory_high_mib")), 0));
+    res.tasksMax = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("tasks_max")), 0));
+    if (const auto* ev = mapFind(*m, QStringLiteral("env_caps"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&ev->data)) {
+            for (const auto& it : *arr) res.envCaps.push_back(asQString(&it));
+        }
+    }
+    if (const auto* av = mapFind(*m, QStringLiteral("argv"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&av->data)) {
+            for (const auto& it : *arr) res.argv.push_back(asQString(&it));
+        }
+    }
+    res.specBlake3 = asQString(mapFind(*m, QStringLiteral("spec_blake3")));
+    return res;
+}
+
+WrightKernelClient::SovereignWorkflowRpcResult WrightKernelClient::ossWorkflowSynthesize(
+    const QString& intent, const QString& immunePosture, bool killSwitchActive, int timeoutMs) {
+    SovereignWorkflowRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_workflow_synthesize")},
+        {MsgValue::fromStr("intent"), MsgValue(intent)},
+        {MsgValue::fromStr("immune_posture"), MsgValue(immunePosture)},
+        {MsgValue::fromStr("kill_switch_active"), MsgValue(killSwitchActive)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_workflow_synthesize"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.workflowId = asQString(mapFind(*m, QStringLiteral("workflow_id")));
+    res.intent = asQString(mapFind(*m, QStringLiteral("intent")));
+    res.maxRequiredTier = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("max_required_tier")), 0));
+    res.requiresTier3Confirm = asBool(mapFind(*m, QStringLiteral("requires_tier3_confirm")));
+    res.immuneGateRequired = asBool(mapFind(*m, QStringLiteral("immune_gate_required")));
+    res.planBlake3 = asQString(mapFind(*m, QStringLiteral("plan_blake3")));
+    if (const auto* eo = mapFind(*m, QStringLiteral("execution_order"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&eo->data)) {
+            for (const auto& it : *arr) res.executionOrder.push_back(asQString(&it));
+        }
+    }
+    if (const auto* nv = mapFind(*m, QStringLiteral("nodes"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&nv->data)) {
+            for (const auto& it : *arr) {
+                if (const auto* nm = std::get_if<MsgMap>(&it.data)) {
+                    SovereignWorkflowNodeRpcInfo node;
+                    node.nodeId = asQString(mapFind(*nm, QStringLiteral("node_id")));
+                    node.domain = asQString(mapFind(*nm, QStringLiteral("domain")));
+                    node.action = asQString(mapFind(*nm, QStringLiteral("action")));
+                    node.requiredTier = static_cast<uint32_t>(asUint(mapFind(*nm, QStringLiteral("required_tier")), 0));
+                    if (const auto* dv = mapFind(*nm, QStringLiteral("depends_on"))) {
+                        if (const auto* darr = std::get_if<MsgArray>(&dv->data)) {
+                            for (const auto& d : *darr) node.dependsOn.push_back(asQString(&d));
+                        }
+                    }
+                    node.rollbackAction = asQString(mapFind(*nm, QStringLiteral("rollback_action")));
+                    node.summary = asQString(mapFind(*nm, QStringLiteral("summary")));
+                    res.nodes.push_back(std::move(node));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::SaasDexSnapshotRpcResult WrightKernelClient::ossSaasDexSnapshot(
+    bool allowLoopback, int timeoutMs) {
+    SaasDexSnapshotRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_saasdex_snapshot")},
+        {MsgValue::fromStr("allow_loopback"), MsgValue(allowLoopback)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_saasdex_snapshot"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.airgapOffline = asBool(mapFind(*m, QStringLiteral("airgap_offline")));
+    res.online = asBool(mapFind(*m, QStringLiteral("online")));
+    res.status = asQString(mapFind(*m, QStringLiteral("status")));
+    res.companyId = asQString(mapFind(*m, QStringLiteral("company_id")));
+    res.companyName = asQString(mapFind(*m, QStringLiteral("company_name")));
+    res.dbBackend = asQString(mapFind(*m, QStringLiteral("db_backend")));
+    res.fallbackActive = asBool(mapFind(*m, QStringLiteral("fallback_active")));
+    res.latestJournalHash = asQString(mapFind(*m, QStringLiteral("latest_journal_hash")));
+    res.hashChainFormatValid = asBool(mapFind(*m, QStringLiteral("hash_chain_format_valid")));
+    res.latencyUs = asUint(mapFind(*m, QStringLiteral("latency_us")), 0);
+    res.standardizationNote = asQString(mapFind(*m, QStringLiteral("standardization_note")));
+    res.snapshotBlake3 = asQString(mapFind(*m, QStringLiteral("snapshot_blake3")));
+    return res;
+}
+
+WrightKernelClient::SaasDexTrialRpcResult WrightKernelClient::ossSaasDexTrialCheck(int timeoutMs) {
+    SaasDexTrialRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_saasdex_trial_check")},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_saasdex_trial_check"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.balancedZeroDrift = asBool(mapFind(*m, QStringLiteral("balanced_zero_drift")));
+    res.driftCentavos = asInt(mapFind(*m, QStringLiteral("drift_centavos")), 0);
+    res.debitsDecimal = asQString(mapFind(*m, QStringLiteral("debits_decimal")));
+    res.creditsDecimal = asQString(mapFind(*m, QStringLiteral("credits_decimal")));
+    res.receiptBlake3 = asQString(mapFind(*m, QStringLiteral("receipt_blake3")));
+    return res;
+}
+
+WrightKernelClient::KonektikaTelemetryRpcResult WrightKernelClient::ossKonektikaTelemetrySnapshot(
+    bool allowLoopback, int timeoutMs) {
+    KonektikaTelemetryRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_konektika_telemetry_snapshot")},
+        {MsgValue::fromStr("allow_loopback"), MsgValue(allowLoopback)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_konektika_telemetry_snapshot"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.airgapOffline = asBool(mapFind(*m, QStringLiteral("airgap_offline")));
+    res.dbAvailable = asBool(mapFind(*m, QStringLiteral("db_available")));
+    res.readOnlyVerified = asBool(mapFind(*m, QStringLiteral("read_only_verified")));
+    res.currentStage = asQString(mapFind(*m, QStringLiteral("current_stage")));
+    res.operations = asUint(mapFind(*m, QStringLiteral("operations")), 0);
+    res.memories = asUint(mapFind(*m, QStringLiteral("memories")), 0);
+    res.connections = asUint(mapFind(*m, QStringLiteral("connections")), 0);
+    res.connectionGateTarget = asUint(mapFind(*m, QStringLiteral("connection_gate_target")), 1500000);
+    res.connectionProgressBps = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("connection_progress_bps")), 0));
+    res.dbSizeBytes = asUint(mapFind(*m, QStringLiteral("db_size_bytes")), 0);
+    res.gatewayOnline = asBool(mapFind(*m, QStringLiteral("gateway_online")));
+    res.governanceOnline = asBool(mapFind(*m, QStringLiteral("governance_online")));
+    res.nlgKreFirst = asBool(mapFind(*m, QStringLiteral("nlg_kre_first")));
+    if (const auto* bv = mapFind(*m, QStringLiteral("bottlenecks"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&bv->data)) {
+            for (const auto& it : *arr) {
+                if (const auto* bm = std::get_if<MsgMap>(&it.data)) {
+                    KonektikaBottleneckRpcInfo b;
+                    b.id = asQString(mapFind(*bm, QStringLiteral("id")));
+                    b.severity = asQString(mapFind(*bm, QStringLiteral("severity")));
+                    b.detail = asQString(mapFind(*bm, QStringLiteral("detail")));
+                    b.sanctionedRemediation = asQString(mapFind(*bm, QStringLiteral("sanctioned_remediation")));
+                    res.bottlenecks.push_back(std::move(b));
+                }
+            }
+        }
+    }
+    res.telemetryBlake3 = asQString(mapFind(*m, QStringLiteral("telemetry_blake3")));
+    return res;
+}
+
+WrightKernelClient::SourceAuditRpcResult WrightKernelClient::ossAuditSourcePath(
+    const QString& targetPath, bool strictRust, int timeoutMs) {
+    SourceAuditRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_audit_source_path")},
+        {MsgValue::fromStr("target_path"), MsgValue(targetPath)},
+        {MsgValue::fromStr("strict_rust"), MsgValue(strictRust)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_audit_source_path"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.targetLabel = asQString(mapFind(*m, QStringLiteral("target_label")));
+    res.linesScanned = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("lines_scanned")), 0));
+    res.passed = asBool(mapFind(*m, QStringLiteral("passed")));
+    res.criticalBlocks = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("critical_blocks")), 0));
+    res.warnings = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("warnings")), 0));
+    res.reportBlake3 = asQString(mapFind(*m, QStringLiteral("report_blake3")));
+    if (const auto* fv = mapFind(*m, QStringLiteral("findings"))) {
+        if (const auto* arr = std::get_if<MsgArray>(&fv->data)) {
+            for (const auto& it : *arr) {
+                if (const auto* fm = std::get_if<MsgMap>(&it.data)) {
+                    AuditFindingRpcInfo row;
+                    row.ruleId = asQString(mapFind(*fm, QStringLiteral("rule_id")));
+                    row.severity = asQString(mapFind(*fm, QStringLiteral("severity")));
+                    row.lineNo = static_cast<uint32_t>(asUint(mapFind(*fm, QStringLiteral("line_no")), 0));
+                    row.excerpt = asQString(mapFind(*fm, QStringLiteral("excerpt")));
+                    row.remediation = asQString(mapFind(*fm, QStringLiteral("remediation")));
+                    res.findings.push_back(std::move(row));
+                }
+            }
+        }
+    }
+    return res;
+}
+
+WrightKernelClient::ReceiptChainRpcResult WrightKernelClient::ossAuditVerifyChain(int timeoutMs) {
+    ReceiptChainRpcResult res;
+    QString err;
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_audit_verify_chain")},
+    };
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_audit_verify_chain"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    res.valid = asBool(mapFind(*m, QStringLiteral("valid")));
+    res.linksChecked = asUint(mapFind(*m, QStringLiteral("links_checked")), 0);
+    res.hasBrokenSeq = asBool(mapFind(*m, QStringLiteral("has_broken_seq")));
+    res.firstBrokenSeq = asUint(mapFind(*m, QStringLiteral("first_broken_seq")), 0);
+    res.reason = asQString(mapFind(*m, QStringLiteral("reason")));
+    res.tailBlake3 = asQString(mapFind(*m, QStringLiteral("tail_blake3")));
     return res;
 }
 

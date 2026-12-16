@@ -21,6 +21,9 @@ namespace wright::daily {
 /// M29 Daily-Driver Frontier Tools Inventory:
 /// tier-ceilinged tool discovery with effective policy grants, shadow provenance,
 /// per-tool detail inspection, and prompt attachment.
+/// Atelier interaction surface: right-click row menu (attach @tool:<name>, copy
+/// canonical path, copy full SHA-256) plus double-click-to-attach; the panel is
+/// bottom-dock compact (Expanding/Ignored) so it never crushes the editor pane.
 /// ZERO repeating QTimers; explicit refresh + search only.
 class WrightToolsPanel final : public QWidget {
     Q_OBJECT
@@ -28,7 +31,7 @@ public:
     explicit WrightToolsPanel(wright::ipc::WrightKernelClient* client, QWidget* parent = nullptr);
 
     void setClient(wright::ipc::WrightKernelClient* client) { client_ = client; }
-    void setWorkspaceRoot(const QString& root) { workspaceRoot_ = root; }
+    void setWorkspaceRoot(const QString& root);
 
     [[nodiscard]] int toolRowCount() const;
     [[nodiscard]] uint64_t totalIndexedCount() const { return totalIndexed_; }

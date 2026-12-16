@@ -1,7 +1,10 @@
 #pragma once
 
 #include <QPointer>
+#include <QString>
 #include <QWidget>
+
+#include <vector>
 
 #include "kernel_client.hpp"
 
@@ -19,6 +22,8 @@ namespace wright::mde {
 /// - Tab 1: Multi-Organization Federated Provenance & Cross-Org M-of-N SBOM Attestations
 /// - Tab 2: Physical / Material / Logistics Digital Twin & Deterministic Shock Simulator
 /// - Tab 3: Regulatory Compliance Proofs & Non-Bypassable HumanOperator Sovereignty Kill-Switch
+/// Atelier CRUD surface: modal enroll/propose/attest, twin node/edge, shock drill and
+/// register/evaluate dialogs, mirrored in per-table right-click context menus.
 /// ZERO repeating QTimers; explicit refresh + Ring 0 eventfd push only.
 class WrightMdePanel final : public QWidget {
     Q_OBJECT
@@ -55,6 +60,23 @@ private:
     void populatePqPosture();
     void updateSummaryLabel();
 
+    // Atelier CRUD dialogs (modal; no timers, no polling).
+    void showEnrollOrgDialog(const QString& prefillOrgId = QString(),
+                             const QString& prefillName = QString(),
+                             const QString& prefillTrustDomain = QString(),
+                             const QString& prefillKeyFp = QString(),
+                             int prefillMaxTier = 3);
+    void editSelectedOrg();
+    void suspendSelectedOrg();
+    void showProposeArtifactDialog();
+    void showAttestRecordDialog();
+    void showAddTwinNodeDialog();
+    void showAddTwinEdgeDialog();
+    void showShockDrillDialog();
+    void renderShockResult(const wright::ipc::WrightKernelClient::MdeTwinSimResult& sim);
+    void showRegisterRuleDialog();
+    void showEvaluateCertDialog();
+
     QPointer<wright::ipc::WrightKernelClient> client_;
     QString workspaceRoot_;
 
@@ -85,6 +107,7 @@ private:
     QLabel* pqCheckpointLabel_{nullptr};
     QPushButton* sealPqCheckpointBtn_{nullptr};
 
+    std::vector<wright::ipc::WrightKernelClient::MdeOrgInfo> lastOrgs_;
     int orgCount_{0};
     int provenanceCount_{0};
     int twinNodeCount_{0};

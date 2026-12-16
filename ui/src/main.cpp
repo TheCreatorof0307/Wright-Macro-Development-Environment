@@ -1624,9 +1624,10 @@ ActivityRail::ActivityRail(QWidget* parent)
     gitBtn_ = makeRailBtn(icons::IconId::VcsBranch, QStringLiteral("Git Workbench & Hunk Diff"), true);
     debugBtn_ = makeRailBtn(icons::IconId::ProbePulse, QStringLiteral("Native GDB/MI3 Debugger"), true);
     cicdBtn_ = makeRailBtn(icons::IconId::Check, QStringLiteral("Air-Gapped CI/CD Engine (Ctrl+Shift+B)"), true);
-    artifactsBtn_ = makeRailBtn(icons::IconId::SynthesisSpark, QStringLiteral("Sealed Artifact Plane (ML-DSA-65 Plans & Walkthroughs)"), true);
-    policyBtn_ = makeRailBtn(icons::IconId::ShieldStage, QStringLiteral("Effective Policy-as-Data & Grants Inspector"), true);
-    toolsBtn_ = makeRailBtn(icons::IconId::TerminalPrompt, QStringLiteral("Browsable Capability & Tool Inventory"), true);
+    artifactsBtn_ = makeRailBtn(icons::IconId::DocumentMd, QStringLiteral("Sealed Artifact Plane (ML-DSA-65 CRUD & Walkthroughs)"), true);
+    policyBtn_ = makeRailBtn(icons::IconId::ShieldStage, QStringLiteral("Effective Policy-as-Data & Overrides CRUD"), true);
+    toolsBtn_ = makeRailBtn(icons::IconId::BinaryHex, QStringLiteral("Browsable Capability & Tool Inventory"), true);
+    ossBtn_ = makeRailBtn(icons::IconId::MeshCube3d, QStringLiteral("Operational Super System v5.0 Mission Deck (QEMU + A/B OTA CRUD)"), true);
     explorerBtn_->setChecked(true);
 
     bottomToggleBtn_ = makeRailBtn(icons::IconId::ToggleBottom, QStringLiteral("Focus Terminal Panel (Ctrl+`)"), true);
@@ -1641,9 +1642,15 @@ ActivityRail::ActivityRail(QWidget* parent)
     col->addWidget(gitBtn_);
     col->addWidget(debugBtn_);
     col->addWidget(cicdBtn_);
+    auto* railSep = new QFrame(this);
+    railSep->setFrameShape(QFrame::HLine);
+    railSep->setFixedHeight(1);
+    railSep->setStyleSheet(QStringLiteral("background: #1E293B; margin: 4px 6px;"));
+    col->addWidget(railSep);
     col->addWidget(artifactsBtn_);
     col->addWidget(policyBtn_);
     col->addWidget(toolsBtn_);
+    col->addWidget(ossBtn_);
     col->addStretch(1);
     col->addWidget(bottomToggleBtn_);
     col->addWidget(rightToggleBtn_);
@@ -1658,6 +1665,7 @@ ActivityRail::ActivityRail(QWidget* parent)
     connect(artifactsBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(6); });
     connect(policyBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(7); });
     connect(toolsBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(8); });
+    connect(ossBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(9); });
     connect(bottomToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleBottomRequested);
     connect(rightToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleRightRequested);
     connect(probeBtn_, &QPushButton::clicked, this, &ActivityRail::systemProbeRequested);
@@ -1674,6 +1682,7 @@ void ActivityRail::setActiveLeftIndex(int idx) {
     if (artifactsBtn_) artifactsBtn_->setChecked(idx == 6);
     if (policyBtn_) policyBtn_->setChecked(idx == 7);
     if (toolsBtn_) toolsBtn_->setChecked(idx == 8);
+    if (ossBtn_) ossBtn_->setChecked(idx == 9);
     explorerBtn_->setIcon(icons::makeIcon(
         icons::IconId::Explorer, 18, (leftVisible_ && idx == 0) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
     astBtn_->setIcon(icons::makeIcon(
@@ -1690,7 +1699,7 @@ void ActivityRail::setActiveLeftIndex(int idx) {
     }
     if (artifactsBtn_) {
         artifactsBtn_->setIcon(icons::makeIcon(
-            icons::IconId::SynthesisSpark, 18, (idx == 6) ? QColor(0xa7, 0x8b, 0xfa) : QColor(0x94, 0xa3, 0xb8)));
+            icons::IconId::DocumentMd, 18, (idx == 6) ? QColor(0xa7, 0x8b, 0xfa) : QColor(0x94, 0xa3, 0xb8)));
     }
     if (policyBtn_) {
         policyBtn_->setIcon(icons::makeIcon(
@@ -1698,7 +1707,11 @@ void ActivityRail::setActiveLeftIndex(int idx) {
     }
     if (toolsBtn_) {
         toolsBtn_->setIcon(icons::makeIcon(
-            icons::IconId::TerminalPrompt, 18, (idx == 8) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
+            icons::IconId::BinaryHex, 18, (idx == 8) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
+    }
+    if (ossBtn_) {
+        ossBtn_->setIcon(icons::makeIcon(
+            icons::IconId::MeshCube3d, 18, (idx == 9) ? QColor(0xf5, 0x9e, 0x0b) : QColor(0x94, 0xa3, 0xb8)));
     }
 }
 
@@ -1794,6 +1807,9 @@ CommandHeader::CommandHeader(QWidget* parent)
     connect(transportPill_, &QPushButton::clicked, this, &CommandHeader::reconnectRequested);
     connect(layoutBtn_, &QPushButton::clicked, this, [this]() {
         QMenu menu(this);
+        menu.addAction(QStringLiteral("Evolve Desktop (Operator Model)"), this, [this]() { emit layoutPresetRequested(QStringLiteral("oss_evolve")); });
+        menu.addAction(QStringLiteral("Revert Desktop Evolution"), this, [this]() { emit layoutPresetRequested(QStringLiteral("oss_revert")); });
+        menu.addSeparator();
         menu.addAction(QStringLiteral("Systems Default"), this, [this]() { emit layoutPresetRequested(QStringLiteral("systems_default")); });
         menu.addAction(QStringLiteral("Multi-Editor Split"), this, [this]() { emit layoutPresetRequested(QStringLiteral("multi_editor_split")); });
         menu.addAction(QStringLiteral("Verification / Audit"), this, [this]() { emit layoutPresetRequested(QStringLiteral("verification_audit")); });
@@ -1921,7 +1937,23 @@ CommandPaletteDialog::CommandPaletteDialog(
 
 void CommandPaletteDialog::refreshResults(const QString& text) {
     resultsTree_->clear();
-    const QString needle = text.trimmed().toLower();
+    const QString trimmedRaw = text.trimmed();
+    const QString needle = trimmedRaw.toLower();
+
+    if (needle.startsWith(QStringLiteral("nls:")) || needle.contains(QLatin1Char(' '))) {
+        const QString nlsExpr = needle.startsWith(QStringLiteral("nls:"))
+                                    ? trimmedRaw.mid(4).trimmed()
+                                    : trimmedRaw;
+        if (!nlsExpr.isEmpty()) {
+            auto* item = new QTreeWidgetItem(resultsTree_);
+            item->setText(0, QStringLiteral("NLS"));
+            item->setForeground(0, QBrush(QColor(0x34, 0xd3, 0x99)));
+            item->setText(1, QStringLiteral("Synthesize & Execute: %1").arg(nlsExpr));
+            item->setText(2, QStringLiteral("Adaptive Kinematic Synthesis"));
+            item->setData(0, Qt::UserRole, QStringLiteral("action"));
+            item->setData(1, Qt::UserRole, QStringLiteral("nls_exec:") + nlsExpr);
+        }
+    }
 
     for (const auto& act : actions_) {
         if (needle.isEmpty() || act.title.toLower().contains(needle) || act.id.toLower().contains(needle)) {
@@ -2273,6 +2305,15 @@ WrightMainWindow::WrightMainWindow(
         if (ptyCtrl_) ptyCtrl_->appendKernelEvent(QStringLiteral("Attached %1 to context").arg(tag), false);
         statusBar()->showMessage(QStringLiteral("Attached %1").arg(tag), 4000);
     });
+    ossPanel_ = new wright::oss::WrightOssPanel(&client_, this);
+    connect(ossPanel_, &wright::oss::WrightOssPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        if (err) showBanner(msg, true);
+        statusBar()->showMessage(msg, 5000);
+    });
+    connect(ossPanel_, &wright::oss::WrightOssPanel::layoutMorphRequested, this,
+            &WrightMainWindow::applyOssLayoutMorph);
+    connect(ossPanel_, &wright::oss::WrightOssPanel::nlsUiActionRequested, this,
+            &WrightMainWindow::handleOssNlsUiAction);
 
     buildDefaultBspLayout();
 
@@ -2562,6 +2603,7 @@ WrightMainWindow::WrightMainWindow(
         else if (idx == 6) pid = QStringLiteral("panel.artifacts");
         else if (idx == 7) pid = QStringLiteral("panel.policy");
         else if (idx == 8) pid = QStringLiteral("panel.tools");
+        else if (idx == 9) pid = QStringLiteral("panel.oss");
         if (dock::DockTabGroup* grp = dockHost_->findGroupForPanel(pid)) {
             if (!grp->isVisible()) {
                 grp->setVisible(true);
@@ -2579,6 +2621,8 @@ WrightMainWindow::WrightMainWindow(
                 policyPanel_->refresh();
             } else if (idx == 8 && toolsPanel_) {
                 toolsPanel_->refresh();
+            } else if (idx == 9 && ossPanel_) {
+                ossPanel_->refresh();
             }
         }
     });
@@ -3101,7 +3145,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         leftGrp,
         dock::DockPanel{
             QStringLiteral("panel.ast"),
-            QStringLiteral("AST Symbols"),
+            QStringLiteral("AST"),
             icons::makeIcon(icons::IconId::AstNodes, 13, QColor(0xf5, 0x9e, 0x0b)),
             {},
             false,
@@ -3112,7 +3156,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         false);
 
     dock::DockTabGroup* rightGrp =
-        dockHost_->splitGroupWithNewGroup(editorGrp, dock::DropZone::Right, 0.62, dock::DockRole::Inspector);
+        dockHost_->splitGroupWithNewGroup(editorGrp, dock::DropZone::Right, 0.72, dock::DockRole::Inspector);
     dockHost_->addPanelToGroup(
         rightGrp,
         dock::DockPanel{
@@ -3293,7 +3337,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         dock::DockPanel{
             QStringLiteral("panel.artifacts"),
             QStringLiteral("Artifacts"),
-            icons::makeIcon(icons::IconId::SynthesisSpark, 13, QColor(0xa7, 0x8b, 0xfa)),
+            icons::makeIcon(icons::IconId::DocumentMd, 13, QColor(0xa7, 0x8b, 0xfa)),
             {},
             false,
             dock::DockRole::Tool,
@@ -3319,12 +3363,25 @@ void WrightMainWindow::buildDefaultBspLayout() {
         dock::DockPanel{
             QStringLiteral("panel.tools"),
             QStringLiteral("Tools"),
-            icons::makeIcon(icons::IconId::TerminalPrompt, 13, QColor(0x38, 0xbd, 0xf8)),
+            icons::makeIcon(icons::IconId::BinaryHex, 13, QColor(0x38, 0xbd, 0xf8)),
             {},
             false,
             dock::DockRole::Tool,
             QStringLiteral("M29 Browsable Capability & Tool Inventory with Live Effective Grants"),
             toolsPanel_,
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        bottomGrp,
+        dock::DockPanel{
+            QStringLiteral("panel.oss"),
+            QStringLiteral("OSS"),
+            icons::makeIcon(icons::IconId::MeshCube3d, 13, QColor(0xf5, 0x9e, 0x0b)),
+            {},
+            false,
+            dock::DockRole::Tool,
+            QStringLiteral("M30 Operational Super System v5.0 Mission Deck (QEMU Bare-Metal Fleet + A/B OTA)"),
+            ossPanel_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -3342,19 +3399,33 @@ void WrightMainWindow::buildDefaultBspLayout() {
         false);
 
     if (auto* bottomSp = qobject_cast<QSplitter*>(bottomGrp->parentWidget())) {
-        bottomSp->setSizes({610, 220});
+        bottomSp->setStretchFactor(0, 68);
+        bottomSp->setStretchFactor(1, 32);
+        bottomSp->setSizes({540, 260});
     }
     if (auto* rightSp = qobject_cast<QSplitter*>(rightGrp->parentWidget())) {
-        rightSp->setSizes({565, 610});
+        rightSp->setStretchFactor(0, 71);
+        rightSp->setStretchFactor(1, 29);
+        rightSp->setSizes({835, 355});
     }
     if (auto* leftSp = qobject_cast<QSplitter*>(leftGrp->parentWidget())) {
-        leftSp->setSizes({245, 1195});
+        leftSp->setStretchFactor(0, 18);
+        leftSp->setStretchFactor(1, 82);
+        leftSp->setSizes({250, 1190});
     }
 
     defaultLayoutJson_ = dockHost_->saveLayoutJson();
 }
 
 void WrightMainWindow::applyLayoutPreset(const QString& presetId) {
+    if (presetId == QStringLiteral("oss_evolve")) {
+        if (ossPanel_) ossPanel_->evolveWorkspaceNow();
+        return;
+    }
+    if (presetId == QStringLiteral("oss_revert")) {
+        if (ossPanel_) ossPanel_->revertWorkspaceEvolution();
+        return;
+    }
     if (presetId == QStringLiteral("systems_default") || presetId == QStringLiteral("reset")) {
         if (!defaultLayoutJson_.isEmpty()) {
             (void)dockHost_->restoreLayoutJson(defaultLayoutJson_);
@@ -3402,6 +3473,72 @@ void WrightMainWindow::applyLayoutPreset(const QString& presetId) {
 
 void WrightMainWindow::resetLayout() {
     applyLayoutPreset(QStringLiteral("systems_default"));
+}
+
+void WrightMainWindow::applyOssLayoutMorph(const ipc::WrightKernelClient::OssLayoutMorphInfo& morph) {
+    if (!morph.valid || !dockHost_) return;
+    const int totalW = std::max(width(), 1200);
+    const int totalH = std::max(height() - 100, 700);
+    const int leftW = (morph.leftPct == 0) ? 0 : std::max(245, static_cast<int>(totalW * morph.leftPct / 100));
+    const int rightW = (morph.rightPct == 0) ? 0 : std::max(280, static_cast<int>(totalW * morph.rightPct / 100));
+    const int bottomH = std::max(180, static_cast<int>(totalH * morph.bottomPct / 100));
+    const int editorH = std::max(360, totalH - bottomH);
+
+    if (auto* leftGrp = dockHost_->findPanelGroup(QStringLiteral("panel.explorer"))) {
+        leftGrp->setVisible(leftW > 0);
+        if (activityRail_) activityRail_->setLeftVisible(leftW > 0);
+        if (leftW > 0) {
+            if (auto* sp = qobject_cast<QSplitter*>(leftGrp->parentWidget())) {
+                sp->setSizes({leftW, std::max(600, totalW - leftW)});
+            }
+        }
+    }
+    if (auto* rightGrp = dockHost_->findPanelGroup(QStringLiteral("panel.graph"))) {
+        rightGrp->setVisible(rightW > 0);
+        if (activityRail_) activityRail_->setRightVisible(rightW > 0);
+        if (rightW > 0) {
+            if (auto* sp = qobject_cast<QSplitter*>(rightGrp->parentWidget())) {
+                sp->setSizes({std::max(560, totalW - leftW - rightW), rightW});
+            }
+        }
+    }
+    if (auto* bottomGrp = dockHost_->findPanelGroup(QStringLiteral("panel.terminal"))) {
+        bottomGrp->setVisible(true);
+        if (activityRail_) activityRail_->setBottomVisible(true);
+        if (auto* sp = qobject_cast<QSplitter*>(bottomGrp->parentWidget())) {
+            sp->setSizes({editorH, bottomH});
+        }
+    }
+    if (!morph.primaryLeftPanel.isEmpty() && leftW > 0) (void)dockHost_->focusPanel(morph.primaryLeftPanel);
+    if (!morph.primaryBottomPanel.isEmpty()) (void)dockHost_->focusPanel(morph.primaryBottomPanel);
+    if (!morph.primaryRightPanel.isEmpty() && rightW > 0) (void)dockHost_->focusPanel(morph.primaryRightPanel);
+    statusBar()->showMessage(
+        QStringLiteral("Desktop evolved -> %1 (%2)").arg(morph.context, morph.rationale), 5000);
+}
+
+void WrightMainWindow::handleOssNlsUiAction(const QString& action) {
+    if (action.startsWith(QStringLiteral("open_file:"))) {
+        const QString rel = action.mid(10).trimmed();
+        if (!rel.isEmpty()) (void)openFileInViewport(rel, false);
+    } else if (action.startsWith(QStringLiteral("search:"))) {
+        const QString q = action.mid(7).trimmed();
+        if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.search"));
+        if (searchPanel_ && !q.isEmpty()) searchPanel_->focusSearchInput();
+    } else if (action.startsWith(QStringLiteral("tools_search:"))) {
+        const QString q = action.mid(13).trimmed();
+        if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.tools"));
+        if (toolsPanel_) toolsPanel_->setSearchQueryAndRefresh(q);
+    } else if (action.startsWith(QStringLiteral("artifact_created:"))) {
+        if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.artifacts"));
+        if (artifactsPanel_) artifactsPanel_->refresh();
+    } else if (action.startsWith(QStringLiteral("twin_shock:"))) {
+        const QString target = action.mid(11).trimmed();
+        if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.mde"));
+        if (mdePanel_) {
+            mdePanel_->selectTab(1);
+            if (!target.isEmpty()) mdePanel_->setShockTarget(target);
+        }
+    }
 }
 
 std::vector<QString> WrightMainWindow::openEditorPanelIds() const {
@@ -3786,6 +3923,13 @@ QString WrightMainWindow::openSurfaceAtomic(
         if (toolsPanel_) toolsPanel_->refresh();
         return QStringLiteral("panel.tools");
     }
+    if (kind == QStringLiteral("OssPanel")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.oss"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.oss"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(9); }
+        if (ossPanel_) ossPanel_->refresh();
+        return QStringLiteral("panel.oss");
+    }
     return {};
 }
 
@@ -4166,6 +4310,8 @@ void WrightMainWindow::syncUiToActivePanel() {
 
 QString WrightMainWindow::findKernelBinaryPath() {
     const QStringList candidates = {
+        qEnvironmentVariable("WRIGHT_KERNELD"),
+        QStringLiteral("/mnt/kira1/build/cargo/release/wright-kerneld"),
         QStringLiteral("/mnt/kira1/build/wright-sde/cargo/release/wright-kerneld"),
         QCoreApplication::applicationDirPath() + QStringLiteral("/wright-kerneld"),
         QCoreApplication::applicationDirPath() + QStringLiteral("/../cargo/release/wright-kerneld"),
@@ -4646,6 +4792,9 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     }
     if (toolsPanel_) {
         toolsPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
+    if (ossPanel_) {
+        ossPanel_->setWorkspaceRoot(workspaceRoot_);
     }
     lastPublishedFocusRel_.clear();
     if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
@@ -5671,6 +5820,11 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         (void)dockHost_->focusPanel(QStringLiteral("panel.tools"));
         if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(8); }
         if (toolsPanel_) toolsPanel_->refresh();
+    } else if (actionId == QStringLiteral("panel.oss")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.oss"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.oss"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(9); }
+        if (ossPanel_) ossPanel_->refresh();
     } else if (actionId == QStringLiteral("new_tab")) {
         (void)openSurfaceAtomic(QStringLiteral("EditorTab"));
     } else if (actionId == QStringLiteral("new_terminal")) {
@@ -5747,6 +5901,22 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         }
     } else if (actionId == QStringLiteral("toggle_blame")) {
         toggleInlineBlame();
+    } else if (actionId.startsWith(QStringLiteral("nls_exec:"))) {
+        const QString seq = actionId.mid(9).trimmed();
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.oss"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.oss"));
+        if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(9); }
+        if (ossPanel_ && !seq.isEmpty()) ossPanel_->runNlsSequenceDirect(seq, false);
+    } else if (actionId == QStringLiteral("oss_evolve")) {
+        if (ossPanel_) ossPanel_->evolveWorkspaceNow();
+    } else if (actionId == QStringLiteral("oss_revert")) {
+        if (ossPanel_) ossPanel_->revertWorkspaceEvolution();
+    } else if (actionId == QStringLiteral("oss_probe_ecosystem")) {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.oss"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.oss"));
+        if (ossPanel_) ossPanel_->probeLiveEcosystem();
+    } else if (actionId == QStringLiteral("oss_boot_live_vm")) {
+        if (ossPanel_) ossPanel_->launchLiveBareMetalOsVm();
     } else if (actionId == QStringLiteral("open_keymaps")) {
         openKeymapEditor();
     }
@@ -5817,6 +5987,11 @@ CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
         {QStringLiteral("panel.artifacts"), QStringLiteral("Artifacts: Open Sealed Artifact Plane (ML-DSA-65)"), QStringLiteral("")},
         {QStringLiteral("panel.policy"), QStringLiteral("Policy: Open Effective Policy-as-Data Inspector"), QStringLiteral("")},
         {QStringLiteral("panel.tools"), QStringLiteral("Tools: Open Browsable Capability & Tool Inventory"), QStringLiteral("")},
+        {QStringLiteral("panel.oss"), QStringLiteral("OSS: Open Operational Super System v5.0 Cockpit"), QStringLiteral("")},
+        {QStringLiteral("oss_evolve"), QStringLiteral("OSS: Evolve Desktop Layout (Sovereign Operator Model)"), QStringLiteral("")},
+        {QStringLiteral("oss_revert"), QStringLiteral("OSS: Revert Desktop Evolution"), QStringLiteral("")},
+        {QStringLiteral("oss_probe_ecosystem"), QStringLiteral("OSS: Probe Live Ecosystem (Konektika / BOUND / TENSA / SaaS.Dex)"), QStringLiteral("")},
+        {QStringLiteral("oss_boot_live_vm"), QStringLiteral("OSS: Boot Live 1024x768 Interactive Bare-Metal OS VM"), QStringLiteral("")},
         {QStringLiteral("index_workspace"), QStringLiteral("Index Workspace Graph"), QStringLiteral("")},
         {QStringLiteral("inspect_nhop"), QStringLiteral("Inspect N-Hop FFI Neighborhood"), QStringLiteral("")},
         {QStringLiteral("ecc_scrub"), QStringLiteral("Run ECC RS(4,2) Integrity Scrub"), QStringLiteral("")},
@@ -9399,6 +9574,13 @@ int runM29DailyDriverFrontierGate(const QString& socketPath) {
         std::cerr << "FAIL F21: workspace ALLOW override MUST be rejected\n";
         return 1;
     }
+    // The rejected ALLOW override must leave .env at DENY (no partial relaxation).
+    const auto envRecheck = win.policyPanel()->probeTarget(QStringLiteral("FilePath"), QStringLiteral(".env"));
+    if (!envRecheck.ok || envRecheck.decision != QStringLiteral("DENY")) {
+        std::cerr << "FAIL F21: rejected ALLOW override still relaxed .env (got "
+                  << envRecheck.decision.toStdString() << ")\n";
+        return 1;
+    }
     const auto tighten = kc.policyMatrixSetOverride(
         wsRoot, QStringLiteral("lock-curl"), QStringLiteral("ToolCommand"), QStringLiteral("curl*"),
         QStringLiteral("DENY"), QStringLiteral("airgap-workspace-tighten"));
@@ -9431,6 +9613,10 @@ int runM29DailyDriverFrontierGate(const QString& socketPath) {
         std::cerr << "FAIL F21: WrightToolsPanel did not load indexed capabilities\n";
         return 1;
     }
+    if (win.toolsPanel()->toolRowCount() < 1) {
+        std::cerr << "FAIL F21: WrightToolsPanel search 'cargo' returned no filtered rows\n";
+        return 1;
+    }
 
     win.detachBusWake();
     win.closeAllOwnedSurfaces(true);
@@ -9439,6 +9625,176 @@ int runM29DailyDriverFrontierGate(const QString& socketPath) {
     std::cout << "PASS F21: M29 DailyDriverFrontier (SealedArtifact[ML-DSA-65+OCC+Preview] + "
               << "MonotonicPolicyMatrix[.env=DENY+curl*=DENY] + ToolsInventory[indexed="
               << win.toolsPanel()->totalIndexedCount() << "] + ActivityRail) OK\n";
+    return 0;
+}
+
+int runM30OssClosedLoopGate(const QString& socketPath) {
+    M16Sandbox sb("m30_oss");
+    const QString wsRoot = QString::fromStdString(sb.root.string());
+    WrightMainWindow win(socketPath, wsRoot);
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.ensureKernelConnected(false)) {
+        std::cerr << "FAIL F22: M30 OSS window failed to connect\n";
+        return 1;
+    }
+    if (!win.ossPanel()) {
+        std::cerr << "FAIL F22: WrightOssPanel missing\n";
+        return 1;
+    }
+    win.activityRail()->ossButton()->click();
+    QCoreApplication::processEvents();
+
+    // 1. Register bare-metal QEMU Operational Super System target + deploy clean signed WROS bundle
+    win.ossPanel()->registerDefaultQemuTarget();
+    QCoreApplication::processEvents();
+    if (win.ossPanel()->targetRowCount() < 1) {
+        std::cerr << "FAIL F22: failed to register default QEMU OSS target\n";
+        return 1;
+    }
+    win.ossPanel()->deployCleanToSelected();
+    QCoreApplication::processEvents();
+    if (win.ossPanel()->lastHaltReason() != QStringLiteral("CLEAN_BOOT") ||
+        win.ossPanel()->lastPqAlg() != QStringLiteral("ML-DSA-65") ||
+        win.ossPanel()->lastRollbackTriggered()) {
+        std::cerr << "FAIL F22: clean QEMU WROS deploy failed (halt="
+                  << win.ossPanel()->lastHaltReason().toStdString()
+                  << " pq=" << win.ossPanel()->lastPqAlg().toStdString() << ")\n";
+        return 1;
+    }
+
+    // 2. Ring 2 capability violation drill -> Ring 2 contained, Ring 0 survives, A/B OTA rollback slot 0 -> 1
+    win.ossPanel()->deployCapFaultRollbackDrill();
+    QCoreApplication::processEvents();
+    if (win.ossPanel()->lastHaltReason() != QStringLiteral("CLEAN_BOOT") ||
+        !win.ossPanel()->lastRollbackTriggered()) {
+        std::cerr << "FAIL F22: cap-fault A/B OTA rollback drill did not trigger rollback\n";
+        return 1;
+    }
+    // The signed fleet registry must record the containment and the A->B flip.
+    const auto rbTargets = win.kernelClient().ossTargetList(wsRoot);
+    bool rbFound = false;
+    uint32_t rbSlot = 0;
+    uint32_t rbContained = 0;
+    for (const auto& t : rbTargets.targets) {
+        if (t.targetId == QStringLiteral("qemu-x86-primary")) {
+            rbFound = true;
+            rbSlot = t.activeSlot;
+            rbContained = t.lastContainedCount;
+            break;
+        }
+    }
+    if (!rbTargets.ok || !rbFound || rbSlot != 1 || rbContained < 1) {
+        std::cerr << "FAIL F22: rollback drill did not contain Ring 2 and flip A->B slot (found="
+                  << rbFound << " slot=" << rbSlot << " contained=" << rbContained << ")\n";
+        return 1;
+    }
+
+    // 3. 1-byte tampered WROS bundle -> fail-closed INTEGRITY_HALT inside QEMU kernel
+    win.ossPanel()->deployTamperRejectDrill();
+    QCoreApplication::processEvents();
+    if (win.ossPanel()->lastHaltReason() != QStringLiteral("INTEGRITY_HALT")) {
+        std::cerr << "FAIL F22: tampered WROS drill did not trigger INTEGRITY_HALT (got "
+                  << win.ossPanel()->lastHaltReason().toStdString() << ")\n";
+        return 1;
+    }
+
+    // 4. Air-gap safe read-only telemetry bridge snapshot (4 Ecosystem substrates, zero outbound sockets)
+    win.ossPanel()->refreshTelemetryBridge();
+    QCoreApplication::processEvents();
+    if (win.ossPanel()->substrateRowCount() < 4) {
+        std::cerr << "FAIL F22: OSS telemetry bridge did not report all 4 Ecosystem substrates\n";
+        return 1;
+    }
+
+    // 5. M31 Natural Language Synthesis + Evolving Desktop + Adaptive Firmware + Sentinel (F23)
+    auto& kc = win.kernelClient();
+    const auto injPlan = kc.ossNlsCompile(QStringLiteral("open ../../etc/passwd then search $(rm -rf /)"));
+    if (!injPlan.ok || !injPlan.steps.empty() || injPlan.rejectedClauses.size() < 2) {
+        std::cerr << "FAIL F23: NLS injection/traversal fail-closed check failed\n";
+        return 1;
+    }
+    const auto t3Block = kc.ossNlsExecute(wsRoot, QStringLiteral("engage kill-switch"), false);
+    if (t3Block.ok || !t3Block.requiresTier3Confirm) {
+        std::cerr << "FAIL F23: NLS Tier-3 confirmation gate failed to block unconfirmed kill-switch\n";
+        return 1;
+    }
+    win.ossPanel()->runNlsSequenceDirect(
+        QStringLiteral("evolve workspace for firmware audit and rebalance resources then run sentinel sweep"),
+        false);
+    QCoreApplication::processEvents();
+    if (win.ossPanel()->nlsStepRowCount() < 3) {
+        std::cerr << "FAIL F23: NLS multi-step execution did not populate 3 steps\n";
+        return 1;
+    }
+    const auto revRes = kc.ossWorkspaceRevertEvolution(wsRoot);
+    if (!revRes.ok || !revRes.reverted) {
+        std::cerr << "FAIL F23: Desktop evolution revert failed: " << revRes.error.toStdString() << "\n";
+        return 1;
+    }
+    const auto adaptFw = kc.ossKinematicAdaptFirmware(
+        wsRoot, QStringLiteral("qemu-x86-primary"), QStringLiteral("f23-akp-fw"));
+    if (!adaptFw.ok || adaptFw.haltReason != QStringLiteral("CLEAN_BOOT") ||
+        adaptFw.pqAlg != QStringLiteral("ML-DSA-65") || (adaptFw.capMask & 0x18u) != 0u) {
+        std::cerr << "FAIL F23: Adaptive Firmware Kinematic failed: " << adaptFw.error.toStdString() << "\n";
+        return 1;
+    }
+    const auto sentSnap = kc.ossSentinelSnapshot(wsRoot, false);
+    const QString& sentHex = sentSnap.snapshotBlake3;
+    const bool sentHexOk = sentHex.size() == 64 &&
+        std::all_of(sentHex.cbegin(), sentHex.cend(), [](QChar c) {
+            const ushort u = c.unicode();
+            return (u >= '0' && u <= '9') || (u >= 'a' && u <= 'f');
+        });
+    if (!sentSnap.ok || !sentSnap.laneAProtected || !sentHexOk || sentSnap.posture.isEmpty()) {
+        std::cerr << "FAIL F23: Never-Sleeping Sentinel snapshot invalid (blake3='"
+                  << sentHex.toStdString() << "' posture='" << sentSnap.posture.toStdString() << "')\n";
+        return 1;
+    }
+    const auto kinLedger = kc.ossKinematicLedgerList(wsRoot, 16);
+    if (!kinLedger.ok || kinLedger.totalExecutions < 4) {
+        std::cerr << "FAIL F23: Kinematic Ledger did not seal executions\n";
+        return 1;
+    }
+    std::cout << "PASS F23: M31 FrontierOSS (NaturalLanguageSynthesis[3-step+InjBlock+T3Gate] + "
+              << "EvolvingDesktop[Evolve+RevertDecay] + AdaptiveFirmware[Slot=" << adaptFw.chosenSlot
+              << ",Cap=0x" << std::hex << adaptFw.capMask << std::dec << ",ML-DSA-65] + "
+              << "Sentinel[" << sentSnap.posture.toStdString() << ",LaneA=PROTECTED] + "
+              << "EcosystemBridge[4]) OK\n";
+
+    // 6. Sovereignty Kill-Switch MUST hard-block OSS fleet deployment
+    const auto ksOn = kc.mdePolicyKillSwitch(wsRoot, true, QStringLiteral("m30-oss-halt-drill"));
+    if (!ksOn.ok) {
+        std::cerr << "FAIL F22: could not arm Sovereignty Kill-Switch\n";
+        return 1;
+    }
+    const auto blocked = kc.ossFleetDeployQemu(
+        wsRoot, QStringLiteral("qemu-x86-primary"), QStringLiteral("oss-blocked-ks"),
+        QStringLiteral("blocked"), 0, false, false);
+    const bool blockedByKillSwitch =
+        blocked.error.contains(QStringLiteral("POLICY_BLOCKED")) ||
+        blocked.error.contains(QStringLiteral("Kill-Switch"), Qt::CaseInsensitive) ||
+        blocked.error.contains(QStringLiteral("kill_switch"), Qt::CaseInsensitive);
+    if (blocked.ok || !blockedByKillSwitch) {
+        std::cerr << "FAIL F22: OSS QEMU deploy was not POLICY_BLOCKED by the Sovereignty Kill-Switch (got '"
+                  << blocked.error.toStdString() << "')\n";
+        return 1;
+    }
+    // Disarm the kill-switch cleanly so later gates start from a clear posture.
+    const auto ksOff = kc.mdePolicyKillSwitch(wsRoot, false, QStringLiteral("m30-oss-halt-drill-disarm"));
+    if (!ksOff.ok) {
+        std::cerr << "FAIL F22: could not disarm Sovereignty Kill-Switch (" << ksOff.error.toStdString() << ")\n";
+        return 1;
+    }
+
+    win.detachBusWake();
+    win.closeAllOwnedSurfaces(true);
+    win.hide();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    std::cout << "PASS F22: M30 OperationalSuperSystem (QEMU-x86-BareMetal[ML-DSA-65+BLAKE3] + "
+              << "CapFault+A/B-OTA-Rollback + Tamper=INTEGRITY_HALT + AirGapTelemetryBridge[4] + "
+              << "KillSwitchGate=BLOCKED) OK\n";
     return 0;
 }
 
@@ -9969,6 +10325,10 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     }
     reclaimWindowBuffers();
     if (runM29DailyDriverFrontierGate(win.socketPath()) != 0) {
+        return 1;
+    }
+    reclaimWindowBuffers();
+    if (runM30OssClosedLoopGate(win.socketPath()) != 0) {
         return 1;
     }
 

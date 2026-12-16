@@ -392,6 +392,43 @@ impl ArtifactManager {
             .remove(artifact_id)
             .ok_or_else(missing)?)
     }
+    pub fn delete_artifact_with_session(
+        &self,
+        ws_root: &Path,
+        artifact_id: &str,
+        broker: &RbacBroker,
+        session_token: Option<&str>,
+    ) -> Result<bool, ArtifactError> {
+        if !id(artifact_id) {
+            return Err(invalid("invalid artifact_id").into());
+        }
+        let actor = broker
+            .resolve_verified_actor(session_token)
+            .filter(|a| a.role == ActorRole::HumanOperator && a.tier == RdeTier::Tier3Commit)
+            .ok_or_else(|| blocked("verified Tier 3 HumanOperator required to delete artifacts"))?;
+        Ok(sealed::update::<Heads, _>(ws_root, |db, _signer, heads| {
+            let _live = broker
+                .resolve_verified_session_identity(&actor.session_id)
+                .filter(|a| {
+                    a.role == ActorRole::HumanOperator
+                        && a.tier == RdeTier::Tier3Commit
+                        && a.actor_id == actor.actor_id
+                })
+                .ok_or_else(|| blocked("live Tier 3 HumanOperator session required"))?;
+            if !heads.0.contains_key(artifact_id) {
+                return Ok(false);
+            }
+            db.execute(
+                "DELETE FROM artifact_chunks WHERE artifact_id=?1",
+                params![artifact_id],
+            )?;
+            let rows = db.execute(
+                "DELETE FROM artifacts WHERE artifact_id=?1",
+                params![artifact_id],
+            )?;
+            Ok(rows > 0)
+        })?)
+    }
     pub fn list_artifacts(
         &self,
         ws_root: &Path,

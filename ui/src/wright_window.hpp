@@ -6,6 +6,7 @@
 #include "wright_artifacts_panel.hpp"
 #include "wright_policy_panel.hpp"
 #include "wright_tools_panel.hpp"
+#include "wright_oss_panel.hpp"
 
 #include "kernel_client.hpp"
 #include "wright_docking.hpp"
@@ -359,6 +360,7 @@ public:
     [[nodiscard]] QPushButton* artifactsButton() const { return artifactsBtn_; }
     [[nodiscard]] QPushButton* policyButton() const { return policyBtn_; }
     [[nodiscard]] QPushButton* toolsButton() const { return toolsBtn_; }
+    [[nodiscard]] QPushButton* ossButton() const { return ossBtn_; }
 
 signals:
     void leftTabClicked(int index);
@@ -376,6 +378,7 @@ private:
     QPushButton* artifactsBtn_{nullptr};
     QPushButton* policyBtn_{nullptr};
     QPushButton* toolsBtn_{nullptr};
+    QPushButton* ossBtn_{nullptr};
     QPushButton* bottomToggleBtn_{nullptr};
     QPushButton* rightToggleBtn_{nullptr};
     QPushButton* probeBtn_{nullptr};
@@ -1189,6 +1192,9 @@ public:
     [[nodiscard]] wright::daily::WrightArtifactsPanel* artifactsPanel() const { return artifactsPanel_; }
     [[nodiscard]] wright::daily::WrightPolicyPanel* policyPanel() const { return policyPanel_; }
     [[nodiscard]] wright::daily::WrightToolsPanel* toolsPanel() const { return toolsPanel_; }
+    [[nodiscard]] wright::oss::WrightOssPanel* ossPanel() const { return ossPanel_; }
+    void applyOssLayoutMorph(const ipc::WrightKernelClient::OssLayoutMorphInfo& morph);
+    void handleOssNlsUiAction(const QString& action);
     bool openMarkdownPreviewTab(const QString& title, const QString& markdown);
     [[nodiscard]] CommandHeader* commandHeader() const { return commandHeader_; }
     [[nodiscard]] WorkspacePanel* workspacePanel() const { return workspacePanel_; }
@@ -1301,6 +1307,7 @@ private:
     wright::daily::WrightArtifactsPanel* artifactsPanel_{nullptr};
     wright::daily::WrightPolicyPanel* policyPanel_{nullptr};
     wright::daily::WrightToolsPanel* toolsPanel_{nullptr};
+    wright::oss::WrightOssPanel* ossPanel_{nullptr};
     QString kernelVersion_{QStringLiteral("unknown")};
     ipc::WrightKernelClient client_;
     QProcess* ownedDaemon_{nullptr};

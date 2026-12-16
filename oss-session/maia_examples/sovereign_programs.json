@@ -1,0 +1,96 @@
+{
+  "schema": "wright.maia.sovereign_programs/v1",
+  "target_wire_format": "MAIA v1",
+  "compiler_reference": "crates/wright-kerneld/src/maia_compiler.rs",
+  "expected_value_convention": "Runs grant granted_caps = required_caps_mask, except expect_contained entries, which run with granted_caps = 0.",
+  "programs": [
+    {
+      "id": "thermal_guard_check",
+      "title": "Thermal Guard Check",
+      "domain": "thermal",
+      "description": "Computes package thermal headroom against the 100 C critical ceiling (80 C sample) and publishes the headroom plus an alert code: 2 at the critical margin, 1 at the warning margin, 0 otherwise.",
+      "required_caps_mask": 0,
+      "expected_last_value": 2,
+      "expected_emitted_values": [20, 2],
+      "expect_contained": false,
+      "source": "# Thermal guard: package 80 C vs critical 100 C -> headroom 20 C\nlet headroom = 100 - 80\nlet code = 0\nlet crit = headroom - 20\nif crit == 0 goto hot\nlet warn = headroom - 35\nif warn == 0 goto warm\ngoto publish\nhot:\nset code = 2\ngoto publish\nwarm:\nset code = 1\npublish:\nemit headroom\nemit code\nhalt"
+    },
+    {
+      "id": "lane_a_budget_audit",
+      "title": "Lane-A Budget Audit",
+      "domain": "memory-budget",
+      "description": "Audits the PolyARCH RAM budget: 23552 MiB total, 8192 MiB Lane-A reserve, 2048 MiB per Lane-B job. Emits the 7-job cap and the 1024 MiB spare left after the reservation and the seven jobs.",
+      "required_caps_mask": 0,
+      "expected_last_value": 1024,
+      "expected_emitted_values": [7, 1024],
+      "expect_contained": false,
+      "source": "# PolyARCH RAM budget: 23552 MiB total, 8192 MiB Lane-A reserve, 2048 MiB per Lane-B job\nlet ram = 23552\nlet reserve = 8192\nlet per_job = 2048\nlet jobs = 7\nlet lane_b = jobs * per_job\nlet spare = ram - reserve - lane_b\nemit jobs\nemit spare\nhalt"
+    },
+    {
+      "id": "konektika_connection_progress_bps",
+      "title": "Konektika Connection Progress (bps)",
+      "domain": "konektika-sei",
+      "description": "Konektika SEI connection-gate progress in integer basis points. The 1,500,000 connection gate is 150 connections per basis point; 15,000 connections short means 100 bps remaining, so the bounded loop emits 9900 bps (99.00%).",
+      "required_caps_mask": 0,
+      "expected_last_value": 9900,
+      "expected_emitted_values": [9900],
+      "expect_contained": false,
+      "source": "# Konektika connection gate 1500000; observed 1485000 -> 15000 short; 150 connections per bps\nlet remaining = 15000\nlet unit = 150\nlet bps_remaining = 0\nloop:\nset remaining = remaining - unit\nset bps_remaining = bps_remaining + 1\nif remaining == 0 goto done\ngoto loop\ndone:\nlet progress_bps = 10000 - bps_remaining\nemit progress_bps\nhalt"
+    },
+    {
+      "id": "saasdex_zero_drift_centavo_check",
+      "title": "SaaS.Dex Zero-Drift Centavo Check",
+      "domain": "saas-dex",
+      "description": "SaaS.Dex double-entry parity check in centavos: debits 125000 + 87500 must equal credits 212500. Emits the balanced flag (1) and the exact drift (0 centavos), proving zero-centavo drift with integer arithmetic only.",
+      "required_caps_mask": 0,
+      "expected_last_value": 0,
+      "expected_emitted_values": [1, 0],
+      "expect_contained": false,
+      "source": "# SaaS.Dex ledger parity: debits 125000 + 87500 centavos vs credits 212500 centavos\nlet debit = 125000 + 87500\nlet credit = 212500\nlet drift = debit - credit\nlet balanced = 0\nif drift == 0 goto check\ngoto publish\ncheck:\nset balanced = 1\npublish:\nemit balanced\nemit drift\nhalt"
+    },
+    {
+      "id": "tensa_severity_escalation_gate",
+      "title": "TENSA Severity Escalation Gate",
+      "domain": "tensa",
+      "description": "TENSA severity escalation gate: severity 3 meets the containment threshold 3, so the decision flips to 1. Emits the observed severity and the containment decision.",
+      "required_caps_mask": 0,
+      "expected_last_value": 1,
+      "expected_emitted_values": [3, 1],
+      "expect_contained": false,
+      "source": "# TENSA severity gate: severity 3 meets threshold 3 -> containment\nlet severity = 3\nlet threshold = 3\nlet delta = severity - threshold\nlet decision = 0\nif delta == 0 goto trip\ngoto publish\ntrip:\nset decision = 1\npublish:\nemit severity\nemit decision\nhalt"
+    },
+    {
+      "id": "fibonacci_deterministic_proof",
+      "title": "Fibonacci Deterministic Proof",
+      "domain": "determinism",
+      "description": "Bounded deterministic Fibonacci loop: 12 iterations from (0, 1) produce Fib(13) = 233, proving the payload finishes inside the 4096-step budget (236 executed steps).",
+      "required_caps_mask": 0,
+      "expected_last_value": 233,
+      "expected_emitted_values": [233],
+      "expect_contained": false,
+      "source": "# Bounded Fibonacci: 12 iterations -> b = Fib(13) = 233, deterministic step budget\nlet a = 0\nlet b = 1\nlet i = 0\nloop:\nlet t = a + b\nset a = b\nset b = t\nset i = i + 1\nlet delta = i - 12\nif delta == 0 goto done\ngoto loop\ndone:\nemit b\nhalt"
+    },
+    {
+      "id": "capability_boundary_drill",
+      "title": "Capability Boundary Drill",
+      "domain": "capability",
+      "description": "Fail-closed capability drill: telemetry (bit 0) and ring0_halt (bit 4) are required, so the mask is 17. With no capabilities granted the first CAP_CHECK contains the payload before any output: last value 0, no emits.",
+      "required_caps_mask": 17,
+      "expected_last_value": 0,
+      "expected_emitted_values": [],
+      "expect_contained": true,
+      "source": "# Capability boundary: telemetry (bit 0) and ring0_halt (bit 4) are mandatory\nrequire cap telemetry\nrequire cap ring0_halt\nlet probe = 16\nemit probe\nhalt"
+    },
+    {
+      "id": "sovereign_heartbeat_emitter",
+      "title": "Sovereign Heartbeat Emitter",
+      "domain": "telemetry",
+      "description": "Sovereign heartbeat for live QEMU bare-metal COM1 execution: telemetry-gated, it emits the pulse triple 7, 8, 9 derived from beat * 7 so the serial console shows three ordered pulses.",
+      "required_caps_mask": 1,
+      "expected_last_value": 9,
+      "expected_emitted_values": [7, 8, 9],
+      "expect_contained": false,
+      "source": "# Sovereign heartbeat: three telemetry pulses 7, 8, 9 on the COM1 console\nrequire cap telemetry\nlet beat = 1\nlet pulse = beat * 7\nemit pulse\nemit pulse + 1\nemit pulse + 2\nhalt"
+    }
+  ]
+}

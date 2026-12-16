@@ -1,0 +1,70 @@
+name: Frontier Release
+
+# Tag v* -> full frontier gate -> package (tarball + SHA256SUMS + provenance)
+# -> GitHub Release. Signing is recorded honestly as unconfigured until the
+# kernel exposes an ML-DSA-65 sign/verify CLI (see scripts/build_release.py).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  frontier-gate:
+    uses: ./.github/workflows/frontier-ci.yml
+
+  package-release:
+    needs: [frontier-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_BUILD_JOBS: "2"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install required C/C++ linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify tag matches VERSION
+        run: |
+          version="$(cat VERSION)"
+          case "$GITHUB_REF_NAME" in
+            "v$version" | "v$version"-*) ;;
+            *)
+              echo "tag $GITHUB_REF_NAME does not match VERSION=$version"
+              exit 1
+              ;;
+          esac
+
+      - name: Build release binaries
+        run: cargo build --release --workspace -j 2
+
+      - name: Package tarball + SHA256SUMS + provenance
+        run: python3 scripts/build_release.py --out dist
+
+      - name: Verify release bundle
+        run: python3 scripts/verify_release.py --dir dist
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') }}

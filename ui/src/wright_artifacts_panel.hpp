@@ -1,13 +1,11 @@
 #pragma once
 
 #include <QPointer>
-#include <QString>
 #include <QWidget>
 
-#include <cstdint>
-#include <vector>
-
 #include "kernel_client.hpp"
+
+#include <vector>
 
 class QComboBox;
 class QLabel;
@@ -18,15 +16,16 @@ class QTableWidget;
 
 namespace wright::daily {
 
-/// M29 Daily-Driver Frontier: Cryptographically Sealed Artifact Plane.
-/// - Lists workspace-bound keyed BLAKE3 + ML-DSA-65 signed plans, checklists,
-///   walkthroughs, reviews, and audit receipts.
-/// - Displays read-only Markdown preview, PQ fingerprint, and review metadata.
-/// - Supports Tier 3 HumanOperator OCC-guarded Approve/Reject, live PQ verification,
-///   and opening the selected artifact in an editor preview tab.
+/// M29 Sealed Artifact Plane panel (daily-driver frontier):
+/// - Lists workspace-bound, ML-DSA-65 sealed artifacts (plans, checklists,
+///   walkthroughs, reviews, audit receipts) with kind/state/search filtering.
+/// - Selecting a row fetches the full sealed Markdown body and shows a
+///   read-only preview plus PQ/review metadata.
+/// - Drives the Tier-3 approve/reject flow, PQ verification, and editor hand-off.
 /// ZERO repeating QTimers; explicit refresh only.
 class WrightArtifactsPanel final : public QWidget {
     Q_OBJECT
+
 public:
     explicit WrightArtifactsPanel(wright::ipc::WrightKernelClient* client, QWidget* parent = nullptr);
 
@@ -52,36 +51,47 @@ signals:
 
 private:
     void buildUi();
-    void applyFilterAndRender();
-    void loadSelectedArtifact(const QString& artifactId);
-    void setErrorBanner(const QString& msg);
-    void clearErrorBanner();
+    void populateTable();
+    bool loadArtifact(const QString& artifactId);
     void reviewSelected(bool approve);
+    void onRowSelectionChanged();
+    void onFilterChanged();
+    void resetFilters();
+    [[nodiscard]] int rowForArtifactId(const QString& artifactId) const;
+    [[nodiscard]] const wright::ipc::WrightKernelClient::ArtifactSummaryInfo* artifactById(
+        const QString& artifactId) const;
+    [[nodiscard]] QString currentKindFilter() const;
+    [[nodiscard]] QString currentStateFilter() const;
+    [[nodiscard]] QString searchText() const;
+    void showError(const QString& message);
+    void clearError();
+    void updateSummaryLabel();
+    void updateActionStates();
+    void updateMetadataStrip();
 
     QPointer<wright::ipc::WrightKernelClient> client_;
     QString workspaceRoot_;
 
+    std::vector<wright::ipc::WrightKernelClient::ArtifactSummaryInfo> artifacts_;
+    wright::ipc::WrightKernelClient::ArtifactRecordResult currentRecord_;
+    QString selectedArtifactId_;
+    QString anchorMac_;
+    bool suppressFilters_{false};
+
     QLabel* summaryLabel_{nullptr};
     QLabel* errorBanner_{nullptr};
-    QComboBox* kindFilterCombo_{nullptr};
-    QComboBox* stateFilterCombo_{nullptr};
+    QComboBox* kindCombo_{nullptr};
+    QComboBox* stateCombo_{nullptr};
     QLineEdit* searchEdit_{nullptr};
-
     QPushButton* refreshBtn_{nullptr};
     QPushButton* newPlanBtn_{nullptr};
     QPushButton* verifyBtn_{nullptr};
     QPushButton* approveBtn_{nullptr};
     QPushButton* rejectBtn_{nullptr};
     QPushButton* openEditorBtn_{nullptr};
-
-    QTableWidget* table_{nullptr};
-    QLabel* metaLabel_{nullptr};
+    QTableWidget* artifactsTable_{nullptr};
+    QLabel* metadataLabel_{nullptr};
     QPlainTextEdit* previewEdit_{nullptr};
-
-    QString anchorMac_;
-    std::vector<wright::ipc::WrightKernelClient::ArtifactSummaryInfo> allArtifacts_;
-    std::vector<wright::ipc::WrightKernelClient::ArtifactSummaryInfo> visibleArtifacts_;
-    wright::ipc::WrightKernelClient::ArtifactRecordResult currentRecord_;
 };
 
 }  // namespace wright::daily

@@ -402,10 +402,17 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "sync_set_state"
         | "sync_register_peer"
         | "artifact_review"
+        | "artifact_delete"
         | "policy_matrix_set_override"
         | "policy_matrix_remove_override"
         | "scheduled_task_upsert"
-        | "scheduled_task_set_enabled" => Some(RdeTier::Tier3Commit),
+        | "scheduled_task_set_enabled"
+        | "oss_target_register"
+        | "oss_target_remove"
+        | "oss_fleet_deploy_qemu"
+        | "oss_kinematic_adapt_firmware"
+        | "maia_deploy_baremetal"
+        | "oss_bound_invoke_local" => Some(RdeTier::Tier3Commit),
 
         // Tier 2: bounded execution, debugger control, surface lifecycle, synthesis plugins,
         // CI execution, SwarmPipeline DAG orchestration, and subordinate session minting.
@@ -446,7 +453,9 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "sync_ingest_delta"
         | "sync_mesh_tls_exchange"
         | "mde_policy_evaluate"
-        | "scheduled_task_record_run" => Some(RdeTier::Tier2Execute),
+        | "scheduled_task_record_run"
+        | "oss_sys_throttle_pid"
+        | "oss_sys_cgroup_probe" => Some(RdeTier::Tier2Execute),
 
         // Tier 1: propose into quarantine, ephemeral buffer edits / swarm overlays,
         // premise verification, and quorum proposals/attestations.
@@ -475,7 +484,13 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "mde_federation_propose"
         | "mde_federation_attest"
         | "pq_sign_audit_checkpoint"
-        | "artifact_upsert" => Some(RdeTier::Tier1Propose),
+        | "artifact_upsert"
+        | "oss_nls_execute"
+        | "oss_workspace_evolve"
+        | "oss_operator_observe"
+        | "oss_workspace_revert_evolution"
+        | "oss_kinematic_rebalance"
+        | "oss_konektika_feed_workspace" => Some(RdeTier::Tier1Propose),
 
         // Tier 0: strictly read-only inspection, ping, SHM negotiation, self-session close
         // (ownership or Tier 3 enforced in handler), event bus polling, telemetry, and listings.
@@ -499,6 +514,32 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "scheduled_task_list"
         | "scheduled_task_due"
         | "workspace_customizations_discover"
+        | "oss_target_list"
+        | "oss_telemetry_bridge_snapshot"
+        | "oss_ecosystem_snapshot"
+        | "oss_live_fabric_snapshot"
+        | "oss_nls_live_synthesize"
+        | "oss_sys_telemetry_snapshot"
+        | "oss_konektika_native_health"
+        | "oss_konektika_native_ask"
+        | "oss_konektika_sse_sample"
+        | "oss_konektika_telemetry_snapshot"
+        | "oss_tensa_immune_snapshot"
+        | "oss_compute_mesh_snapshot"
+        | "oss_compute_mesh_plan_job"
+        | "oss_workflow_synthesize"
+        | "oss_workflow_builtins"
+        | "oss_saasdex_snapshot"
+        | "oss_saasdex_trial_check"
+        | "oss_nls_v2_route"
+        | "oss_audit_source_path"
+        | "oss_audit_verify_chain"
+        | "oss_metrics_openmetrics"
+        | "maia_compile_verify"
+        | "oss_nls_compile"
+        | "oss_operator_model_snapshot"
+        | "oss_kinematic_ledger_list"
+        | "oss_sentinel_snapshot"
         | "vcs_diff"
         | "vcs_log"
         | "index_workspace_graph"

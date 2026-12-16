@@ -1,0 +1,71 @@
+name: Frontier CI
+
+# Mirrors the local offline gate (scripts/ci_gate.sh) on a hosted runner.
+# The gate is the single source of truth for stage selection and receipts.
+
+on:
+  workflow_call:
+  push:
+    branches: [master, main, shipping]
+  pull_request:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontier-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontier-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # .cargo/config.toml offloads builds to /mnt/kira1 on PolyARCH; a hosted
+      # runner has no such path, so override it here.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_BUILD_JOBS: "2"
+      CARGO_JOBS: "2"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install required C/C++ linker
+        # .cargo/config.toml sets -C link-arg=-fuse-ld=lld.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - name: Install Qt6 UI dependencies (best effort)
+        # The C++20 Qt6 UI is optional for the gate: the smoke stage records an
+        # explicit SKIP when wright-ui cannot be built on this runner.
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build qt6-base-dev qt6-tools-dev libqt6svg6-dev libblake3-dev
+
+      - name: Warm cargo registry (network allowed during setup)
+        run: cargo fetch --locked
+
+      - name: Build C++20 Qt6 UI when the runner has Qt >= 6.12 + blake3
+        run: |
+          if pkg-config --atleast-version=6.12 Qt6Core 2>/dev/null && [ -f /usr/include/blake3.h ]; then
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build build --parallel 2
+          else
+            echo "::warning::Qt6 >= 6.12 or blake3 headers unavailable on this runner; the gate will SKIP the Qt UI smoke stage"
+          fi
+
+      - name: Frontier CI gate (offline, capped, receipted)
+        run: ./scripts/ci_gate.sh

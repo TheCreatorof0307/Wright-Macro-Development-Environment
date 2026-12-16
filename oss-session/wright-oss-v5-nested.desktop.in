@@ -1,0 +1,22 @@
+#| Wright OSS v5.0 (Frontier) isolated nested Wayland session entry template.
+#| XDG Desktop Entry Specification 1.5. Rendered by install_desktop_entry.sh:
+#| every @PLACEHOLDER@ is substituted and these "#|" notes are stripped from
+#| the installed entry. Do not install this template directly.
+#|
+#| Exec runs launch_nested_oss_session.sh, which boots Wright OSS v5.0 inside a
+#| nested kwin_wayland compositor with a private runtime directory, a dedicated
+#| wright-kerneld socket and a cgroup-v2-governed systemd user scope.
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Wright OSS v5.0 Nested Wayland Session
+GenericName=Isolated Wright OSS Desktop Compositor
+Comment=Boot an isolated Wright OSS v5.0 desktop in a nested kwin_wayland session
+Exec=@NESTED_LAUNCHER@ --workspace @WORKSPACE@
+TryExec=@NESTED_LAUNCHER_RAW@
+Path=@WORKSPACE_RAW@
+Icon=applications-system
+Terminal=false
+Categories=System;Development;
+StartupNotify=false
+X-KDE-Wayland-Interfaces=wl_compositor;wl_subcompositor;wl_shm;wl_seat;wl_output;xdg_wm_base;wl_data_device_manager;zwp_linux_dmabuf_v1;wp_viewporter;zxdg_decoration_manager_v1;wp_fractional_scale_manager_v1;zwp_pointer_constraints_v1;zwp_relative_pointer_manager_v1;xdg_activation_v1;

@@ -13,14 +13,26 @@
 #include <QPainterPath>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <algorithm>
 
 namespace wright::dock {
 namespace {
+
+class FlexibleStackedWidget final : public QStackedWidget {
+public:
+    explicit FlexibleStackedWidget(QWidget* parent = nullptr) : QStackedWidget(parent) {
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
+    [[nodiscard]] QSize minimumSizeHint() const override {
+        return QSize(120, 90);
+    }
+};
 
 bool isSplitZone(DropZone z) {
     return z == DropZone::Left || z == DropZone::Right || z == DropZone::Top || z == DropZone::Bottom;
@@ -275,15 +287,19 @@ void DockCompassOverlay::paintEvent(QPaintEvent*) {
 DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
     : QFrame(parent),
       defaultRole_(defaultRole),
-      stack_(new QStackedWidget(this)) {
+      stack_(new FlexibleStackedWidget(this)) {
     setObjectName(QStringLiteral("DockTabGroup"));
     setProperty("focused", false);
     if (defaultRole_ == DockRole::Explorer) {
-        setMinimumWidth(200);
+        setMinimumWidth(190);
     } else if (defaultRole_ == DockRole::Inspector) {
         setMinimumWidth(240);
+    } else if (defaultRole_ == DockRole::Editor) {
+        setMinimumWidth(260);
+        setMinimumHeight(240);
     } else {
         setMinimumWidth(180);
+        setMinimumHeight(140);
     }
 
     auto* layout = new QVBoxLayout(this);
@@ -298,21 +314,40 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
     hdrLayout->setContentsMargins(0, 0, 6, 0);
     hdrLayout->setSpacing(2);
 
-    auto* scrollArea = new QScrollArea(hdrBar);
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
-    scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scrollArea->setFixedHeight(31);
-    scrollArea->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+    tabScrollArea_ = new QScrollArea(hdrBar);
+    tabScrollArea_->setWidgetResizable(true);
+    tabScrollArea_->setFrameShape(QFrame::NoFrame);
+    tabScrollArea_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    tabScrollArea_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    tabScrollArea_->setFixedHeight(31);
+    tabScrollArea_->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+    tabScrollArea_->viewport()->installEventFilter(this);
 
-    auto* tabContainer = new QWidget(scrollArea);
+    auto* tabContainer = new QWidget(tabScrollArea_);
     tabContainer->setStyleSheet(QStringLiteral("background: transparent;"));
     tabStripLayout_ = new QHBoxLayout(tabContainer);
     tabStripLayout_->setContentsMargins(0, 0, 0, 0);
     tabStripLayout_->setSpacing(0);
     tabStripLayout_->addStretch(1);
-    scrollArea->setWidget(tabContainer);
+    tabScrollArea_->setWidget(tabContainer);
+
+    scrollLeftBtn_ = new QPushButton(QStringLiteral("<"), hdrBar);
+    scrollLeftBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
+    scrollLeftBtn_->setFixedSize(18, 22);
+    scrollLeftBtn_->setFocusPolicy(Qt::NoFocus);
+    scrollLeftBtn_->setToolTip(QStringLiteral("Scroll Tabs Left"));
+    scrollLeftBtn_->setStyleSheet(
+        QStringLiteral("QPushButton { font-size: 11px; font-weight: 700; color: #94A3B8; padding: 0px; }"
+                       "QPushButton:hover { color: #38BDF8; }"));
+
+    scrollRightBtn_ = new QPushButton(QStringLiteral(">"), hdrBar);
+    scrollRightBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
+    scrollRightBtn_->setFixedSize(18, 22);
+    scrollRightBtn_->setFocusPolicy(Qt::NoFocus);
+    scrollRightBtn_->setToolTip(QStringLiteral("Scroll Tabs Right"));
+    scrollRightBtn_->setStyleSheet(
+        QStringLiteral("QPushButton { font-size: 11px; font-weight: 700; color: #94A3B8; padding: 0px; }"
+                       "QPushButton:hover { color: #38BDF8; }"));
 
     newTabBtn_ = new QPushButton(QStringLiteral("+"), hdrBar);
     newTabBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
@@ -344,9 +379,11 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
     moreBtn_ = new QPushButton(hdrBar);
     moreBtn_->setObjectName(QStringLiteral("DockHeaderIconBtn"));
     moreBtn_->setIcon(icons::makeIcon(icons::IconId::MoreMenu, 13, QColor(0x94, 0xa3, 0xb8)));
-    moreBtn_->setToolTip(QStringLiteral("Open Tabs in Group"));
+    moreBtn_->setToolTip(QStringLiteral("Switch Panel / Group Menu"));
 
-    hdrLayout->addWidget(scrollArea, 1);
+    hdrLayout->addWidget(tabScrollArea_, 1);
+    hdrLayout->addWidget(scrollLeftBtn_);
+    hdrLayout->addWidget(scrollRightBtn_);
     hdrLayout->addWidget(newTabBtn_);
     hdrLayout->addWidget(splitRightBtn_);
     hdrLayout->addWidget(splitDownBtn_);
@@ -356,6 +393,18 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
     layout->addWidget(hdrBar);
     layout->addWidget(stack_, 1);
 
+    connect(scrollLeftBtn_, &QPushButton::clicked, this, [this]() {
+        if (tabScrollArea_) {
+            auto* sb = tabScrollArea_->horizontalScrollBar();
+            sb->setValue(sb->value() - 120);
+        }
+    });
+    connect(scrollRightBtn_, &QPushButton::clicked, this, [this]() {
+        if (tabScrollArea_) {
+            auto* sb = tabScrollArea_->horizontalScrollBar();
+            sb->setValue(sb->value() + 120);
+        }
+    });
     connect(newTabBtn_, &QPushButton::clicked, this, [this]() {
         emit groupFocused(this);
         emit newSurfaceRequested(this);
@@ -380,18 +429,49 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
     updateHeaderActionButtons();
 }
 
+bool DockTabGroup::eventFilter(QObject* watched, QEvent* event) {
+    if (tabScrollArea_ && watched == tabScrollArea_->viewport() && event->type() == QEvent::Wheel) {
+        auto* we = static_cast<QWheelEvent*>(event);
+        const int delta = we->angleDelta().x() != 0 ? we->angleDelta().x() : we->angleDelta().y();
+        if (delta != 0) {
+            auto* sb = tabScrollArea_->horizontalScrollBar();
+            sb->setValue(sb->value() - delta / 2);
+            return true;
+        }
+    }
+    return QFrame::eventFilter(watched, event);
+}
+
 void DockTabGroup::resizeEvent(QResizeEvent* event) {
     QFrame::resizeEvent(event);
     updateHeaderActionButtons();
 }
 
 void DockTabGroup::updateHeaderActionButtons() {
-    const bool narrow = (width() > 0 && width() < 310);
+    const bool narrow = (width() > 0 && width() < 340);
+    const bool overflows = tabScrollArea_ &&
+        tabScrollArea_->horizontalScrollBar() &&
+        tabScrollArea_->horizontalScrollBar()->maximum() > 0;
+    const bool showScroll = overflows || panels_.size() > 3;
+    if (scrollLeftBtn_) scrollLeftBtn_->setVisible(showScroll);
+    if (scrollRightBtn_) scrollRightBtn_->setVisible(showScroll);
     if (newTabBtn_) newTabBtn_->setVisible(true);
     if (splitRightBtn_) splitRightBtn_->setVisible(!narrow);
     if (splitDownBtn_) splitDownBtn_->setVisible(!narrow);
     if (floatBtn_) floatBtn_->setVisible(!narrow);
-    if (moreBtn_) moreBtn_->setVisible(true);
+    if (moreBtn_) {
+        moreBtn_->setVisible(true);
+        if (panels_.size() > 2) {
+            moreBtn_->setText(QString::number(static_cast<qulonglong>(panels_.size())));
+            moreBtn_->setFixedWidth(36);
+            moreBtn_->setStyleSheet(
+                QStringLiteral("QPushButton { font-size: 10px; font-weight: 700; color: #38BDF8; padding: 0 3px; }"));
+        } else {
+            moreBtn_->setText(QString());
+            moreBtn_->setFixedWidth(22);
+            moreBtn_->setStyleSheet(QString());
+        }
+    }
 }
 
 void DockTabGroup::showTabContextMenu(const QString& panelId, const QPoint& globalPos) {
@@ -503,6 +583,7 @@ int DockTabGroup::addPanel(const DockPanel& panel, bool activate) {
     } else {
         refreshTabActiveStates();
     }
+    updateHeaderActionButtons();
     return insertIdx;
 }
 
@@ -523,6 +604,7 @@ std::optional<DockPanel> DockTabGroup::takePanel(const QString& panelId) {
                 stack_->removeWidget(taken.widget);
             }
             refreshTabActiveStates();
+            updateHeaderActionButtons();
             if (const DockPanel* ap = activePanel()) {
                 emit currentPanelChanged(this, ap->id);
             } else {
@@ -560,6 +642,10 @@ bool DockTabGroup::setActiveIndex(int index) {
     }
     stack_->setCurrentIndex(index);
     refreshTabActiveStates();
+    if (tabScrollArea_ && static_cast<std::size_t>(index) < tabButtons_.size()) {
+        tabScrollArea_->ensureWidgetVisible(tabButtons_[static_cast<std::size_t>(index)], 24, 0);
+    }
+    updateHeaderActionButtons();
     emit currentPanelChanged(this, panels_[static_cast<std::size_t>(index)].id);
     return true;
 }
@@ -1326,6 +1412,10 @@ DockTabGroup* DockWorkspaceHost::findGroupForPanel(const QString& panelId) const
         if (fw && fw->group() && fw->group()->findPanel(panelId)) return fw->group();
     }
     return nullptr;
+}
+
+DockTabGroup* DockWorkspaceHost::findPanelGroup(const QString& panelId) const {
+    return findGroupForPanel(panelId);
 }
 
 DockPanel* DockWorkspaceHost::findPanel(const QString& panelId) const {

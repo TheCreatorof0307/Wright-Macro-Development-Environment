@@ -561,6 +561,31 @@ impl PolicyMatrixManager {
         }
         .resolve(target_kind, target, capability_tier))
     }
+    /// Convenience form for callers without a capability-registry tier
+    /// (e.g. the NLS `policy.probe` primitive). Identical to
+    /// [`Self::resolve_effective`] with `capability_tier = None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve(
+        &self,
+        ws_root: &Path,
+        target_kind: PolicyTargetKind,
+        target: &str,
+        actor_role: ActorRole,
+        actor_tier: RdeTier,
+        agents_enabled: bool,
+        kill_switch_active: bool,
+    ) -> Result<EffectivePolicyResolution, PolicyMatrixError> {
+        self.resolve_effective(
+            ws_root,
+            target_kind,
+            target,
+            actor_role,
+            actor_tier,
+            agents_enabled,
+            kill_switch_active,
+            None,
+        )
+    }
     pub fn snapshot_posture(
         &self,
         ws_root: &Path,

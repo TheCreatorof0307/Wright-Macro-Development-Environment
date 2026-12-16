@@ -1,7 +1,9 @@
 #include "wright_tools_panel.hpp"
 
 #include <QAbstractItemView>
+#include <QApplication>
 #include <QBrush>
+#include <QClipboard>
 #include <QColor>
 #include <QComboBox>
 #include <QFont>
@@ -10,8 +12,11 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSignalBlocker>
+#include <QSplitter>
 #include <QStringList>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -34,7 +39,15 @@ QColor grantColor(const QString& decision) {
 
 QString tierDisplay(uint32_t tier, const QString& label) {
     const QString base = QStringLiteral("T%1").arg(static_cast<qulonglong>(tier));
-    return label.isEmpty() ? base : base + QLatin1Char(' ') + label;
+    const QString trimmed = label.trimmed();
+    if (trimmed.isEmpty()) return base;
+    // The inventory label may already carry its tier prefix ("T0 Read"); never
+    // render a duplicated prefix such as "T0 T0 Read".
+    if (trimmed.startsWith(QLatin1String("T0")) || trimmed.startsWith(QLatin1String("T1")) ||
+        trimmed.startsWith(QLatin1String("T2")) || trimmed.startsWith(QLatin1String("T3"))) {
+        return trimmed;
+    }
+    return base + QLatin1Char(' ') + trimmed;
 }
 
 }  // namespace
@@ -44,7 +57,26 @@ WrightToolsPanel::WrightToolsPanel(wright::ipc::WrightKernelClient* client, QWid
     buildUi();
 }
 
+void WrightToolsPanel::setWorkspaceRoot(const QString& wsRoot) {
+    if (wsRoot == workspaceRoot_) return;
+    workspaceRoot_ = wsRoot;
+    lastTools_.clear();
+    totalIndexed_ = 0;
+    if (toolsTable_) {
+        const QSignalBlocker blocker(toolsTable_);
+        toolsTable_->setRowCount(0);
+        toolsTable_->clearSelection();
+        toolsTable_->setCurrentIndex(QModelIndex());
+    }
+    if (detailView_) detailView_->clear();
+    if (countBadge_) countBadge_->setText(QStringLiteral("Indexed Tools: 0"));
+    if (matchedLabel_) matchedLabel_->setText(QStringLiteral("Matched: 0"));
+    clearErrorBanner();
+}
+
 void WrightToolsPanel::buildUi() {
+    setMinimumHeight(140);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(6, 6, 6, 6);
     root->setSpacing(6);
@@ -113,9 +145,38 @@ void WrightToolsPanel::buildUi() {
     toolsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
     toolsTable_->verticalHeader()->setVisible(false);
     toolsTable_->horizontalHeader()->setStretchLastSection(true);
-    root->addWidget(toolsTable_, 1);
+    toolsTable_->setContextMenuPolicy(Qt::CustomContextMenu);
+    toolsTable_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
     connect(toolsTable_, &QTableWidget::itemSelectionChanged, this, [this]() {
         updateDetailCard(toolsTable_->currentRow());
+    });
+    connect(toolsTable_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        if (row >= 0 && row < static_cast<int>(lastTools_.size())) {
+            emit attachToolToPrompt(lastTools_[static_cast<std::size_t>(row)].name);
+        }
+    });
+    connect(toolsTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        const QModelIndex idx = toolsTable_->indexAt(pos);
+        if (!idx.isValid() || idx.row() < 0 || idx.row() >= static_cast<int>(lastTools_.size())) return;
+        toolsTable_->selectRow(idx.row());
+        const auto& tool = lastTools_[static_cast<std::size_t>(idx.row())];
+        const QString canonical = tool.canonicalPath.isEmpty() ? tool.path : tool.canonicalPath;
+        QMenu menu(this);
+        menu.addAction(QStringLiteral("Attach @tool:%1 to Prompt").arg(tool.name), this, [this, n = tool.name]() {
+            emit attachToolToPrompt(n);
+        });
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("Copy Canonical Path"), this, [this, canonical]() {
+            if (auto* cb = QApplication::clipboard()) cb->setText(canonical);
+            emit statusMessage(QStringLiteral("Copied path: %1").arg(canonical), false);
+        });
+        menu.addAction(QStringLiteral("Copy Full SHA-256"), this, [this, h = tool.sha256]() {
+            if (auto* cb = QApplication::clipboard()) cb->setText(h);
+            emit statusMessage(QStringLiteral("Copied SHA-256: %1...").arg(h.left(16)), false);
+        });
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("Refresh Inventory"), this, &WrightToolsPanel::refresh);
+        menu.exec(toolsTable_->viewport()->mapToGlobal(pos));
     });
 
     auto* detailCard = new QFrame(this);
@@ -123,7 +184,6 @@ void WrightToolsPanel::buildUi() {
     detailCard->setStyleSheet(
         QStringLiteral("QFrame#ToolDetailCard { background: #0F141E; border: 1px solid #1B2434; "
                        "border-radius: 6px; }"));
-    detailCard->setMaximumHeight(220);
     auto* detailLay = new QVBoxLayout(detailCard);
     detailLay->setContentsMargins(6, 6, 6, 6);
     detailLay->setSpacing(4);
@@ -140,7 +200,13 @@ void WrightToolsPanel::buildUi() {
                        "font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 6px; }"));
     detailLay->addWidget(detailTitle);
     detailLay->addWidget(detailView_, 1);
-    root->addWidget(detailCard);
+
+    auto* split = new QSplitter(Qt::Horizontal, this);
+    split->addWidget(toolsTable_);
+    split->addWidget(detailCard);
+    split->setStretchFactor(0, 3);
+    split->setStretchFactor(1, 2);
+    root->addWidget(split, 1);
 }
 
 int WrightToolsPanel::toolRowCount() const {

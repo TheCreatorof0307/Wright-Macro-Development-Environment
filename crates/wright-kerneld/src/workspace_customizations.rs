@@ -5,10 +5,13 @@
 //! under strict workspace confinement using pinned directory descriptors (`openat` with
 //! `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`), nonblocking regular-file opens rejecting
 //! intermediate symlinks and hardlinks (`nlink > 1`), `<= 64 KiB` bounded reads,
-//! bounded directory enumeration with explicit truncation reporting, and zero secret-file reads.
+//! bounded directory enumeration, deterministic sorted output capped at 256 entries, and
+//! zero secret-file reads (`is_hard_excluded_file_name` / `is_hard_excluded_rel`).
 
 use crate::vcs::blake3_hex;
-use crate::workspace_scan::{is_hard_excluded_file_name, is_unbounded_workspace_root};
+use crate::workspace_scan::{
+    is_hard_excluded_file_name, is_hard_excluded_rel, is_unbounded_workspace_root,
+};
 use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File};
@@ -16,7 +19,7 @@ use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const MAX_CUSTOMIZATION_BYTES: u64 = 65_536;
 const MAX_CUSTOMIZATION_ENTRIES: usize = 256;
@@ -68,12 +71,17 @@ impl CustomizationKind {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "Rule" => Some(Self::Rule),
-            "Skill" => Some(Self::Skill),
-            "Workflow" => Some(Self::Workflow),
-            "PremiseConfig" => Some(Self::PremiseConfig),
-            "CiConfig" => Some(Self::CiConfig),
+        let normalized: String = s
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' ' | '\t'))
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "rule" | "rules" => Some(Self::Rule),
+            "skill" | "skills" => Some(Self::Skill),
+            "workflow" | "workflows" | "prompt" | "prompts" => Some(Self::Workflow),
+            "premiseconfig" | "premise" => Some(Self::PremiseConfig),
+            "ciconfig" | "ci" => Some(Self::CiConfig),
             _ => None,
         }
     }
@@ -94,6 +102,8 @@ pub struct CustomizationEntry {
 pub struct CustomizationInventory {
     pub workspace_root: String,
     pub total_count: usize,
+    /// Advisory: true when directory enumeration or the 256-entry cap dropped
+    /// candidates. Not covered by `inventory_blake3`, which frames entries only.
     pub truncated: bool,
     pub inventory_blake3: String,
     pub entries: Vec<CustomizationEntry>,
@@ -104,6 +114,27 @@ fn c_segment(seg: &str) -> Option<CString> {
         return None;
     }
     CString::new(seg).ok()
+}
+
+/// Applies the institutional secret denylist to the portion of `rel` below the
+/// deliberate customization roots (`.agents`, `.wright`), which must themselves
+/// remain traversable for discovery. The leaf file name is always re-checked.
+fn is_secret_rel_path(rel: &str) -> bool {
+    let path = Path::new(rel);
+    let rest: PathBuf = match path.components().next() {
+        Some(Component::Normal(first)) if first == ".agents" || first == ".wright" => {
+            path.components().skip(1).collect()
+        }
+        _ => path.to_path_buf(),
+    };
+    if rest.as_os_str().is_empty() {
+        return false;
+    }
+    is_hard_excluded_rel(&rest, false)
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_hard_excluded_file_name)
 }
 
 fn open_dir_root(canon_root: &Path) -> Result<OwnedFd, CustomizationError> {
@@ -129,7 +160,10 @@ fn open_dir_root(canon_root: &Path) -> Result<OwnedFd, CustomizationError> {
     if fd < 0 {
         return Err(CustomizationError::new(
             "INVALID_WORKSPACE",
-            format!("cannot pin workspace dirfd: {}", std::io::Error::last_os_error()),
+            format!(
+                "cannot pin workspace dirfd: {}",
+                std::io::Error::last_os_error()
+            ),
         ));
     }
     // SAFETY: `fd` is a valid freshly opened file descriptor owned exclusively here.
@@ -137,7 +171,10 @@ fn open_dir_root(canon_root: &Path) -> Result<OwnedFd, CustomizationError> {
     // Verify pinned fd matches canonicalized workspace (dev, ino) AND re-verify its `/proc/self/fd` target is bounded.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
-        return Err(CustomizationError::new("INVALID_WORKSPACE", "fstat on workspace dirfd failed"));
+        return Err(CustomizationError::new(
+            "INVALID_WORKSPACE",
+            "fstat on workspace dirfd failed",
+        ));
     }
     if st.st_dev != expected_meta.dev() || st.st_ino != expected_meta.ino() {
         return Err(CustomizationError::new(
@@ -147,9 +184,12 @@ fn open_dir_root(canon_root: &Path) -> Result<OwnedFd, CustomizationError> {
     }
     let proc_link = format!("/proc/self/fd/{}", owned.as_raw_fd());
     let fd_path = fs::read_link(&proc_link).map_err(|e| {
-        CustomizationError::new("INVALID_WORKSPACE", format!("cannot verify pinned workspace fd path: {e}"))
+        CustomizationError::new(
+            "INVALID_WORKSPACE",
+            format!("cannot verify pinned workspace fd path: {e}"),
+        )
     })?;
-    if fd_path != canon_root || is_unbounded_workspace_root(&fd_path) {
+    if fd_path.as_path() != canon_root || is_unbounded_workspace_root(&fd_path) {
         return Err(CustomizationError::new(
             "POLICY_BLOCKED",
             "pinned workspace fd path diverged or resolved to unbounded root",
@@ -176,12 +216,11 @@ fn open_subdir_pinned(parent_fd: &OwnedFd, segment: &str) -> Option<OwnedFd> {
 }
 
 fn open_rel_dir_pinned(root_fd: &OwnedFd, segments: &[&str]) -> Option<OwnedFd> {
-    let mut cur: Option<OwnedFd> = None;
-    for &seg in segments {
-        let base = cur.as_ref().unwrap_or(root_fd);
-        cur = Some(open_subdir_pinned(base, seg)?);
+    let mut cur = open_subdir_pinned(root_fd, segments.first()?)?;
+    for &seg in segments.get(1..).unwrap_or_default() {
+        cur = open_subdir_pinned(&cur, seg)?;
     }
-    cur
+    Some(cur)
 }
 
 fn open_regular_at_pinned(dir_fd: &OwnedFd, name: &str) -> Option<(File, u64)> {
@@ -275,10 +314,27 @@ fn strip_yaml_quotes(raw: &str) -> String {
     {
         t[1..t.len() - 1].to_string()
     } else {
-        t.to_string()
+        match t.find(" #") {
+            Some(idx) => t[..idx].trim_end().to_string(),
+            None => t.to_string(),
+        }
     }
 }
 
+/// Sanitizes untrusted frontmatter values: strips control characters and caps length.
+fn bounded_field(raw: &str) -> String {
+    raw.chars()
+        .take(MAX_FIELD_LEN)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Minimal, allocation-bounded YAML-subset scan for `SKILL.md` frontmatter.
+///
+/// Only `name` and `description` are ever extracted; every other key (including
+/// credential-shaped ones such as `token` or `api_key`) is discarded unread.
 fn parse_skill_frontmatter(text: &str) -> (String, String, bool) {
     let mut lines = text.lines();
     let Some(first) = lines.next() else {
@@ -297,13 +353,12 @@ fn parse_skill_frontmatter(text: &str) -> (String, String, bool) {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim();
-            let val = strip_yaml_quotes(v);
-            let bounded: String = val.chars().take(MAX_FIELD_LEN).collect();
+            let key = k.trim().to_ascii_lowercase();
+            let val = bounded_field(&strip_yaml_quotes(v));
             if key == "name" && name.is_empty() {
-                name = bounded;
+                name = val;
             } else if key == "description" && description.is_empty() {
-                description = bounded;
+                description = val;
             }
         }
     }
@@ -318,6 +373,9 @@ fn inspect_at_pinned(
     kind: CustomizationKind,
     default_name: String,
 ) -> Option<CustomizationEntry> {
+    if is_secret_rel_path(&rel_path) {
+        return None;
+    }
     let (file, _len) = open_regular_at_pinned(dir_fd, file_name)?;
     let bytes = read_bounded(file).ok()?;
     let digest = blake3_hex(&bytes);
@@ -331,7 +389,9 @@ fn inspect_at_pinned(
         },
         CustomizationKind::Rule => (default_name, "Workspace governance rule".into(), true),
         CustomizationKind::Workflow => (default_name, "Workspace workflow prompt".into(), true),
-        CustomizationKind::PremiseConfig => (default_name, "Declarative premise config".into(), true),
+        CustomizationKind::PremiseConfig => {
+            (default_name, "Declarative premise config".into(), true)
+        }
         CustomizationKind::CiConfig => (default_name, "Declarative CI config".into(), true),
     };
     Some(CustomizationEntry {
@@ -350,21 +410,13 @@ fn collect_md_dir_pinned(
     segments: &[&str],
     kind: CustomizationKind,
     out: &mut Vec<CustomizationEntry>,
-    truncated: &mut bool,
-) {
+) -> bool {
     let Some(dir_fd) = open_rel_dir_pinned(root_fd, segments) else {
-        return;
+        return false;
     };
-    let (names, dir_trunc) = list_dir_names_bounded(&dir_fd);
-    if dir_trunc {
-        *truncated = true;
-    }
+    let (names, truncated) = list_dir_names_bounded(&dir_fd);
     let rel_dir = segments.join("/");
     for fname in names {
-        if out.len() >= MAX_CUSTOMIZATION_ENTRIES {
-            *truncated = true;
-            break;
-        }
         if !fname.ends_with(".md") || is_hard_excluded_file_name(&fname) {
             continue;
         }
@@ -374,53 +426,36 @@ fn collect_md_dir_pinned(
             out.push(entry);
         }
     }
+    truncated
 }
 
 fn collect_skills_dir_pinned(
     root_fd: &OwnedFd,
     segments: &[&str],
     out: &mut Vec<CustomizationEntry>,
-    truncated: &mut bool,
-) {
+) -> bool {
     let Some(base_fd) = open_rel_dir_pinned(root_fd, segments) else {
-        return;
+        return false;
     };
-    let (subdirs, dir_trunc) = list_dir_names_bounded(&base_fd);
-    if dir_trunc {
-        *truncated = true;
-    }
+    let (subdirs, truncated) = list_dir_names_bounded(&base_fd);
     let rel_base = segments.join("/");
     for dir_name in subdirs {
-        if out.len() >= MAX_CUSTOMIZATION_ENTRIES {
-            *truncated = true;
-            break;
-        }
         let Some(sub_fd) = open_subdir_pinned(&base_fd, &dir_name) else {
             continue;
         };
         let rel = format!("{rel_base}/{dir_name}/SKILL.md");
-        if let Some(entry) = inspect_at_pinned(
-            &sub_fd,
-            "SKILL.md",
-            rel,
-            CustomizationKind::Skill,
-            dir_name,
-        ) {
+        if let Some(entry) =
+            inspect_at_pinned(&sub_fd, "SKILL.md", rel, CustomizationKind::Skill, dir_name)
+        {
             out.push(entry);
         }
     }
+    truncated
 }
 
-fn compute_inventory_blake3(
-    ws_root: &str,
-    truncated: bool,
-    entries: &[CustomizationEntry],
-) -> String {
+fn compute_inventory_blake3(entries: &[CustomizationEntry]) -> String {
     let mut framed = Vec::new();
     framed.extend_from_slice(b"wright-customizations-inventory-v1\0");
-    framed.extend_from_slice(&(ws_root.len() as u64).to_be_bytes());
-    framed.extend_from_slice(ws_root.as_bytes());
-    framed.push(u8::from(truncated));
     framed.extend_from_slice(&(entries.len() as u64).to_be_bytes());
     for e in entries {
         for field in [
@@ -443,7 +478,10 @@ pub fn discover_workspace_customizations(
     ws_root: &Path,
 ) -> Result<CustomizationInventory, CustomizationError> {
     let canon_root = fs::canonicalize(ws_root).map_err(|e| {
-        CustomizationError::new("INVALID_WORKSPACE", format!("workspace canonicalize failed: {e}"))
+        CustomizationError::new(
+            "INVALID_WORKSPACE",
+            format!("workspace canonicalize failed: {e}"),
+        )
     })?;
     if !canon_root.is_dir() {
         return Err(CustomizationError::new(
@@ -462,12 +500,8 @@ pub fn discover_workspace_customizations(
     let mut entries = Vec::new();
     let mut truncated = false;
 
-    // 1. Canonical top-level and .agents governance rule files (pinned dirfd opens)
+    // 1. Governance rule files (root, .agents, and .agents/rules/*.md)
     for fname in ["AGENTS.md", "GEMINI.md", "RULES.md"] {
-        if entries.len() >= MAX_CUSTOMIZATION_ENTRIES {
-            truncated = true;
-            break;
-        }
         if let Some(entry) = inspect_at_pinned(
             &root_fd,
             fname,
@@ -479,58 +513,51 @@ pub fn discover_workspace_customizations(
         }
     }
     if let Some(agents_fd) = open_subdir_pinned(&root_fd, ".agents") {
-        if entries.len() < MAX_CUSTOMIZATION_ENTRIES {
-            if let Some(entry) = inspect_at_pinned(
-                &agents_fd,
-                "AGENTS.md",
-                ".agents/AGENTS.md".into(),
-                CustomizationKind::Rule,
-                ".agents/AGENTS.md".into(),
-            ) {
-                entries.push(entry);
-            }
-        } else {
-            truncated = true;
+        if let Some(entry) = inspect_at_pinned(
+            &agents_fd,
+            "AGENTS.md",
+            ".agents/AGENTS.md".into(),
+            CustomizationKind::Rule,
+            ".agents/AGENTS.md".into(),
+        ) {
+            entries.push(entry);
         }
     }
-    collect_md_dir_pinned(
+    truncated |= collect_md_dir_pinned(
         &root_fd,
         &[".agents", "rules"],
         CustomizationKind::Rule,
         &mut entries,
-        &mut truncated,
     );
 
     // 2. Skills (.agents/skills/*/SKILL.md and .wright/skills/*/SKILL.md)
-    collect_skills_dir_pinned(&root_fd, &[".agents", "skills"], &mut entries, &mut truncated);
-    collect_skills_dir_pinned(&root_fd, &[".wright", "skills"], &mut entries, &mut truncated);
+    truncated |= collect_skills_dir_pinned(&root_fd, &[".agents", "skills"], &mut entries);
+    truncated |= collect_skills_dir_pinned(&root_fd, &[".wright", "skills"], &mut entries);
 
     // 3. Workflows (.agents/workflows/*.md and .wright/workflows/*.md)
-    collect_md_dir_pinned(
+    truncated |= collect_md_dir_pinned(
         &root_fd,
         &[".agents", "workflows"],
         CustomizationKind::Workflow,
         &mut entries,
-        &mut truncated,
     );
-    collect_md_dir_pinned(
+    truncated |= collect_md_dir_pinned(
         &root_fd,
         &[".wright", "workflows"],
         CustomizationKind::Workflow,
         &mut entries,
-        &mut truncated,
     );
 
-    // 4. Declarative Premise and CI configs
+    // 4. Declarative Premise and CI configs (metadata + BLAKE3 digest only)
     if let Some(wright_fd) = open_subdir_pinned(&root_fd, ".wright") {
         for (fname, rel, kind) in [
-            ("premise.conf", ".wright/premise.conf", CustomizationKind::PremiseConfig),
+            (
+                "premise.conf",
+                ".wright/premise.conf",
+                CustomizationKind::PremiseConfig,
+            ),
             ("ci.json", ".wright/ci.json", CustomizationKind::CiConfig),
         ] {
-            if entries.len() >= MAX_CUSTOMIZATION_ENTRIES {
-                truncated = true;
-                break;
-            }
             if let Some(entry) =
                 inspect_at_pinned(&wright_fd, fname, rel.into(), kind, fname.into())
             {
@@ -539,14 +566,22 @@ pub fn discover_workspace_customizations(
         }
     }
 
-    entries.sort_by(|a, b| (a.kind, a.rel_path.as_str()).cmp(&(b.kind, b.rel_path.as_str())));
+    // Deterministic order, de-duplication, and the 256-entry inventory cap.
+    entries.sort_by(|a, b| {
+        a.rel_path
+            .cmp(&b.rel_path)
+            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+    });
+    entries.dedup_by(|a, b| a.kind == b.kind && a.rel_path == b.rel_path);
+    if entries.len() > MAX_CUSTOMIZATION_ENTRIES {
+        truncated = true;
+        entries.truncate(MAX_CUSTOMIZATION_ENTRIES);
+    }
 
-    let ws_str = canon_root.to_string_lossy().into_owned();
-    let inventory_blake3 = compute_inventory_blake3(&ws_str, truncated, &entries);
-    let total_count = entries.len();
+    let inventory_blake3 = compute_inventory_blake3(&entries);
     Ok(CustomizationInventory {
-        workspace_root: ws_str,
-        total_count,
+        workspace_root: canon_root.to_string_lossy().into_owned(),
+        total_count: entries.len(),
         truncated,
         inventory_blake3,
         entries,
@@ -556,88 +591,265 @@ pub fn discover_workspace_customizations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    static WS_SEQ: AtomicU64 = AtomicU64::new(0);
+
     struct TempWs(PathBuf);
+
     impl TempWs {
         fn new(tag: &str) -> Self {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("clock")
                 .as_nanos();
+            let seq = WS_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "wright_m29_cust_{tag}_{}_{}",
-                std::process::id(),
-                nanos
+                "wright_m29_cust_{tag}_{}_{nanos}_{seq}",
+                std::process::id()
             ));
             fs::create_dir_all(&dir).expect("create temp ws");
             Self(dir)
         }
+
+        fn entry(&self, rel: &str) -> PathBuf {
+            self.0.join(rel)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) {
+            let path = self.entry(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).expect("create parent");
+            }
+            fs::write(path, bytes).expect("write file");
+        }
+
+        fn write_str(&self, rel: &str, text: &str) {
+            self.write(rel, text.as_bytes());
+        }
     }
+
     impl Drop for TempWs {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
-    #[test]
-    fn discovers_rules_skills_workflows_and_configs_deterministically() {
-        let ws = TempWs::new("det");
-        fs::write(ws.0.join("AGENTS.md"), "# Agents\n").unwrap();
-        fs::create_dir_all(ws.0.join(".agents/skills/rust-audit")).unwrap();
-        fs::write(
-            ws.0.join(".agents/skills/rust-audit/SKILL.md"),
-            "---\nname: rust-audit\ndescription: \"Audit Rust safety\"\n---\n# Body\n",
-        )
-        .unwrap();
-        fs::create_dir_all(ws.0.join(".wright/workflows")).unwrap();
-        fs::write(ws.0.join(".wright/workflows/ship.md"), "# Ship\n").unwrap();
-        fs::write(ws.0.join(".wright/premise.conf"), "check=true\n").unwrap();
-        fs::write(ws.0.join(".wright/ci.json"), "{\"stages\":[]}\n").unwrap();
-
-        let inv1 = discover_workspace_customizations(&ws.0).expect("discover 1");
-        let inv2 = discover_workspace_customizations(&ws.0).expect("discover 2");
-        assert_eq!(inv1.total_count, 5);
-        assert!(!inv1.truncated);
-        assert_eq!(inv1.inventory_blake3, inv2.inventory_blake3);
-        let skill = inv1
-            .entries
-            .iter()
-            .find(|e| e.kind == CustomizationKind::Skill)
-            .expect("skill entry");
-        assert_eq!(skill.name, "rust-audit");
-        assert_eq!(skill.description, "Audit Rust safety");
-        assert!(skill.frontmatter_valid);
+    fn find<'a>(inv: &'a CustomizationInventory, rel: &str) -> Option<&'a CustomizationEntry> {
+        inv.entries.iter().find(|e| e.rel_path == rel)
     }
 
     #[test]
-    fn skips_symlinks_hardlinks_oversized_files_and_secrets_and_blocks_unbounded_roots() {
+    fn discovers_rules_skills_workflows_and_configs_deterministically() {
+        let ws = TempWs::new("det");
+        ws.write_str("AGENTS.md", "# Agents\n");
+        ws.write_str("RULES.md", "# Rules\n");
+        ws.write_str(".agents/AGENTS.md", "# Local agents\n");
+        ws.write_str(".agents/rules/style.md", "# Style\n");
+        ws.write_str(
+            ".agents/skills/rust-audit/SKILL.md",
+            "---\nname: rust-audit\ndescription: \"Audit Rust safety\"\n---\n# Body\n",
+        );
+        ws.write_str(
+            ".wright/skills/release/SKILL.md",
+            "---\nname: release\ndescription: Cut releases\n---\n",
+        );
+        ws.write_str(".agents/workflows/review.md", "# Review\n");
+        ws.write_str(".wright/workflows/ship.md", "# Ship\n");
+        ws.write_str(".wright/premise.conf", "check=true\n");
+        ws.write_str(".wright/ci.json", "{\"stages\":[]}\n");
+
+        let inv1 = discover_workspace_customizations(&ws.0).expect("discover 1");
+        let inv2 = discover_workspace_customizations(&ws.0).expect("discover 2");
+        assert_eq!(inv1, inv2);
+        assert_eq!(inv1.total_count, 10);
+        assert_eq!(inv1.entries.len(), 10);
+        assert!(!inv1.truncated);
+        assert_eq!(
+            inv1.workspace_root,
+            fs::canonicalize(&ws.0)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(inv1.inventory_blake3, inv2.inventory_blake3);
+        assert_eq!(
+            inv1.inventory_blake3,
+            compute_inventory_blake3(&inv1.entries)
+        );
+
+        let rels: Vec<&str> = inv1.entries.iter().map(|e| e.rel_path.as_str()).collect();
+        let mut sorted = rels.clone();
+        sorted.sort_unstable();
+        assert_eq!(rels, sorted);
+
+        assert_eq!(
+            find(&inv1, "AGENTS.md").unwrap().kind,
+            CustomizationKind::Rule
+        );
+        assert_eq!(
+            find(&inv1, ".agents/skills/rust-audit/SKILL.md")
+                .unwrap()
+                .kind,
+            CustomizationKind::Skill
+        );
+        assert_eq!(
+            find(&inv1, ".wright/workflows/ship.md").unwrap().kind,
+            CustomizationKind::Workflow
+        );
+        assert_eq!(
+            find(&inv1, ".wright/premise.conf").unwrap().kind,
+            CustomizationKind::PremiseConfig
+        );
+        assert_eq!(
+            find(&inv1, ".wright/ci.json").unwrap().kind,
+            CustomizationKind::CiConfig
+        );
+
+        // Content mutation must change the sealed inventory digest.
+        ws.write_str(".agents/rules/style.md", "# Style v2\n");
+        let inv3 = discover_workspace_customizations(&ws.0).expect("discover 3");
+        assert_ne!(inv1.inventory_blake3, inv3.inventory_blake3);
+    }
+
+    #[test]
+    fn skill_frontmatter_parsing_is_bounded_and_never_leaks_secret_fields() {
+        let ws = TempWs::new("fm");
+        ws.write_str(
+            ".agents/skills/quoted/SKILL.md",
+            "---\nname: quoted\ndescription: \"Quoted: value # not a comment\"\ntoken: sk-live-supersecret\n---\n# Body\n",
+        );
+        ws.write_str(
+            ".agents/skills/unclosed/SKILL.md",
+            "---\nname: unclosed\ndescription: never closed\n",
+        );
+        ws.write_str(".agents/skills/bare/SKILL.md", "# No frontmatter here\n");
+        ws.write_str(
+            ".agents/skills/no-desc/SKILL.md",
+            "---\nname: only-name\n---\n# Heading summary\n",
+        );
+
+        let inv = discover_workspace_customizations(&ws.0).expect("discover");
+
+        let quoted = find(&inv, ".agents/skills/quoted/SKILL.md").expect("quoted skill");
+        assert_eq!(quoted.name, "quoted");
+        assert_eq!(quoted.description, "Quoted: value # not a comment");
+        assert!(quoted.frontmatter_valid);
+
+        let unclosed = find(&inv, ".agents/skills/unclosed/SKILL.md").expect("unclosed skill");
+        assert_eq!(unclosed.name, "unclosed");
+        assert!(!unclosed.frontmatter_valid);
+
+        let bare = find(&inv, ".agents/skills/bare/SKILL.md").expect("bare skill");
+        assert_eq!(bare.name, "bare");
+        assert!(!bare.frontmatter_valid);
+
+        let no_desc = find(&inv, ".agents/skills/no-desc/SKILL.md").expect("no-desc skill");
+        assert_eq!(no_desc.name, "only-name");
+        assert!(!no_desc.frontmatter_valid);
+
+        // Secret-shaped frontmatter keys are discarded, never surfaced in the inventory.
+        for entry in &inv.entries {
+            assert!(!entry.name.contains("supersecret"));
+            assert!(!entry.description.contains("supersecret"));
+        }
+    }
+
+    #[test]
+    fn skips_symlinks_hardlinks_oversized_files_and_secrets() {
         let ws = TempWs::new("sec");
         let outside = TempWs::new("outside");
-        fs::write(outside.0.join("escape.md"), "secret").unwrap();
-        symlink(outside.0.join("escape.md"), ws.0.join("AGENTS.md")).unwrap();
+        outside.write_str("escape.md", "# escaped\n");
+        symlink(outside.entry("escape.md"), ws.entry("AGENTS.md")).expect("symlink");
 
-        // Hardlink escape inside workspace must also be skipped (nlink > 1).
-        let linked_src = outside.0.join("hardlinked.md");
-        fs::write(&linked_src, "hardlink secret").unwrap();
-        let _ = fs::hard_link(&linked_src, ws.0.join("RULES.md"));
+        // Hardlink escape inside the workspace must also be skipped (nlink > 1).
+        let _ = fs::hard_link(outside.entry("escape.md"), ws.entry("RULES.md"));
 
-        fs::create_dir_all(ws.0.join(".agents/rules")).unwrap();
-        fs::write(ws.0.join(".agents/rules/.env"), "TOKEN=do-not-read").unwrap();
-        fs::write(
-            ws.0.join(".agents/rules/huge.md"),
-            vec![b'A'; (MAX_CUSTOMIZATION_BYTES + 10) as usize],
-        )
-        .unwrap();
-        fs::write(ws.0.join(".agents/rules/clean.md"), "# Clean rule\n").unwrap();
+        ws.write_str(".agents/rules/.env", "TOKEN=do-not-read\n");
+        ws.write_str(".agents/rules/id_rsa", "PRIVATE KEY\n");
+        ws.write_str(
+            ".agents/skills/.ssh/SKILL.md",
+            "---\nname: ssh\ndescription: hidden\n---\n",
+        );
+        ws.write(
+            ".agents/rules/huge.md",
+            &vec![b'A'; (MAX_CUSTOMIZATION_BYTES + 10) as usize],
+        );
+        ws.write_str(".agents/rules/clean.md", "# Clean rule\n");
 
         let inv = discover_workspace_customizations(&ws.0).expect("discover");
         assert_eq!(inv.total_count, 1);
         assert_eq!(inv.entries[0].rel_path, ".agents/rules/clean.md");
+        assert!(find(&inv, ".agents/rules/huge.md").is_none());
+        assert!(find(&inv, ".agents/skills/.ssh/SKILL.md").is_none());
+    }
 
-        let root_err = discover_workspace_customizations(Path::new("/")).unwrap_err();
-        assert_eq!(root_err.code, "POLICY_BLOCKED");
+    #[test]
+    fn rejects_unbounded_and_non_directory_roots() {
+        let err = discover_workspace_customizations(Path::new("/")).unwrap_err();
+        assert_eq!(err.code, "POLICY_BLOCKED");
+        assert!(err.to_string().contains("POLICY_BLOCKED"));
+
+        let ws = TempWs::new("roots");
+        let missing = ws.0.join("missing");
+        let err = discover_workspace_customizations(&missing).unwrap_err();
+        assert_eq!(err.code, "INVALID_WORKSPACE");
+
+        ws.write_str("plain.txt", "not a directory");
+        let err = discover_workspace_customizations(&ws.entry("plain.txt")).unwrap_err();
+        assert_eq!(err.code, "INVALID_WORKSPACE");
+    }
+
+    #[test]
+    fn empty_workspace_has_stable_inventory_digest() {
+        let ws = TempWs::new("empty");
+        let inv = discover_workspace_customizations(&ws.0).expect("discover");
+        assert_eq!(inv.total_count, 0);
+        assert!(inv.entries.is_empty());
+        assert!(!inv.truncated);
+        assert_eq!(inv.inventory_blake3, compute_inventory_blake3(&[]));
+        assert_ne!(inv.inventory_blake3, crate::vcs::blake3_hex(b""));
+    }
+
+    #[test]
+    fn inventory_is_capped_at_256_entries_after_sorting() {
+        let ws = TempWs::new("cap");
+        for i in 0..300 {
+            ws.write_str(&format!(".agents/rules/rule-{i:03}.md"), "# r\n");
+        }
+        let inv = discover_workspace_customizations(&ws.0).expect("discover");
+        assert_eq!(inv.total_count, MAX_CUSTOMIZATION_ENTRIES);
+        assert_eq!(inv.entries.len(), MAX_CUSTOMIZATION_ENTRIES);
+        assert!(inv.truncated);
+        assert_eq!(
+            inv.entries.first().unwrap().rel_path,
+            ".agents/rules/rule-000.md"
+        );
+        assert_eq!(
+            inv.entries.last().unwrap().rel_path,
+            ".agents/rules/rule-255.md"
+        );
+    }
+
+    #[test]
+    fn customization_kind_round_trips_through_parse() {
+        for kind in [
+            CustomizationKind::Rule,
+            CustomizationKind::Skill,
+            CustomizationKind::Workflow,
+            CustomizationKind::PremiseConfig,
+            CustomizationKind::CiConfig,
+        ] {
+            assert_eq!(CustomizationKind::parse(kind.as_str()), Some(kind));
+        }
+        assert_eq!(
+            CustomizationKind::parse("premise-config"),
+            Some(CustomizationKind::PremiseConfig)
+        );
+        assert_eq!(CustomizationKind::parse("nonsense"), None);
     }
 }

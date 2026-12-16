@@ -1,0 +1,23 @@
+#| Wright OSS v5.0 (Frontier) live desktop entry template.
+#| XDG Desktop Entry Specification 1.5. Rendered by install_desktop_entry.sh:
+#| every @PLACEHOLDER@ is substituted and these "#|" notes are stripped from
+#| the installed entry. Do not install this template directly.
+#|
+#| Exec exports WRIGHT_KERNELD=@KERNEL_BIN@ for the launched process tree
+#| (the documented kernel-daemon override used by Wright OSS session tooling);
+#| wright-ui auto-spawns wright-kerneld when no daemon is already running.
+[Desktop Entry]
+Version=1.5
+Type=Application
+Name=Wright OSS v5.0 (Frontier)
+GenericName=Sovereign Operational Super System Shell
+Comment=Sovereign air-gapped development environment for Wright OSS v5.0
+Exec=env WRIGHT_KERNELD=@KERNEL_BIN@ @UI_BIN@ --workspace @WORKSPACE@
+TryExec=@UI_BIN_RAW@
+Path=@WORKSPACE_RAW@
+Icon=@ICON@
+Terminal=false
+Categories=Development;System;
+StartupNotify=true
+StartupWMClass=wright-ui
+X-KDE-Wayland-Interfaces=wl_compositor;wl_shm;wl_seat;wl_output;xdg_wm_base;wl_data_device_manager;zwp_linux_dmabuf_v1;wp_viewporter;zxdg_decoration_manager_v1;wp_fractional_scale_manager_v1;xdg_activation_v1;

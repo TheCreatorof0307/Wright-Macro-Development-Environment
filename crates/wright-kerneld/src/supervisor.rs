@@ -2325,14 +2325,25 @@ mod tests {
         let (reaped, _) = sup.cancel_job(info.job_id, false).unwrap();
         assert!(reaped, "leader should have been reaped");
 
-        // Verify leader PID and grandchild PID are completely dead (`ESRCH`) & zero zombies!
+        // Verify leader PID and grandchild PID are completely dead (`ESRCH`)
+        // and reaped (zero zombies). SIGKILL delivery, process death and the
+        // orphaned grandchild's reaping by init take a moment under load, so
+        // wait for the condition with a bounded deadline instead of assuming
+        // it already holds at this instant.
         for p in [info.pid, gpid] {
-            let krc = unsafe { libc::kill(p, 0) };
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            assert!(
-                krc == -1 && err == libc::ESRCH,
-                "process {p} still alive or zombie (kill rc={krc}, errno={err})"
-            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let krc = unsafe { libc::kill(p, 0) };
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if krc == -1 && err == libc::ESRCH {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "process {p} still alive or zombie after 3s (kill rc={krc}, errno={err})"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 

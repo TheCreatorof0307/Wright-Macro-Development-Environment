@@ -1,0 +1,80 @@
+# Wright OSS runtime image for rootless Podman.
+#
+# The image packages the Wright OSS desktop session (wright-kerneld,
+# wright-ui, the optional Ring-2 firmware ELF and the nested session
+# launcher) on a clean Arch Linux base. Nothing from the build host's
+# /etc or /boot is copied into the image.
+#
+# Build (from this directory, after staging the release artifacts):
+#   mkdir -p staging
+#   cp /mnt/kira1/build/cargo/release/wright-kerneld staging/
+#   cp /mnt/kira1/build/wright-sde/cmake/wright-ui staging/
+#   cp /home/kira0/wright-oss/build/wright-oss.elf staging/
+#   podman build -t wright-oss:latest -f Containerfile .
+#
+# Run the isolated headless session:
+#   podman run --rm --userns=keep-id wright-oss:latest
+#
+# Run the nested Wayland window (share only the Wayland socket):
+#   podman run --rm --userns=keep-id \
+#     -e XDG_RUNTIME_DIR=/run/user/1000 \
+#     -e WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+#     -v "/run/user/1000/$WAYLAND_DISPLAY:/run/user/1000/$WAYLAND_DISPLAY" \
+#     wright-oss:latest --width 1440 --height 900
+
+FROM docker.io/library/archlinux:latest
+
+ARG WRIGHT_KERNELD_SRC=staging/wright-kerneld
+ARG WRIGHT_UI_SRC=staging/wright-ui
+ARG WRIGHT_ELF_SRC=staging/wright-oss.elf
+
+# Runtime environment for the Wright OSS session: nested KWin compositor,
+# Qt/Wayland UI, QEMU for the Ring-2 firmware ELF, and the kernel daemon's
+# native dependencies.
+RUN pacman -Syu --noconfirm --needed \
+        bash \
+        coreutils \
+        dbus \
+        kwin \
+        libgit2 \
+        liburing \
+        qemu-system-x86 \
+        qt6-base \
+        qt6-wayland \
+        shadow \
+        sqlite \
+        systemd \
+        tree-sitter \
+        util-linux \
+        wayland \
+        zstd \
+    && pacman -Scc --noconfirm \
+    && useradd --create-home --uid 1000 --shell /usr/bin/bash operator \
+    && install -d -m 0755 -o operator -g operator /opt/wright-oss \
+    && install -d -m 0700 -o operator -g operator /home/operator/.run
+
+COPY --chown=operator:operator ${WRIGHT_KERNELD_SRC} /opt/wright-oss/wright-kerneld
+COPY --chown=operator:operator ${WRIGHT_UI_SRC} /opt/wright-oss/wright-ui
+COPY --chown=operator:operator ${WRIGHT_ELF_SRC} /opt/wright-oss/wright-oss.elf
+COPY --chown=operator:operator launch_nested_oss_session.sh /opt/wright-oss/launch_nested_oss_session.sh
+
+RUN chmod 0755 \
+        /opt/wright-oss/wright-kerneld \
+        /opt/wright-oss/wright-ui \
+        /opt/wright-oss/launch_nested_oss_session.sh \
+    && chmod 0644 /opt/wright-oss/wright-oss.elf
+
+USER operator
+
+ENV HOME=/home/operator \
+    WRIGHT_KERNELD=/opt/wright-oss/wright-kerneld \
+    WRIGHT_UI=/opt/wright-oss/wright-ui \
+    XDG_RUNTIME_DIR=/home/operator/.run
+
+WORKDIR /home/operator
+
+# Prefer the real systemd user scope; fall back to the container's own cgroup
+# only when no user manager exists (plain rootless Podman without systemd).
+ENTRYPOINT ["/usr/bin/bash", "-lc", "if systemctl --user show-environment >/dev/null 2>&1; then exec /opt/wright-oss/launch_nested_oss_session.sh \"$@\"; else exec env WRIGHT_OSS_SKIP_CGROUP=1 /opt/wright-oss/launch_nested_oss_session.sh \"$@\"; fi", "wright-oss"]
+
+CMD ["--headless"]

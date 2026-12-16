@@ -2731,6 +2731,10 @@ public:
         const QString& workspaceRoot,
         const QString& artifactId,
         int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult artifactDelete(
+        const QString& workspaceRoot,
+        const QString& artifactId,
+        int timeoutMs = 4000);
     [[nodiscard]] PolicyResolveResult policyMatrixResolve(
         const QString& workspaceRoot,
         const QString& targetKind,
@@ -2762,6 +2766,652 @@ public:
         uint32_t limit = 200,
         const QString& actorRole = {},
         int actorTier = -1,
+        int timeoutMs = 4000);
+
+    // ---- M30 Operational Super System/s (OSS v5.0) Control Plane ----
+    struct OssTargetInfo {
+        QString targetId;
+        QString kind; // QemuX86BareMetal | AirGapSandbox | PolyArchProbe
+        QString kernelElfPath;
+        uint32_t activeSlot{0};
+        bool rollbackTriggered{false};
+        QString lastBundleId;
+        QString lastStatus;
+        uint32_t lastContainedCount{0};
+        QString pqAlg;
+        QString pqPublicFingerprint;
+        uint64_t updatedEpochMs{0};
+        QString entryMac;
+    };
+    struct OssTargetListResult {
+        bool ok{false};
+        QString anchorMac;
+        std::vector<OssTargetInfo> targets;
+        QString error;
+    };
+    struct OssDeployResult {
+        bool ok{false};
+        QString targetId;
+        QString bundleId;
+        int32_t qemuExitCode{-1};
+        uint32_t activeSlot{0};
+        bool rollbackTriggered{false};
+        uint32_t activeTasks{0};
+        uint32_t containedTasks{0};
+        QString haltReason;
+        QString pqAlg;
+        QString pqRoot;
+        QString pqPublicFingerprint;
+        QString pqSignatureHex;
+        QString wrosBlake3;
+        std::vector<QString> telemetryLines;
+        QString error;
+    };
+    struct OssSubstrateProbeInfo {
+        QString name;
+        QString endpoint;
+        QString status; // ONLINE | OFFLINE | AIRGAP_BLOCKED
+        uint64_t latencyUs{0};
+        QString detail;
+    };
+    struct OssTelemetryBridgeResult {
+        bool ok{false};
+        bool airgapOffline{true};
+        QString snapshotBlake3;
+        uint64_t capturedEpochMs{0};
+        std::vector<OssSubstrateProbeInfo> substrates;
+        QString error;
+    };
+
+    // ---- M31 OSS v5.0: Natural Language Synthesis, Evolving Desktop, Kinematics & Sentinel ----
+    struct OssNlsStepInfo {
+        uint32_t stepIndex{0};
+        QString clause;
+        QString primitiveId;
+        QString domain;
+        uint32_t requiredTier{0};
+        bool reversible{true};
+        QString summary;
+        QString targetArg;
+        QString paramArg;
+    };
+    struct OssNlsPlanResult {
+        bool ok{false};
+        QString planId;
+        QString rawSequence;
+        QString normalizedSequence;
+        QString compilerMode;
+        uint32_t maxRequiredTier{0};
+        bool requiresTier3Confirm{false};
+        QString planBlake3;
+        QString rationale;
+        QStringList rejectedClauses;
+        std::vector<OssNlsStepInfo> steps;
+        QString error;
+    };
+    struct OssLayoutMorphInfo {
+        bool valid{false};
+        QString context;
+        uint32_t leftPct{18};
+        uint32_t centerPct{58};
+        uint32_t rightPct{24};
+        uint32_t bottomPct{28};
+        QString primaryLeftPanel;
+        QString primaryBottomPanel;
+        QString primaryRightPanel;
+        QString rationale;
+        QStringList prewarmTargets;
+    };
+    struct OssNlsOutcomeInfo {
+        uint32_t stepIndex{0};
+        QString primitiveId;
+        QString status;
+        QString detail;
+    };
+    struct OssNlsExecuteResult {
+        bool ok{false};
+        QString code;
+        QString planId;
+        QString planBlake3;
+        bool requiresTier3Confirm{false};
+        std::vector<OssNlsOutcomeInfo> outcomes;
+        QStringList uiActions;
+        OssLayoutMorphInfo layoutMorph;
+        QString error;
+    };
+    struct OssContextScoreInfo {
+        QString context;
+        uint32_t weightMilli{200};
+        uint64_t observations{0};
+        uint64_t accepts{0};
+        uint64_t rejects{0};
+    };
+    struct OssOperatorModelResult {
+        bool ok{false};
+        QString dominantContext;
+        uint32_t confidencePct{20};
+        uint64_t totalObservations{0};
+        uint64_t evolutionsApplied{0};
+        uint64_t evolutionsReverted{0};
+        QString anchorMac;
+        std::vector<OssContextScoreInfo> scores;
+        OssLayoutMorphInfo recommendedMorph;
+        QStringList topTools;
+        QStringList recentIntents;
+        QString error;
+    };
+    struct OssEvolutionResult {
+        bool ok{false};
+        QString evolutionId;
+        QString context;
+        QString previousContext;
+        bool reverted{false};
+        QString entryMac;
+        OssLayoutMorphInfo morph;
+        QString error;
+    };
+    struct OssRebalanceResult {
+        bool ok{false};
+        int32_t thermalCMilli{0};
+        uint32_t hostMemAvailPct{50};
+        bool laneAProtected{true};
+        uint32_t laneBMaxJobs{2};
+        uint32_t indexerPacingMs{0};
+        bool cacheTrimRecommended{false};
+        QString posture;
+        QString rationale;
+        QString error;
+    };
+    struct OssAdaptFirmwareResult {
+        bool ok{false};
+        QString targetId;
+        QString bundleId;
+        uint32_t chosenSlot{0};
+        uint32_t capMask{0};
+        uint32_t dutyCyclePct{100};
+        QString adaptationReason;
+        QString haltReason;
+        QString pqAlg;
+        QString wrosBlake3;
+        std::vector<QString> telemetryLines;
+        QString error;
+    };
+    struct OssKinematicRecordInfo {
+        QString execId;
+        QString primitiveId;
+        QString domain;
+        QString actorId;
+        bool reversible{true};
+        QString rollbackToken;
+        QString status;
+        QString detail;
+        uint64_t epochMs{0};
+        QString entryMac;
+    };
+    struct OssKinematicLedgerResult {
+        bool ok{false};
+        QString anchorMac;
+        uint64_t totalExecutions{0};
+        std::vector<OssKinematicRecordInfo> records;
+        QString error;
+    };
+    struct OssSentinelAlertInfo {
+        QString severity;
+        QString code;
+        QString message;
+        QString recommendedKinematic;
+    };
+    struct OssSentinelResult {
+        bool ok{false};
+        QString posture;
+        uint32_t securityScore{100};
+        uint32_t resourceEfficiencyScore{100};
+        bool laneAProtected{true};
+        uint32_t laneBConcurrencyCap{2};
+        bool airgapOffline{true};
+        uint32_t substrateOnlineCount{0};
+        uint32_t substrateTotalCount{3};
+        QString snapshotBlake3;
+        uint64_t capturedEpochMs{0};
+        std::vector<OssSentinelAlertInfo> alerts;
+        QStringList activeMitigations;
+        QString error;
+    };
+
+    [[nodiscard]] MdeSimpleResult ossTargetRegister(
+        const QString& workspaceRoot,
+        const QString& targetId,
+        const QString& kind,
+        const QString& kernelElfPath,
+        int timeoutMs = 4000);
+    [[nodiscard]] MdeSimpleResult ossTargetRemove(
+        const QString& workspaceRoot,
+        const QString& targetId,
+        int timeoutMs = 4000);
+    [[nodiscard]] OssTargetListResult ossTargetList(
+        const QString& workspaceRoot,
+        int timeoutMs = 4000);
+    [[nodiscard]] OssDeployResult ossFleetDeployQemu(
+        const QString& workspaceRoot,
+        const QString& targetId,
+        const QString& bundleId,
+        const QString& payloadText,
+        uint32_t slot = 0,
+        bool simulateCapFault = false,
+        bool simulateTamper = false,
+        int timeoutMs = 15000);
+    [[nodiscard]] OssTelemetryBridgeResult ossTelemetryBridgeSnapshot(
+        const QString& workspaceRoot,
+        bool allowLoopbackProbe = false,
+        int timeoutMs = 4000);
+    [[nodiscard]] OssNlsPlanResult ossNlsCompile(
+        const QString& sequence,
+        int timeoutMs = 4000);
+    [[nodiscard]] OssNlsExecuteResult ossNlsExecute(
+        const QString& workspaceRoot,
+        const QString& sequence,
+        bool confirmTier3 = false,
+        int timeoutMs = 15000);
+    [[nodiscard]] MdeSimpleResult ossOperatorObserve(
+        const QString& workspaceRoot,
+        const QString& signalKind,
+        const QString& subject,
+        uint64_t durationMs = 1000,
+        int timeoutMs = 3000);
+    [[nodiscard]] OssOperatorModelResult ossOperatorModelSnapshot(
+        const QString& workspaceRoot,
+        int timeoutMs = 4000);
+    [[nodiscard]] OssEvolutionResult ossWorkspaceEvolve(
+        const QString& workspaceRoot,
+        const QString& explicitContext = {},
+        int timeoutMs = 4000);
+    [[nodiscard]] OssEvolutionResult ossWorkspaceRevertEvolution(
+        const QString& workspaceRoot,
+        int timeoutMs = 4000);
+    [[nodiscard]] OssRebalanceResult ossKinematicRebalance(
+        const QString& workspaceRoot,
+        uint32_t activeBackgroundJobs = 0,
+        int timeoutMs = 4000);
+    [[nodiscard]] OssAdaptFirmwareResult ossKinematicAdaptFirmware(
+        const QString& workspaceRoot,
+        const QString& targetId,
+        const QString& note = {},
+        int timeoutMs = 15000);
+    [[nodiscard]] OssKinematicLedgerResult ossKinematicLedgerList(
+        const QString& workspaceRoot,
+        uint32_t limit = 64,
+        int timeoutMs = 4000);
+    [[nodiscard]] OssSentinelResult ossSentinelSnapshot(
+        const QString& workspaceRoot,
+        bool allowLoopbackProbe = false,
+        int timeoutMs = 4000);
+
+    struct MaiaCompileRpcResult {
+        bool ok{false};
+        QString error;
+        int errorLine{0};
+        QString bytecodeHex;
+        QString bytecodeBlake3;
+        uint32_t opCount{0};
+        uint32_t dataBytes{0};
+        uint32_t requiredCapsMask{0};
+        QStringList disassembly;
+        bool hostRan{false};
+        bool hostHalted{false};
+        bool hostContained{false};
+        uint32_t hostSteps{0};
+        int32_t hostLastValue{0};
+        uint32_t hostFaults{0};
+        QStringList hostEmittedValues;
+        QStringList hostLogLines;
+    };
+    struct MaiaDeployRpcResult {
+        bool ok{false};
+        QString error;
+        QString targetId;
+        QString bundleId;
+        QString wrosBlake3;
+        QString bytecodeBlake3;
+        int qemuExitCode{-1};
+        bool rollbackTriggered{false};
+        QStringList telemetryLines;
+    };
+    struct SysProcSampleInfo {
+        uint32_t pid{0};
+        QString comm;
+        QString cmdline;
+        uint64_t rssKib{0};
+        uint64_t cpuTicks{0};
+        int32_t niceVal{0};
+        QString laneClass;
+        bool throttleEligible{false};
+    };
+    struct SysTelemetryRpcResult {
+        bool ok{false};
+        QString error;
+        uint64_t memTotalMib{0};
+        uint64_t memAvailMib{0};
+        uint32_t avgCpuMhz{0};
+        int32_t peakTempMilliC{0};
+        QString cgroupControllers;
+        QString snapshotBlake3;
+        std::vector<SysProcSampleInfo> processes;
+    };
+    struct SysThrottleRpcResult {
+        bool ok{false};
+        QString error;
+        uint32_t pid{0};
+        QString comm;
+        int32_t previousNice{0};
+        int32_t appliedNice{0};
+        bool idleIoApplied{false};
+        QString receiptBlake3;
+    };
+    struct BoundToolMatchInfo {
+        QString name;
+        QString backend;
+        QString description;
+    };
+    struct LiveFabricRpcResult {
+        bool ok{false};
+        QString error;
+        bool airgapOffline{true};
+        bool konektikaOnline{false};
+        uint64_t konektikaConnections{0};
+        QString konektikaStage;
+        QStringList konektikaMemoryHits;
+        bool boundOnline{false};
+        uint32_t boundHealthy{0};
+        uint32_t boundTotal{0};
+        QString boundBackendsSummary;
+        std::vector<BoundToolMatchInfo> boundMatches;
+        bool niiOnline{false};
+        QString niiStatus;
+        QString niiUptime;
+        uint64_t niiHighCritical{0};
+        QString niiTopics;
+        QStringList niiRecentEvents;
+        bool saasDexOnline{false};
+        QString saasDexCompany;
+        QString saasDexDbBackend;
+        QString saasDexJournalHash;
+        QString fabricBlake3;
+    };
+    struct BoundInvokeRpcResult {
+        bool ok{false};
+        QString error;
+        QString toolName;
+        uint32_t httpStatus{0};
+        uint64_t latencyUs{0};
+        bool approveCloud{false};
+        QString responseExcerpt;
+        QString receiptBlake3;
+    };
+    struct KonektikaNativeHealthRpcResult {
+        bool ok{false};
+        QString error;
+        bool airgapOffline{true};
+        bool nlgOnline{false};
+        bool kreFirst{false};
+        QString priorityChain;
+        bool govOnline{false};
+        bool govEnabled{false};
+        bool govFailClosed{false};
+        uint32_t seiFloorPct{0};
+        uint64_t latencyUs{0};
+    };
+    struct KonektikaNativeAskRpcResult {
+        bool ok{false};
+        QString error;
+        bool airgapOffline{true};
+        QString responseText;
+        QString synthesisSource;
+        bool epistemicHonest{false};
+        QStringList memoryHits;
+        QStringList conceptLinks;
+        uint64_t latencyUs{0};
+        QString replyBlake3;
+    };
+    struct KonektikaFeedRpcResult {
+        bool ok{false};
+        QString error;
+        bool dryRun{true};
+        bool governanceOk{false};
+        uint64_t memoriesSent{0};
+        uint64_t connectionsSent{0};
+        uint64_t duplicatesDropped{0};
+        uint64_t secretsBlocked{0};
+        QString batchBlake3;
+        QString receiptBlake3;
+        QString detail;
+    };
+    struct TensaImmuneRpcResult {
+        bool ok{false};
+        QString error;
+        QString postureLevel;
+        bool tensaShmAvailable{false};
+        QString tensaStatus;
+        uint32_t monitorsActive{0};
+        QString peakSeverity;
+        uint32_t activeCampaigns{0};
+        uint64_t campaignEventsTotal{0};
+        uint64_t blockedCount{0};
+        uint64_t quarantinedCount{0};
+        uint64_t countersignEntries{0};
+        uint64_t countersignClaims{0};
+        uint64_t countersignVerdicts{0};
+        uint64_t decoyAlertCount{0};
+        uint64_t decoyHighCritical{0};
+        QStringList decoyRecentLines;
+        uint64_t niiHighCritical{0};
+        QStringList niiRecentEvents;
+        QString immuneBlake3;
+    };
+    struct ComputeArtifactRpcInfo {
+        QString name;
+        QString path;
+        bool present{false};
+        uint64_t sizeBytes{0};
+        QString precisionClass;
+    };
+    struct ComputeMeshRpcResult {
+        bool ok{false};
+        QString error;
+        bool wheatmlReady{false};
+        bool openblasVenvPresent{false};
+        bool cpuOnlyVerified{false};
+        uint32_t recommendedThreads{2};
+        std::vector<ComputeArtifactRpcInfo> wheatmlArtifacts;
+        bool mantaRayReady{false};
+        QString mantaGatewayAddr;
+        bool mantaGatewayOnline{false};
+        bool mantaMcpPresent{false};
+        uint64_t mantaEvidenceEntries{0};
+        std::vector<ComputeArtifactRpcInfo> mantaArtifacts;
+        QString meshBlake3;
+    };
+    struct ComputeJobPlanRpcResult {
+        bool ok{false};
+        QString error;
+        QString engine;
+        QString unitPrefix;
+        uint32_t cpuQuotaPct{0};
+        uint32_t memoryHighMib{0};
+        uint32_t tasksMax{0};
+        QStringList envCaps;
+        QStringList argv;
+        QString specBlake3;
+    };
+    struct SovereignWorkflowNodeRpcInfo {
+        QString nodeId;
+        QString domain;
+        QString action;
+        uint32_t requiredTier{0};
+        QStringList dependsOn;
+        QString rollbackAction;
+        QString summary;
+    };
+    struct SovereignWorkflowRpcResult {
+        bool ok{false};
+        QString error;
+        QString workflowId;
+        QString intent;
+        uint32_t maxRequiredTier{0};
+        bool requiresTier3Confirm{false};
+        bool immuneGateRequired{false};
+        QString planBlake3;
+        QStringList executionOrder;
+        std::vector<SovereignWorkflowNodeRpcInfo> nodes;
+    };
+    struct SaasDexSnapshotRpcResult {
+        bool ok{false};
+        QString error;
+        bool airgapOffline{true};
+        bool online{false};
+        QString status;
+        QString companyId;
+        QString companyName;
+        QString dbBackend;
+        bool fallbackActive{false};
+        QString latestJournalHash;
+        bool hashChainFormatValid{false};
+        uint64_t latencyUs{0};
+        QString standardizationNote;
+        QString snapshotBlake3;
+    };
+    struct SaasDexTrialRpcResult {
+        bool ok{false};
+        QString error;
+        bool balancedZeroDrift{false};
+        int64_t driftCentavos{0};
+        QString debitsDecimal;
+        QString creditsDecimal;
+        QString receiptBlake3;
+    };
+    struct KonektikaBottleneckRpcInfo {
+        QString id;
+        QString severity;
+        QString detail;
+        QString sanctionedRemediation;
+    };
+    struct KonektikaTelemetryRpcResult {
+        bool ok{false};
+        QString error;
+        bool airgapOffline{true};
+        bool dbAvailable{false};
+        bool readOnlyVerified{false};
+        QString currentStage;
+        uint64_t operations{0};
+        uint64_t memories{0};
+        uint64_t connections{0};
+        uint64_t connectionGateTarget{1500000};
+        uint32_t connectionProgressBps{0};
+        uint64_t dbSizeBytes{0};
+        bool gatewayOnline{false};
+        bool governanceOnline{false};
+        bool nlgKreFirst{false};
+        std::vector<KonektikaBottleneckRpcInfo> bottlenecks;
+        QString telemetryBlake3;
+    };
+    struct AuditFindingRpcInfo {
+        QString ruleId;
+        QString severity;
+        uint32_t lineNo{0};
+        QString excerpt;
+        QString remediation;
+    };
+    struct SourceAuditRpcResult {
+        bool ok{false};
+        QString error;
+        QString targetLabel;
+        uint32_t linesScanned{0};
+        bool passed{false};
+        uint32_t criticalBlocks{0};
+        uint32_t warnings{0};
+        std::vector<AuditFindingRpcInfo> findings;
+        QString reportBlake3;
+    };
+    struct ReceiptChainRpcResult {
+        bool ok{false};
+        QString error;
+        bool valid{false};
+        uint64_t linksChecked{0};
+        bool hasBrokenSeq{false};
+        uint64_t firstBrokenSeq{0};
+        QString reason;
+        QString tailBlake3;
+    };
+
+    [[nodiscard]] MaiaCompileRpcResult maiaCompileVerify(
+        const QString& source,
+        uint32_t grantedCaps = 1u,
+        int timeoutMs = 4000);
+    [[nodiscard]] MaiaDeployRpcResult maiaDeployBareMetal(
+        const QString& workspaceRoot,
+        const QString& targetId,
+        const QString& bundleId,
+        const QString& source,
+        uint32_t grantedCaps = 7u,
+        int timeoutMs = 15000);
+    [[nodiscard]] SysTelemetryRpcResult ossSysTelemetrySnapshot(
+        uint32_t topN = 16u,
+        int timeoutMs = 4000);
+    [[nodiscard]] SysThrottleRpcResult ossSysThrottlePid(
+        uint32_t pid,
+        int32_t niceLevel = 15,
+        bool idleIo = true,
+        int timeoutMs = 4000);
+    [[nodiscard]] LiveFabricRpcResult ossLiveFabricSnapshot(
+        bool allowLoopback = false,
+        const QString& queryHint = {},
+        int timeoutMs = 6000);
+    [[nodiscard]] BoundInvokeRpcResult ossBoundInvokeLocal(
+        const QString& toolName,
+        const QString& argsJson = QStringLiteral("{}"),
+        bool allowLoopback = true,
+        bool tier3Confirmed = false,
+        int timeoutMs = 6000);
+    [[nodiscard]] KonektikaNativeHealthRpcResult ossKonektikaNativeHealth(
+        bool allowLoopback = false,
+        int timeoutMs = 4000);
+    [[nodiscard]] KonektikaNativeAskRpcResult ossKonektikaNativeAsk(
+        const QString& prompt,
+        bool allowLoopback = false,
+        int timeoutMs = 6000);
+    [[nodiscard]] KonektikaFeedRpcResult ossKonektikaFeedWorkspace(
+        const QString& workspaceTag,
+        bool liveDispatch = false,
+        int timeoutMs = 6000);
+    [[nodiscard]] TensaImmuneRpcResult ossTensaImmuneSnapshot(
+        bool allowLoopbackNii = false,
+        int timeoutMs = 4000);
+    [[nodiscard]] ComputeMeshRpcResult ossComputeMeshSnapshot(
+        bool allowLoopbackGateway = false,
+        int timeoutMs = 4000);
+    [[nodiscard]] ComputeJobPlanRpcResult ossComputeMeshPlanJob(
+        const QString& engine,
+        const QString& mode,
+        uint32_t cpuQuotaPct = 75u,
+        uint32_t memoryHighMib = 1024u,
+        int timeoutMs = 4000);
+    [[nodiscard]] SovereignWorkflowRpcResult ossWorkflowSynthesize(
+        const QString& intent,
+        const QString& immunePosture = QStringLiteral("NOMINAL"),
+        bool killSwitchActive = false,
+        int timeoutMs = 4000);
+    [[nodiscard]] SaasDexSnapshotRpcResult ossSaasDexSnapshot(
+        bool allowLoopback = false,
+        int timeoutMs = 4000);
+    [[nodiscard]] SaasDexTrialRpcResult ossSaasDexTrialCheck(
+        int timeoutMs = 4000);
+    [[nodiscard]] KonektikaTelemetryRpcResult ossKonektikaTelemetrySnapshot(
+        bool allowLoopback = false,
+        int timeoutMs = 4000);
+    [[nodiscard]] SourceAuditRpcResult ossAuditSourcePath(
+        const QString& targetPath,
+        bool strictRust = true,
+        int timeoutMs = 4000);
+    [[nodiscard]] ReceiptChainRpcResult ossAuditVerifyChain(
         int timeoutMs = 4000);
 
 private:
