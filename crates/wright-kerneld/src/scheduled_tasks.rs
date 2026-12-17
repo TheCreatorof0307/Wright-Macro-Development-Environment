@@ -572,6 +572,14 @@ impl Stream for Registry {
     }
 }
 
+/// Explicitly provision the sealed scheduled-task journal store in
+/// `<root>/.wright`. Runtime reads and writes never create this store
+/// implicitly.
+pub fn initialize_scheduled_tasks_store(root: &Path) -> Result<(), ScheduledTaskError> {
+    crate::maia_ir::sealed::provision_journal_named(root, Registry::NAME)
+        .map_err(ScheduledTaskError::from)
+}
+
 /// Air-gapped deterministic scheduler facade. It owns no threads and no clock;
 /// every method either reads the authenticated journal or appends one event.
 #[derive(Default)]
@@ -855,6 +863,7 @@ mod tests {
     #[test]
     fn one_shot_and_interval_fire_until_max_runs_auto_disables() -> Test {
         let root = scratch();
+        initialize_scheduled_tasks_store(&root)?;
         let broker = RbacBroker::new();
         let op = broker.open_session("operator", "HumanOperator", 3, "scheduler", false)?;
         let token = Some(op.session_token.as_str());
@@ -961,6 +970,7 @@ mod tests {
     #[test]
     fn non_human_or_low_tier_sessions_are_policy_blocked() -> Test {
         let root = scratch();
+        initialize_scheduled_tasks_store(&root)?;
         let broker = RbacBroker::new();
         let manager = ScheduledTaskManager::new();
         let upsert = |token: Option<&str>| {
@@ -1012,6 +1022,7 @@ mod tests {
         let manager = ScheduledTaskManager::new();
 
         let root = scratch();
+        initialize_scheduled_tasks_store(&root)?;
         manager.upsert_task_with_session(
             &root,
             "audit",
@@ -1035,6 +1046,7 @@ mod tests {
         );
 
         let orphan = scratch();
+        initialize_scheduled_tasks_store(&orphan)?;
         manager.upsert_task_with_session(
             &orphan,
             "audit",
@@ -1061,6 +1073,61 @@ mod tests {
                 .code,
             "INTEGRITY_ERROR"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn due_tasks_orders_earliest_due_then_id_and_excludes_disabled() -> Test {
+        let root = scratch();
+        initialize_scheduled_tasks_store(&root)?;
+        let broker = RbacBroker::new();
+        let op = broker.open_session("operator", "HumanOperator", 3, "scheduler", false)?;
+        let token = Some(op.session_token.as_str());
+        let manager = ScheduledTaskManager::new();
+        let upsert = |id: &str, spec: &str, enabled: bool| -> Result<u64, ScheduledTaskError> {
+            manager
+                .upsert_task_with_session(
+                    &root,
+                    id,
+                    id,
+                    ScheduledActionKind::VerifyPremise,
+                    spec,
+                    enabled,
+                    1,
+                    &broker,
+                    token,
+                )
+                .map(|task| task.next_due_epoch_ms)
+        };
+
+        assert_eq!(upsert("zeta", "once:2000000", true)?, 2_000_000);
+        assert_eq!(upsert("alpha", "once:2000000", true)?, 2_000_000);
+        assert_eq!(upsert("mid", "once:1500000", true)?, 1_500_000);
+        assert_eq!(upsert("off", "once:1000000", false)?, 1_000_000);
+        assert_eq!(upsert("late", "once:5000000", true)?, 5_000_000);
+
+        let ids = |at: u64| -> Vec<String> {
+            manager
+                .due_tasks(&root, at)
+                .unwrap()
+                .into_iter()
+                .map(|task| task.task_id)
+                .collect()
+        };
+
+        assert_eq!(ids(999_999), Vec::<String>::new());
+        // Inclusive due boundary.
+        assert_eq!(ids(1_500_000), ["mid"]);
+        // Equal due epochs break ties by task ID, not insertion order (zeta was created first).
+        assert_eq!(ids(2_000_000), ["mid", "alpha", "zeta"]);
+        // The disabled task stays excluded no matter how far the clock advances.
+        assert_eq!(ids(4_999_999), ["mid", "alpha", "zeta"]);
+        assert_eq!(ids(5_000_000), ["mid", "alpha", "zeta", "late"]);
+        // Selection is deterministic across repeated evaluations.
+        assert_eq!(ids(2_000_000), ids(2_000_000));
+        // A fired one-shot leaves the due set.
+        manager.record_run_execution_at_with_session(&root, "mid", 1_500_000, &broker, token)?;
+        assert_eq!(ids(u64::MAX), ["alpha", "zeta", "late"]);
         Ok(())
     }
 }

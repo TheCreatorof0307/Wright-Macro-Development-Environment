@@ -25,6 +25,10 @@
 use crate::vcs::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Component, Path, PathBuf};
 
 /// Hard bound on a sovereign intent string, in bytes.
 pub const SOVEREIGN_MAX_INTENT_BYTES: usize = 1024;
@@ -578,14 +582,30 @@ const SAASDEX_RULES: &[ActionRule] = &[
 
 const SECRET_MARKERS: &[&str] = &[
     ".env",
-    ".secrets.env",
+    ".secrets",
     ".tensa_env",
     "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "auth.json",
     "konektika.db",
     ".ssh",
     ".gnupg",
     ".aws",
+    ".kube",
+    ".docker",
     ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".key",
+    ".pem",
+    ".p12",
+    ".pfx",
+    ".gpg",
+    "credentials",
+    ".kubeconfig",
     "konektika_db_env",
     ".redis_password",
 ];
@@ -716,6 +736,766 @@ fn validate_intent(intent: &str) -> Result<String, WorkflowError> {
         }
     }
     Ok(trimmed.to_string())
+}
+
+/// Classification of a validated workflow target path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SovereignTargetKind {
+    /// Existing regular file target.
+    File,
+    /// Existing directory target.
+    Directory,
+    /// Target does not exist yet (planned creation).
+    Absent,
+}
+
+/// Conservative protected-path classification: a path is denied if it is protected
+/// as either a file target or a directory target, regardless of whether the target
+/// currently exists or what kind (if any) is observed on disk.
+fn is_protected_workflow_target(relative_path: &Path) -> bool {
+    crate::vcs::is_protected_workspace_path(relative_path, false)
+        || crate::vcs::is_protected_workspace_path(relative_path, true)
+}
+
+/// Validates identity, hardlink count, and safe permissions on an opened target
+/// descriptor. Regular files must be owned by the effective UID, have exactly one
+/// hard link (rejecting hardlink aliases to protected secrets), and carry no
+/// group/other write bits or setuid/setgid special bits. Directories must likewise
+/// be euid-owned with safe permissions (directory link counts are inherently > 1).
+fn validate_sovereign_target_descriptor(
+    meta: &fs::Metadata,
+    euid: u32,
+) -> Result<(), String> {
+    if meta.uid() != euid {
+        return Err("workflow target is not owned by the effective uid".to_string());
+    }
+    if meta.is_file() && meta.nlink() != 1 {
+        return Err(format!(
+            "workflow target has {} hard links; hardlink aliases are rejected",
+            meta.nlink()
+        ));
+    }
+    if (meta.mode() & 0o022) != 0 || (meta.mode() & 0o6000) != 0 {
+        return Err(format!(
+            "unsafe workflow target mode {:o}; group/other write or special bits are rejected",
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// Verified workspace root and optional `.wright` trust-root directory handles.
+#[derive(Debug)]
+struct VerifiedWorkspaceDirs {
+    canonical_root: PathBuf,
+    root_dir: fs::File,
+    root_identity: (u64, u64),
+    wright_dir: Option<fs::File>,
+    wright_identity: Option<(u64, u64)>,
+}
+
+impl VerifiedWorkspaceDirs {
+    fn open(workspace_root: &Path) -> Result<Self, WorkflowError> {
+        let meta = fs::symlink_metadata(workspace_root).map_err(|e| {
+            err(
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                format!(
+                    "workspace root '{}' is not accessible: {e}",
+                    workspace_root.display()
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(err(
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                format!(
+                    "symlinked workspace root rejected: '{}'",
+                    workspace_root.display()
+                ),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(err(
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                format!(
+                    "workspace root '{}' is not a directory",
+                    workspace_root.display()
+                ),
+            ));
+        }
+        let canonical_root = fs::canonicalize(workspace_root).map_err(|e| {
+            err(
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                format!(
+                    "cannot canonicalize workspace root '{}': {e}",
+                    workspace_root.display()
+                ),
+            )
+        })?;
+        if !canonical_root.is_dir()
+            || crate::workspace_scan::is_unbounded_workspace_root(&canonical_root)
+        {
+            return Err(err(
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                format!(
+                    "unbounded or non-directory workspace root rejected: '{}'",
+                    canonical_root.display()
+                ),
+            ));
+        }
+        let root_dir = crate::vcs::open_dir_path_nofollow(&canonical_root).map_err(|e| {
+            err(
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                format!(
+                    "unsafe workspace root path '{}': {e}",
+                    canonical_root.display()
+                ),
+            )
+        })?;
+        let root_meta = root_dir.metadata().map_err(|e| {
+            err(
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                format!(
+                    "cannot inspect workspace root '{}': {e}",
+                    canonical_root.display()
+                ),
+            )
+        })?;
+        if !root_meta.is_dir() {
+            return Err(err(
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                format!(
+                    "workspace root '{}' is not a directory",
+                    canonical_root.display()
+                ),
+            ));
+        }
+        let root_identity = (root_meta.dev(), root_meta.ino());
+        // SAFETY: `geteuid` is always safe and thread-safe.
+        let euid = unsafe { libc::geteuid() };
+        let wright_dir = match crate::vcs::open_file_at_nofollow(
+            &root_dir,
+            ".wright",
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(dir) => {
+                let wmeta = dir.metadata().map_err(|e| {
+                    err(
+                        "ERR_UNSAFE_WORKSPACE_ROOT",
+                        format!(
+                            "cannot inspect .wright trust root in '{}': {e}",
+                            canonical_root.display()
+                        ),
+                    )
+                })?;
+                if !wmeta.is_dir() {
+                    return Err(err(
+                        "ERR_UNSAFE_WORKSPACE_ROOT",
+                        format!("unsafe .wright trust root in '{}'", canonical_root.display()),
+                    ));
+                }
+                if wmeta.uid() != euid {
+                    return Err(err(
+                        "ERR_UNSAFE_WORKSPACE_ROOT",
+                        format!(
+                            "foreign-owned .wright trust root in '{}'",
+                            canonical_root.display()
+                        ),
+                    ));
+                }
+                if (wmeta.mode() & 0o077) != 0 || (wmeta.mode() & 0o6000) != 0 {
+                    return Err(err(
+                        "ERR_UNSAFE_WORKSPACE_ROOT",
+                        format!(
+                            "unsafe .wright trust root mode {:o} in '{}' (must be private 0700 and euid-owned)",
+                            wmeta.mode() & 0o7777,
+                            canonical_root.display()
+                        ),
+                    ));
+                }
+                Some(dir)
+            }
+            Err(crate::vcs::VcsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(err(
+                    "ERR_UNSAFE_WORKSPACE_ROOT",
+                    format!(
+                        "unsafe .wright trust root in '{}': {e}",
+                        canonical_root.display()
+                    ),
+                ));
+            }
+        };
+        let wright_identity = match &wright_dir {
+            Some(dir) => {
+                let wmeta = dir.metadata().map_err(|e| {
+                    err(
+                        "ERR_UNSAFE_WORKSPACE_ROOT",
+                        format!("cannot inspect .wright trust root handle: {e}"),
+                    )
+                })?;
+                Some((wmeta.dev(), wmeta.ino()))
+            }
+            None => None,
+        };
+        Ok(Self {
+            canonical_root,
+            root_dir,
+            root_identity,
+            wright_dir,
+            wright_identity,
+        })
+    }
+
+    fn reverify_wright(&self, euid: u32) -> Result<(), WorkflowError> {
+        match (&self.wright_dir, self.wright_identity) {
+            (Some(dir), Some((dev, ino))) => {
+                let meta = dir.metadata().map_err(|e| {
+                    err(
+                        "ERR_WORKFLOW_PATH_CHANGED",
+                        format!("cannot inspect held .wright trust root: {e}"),
+                    )
+                })?;
+                if !meta.is_dir()
+                    || meta.dev() != dev
+                    || meta.ino() != ino
+                    || meta.uid() != euid
+                    || (meta.mode() & 0o077) != 0
+                    || (meta.mode() & 0o6000) != 0
+                {
+                    return Err(err(
+                        "ERR_WORKFLOW_PATH_CHANGED",
+                        "held .wright trust root changed identity, owner, or mode".to_string(),
+                    ));
+                }
+                let reopened = crate::vcs::open_file_at_nofollow(
+                    &self.root_dir,
+                    ".wright",
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK,
+                    0,
+                )
+                .map_err(|e| {
+                    err(
+                        "ERR_WORKFLOW_PATH_CHANGED",
+                        format!("held .wright trust root path no longer opens safely: {e}"),
+                    )
+                })?;
+                let rmeta = reopened.metadata().map_err(|e| {
+                    err(
+                        "ERR_WORKFLOW_PATH_CHANGED",
+                        format!("cannot inspect reopened .wright trust root: {e}"),
+                    )
+                })?;
+                if rmeta.dev() != dev || rmeta.ino() != ino {
+                    return Err(err(
+                        "ERR_WORKFLOW_PATH_CHANGED",
+                        "workspace .wright trust root was replaced after validation".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            (None, None) => match crate::vcs::open_file_at_nofollow(
+                &self.root_dir,
+                ".wright",
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK,
+                0,
+            ) {
+                Err(crate::vcs::VcsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(())
+                }
+                Ok(_) => Err(err(
+                    "ERR_WORKFLOW_PATH_CHANGED",
+                    "workspace .wright trust root appeared after validation".to_string(),
+                )),
+                Err(e) => Err(err(
+                    "ERR_WORKFLOW_PATH_CHANGED",
+                    format!("workspace .wright trust root changed after validation: {e}"),
+                )),
+            },
+            _ => Err(err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                "inconsistent .wright trust root handle state".to_string(),
+            )),
+        }
+    }
+}
+
+/// Fail-closed validation handle for one workspace-confined workflow target.
+///
+/// Retains the verified root directory descriptor, the optional `.wright` trust-root
+/// descriptor, the deepest verified existing ancestor directory descriptor, and the
+/// opened target descriptor when the target exists. Call [`Self::reverify`] at
+/// operation time before acting on [`Self::absolute_path`].
+#[derive(Debug)]
+pub struct ConfinedSovereignTarget {
+    workspace: VerifiedWorkspaceDirs,
+    canonical_target: PathBuf,
+    relative_path: PathBuf,
+    components: Vec<String>,
+    verified_dir: fs::File,
+    verified_dir_identity: (u64, u64),
+    target_kind: SovereignTargetKind,
+    target_handle: Option<fs::File>,
+    target_identity: Option<(u64, u64)>,
+}
+
+impl ConfinedSovereignTarget {
+    /// Canonical, symlink-free workspace root path that was validated.
+    pub fn canonical_root(&self) -> &Path {
+        &self.workspace.canonical_root
+    }
+
+    /// Absolute target path beneath the verified workspace root.
+    pub fn absolute_path(&self) -> &Path {
+        &self.canonical_target
+    }
+
+    /// Cleaned workspace-relative target path used for policy classification.
+    pub fn relative_path(&self) -> &Path {
+        &self.relative_path
+    }
+
+    /// Actual target kind observed during validation.
+    pub fn target_kind(&self) -> SovereignTargetKind {
+        self.target_kind
+    }
+
+    /// Opened verified workspace root directory descriptor.
+    pub fn root_dir(&self) -> &fs::File {
+        &self.workspace.root_dir
+    }
+
+    /// Opened verified `.wright` trust-root directory descriptor when present.
+    pub fn wright_dir(&self) -> Option<&fs::File> {
+        self.workspace.wright_dir.as_ref()
+    }
+
+    /// Opened deepest existing ancestor directory descriptor for the target.
+    pub fn parent_dir(&self) -> &fs::File {
+        &self.verified_dir
+    }
+
+    /// Opened target descriptor when the target exists as a regular file or directory.
+    pub fn target_file(&self) -> Option<&fs::File> {
+        self.target_handle.as_ref()
+    }
+
+    /// Re-verifies every held directory handle, the workspace path binding, `.wright`
+    /// owner/mode/identity, the target kind, and the target inode at operation time.
+    pub fn reverify(&self) -> Result<(), WorkflowError> {
+        let root_meta = self.workspace.root_dir.metadata().map_err(|e| {
+            err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                format!("cannot inspect held workspace root: {e}"),
+            )
+        })?;
+        if !root_meta.is_dir()
+            || (root_meta.dev(), root_meta.ino()) != self.workspace.root_identity
+        {
+            return Err(err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                "workspace root directory handle changed identity".to_string(),
+            ));
+        }
+        let root_proc_path =
+            fs::read_link(format!("/proc/self/fd/{}", self.workspace.root_dir.as_raw_fd()))
+                .map_err(|e| {
+                    err(
+                        "ERR_WORKFLOW_PATH_CHANGED",
+                        format!("cannot verify workspace root path binding: {e}"),
+                    )
+                })?;
+        if root_proc_path != self.workspace.canonical_root {
+            return Err(err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                format!(
+                    "workspace root path changed from '{}' to '{}'",
+                    self.workspace.canonical_root.display(),
+                    root_proc_path.display()
+                ),
+            ));
+        }
+        // SAFETY: `geteuid` is always safe and thread-safe.
+        let euid = unsafe { libc::geteuid() };
+        self.workspace.reverify_wright(euid)?;
+        let verified_meta = self.verified_dir.metadata().map_err(|e| {
+            err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                format!("cannot inspect held workflow ancestor directory: {e}"),
+            )
+        })?;
+        if !verified_meta.is_dir()
+            || (verified_meta.dev(), verified_meta.ino()) != self.verified_dir_identity
+        {
+            return Err(err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                "verified workflow ancestor directory changed identity".to_string(),
+            ));
+        }
+
+        let mut cur = self.workspace.root_dir.try_clone().map_err(|e| {
+            err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                format!("cannot duplicate workspace root descriptor: {e}"),
+            )
+        })?;
+        let mut deepest_identity = self.workspace.root_identity;
+        let last_index = self.components.len().saturating_sub(1);
+        let mut observed_kind = SovereignTargetKind::Absent;
+        let mut observed_identity: Option<(u64, u64)> = None;
+        for (index, name) in self.components.iter().enumerate() {
+            if index == last_index {
+                match crate::vcs::open_file_at_nofollow(
+                    &cur,
+                    name,
+                    libc::O_RDONLY | libc::O_NONBLOCK,
+                    0,
+                ) {
+                    Ok(opened) => {
+                        let meta = opened.metadata().map_err(|e| {
+                            err(
+                                "ERR_WORKFLOW_PATH_CHANGED",
+                                format!("cannot inspect reopened workflow target: {e}"),
+                            )
+                        })?;
+                        if meta.is_file() {
+                            observed_kind = SovereignTargetKind::File;
+                        } else if meta.is_dir() {
+                            observed_kind = SovereignTargetKind::Directory;
+                        } else {
+                            return Err(err(
+                                "ERR_WORKFLOW_PATH_CHANGED",
+                                "workflow target became a FIFO or special file".to_string(),
+                            ));
+                        }
+                        validate_sovereign_target_descriptor(&meta, euid).map_err(|reason| {
+                            err(
+                                "ERR_WORKFLOW_PATH_CHANGED",
+                                format!("reopened workflow target failed safety checks: {reason}"),
+                            )
+                        })?;
+                        observed_identity = Some((meta.dev(), meta.ino()));
+                    }
+                    Err(crate::vcs::VcsError::Io(e))
+                        if e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        observed_kind = SovereignTargetKind::Absent;
+                    }
+                    Err(e) => {
+                        return Err(err(
+                            "ERR_WORKFLOW_PATH_CHANGED",
+                            format!("workflow target no longer opens safely: {e}"),
+                        ));
+                    }
+                }
+            } else {
+                match crate::vcs::open_file_at_nofollow(
+                    &cur,
+                    name,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK,
+                    0,
+                ) {
+                    Ok(next) => {
+                        let meta = next.metadata().map_err(|e| {
+                            err(
+                                "ERR_WORKFLOW_PATH_CHANGED",
+                                format!("cannot inspect reopened workflow parent: {e}"),
+                            )
+                        })?;
+                        if !meta.is_dir() {
+                            return Err(err(
+                                "ERR_WORKFLOW_PATH_CHANGED",
+                                "workflow parent component is no longer a directory".to_string(),
+                            ));
+                        }
+                        deepest_identity = (meta.dev(), meta.ino());
+                        cur = next;
+                    }
+                    Err(crate::vcs::VcsError::Io(e))
+                        if e.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        return self.verify_rewalk(
+                            SovereignTargetKind::Absent,
+                            None,
+                            deepest_identity,
+                            euid,
+                        );
+                    }
+                    Err(e) => {
+                        return Err(err(
+                            "ERR_WORKFLOW_PATH_CHANGED",
+                            format!("workflow parent component no longer opens safely: {e}"),
+                        ));
+                    }
+                }
+            }
+        }
+        self.verify_rewalk(observed_kind, observed_identity, deepest_identity, euid)
+    }
+
+    fn verify_rewalk(
+        &self,
+        observed_kind: SovereignTargetKind,
+        observed_identity: Option<(u64, u64)>,
+        deepest_identity: (u64, u64),
+        euid: u32,
+    ) -> Result<(), WorkflowError> {
+        if observed_kind != self.target_kind || observed_identity != self.target_identity {
+            return Err(err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                "workflow target identity or kind changed after validation".to_string(),
+            ));
+        }
+        if deepest_identity != self.verified_dir_identity {
+            return Err(err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                "verified workflow ancestor directory changed after validation".to_string(),
+            ));
+        }
+        if is_protected_workflow_target(&self.relative_path) {
+            return Err(err(
+                "ERR_WORKFLOW_PATH_DENIED",
+                "workflow target resolved to a protected path".to_string(),
+            ));
+        }
+        if let Some(handle) = &self.target_handle {
+            let meta = handle.metadata().map_err(|e| {
+                err(
+                    "ERR_WORKFLOW_PATH_CHANGED",
+                    format!("cannot inspect held workflow target descriptor: {e}"),
+                )
+            })?;
+            let kind_matches = match observed_kind {
+                SovereignTargetKind::File => meta.is_file(),
+                SovereignTargetKind::Directory => meta.is_dir(),
+                SovereignTargetKind::Absent => false,
+            };
+            if !kind_matches || Some((meta.dev(), meta.ino())) != self.target_identity {
+                return Err(err(
+                    "ERR_WORKFLOW_PATH_CHANGED",
+                    "held workflow target descriptor changed identity or kind".to_string(),
+                ));
+            }
+            validate_sovereign_target_descriptor(&meta, euid).map_err(|reason| {
+                err(
+                    "ERR_WORKFLOW_PATH_CHANGED",
+                    format!("held workflow target descriptor failed safety checks: {reason}"),
+                )
+            })?;
+        } else if self.target_kind != SovereignTargetKind::Absent {
+            return Err(err(
+                "ERR_WORKFLOW_PATH_CHANGED",
+                "workflow target descriptor missing for existing target".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Validates a sovereign workspace root fail-closed: existing non-symlink directory,
+/// bounded (not `/`, `$HOME`, `/proc`, `/sys`, `/dev`, `/run`), and `.wright` if present
+/// must be an euid-owned private directory (mode 0700; never symlink/FIFO/foreign-owned)
+/// verified through opened directory descriptors.
+pub fn validate_sovereign_workspace_root(workspace_root: &Path) -> Result<PathBuf, WorkflowError> {
+    let workspace = VerifiedWorkspaceDirs::open(workspace_root)?;
+    Ok(workspace.canonical_root)
+}
+
+/// Validates a workspace-relative sovereign workflow target path fail-closed and
+/// returns a handle retaining verified directory descriptors plus the actual target
+/// kind (`File`, `Directory`, or `Absent`). Rejects absolute/traversal paths,
+/// non-UTF8 components, secret/protected components (using the actual target kind),
+/// symlink components, non-directory parents, and FIFO/special-file targets.
+pub fn open_confined_sovereign_target(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<ConfinedSovereignTarget, WorkflowError> {
+    let workspace = VerifiedWorkspaceDirs::open(workspace_root)?;
+    if rel_path.trim().is_empty() || rel_path.contains('\0') {
+        return Err(err(
+            "ERR_WORKFLOW_PATH_DENIED",
+            "workflow target path is empty or invalid",
+        ));
+    }
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() {
+        return Err(err(
+            "ERR_WORKFLOW_PATH_DENIED",
+            format!("absolute workflow target path rejected: '{rel_path}'"),
+        ));
+    }
+    let mut components: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                let name = part.to_str().ok_or_else(|| {
+                    err(
+                        "ERR_WORKFLOW_PATH_DENIED",
+                        format!("non-UTF8 workflow target path rejected: '{rel_path}'"),
+                    )
+                })?;
+                if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                    return Err(err(
+                        "ERR_WORKFLOW_PATH_DENIED",
+                        format!("invalid workflow target component rejected: '{rel_path}'"),
+                    ));
+                }
+                components.push(name.to_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(err(
+                    "ERR_WORKFLOW_PATH_DENIED",
+                    format!("path traversal rejected: '{rel_path}'"),
+                ));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(err(
+            "ERR_WORKFLOW_PATH_DENIED",
+            "workflow target path resolves to workspace root",
+        ));
+    }
+    let mut relative_path = PathBuf::new();
+    for name in &components {
+        relative_path.push(name);
+    }
+    if is_protected_workflow_target(&relative_path) {
+        return Err(err(
+            "ERR_WORKFLOW_PATH_DENIED",
+            format!("secret or protected path denied: '{rel_path}'"),
+        ));
+    }
+    // SAFETY: `geteuid` is always safe and thread-safe.
+    let euid = unsafe { libc::geteuid() };
+    let mut canonical_target = workspace.canonical_root.clone();
+    for name in &components {
+        canonical_target.push(name);
+    }
+    let mut cur_dir = workspace.root_dir.try_clone().map_err(|e| {
+        err(
+            "ERR_UNSAFE_WORKSPACE_ROOT",
+            format!("cannot duplicate workspace root descriptor: {e}"),
+        )
+    })?;
+    let mut verified_dir_identity = workspace.root_identity;
+    let mut target_kind = SovereignTargetKind::Absent;
+    let mut target_handle: Option<fs::File> = None;
+    let mut target_identity: Option<(u64, u64)> = None;
+    let last_index = components.len() - 1;
+    for (index, name) in components.iter().enumerate() {
+        if index == last_index {
+            match crate::vcs::open_file_at_nofollow(
+                &cur_dir,
+                name,
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                0,
+            ) {
+                Ok(opened) => {
+                    let meta = opened.metadata().map_err(|e| {
+                        err(
+                            "ERR_WORKFLOW_PATH_DENIED",
+                            format!("cannot inspect workflow target '{rel_path}': {e}"),
+                        )
+                    })?;
+                    if meta.is_file() {
+                        target_kind = SovereignTargetKind::File;
+                    } else if meta.is_dir() {
+                        target_kind = SovereignTargetKind::Directory;
+                    } else {
+                        return Err(err(
+                            "ERR_WORKFLOW_PATH_DENIED",
+                            format!("FIFO or special-file target rejected: '{rel_path}'"),
+                        ));
+                    }
+                    validate_sovereign_target_descriptor(&meta, euid).map_err(|reason| {
+                        err(
+                            "ERR_WORKFLOW_PATH_DENIED",
+                            format!("unsafe workflow target '{rel_path}': {reason}"),
+                        )
+                    })?;
+                    if is_protected_workflow_target(&relative_path) {
+                        return Err(err(
+                            "ERR_WORKFLOW_PATH_DENIED",
+                            format!("secret or protected path denied: '{rel_path}'"),
+                        ));
+                    }
+                    target_identity = Some((meta.dev(), meta.ino()));
+                    target_handle = Some(opened);
+                }
+                Err(crate::vcs::VcsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    target_kind = SovereignTargetKind::Absent;
+                }
+                Err(e) => {
+                    return Err(err(
+                        "ERR_WORKFLOW_PATH_DENIED",
+                        format!("symlink or unsafe workflow target rejected: '{rel_path}': {e}"),
+                    ));
+                }
+            }
+        } else {
+            match crate::vcs::open_file_at_nofollow(
+                &cur_dir,
+                name,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK,
+                0,
+            ) {
+                Ok(next) => {
+                    let meta = next.metadata().map_err(|e| {
+                        err(
+                            "ERR_WORKFLOW_PATH_DENIED",
+                            format!("cannot inspect workflow parent '{rel_path}': {e}"),
+                        )
+                    })?;
+                    if !meta.is_dir() {
+                        return Err(err(
+                            "ERR_WORKFLOW_PATH_DENIED",
+                            format!("parent component is not a directory: '{rel_path}'"),
+                        ));
+                    }
+                    verified_dir_identity = (meta.dev(), meta.ino());
+                    cur_dir = next;
+                }
+                Err(crate::vcs::VcsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    target_kind = SovereignTargetKind::Absent;
+                    break;
+                }
+                Err(e) => {
+                    return Err(err(
+                        "ERR_WORKFLOW_PATH_DENIED",
+                        format!(
+                            "symlink or unsafe workflow parent component rejected: '{rel_path}': {e}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(ConfinedSovereignTarget {
+        workspace,
+        canonical_target,
+        relative_path,
+        components,
+        verified_dir: cur_dir,
+        verified_dir_identity,
+        target_kind,
+        target_handle,
+        target_identity,
+    })
+}
+
+/// Validates a workspace-relative sovereign workflow target path fail-closed: rejects
+/// absolute/traversal paths, secret/protected components, symlink components,
+/// non-directory parents, and FIFO/special-file targets. Prefer
+/// [`open_confined_sovereign_target`] when a retained verified directory handle is needed.
+pub fn validate_sovereign_target_path(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, WorkflowError> {
+    let confined = open_confined_sovereign_target(workspace_root, rel_path)?;
+    Ok(confined.absolute_path().to_path_buf())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1218,6 +1998,19 @@ pub fn synthesize_sovereign_workflow(
     finalize_plan(None, &intent, nodes, immune_gate_required)
 }
 
+/// Confined variant of [`synthesize_sovereign_workflow`] that validates the workspace
+/// root fail-closed (symlinks/foreign `.wright`/unbounded roots/FIFOs rejected) before
+/// synthesizing a plan. Prefer this entry point for workspace-bound callers.
+pub fn synthesize_sovereign_workflow_confined(
+    workspace_root: &Path,
+    intent: &str,
+    immune_posture: &str,
+    kill_switch_active: bool,
+) -> Result<SovereignWorkflowPlan, WorkflowError> {
+    let _ = validate_sovereign_workspace_root(workspace_root)?;
+    synthesize_sovereign_workflow(intent, immune_posture, kill_switch_active)
+}
+
 // ---------------------------------------------------------------------------
 // Flagship builtin workflows
 // ---------------------------------------------------------------------------
@@ -1456,6 +2249,8 @@ pub fn builtin_frontier_workflows() -> Vec<SovereignWorkflowPlan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     fn error_code<T>(result: Result<T, WorkflowError>) -> Option<String> {
         result.err().map(|error| error.code)
@@ -1827,5 +2622,412 @@ mod tests {
         for domain in SovereignDomain::ALL {
             assert!(!domain.as_str().is_empty());
         }
+    }
+
+    struct WfScratch {
+        root: PathBuf,
+    }
+
+    impl WfScratch {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "wright-r2-wf-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&root).expect("create wf scratch");
+            Self { root }
+        }
+    }
+
+    impl Drop for WfScratch {
+        fn drop(&mut self) {
+            if self
+                .root
+                .to_string_lossy()
+                .contains("wright-r2-wf-")
+            {
+                let _ = fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_root_and_target_validation_rejects_symlinks_secrets_and_fifos() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let sb = WfScratch::new("paths");
+        let root = sb.root.join("ws");
+        fs::create_dir_all(root.join(".wright")).unwrap();
+        fs::set_permissions(root.join(".wright"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+
+        let canon = validate_sovereign_workspace_root(&root).expect("valid workspace root");
+        assert_eq!(canon, fs::canonicalize(&root).unwrap());
+        let target = validate_sovereign_target_path(&root, "src/ok.rs").expect("valid target");
+        assert!(target.ends_with("src/ok.rs"));
+        // Non-existent relative path is allowed for planned creation.
+        assert!(validate_sovereign_target_path(&root, "src/planned.rs").is_ok());
+
+        for bad in [
+            "../outside.txt",
+            "src/../../etc/passwd",
+            "/etc/passwd",
+        ] {
+            let e = validate_sovereign_target_path(&root, bad).unwrap_err();
+            assert_eq!(e.code, "ERR_WORKFLOW_PATH_DENIED", "path={bad}");
+        }
+        for secret in [
+            ".env",
+            ".env.local",
+            ".secrets.env",
+            ".secrets",
+            ".ssh/config",
+            ".gnupg/key",
+            ".aws/credentials",
+            ".kube/config",
+            ".docker/config.json",
+            "server.key",
+            "cert.pem",
+            "id_rsa",
+            "auth.json",
+            "credentials.json",
+        ] {
+            let e = validate_sovereign_target_path(&root, secret).unwrap_err();
+            assert_eq!(e.code, "ERR_WORKFLOW_PATH_DENIED", "secret={secret}");
+        }
+
+        // Symlink file/dir target components are rejected even when the target is inside root.
+        let outside = sb.root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret_marker.txt"), "SYNTHETIC_R2_MARK\n").unwrap();
+        symlink(outside.join("secret_marker.txt"), root.join("link.rs")).unwrap();
+        assert_eq!(
+            validate_sovereign_target_path(&root, "link.rs").unwrap_err().code,
+            "ERR_WORKFLOW_PATH_DENIED"
+        );
+        symlink(&outside, root.join("linkdir")).unwrap();
+        assert_eq!(
+            validate_sovereign_target_path(&root, "linkdir/x.rs").unwrap_err().code,
+            "ERR_WORKFLOW_PATH_DENIED"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("secret_marker.txt")).unwrap(),
+            "SYNTHETIC_R2_MARK\n"
+        );
+
+        // FIFO target is rejected without blocking.
+        let fifo_path = root.join("audit.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path string; mkfifo writes no Rust memory.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            validate_sovereign_target_path(&root, "audit.fifo").unwrap_err().code,
+            "ERR_WORKFLOW_PATH_DENIED"
+        );
+
+        // Symlinked .wright root and symlinked workspace root fail closed.
+        let ws_bad = sb.root.join("ws_bad_wright");
+        fs::create_dir_all(&ws_bad).unwrap();
+        symlink(&outside, ws_bad.join(".wright")).unwrap();
+        let e = validate_sovereign_workspace_root(&ws_bad).unwrap_err();
+        assert_eq!(e.code, "ERR_UNSAFE_WORKSPACE_ROOT");
+        assert!(synthesize_sovereign_workflow_confined(
+            &root,
+            "inspect kernel workspace",
+            "GREEN",
+            false
+        )
+        .is_ok());
+        assert_eq!(
+            synthesize_sovereign_workflow_confined(
+                &ws_bad,
+                "inspect kernel workspace",
+                "GREEN",
+                false
+            )
+            .unwrap_err()
+            .code,
+            "ERR_UNSAFE_WORKSPACE_ROOT"
+        );
+        let root_link = sb.root.join("ws_link");
+        symlink(&root, &root_link).unwrap();
+        assert_eq!(
+            validate_sovereign_workspace_root(&root_link).unwrap_err().code,
+            "ERR_UNSAFE_WORKSPACE_ROOT"
+        );
+        // Unbounded root "/" is rejected.
+        assert_eq!(
+            validate_sovereign_workspace_root(Path::new("/")).unwrap_err().code,
+            "ERR_UNSAFE_WORKSPACE_ROOT"
+        );
+
+        // Non-directory root is rejected.
+        let file_root = sb.root.join("regular_file");
+        fs::write(&file_root, "not a dir").unwrap();
+        assert_eq!(
+            validate_sovereign_workspace_root(&file_root).unwrap_err().code,
+            "ERR_UNSAFE_WORKSPACE_ROOT"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("secret_marker.txt")).unwrap(),
+            "SYNTHETIC_R2_MARK\n"
+        );
+    }
+
+    #[test]
+    fn workspace_validation_rejects_unsafe_wright_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = WfScratch::new("wright_mode");
+        for mode in [0o755, 0o777, 0o770, 0o705] {
+            let root = sb.root.join(format!("ws_{mode:o}"));
+            fs::create_dir_all(root.join(".wright")).unwrap();
+            fs::set_permissions(root.join(".wright"), fs::Permissions::from_mode(mode)).unwrap();
+            let e = validate_sovereign_workspace_root(&root).unwrap_err();
+            assert_eq!(e.code, "ERR_UNSAFE_WORKSPACE_ROOT", "mode={mode:o}");
+            assert_eq!(
+                synthesize_sovereign_workflow_confined(
+                    &root,
+                    "inspect kernel workspace",
+                    "GREEN",
+                    false
+                )
+                .unwrap_err()
+                .code,
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                "mode={mode:o}"
+            );
+            assert_eq!(
+                validate_sovereign_target_path(&root, "src/ok.rs")
+                    .unwrap_err()
+                    .code,
+                "ERR_UNSAFE_WORKSPACE_ROOT",
+                "mode={mode:o}"
+            );
+        }
+        let ok = sb.root.join("ws_ok");
+        fs::create_dir_all(ok.join(".wright")).unwrap();
+        fs::set_permissions(ok.join(".wright"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(validate_sovereign_workspace_root(&ok).is_ok());
+    }
+
+    #[test]
+    fn confined_target_preserves_kind_holds_dirfds_and_reverifies() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = WfScratch::new("handle");
+        let root = sb.root.join("ws");
+        fs::create_dir_all(root.join(".wright")).unwrap();
+        fs::set_permissions(root.join(".wright"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+
+        let file = open_confined_sovereign_target(&root, "src/ok.rs").expect("file target");
+        assert_eq!(file.target_kind(), SovereignTargetKind::File);
+        assert_eq!(file.relative_path(), Path::new("src/ok.rs"));
+        assert_eq!(
+            file.absolute_path(),
+            fs::canonicalize(&root).unwrap().join("src/ok.rs")
+        );
+        assert!(file.target_file().is_some());
+        assert!(file.wright_dir().is_some());
+        assert!(file.reverify().is_ok());
+        assert!(file.root_dir().metadata().unwrap().is_dir());
+        assert!(file.parent_dir().metadata().unwrap().is_dir());
+
+        let dir = open_confined_sovereign_target(&root, "src").expect("dir target");
+        assert_eq!(dir.target_kind(), SovereignTargetKind::Directory);
+        assert!(dir.target_file().is_some());
+        assert!(dir.reverify().is_ok());
+
+        // A final hard-excluded directory name classified with its actual kind is denied.
+        assert_eq!(
+            open_confined_sovereign_target(&root, "target")
+                .unwrap_err()
+                .code,
+            "ERR_WORKFLOW_PATH_DENIED"
+        );
+
+        let planned =
+            open_confined_sovereign_target(&root, "src/planned.rs").expect("absent target");
+        assert_eq!(planned.target_kind(), SovereignTargetKind::Absent);
+        assert!(planned.target_file().is_none());
+        assert!(planned.reverify().is_ok());
+
+        // A regular-file parent component is rejected as non-directory.
+        assert_eq!(
+            open_confined_sovereign_target(&root, "src/ok.rs/child.txt")
+                .unwrap_err()
+                .code,
+            "ERR_WORKFLOW_PATH_DENIED"
+        );
+
+        // Operation-time re-verification detects target, trust-root, and parent swaps.
+        let detect = open_confined_sovereign_target(&root, "src/ok.rs").expect("detect target");
+        assert!(detect.reverify().is_ok());
+        fs::write(root.join("src/ok_new.rs"), "pub fn other() {}\n").unwrap();
+        fs::rename(root.join("src/ok_new.rs"), root.join("src/ok.rs")).unwrap();
+        assert_eq!(
+            detect.reverify().unwrap_err().code,
+            "ERR_WORKFLOW_PATH_CHANGED"
+        );
+
+        let mode_detect =
+            open_confined_sovereign_target(&root, "src/ok.rs").expect("mode detect");
+        fs::set_permissions(root.join(".wright"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            mode_detect.reverify().unwrap_err().code,
+            "ERR_WORKFLOW_PATH_CHANGED"
+        );
+        fs::set_permissions(root.join(".wright"), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let parent_detect =
+            open_confined_sovereign_target(&root, "src/ok.rs").expect("parent detect");
+        fs::rename(root.join("src"), root.join("src_moved")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        assert_eq!(
+            parent_detect.reverify().unwrap_err().code,
+            "ERR_WORKFLOW_PATH_CHANGED"
+        );
+    }
+
+    #[test]
+    fn confined_target_rejects_hardlink_aliases_and_unsafe_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = WfScratch::new("hardlink_mode");
+        let root = sb.root.join("ws");
+        fs::create_dir_all(root.join(".wright")).unwrap();
+        fs::set_permissions(root.join(".wright"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(".env"), "SYNTHETIC_R2B_SECRET=do_not_read\n").unwrap();
+        fs::hard_link(root.join(".env"), root.join("innocent.rs")).unwrap();
+        assert_eq!(
+            open_confined_sovereign_target(&root, "innocent.rs")
+                .unwrap_err()
+                .code,
+            "ERR_WORKFLOW_PATH_DENIED"
+        );
+        assert_eq!(
+            validate_sovereign_target_path(&root, "innocent.rs")
+                .unwrap_err()
+                .code,
+            "ERR_WORKFLOW_PATH_DENIED"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".env")).unwrap(),
+            "SYNTHETIC_R2B_SECRET=do_not_read\n"
+        );
+
+        for (name, mode) in [
+            ("world.rs", 0o666),
+            ("group.rs", 0o664),
+            ("setuid.rs", 0o4755),
+        ] {
+            let path = root.join("src").join(name);
+            fs::write(&path, "pub fn ok() {}\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let rel = format!("src/{name}");
+            assert_eq!(
+                open_confined_sovereign_target(&root, &rel)
+                    .unwrap_err()
+                    .code,
+                "ERR_WORKFLOW_PATH_DENIED",
+                "mode={mode:o}"
+            );
+            assert_eq!(
+                validate_sovereign_target_path(&root, &rel)
+                    .unwrap_err()
+                    .code,
+                "ERR_WORKFLOW_PATH_DENIED",
+                "mode={mode:o}"
+            );
+        }
+
+        let unsafe_dir = root.join("src/unsafe_dir");
+        fs::create_dir_all(&unsafe_dir).unwrap();
+        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            open_confined_sovereign_target(&root, "src/unsafe_dir")
+                .unwrap_err()
+                .code,
+            "ERR_WORKFLOW_PATH_DENIED"
+        );
+
+        // Operation-time reverify detects mode drift and hardlink introduction.
+        let clean_path = root.join("src/clean.rs");
+        fs::write(&clean_path, "pub fn clean() {}\n").unwrap();
+        let clean = open_confined_sovereign_target(&root, "src/clean.rs").expect("clean target");
+        fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            clean.reverify().unwrap_err().code,
+            "ERR_WORKFLOW_PATH_CHANGED"
+        );
+        fs::set_permissions(&clean_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(clean.reverify().is_ok());
+        fs::hard_link(&clean_path, root.join("src/clean_alias.rs")).unwrap();
+        assert_eq!(
+            clean.reverify().unwrap_err().code,
+            "ERR_WORKFLOW_PATH_CHANGED"
+        );
+    }
+
+    #[test]
+    fn protected_directory_names_rejected_absent_and_existing() {
+        use std::os::unix::fs::PermissionsExt;
+        let sb = WfScratch::new("protected_dirs");
+        let root = sb.root.join("ws");
+        fs::create_dir_all(root.join(".wright")).unwrap();
+        fs::set_permissions(root.join(".wright"), fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["target", "node_modules", "build", "dist"] {
+            assert_eq!(
+                open_confined_sovereign_target(&root, name)
+                    .unwrap_err()
+                    .code,
+                "ERR_WORKFLOW_PATH_DENIED",
+                "absent protected directory name={name}"
+            );
+            assert_eq!(
+                validate_sovereign_target_path(&root, name)
+                    .unwrap_err()
+                    .code,
+                "ERR_WORKFLOW_PATH_DENIED",
+                "absent protected directory name={name}"
+            );
+            fs::create_dir_all(root.join(name)).unwrap();
+            assert_eq!(
+                open_confined_sovereign_target(&root, name)
+                    .unwrap_err()
+                    .code,
+                "ERR_WORKFLOW_PATH_DENIED",
+                "existing protected directory name={name}"
+            );
+            assert_eq!(
+                validate_sovereign_target_path(&root, name)
+                    .unwrap_err()
+                    .code,
+                "ERR_WORKFLOW_PATH_DENIED",
+                "existing protected directory name={name}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_secret_markers_fail_closed_in_intents() {
+        for intent in [
+            "inspect server.pem",
+            "inspect auth.json",
+            "inspect .kube config",
+            "inspect credentials.json",
+            "inspect .ssh config",
+        ] {
+            let e = synthesize_sovereign_workflow(intent, "GREEN", false).unwrap_err();
+            assert_eq!(e.code, "ERR_INTENT_SECRET_PATH", "intent={intent}");
+        }
+        assert!(synthesize_sovereign_workflow("inspect kernel workspace", "GREEN", false).is_ok());
     }
 }

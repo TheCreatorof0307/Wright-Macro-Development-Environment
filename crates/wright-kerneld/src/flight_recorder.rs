@@ -377,6 +377,16 @@ impl FlightRecorderManager {
     }
 }
 
+/// Explicitly provision the sealed flight-recorder journal store in
+/// `<workspace>/.wright`. Runtime reads and writes fail closed until this is
+/// invoked during workspace initialization or an explicit recovery command.
+pub fn initialize_flight_recorder_store(
+    workspace_root: &Path,
+) -> Result<(), FlightRecorderError> {
+    sealed::provision_journal_named(workspace_root, <Recorder as Stream>::NAME)
+        .map_err(FlightRecorderError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,6 +413,7 @@ mod tests {
     fn interleaved_runs_reproduce_only_their_own_ordered_receipts()
     -> Result<(), FlightRecorderError> {
         let root = sealed::scratch();
+        initialize_flight_recorder_store(&root).expect("provision flight recorder store");
         let m = FlightRecorderManager::new();
         let first = step(&root, "a", "compile", 0);
         let other = step(&root, "b", "compile", 0);
@@ -432,6 +443,7 @@ mod tests {
     #[test]
     fn stale_or_malformed_checkpoints_never_dispatch() -> Result<(), FlightRecorderError> {
         let root = sealed::scratch();
+        initialize_flight_recorder_store(&root).expect("provision flight recorder store");
         let m = FlightRecorderManager::new();
         let dead = i32::MAX as u32;
         m.save_checkpoint(&root, "first", "run", "build", vec!["test".into()], dead)?;
@@ -477,6 +489,7 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let root = sealed::scratch();
+        initialize_flight_recorder_store(&root).expect("provision flight recorder store");
         let m = FlightRecorderManager::new();
         let mut child = Command::new("cat")
             .stdin(Stdio::piped())
@@ -495,8 +508,14 @@ mod tests {
         assert!(child.wait().expect("reap owner").success());
         assert_eq!(denied.expect_err("live owner").code, "POLICY_BLOCKED");
         assert!(m.failover_resume(&root, "cp", 0).is_err());
+        let state_dir = crate::vcs::ensure_test_machine_anchor_key();
+        let state_dir_ref = state_dir.as_path();
+        let root_ref = root.as_path();
         let mut claims = std::thread::scope(|scope| {
-            let claim = || FlightRecorderManager::new().failover_resume(&root, "cp", process::id());
+            let claim = move || {
+                let _state_guard = crate::vcs::inherit_test_state_data_dir(state_dir_ref);
+                FlightRecorderManager::new().failover_resume(root_ref, "cp", process::id())
+            };
             let one = scope.spawn(claim);
             let two = scope.spawn(claim);
             [
@@ -529,6 +548,7 @@ mod tests {
             "DELETE FROM events WHERE seq=2",
         ] {
             let root = sealed::scratch();
+            initialize_flight_recorder_store(&root).expect("provision flight recorder store");
             step(&root, "run", "compile", 0);
             step(&root, "run", "test", 0);
             let db = Connection::open(root.join(".wright/flight_recorder.db")).expect("test DB");
@@ -547,6 +567,7 @@ mod tests {
             );
         }
         let root = sealed::scratch();
+        initialize_flight_recorder_store(&root).expect("provision flight recorder store");
         step(&root, "run", "compile", 0);
         let dir = root.join(".wright");
         for suffix in ["db", "lock", "anchor"] {

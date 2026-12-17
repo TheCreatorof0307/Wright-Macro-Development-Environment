@@ -1,6 +1,7 @@
 #include "kernel_client.hpp"
 
 #include <QCoreApplication>
+#include <QEventLoop>
 #include <QFile>
 #include <QProcessEnvironment>
 
@@ -241,6 +242,12 @@ struct ShmChannel {
         }
         fd = -1;
         bytes = 0;
+        reqOffset = 0;
+        respOffset = 0;
+        payloadCap = 0;
+        nextSeq = 1;
+        lastKernelNs = 0;
+        lastRttNs = 0;
         macKey.reset();
         slotChannel = false;
     }
@@ -250,7 +257,8 @@ struct ShmChannel {
     bool attachFd(int fdIn, std::size_t totalBytes, uint32_t reqOff, uint32_t respOff,
                   uint32_t cap, uint64_t startSeq,
                   std::optional<std::array<uint8_t, 32>> key, bool isSlotChannel) {
-        closeChannel();
+        // Validate and map the incoming arena before touching any existing channel so a
+        // failed replacement leaves the previously working mapping/fd intact.
         if (fdIn < 0) return false;
         int owned = fdIn;
         auto fail = [&owned]() {
@@ -296,7 +304,10 @@ struct ShmChannel {
             ::munmap(mapped, totalBytes);
             return fail();
         }
+        // New arena is validated and mapped; only now replace and close the old channel.
+        closeChannel();
         fd = owned;
+        owned = -1;
         ptr = reinterpret_cast<uint8_t*>(mapped);
         bytes = totalBytes;
         reqOffset = reqOff;
@@ -321,8 +332,32 @@ std::shared_ptr<ShmChannel> findShm(const WrightKernelClient* self) {
 }
 
 void removeShm(const WrightKernelClient* self) {
-    std::lock_guard<std::mutex> lock(g_shmMutex);
-    g_shmChannels.erase(self);
+    std::shared_ptr<ShmChannel> released;
+    {
+        std::lock_guard<std::mutex> lock(g_shmMutex);
+        const auto it = g_shmChannels.find(self);
+        if (it != g_shmChannels.end()) {
+            released = std::move(it->second);
+            g_shmChannels.erase(it);
+        }
+    }
+    // `released` is destroyed outside g_shmMutex: munmap + close(fd) run
+    // deterministically as soon as the last concurrent call releases its reference.
+}
+
+void setShm(const WrightKernelClient* self, std::shared_ptr<ShmChannel> chan) {
+    std::shared_ptr<ShmChannel> replaced;
+    {
+        std::lock_guard<std::mutex> lock(g_shmMutex);
+        const auto it = g_shmChannels.find(self);
+        if (it != g_shmChannels.end()) {
+            replaced = std::move(it->second);
+            it->second = std::move(chan);
+        } else {
+            g_shmChannels.emplace(self, std::move(chan));
+        }
+    }
+    // `replaced` (if any) is destroyed outside g_shmMutex, closing its fd/mapping.
 }
 
 using SteadyDeadline = std::chrono::steady_clock::time_point;
@@ -1110,10 +1145,15 @@ struct AsyncRpcTask {
     MsgValue request;
     int timeoutMs{5000};
     std::shared_ptr<std::atomic<bool>> cancelFlag;
+    /// Internal cancellation latch set by cancelAllAsyncRpc()/disconnectFromKernel()
+    /// for both queued and currently executing tasks.
+    std::shared_ptr<std::atomic<bool>> cancelState;
     std::shared_ptr<std::atomic<bool>> receiverAlive;
     QPointer<QObject> receiver;
     std::function<void(std::optional<MsgValue>, QString)> callback;
     std::chrono::steady_clock::time_point enqueuedAt;
+    uint64_t connectionEpoch{0};
+    uint64_t workerGeneration{0};
 };
 
 static void postAsyncCallbackToMainThread(
@@ -1121,7 +1161,9 @@ static void postAsyncCallbackToMainThread(
     QPointer<QObject> receiver,
     std::function<void(std::optional<MsgValue>, QString)> callback,
     std::optional<MsgValue> resp,
-    QString err) {
+    QString err,
+    std::shared_ptr<std::atomic<uint64_t>> connectionEpoch,
+    uint64_t taskEpoch) {
     if (!callback || !receiverAlive || !receiverAlive->load(std::memory_order_acquire)) {
         return;
     }
@@ -1130,17 +1172,27 @@ static void postAsyncCallbackToMainThread(
         return;
     }
     // Never dereference QPointer::data() from the worker thread; relay through QCoreApplication
-    // and check `receiverAlive` + `receiver` strictly on the main/UI thread.
+    // and check `receiverAlive` + `receiver` strictly on the main/UI thread. A completion whose
+    // connection generation was superseded is delivered as an explicit CANCELLED completion so
+    // receivers clear their state machines without applying a stale response.
     QMetaObject::invokeMethod(
         app,
         [receiverAlive = std::move(receiverAlive),
          rec = std::move(receiver),
          cb = std::move(callback),
          resp = std::move(resp),
-         err = std::move(err)]() mutable {
-            if (receiverAlive && receiverAlive->load(std::memory_order_acquire) && rec && cb) {
-                cb(std::move(resp), err);
+         err = std::move(err),
+         connectionEpoch = std::move(connectionEpoch),
+         taskEpoch]() mutable {
+            if (!receiverAlive || !receiverAlive->load(std::memory_order_acquire) || !rec || !cb) {
+                return;
             }
+            if (connectionEpoch &&
+                connectionEpoch->load(std::memory_order_acquire) != taskEpoch) {
+                cb(std::nullopt, QStringLiteral("CANCELLED"));
+                return;
+            }
+            cb(std::move(resp), err);
         },
         Qt::QueuedConnection);
 }
@@ -1149,6 +1201,10 @@ struct WrightKernelClient::AsyncWorkerState {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<AsyncRpcTask> queue;
+    std::shared_ptr<std::atomic<bool>> inFlightCancel;
+    uint64_t inFlightRequestId{0};
+    uint64_t generation{0};
+    std::shared_ptr<std::atomic<uint64_t>> connectionEpoch;
     bool stop{false};
     QString targetSocketPath;
     QString sessionToken;
@@ -1166,10 +1222,13 @@ struct WrightKernelClient::AsyncWorkerState {
             WrightKernelClient workerClient;
             QString connectedSock;
             QString boundTok;
+            uint64_t connectedGeneration = 0;
+            bool hasConnectedGeneration = false;
             for (;;) {
                 AsyncRpcTask task;
                 QString curSock;
                 QString curTok;
+                uint64_t curGeneration = 0;
                 {
                     std::unique_lock<std::mutex> lock(mu);
                     cv.wait(lock, [this]() { return stop || !queue.empty(); });
@@ -1180,26 +1239,58 @@ struct WrightKernelClient::AsyncWorkerState {
                     queue.pop_front();
                     curSock = targetSocketPath;
                     curTok = sessionToken;
+                    curGeneration = generation;
+                    inFlightCancel = task.cancelState;
+                    inFlightRequestId = task.requestId;
                 }
-                if (task.cancelFlag && task.cancelFlag->load(std::memory_order_acquire)) {
+                auto clearInFlight = [this, reqId = task.requestId]() {
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (inFlightRequestId == reqId) {
+                        inFlightCancel.reset();
+                        inFlightRequestId = 0;
+                    }
+                };
+                auto taskCancelled = [&task]() {
+                    return (task.cancelState && task.cancelState->load(std::memory_order_acquire)) ||
+                           (task.cancelFlag && task.cancelFlag->load(std::memory_order_acquire));
+                };
+                if (task.workerGeneration != curGeneration || taskCancelled()) {
+                    clearInFlight();
                     postAsyncCallbackToMainThread(
                         std::move(task.receiverAlive),
                         std::move(task.receiver),
                         std::move(task.callback),
                         std::nullopt,
-                        QStringLiteral("CANCELLED"));
+                        QStringLiteral("CANCELLED"),
+                        connectionEpoch,
+                        task.connectionEpoch);
                     continue;
+                }
+                // Every cancelled/disconnected generation drops the worker's old
+                // connection, token binding, and any half-negotiated transport state
+                // before a new request can execute.
+                if (!hasConnectedGeneration || connectedGeneration != curGeneration) {
+                    if (workerClient.isConnected()) {
+                        workerClient.disconnectFromKernel();
+                    }
+                    connectedSock.clear();
+                    boundTok.clear();
+                    connectedGeneration = curGeneration;
+                    hasConnectedGeneration = true;
                 }
                 const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - task.enqueuedAt).count();
                 if (elapsedMs >= task.timeoutMs) {
                     const QString msg = QStringLiteral("async RPC queue deadline expired (%1 ms)").arg(task.timeoutMs);
+                    clearInFlight();
                     postAsyncCallbackToMainThread(
                         std::move(task.receiverAlive),
                         std::move(task.receiver),
                         std::move(task.callback),
                         std::nullopt,
-                        msg);
+                        msg,
+                        connectionEpoch,
+                        task.connectionEpoch);
                     continue;
                 }
                 const int remTimeout = std::max(50, static_cast<int>(task.timeoutMs - elapsedMs));
@@ -1207,6 +1298,7 @@ struct WrightKernelClient::AsyncWorkerState {
                     curSock = WrightKernelClient::defaultSocketPath();
                 }
                 if (!workerClient.isConnected() || connectedSock != curSock) {
+                    connectedSock.clear();
                     if (workerClient.connectToKernel(curSock, std::min(remTimeout, 1500), false)) {
                         connectedSock = curSock;
                     }
@@ -1226,22 +1318,29 @@ struct WrightKernelClient::AsyncWorkerState {
                     if (auto* m = std::get_if<MsgMap>(&req.data)) {
                         m->emplace_back(MsgValue::fromStr("request_id"), MsgValue(task.requestId));
                     }
-                    resp = workerClient.callUdsRpc(req, remTimeout, err, task.cancelFlag.get());
+                    resp = workerClient.callUdsRpc(
+                        req, remTimeout, err, task.cancelFlag.get(), task.cancelState.get());
                     if (!resp) {
                         workerClient.disconnectFromKernel();
                         connectedSock.clear();
+                        boundTok.clear();
                     }
                 }
-                if (task.cancelFlag && task.cancelFlag->load(std::memory_order_acquire)) {
+                if (taskCancelled()) {
                     resp.reset();
                     err = QStringLiteral("CANCELLED");
                 }
+                // Keep the in-flight bookkeeping visible until the completion is queued
+                // so cancelAllAsyncRpc sees and accounts for a completing task atomically.
                 postAsyncCallbackToMainThread(
                     std::move(task.receiverAlive),
                     std::move(task.receiver),
                     std::move(task.callback),
                     std::move(resp),
-                    std::move(err));
+                    std::move(err),
+                    connectionEpoch,
+                    task.connectionEpoch);
+                clearInFlight();
             }
             workerClient.disconnectFromKernel();
         }));
@@ -1251,13 +1350,34 @@ struct WrightKernelClient::AsyncWorkerState {
 
     void shutdown() {
         std::unique_ptr<QThread> toWait;
+        std::deque<AsyncRpcTask> dropped;
         {
             std::lock_guard<std::mutex> lk(mu);
             stop = true;
+            dropped = std::move(queue);
             queue.clear();
+            if (inFlightCancel) {
+                inFlightCancel->store(true, std::memory_order_release);
+            }
             toWait = std::move(thread);
         }
         cv.notify_all();
+        for (auto& t : dropped) {
+            if (t.cancelState) {
+                t.cancelState->store(true, std::memory_order_release);
+            }
+            if (t.cancelFlag) {
+                t.cancelFlag->store(true, std::memory_order_release);
+            }
+            postAsyncCallbackToMainThread(
+                std::move(t.receiverAlive),
+                std::move(t.receiver),
+                std::move(t.callback),
+                std::nullopt,
+                QStringLiteral("CANCELLED"),
+                connectionEpoch,
+                t.connectionEpoch);
+        }
         if (toWait) {
             toWait->quit();
             toWait->wait();
@@ -1266,12 +1386,21 @@ struct WrightKernelClient::AsyncWorkerState {
 };
 
 WrightKernelClient::WrightKernelClient(QObject* parent)
-    : QObject(parent), asyncWorker_(std::make_unique<AsyncWorkerState>()) {}
+    : QObject(parent),
+      connectionEpoch_(std::make_shared<std::atomic<uint64_t>>(0)),
+      asyncWorker_(std::make_unique<AsyncWorkerState>()),
+      fastAsyncWorker_(std::make_unique<AsyncWorkerState>()) {
+    asyncWorker_->connectionEpoch = connectionEpoch_;
+    fastAsyncWorker_->connectionEpoch = connectionEpoch_;
+}
 
 WrightKernelClient::~WrightKernelClient() {
     cancelAllAsyncRpc();
     if (asyncWorker_) {
         asyncWorker_->shutdown();
+    }
+    if (fastAsyncWorker_) {
+        fastAsyncWorker_->shutdown();
     }
     disconnectFromKernel();
 }
@@ -1302,7 +1431,10 @@ QString readBootstrapOperatorToken(const QString& socketPath) {
         return {};
     }
     char buf[256];
-    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    ssize_t n = -1;
+    do {
+        n = ::read(fd, buf, sizeof(buf));
+    } while (n < 0 && errno == EINTR);
     ::close(fd);
     if (n <= 0) {
         return {};
@@ -1325,6 +1457,7 @@ bool WrightKernelClient::connectToKernel(const QString& socketPath, int timeoutM
     socket_.connectToServer(socketPath, QIODevice::ReadWrite);
     if (!socket_.waitForConnected(timeoutMs)) {
         lastError_ = QStringLiteral("connect failed (%1): %2").arg(socketPath, socket_.errorString());
+        socket_.abort();
         return false;
     }
 
@@ -1336,25 +1469,52 @@ bool WrightKernelClient::connectToKernel(const QString& socketPath, int timeoutM
         int shmFd = -1;
         const MsgValue negReq(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("negotiate_shm")}});
         const auto negResp = callUdsRpcWithFd(negReq, timeoutMs, err, shmFd);
-        if (negResp) {
-            if (const auto* m = std::get_if<MsgMap>(&negResp->data);
-                m && asBool(mapFind(*m, QStringLiteral("ok"))) && asBool(mapFind(*m, QStringLiteral("attached")))) {
-                const std::size_t shmBytes = static_cast<std::size_t>(asUint(mapFind(*m, QStringLiteral("shm_bytes"))));
-                const uint32_t reqOff = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("req_offset"))));
-                const uint32_t respOff = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("resp_offset"))));
-                const uint32_t cap = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("slot_payload_cap"))));
-                const uint64_t nextSeq = asUint(mapFind(*m, QStringLiteral("next_seq")), 1);
-                const auto key = parseMacKeyHex(asQString(mapFind(*m, QStringLiteral("shm_mac_key"))));
-                auto chan = std::make_shared<ShmChannel>();
-                // attachFd always takes ownership of `shmFd` (closing it on failure).
-                const bool attached = shmFd >= 0 &&
-                                      chan->attachFd(shmFd, shmBytes, reqOff, respOff, cap, nextSeq, key, false);
+        if (!negResp) {
+            // A timed-out/aborted negotiation leaves its request unread in the UDS stream
+            // (or the connection dead). Using this socket again would return that late
+            // reply to the next RPC (for example a valid `ok:true` negotiate reply read as
+            // the ping response), shifting every following response by one frame. Abort
+            // and fail the connect so callers retry on a fresh, synchronized connection.
+            if (shmFd >= 0) {
+                ::close(shmFd);
                 shmFd = -1;
-                if (attached) {
-                    std::lock_guard<std::mutex> lock(g_shmMutex);
-                    g_shmChannels[this] = std::move(chan);
-                }
             }
+            lastError_ = err.isEmpty()
+                             ? QStringLiteral("SHM negotiation failed: no response")
+                             : QStringLiteral("SHM negotiation failed: ") + err;
+            disconnectFromKernel();
+            return false;
+        }
+        const auto* m = std::get_if<MsgMap>(&negResp->data);
+        if (!m) {
+            if (shmFd >= 0) {
+                ::close(shmFd);
+                shmFd = -1;
+            }
+            lastError_ = QStringLiteral("malformed negotiate_shm response");
+            disconnectFromKernel();
+            return false;
+        }
+        if (asBool(mapFind(*m, QStringLiteral("ok"))) &&
+            asBool(mapFind(*m, QStringLiteral("attached")))) {
+            const std::size_t shmBytes = static_cast<std::size_t>(asUint(mapFind(*m, QStringLiteral("shm_bytes"))));
+            const uint32_t reqOff = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("req_offset"))));
+            const uint32_t respOff = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("resp_offset"))));
+            const uint32_t cap = static_cast<uint32_t>(asUint(mapFind(*m, QStringLiteral("slot_payload_cap"))));
+            const uint64_t nextSeq = asUint(mapFind(*m, QStringLiteral("next_seq")), 1);
+            const auto key = parseMacKeyHex(asQString(mapFind(*m, QStringLiteral("shm_mac_key"))));
+            auto chan = std::make_shared<ShmChannel>();
+            // attachFd always takes ownership of `shmFd` (closing it on failure).
+            const bool attached = shmFd >= 0 &&
+                                  chan->attachFd(shmFd, shmBytes, reqOff, respOff, cap, nextSeq, key, false);
+            shmFd = -1;
+            if (!attached) {
+                lastError_ = QStringLiteral("SHM negotiation returned an unattachable arena");
+                disconnectFromKernel();
+                return false;
+            }
+            clearShmSlotBinding();
+            setShm(this, std::move(chan));
         }
         if (shmFd >= 0) {
             ::close(shmFd);
@@ -1411,7 +1571,13 @@ uint64_t WrightKernelClient::pingP50KernelUs() const {
 }
 
 void WrightKernelClient::disconnectFromKernel() {
+    // Supersede any outstanding async work for the old connection generation
+    // before tearing down the transport. cancelAllAsyncRpc() only takes short
+    // worker mutexes and never joins threads, so this cannot deadlock with the
+    // worker reconnect path or destructor.
+    cancelAllAsyncRpc();
     removeShm(this);
+    clearShmSlotBinding();
     if (socket_.state() != QLocalSocket::UnconnectedState) {
         socket_.disconnectFromServer();
         if (socket_.state() != QLocalSocket::UnconnectedState) {
@@ -1419,9 +1585,17 @@ void WrightKernelClient::disconnectFromKernel() {
         }
     }
     socket_.close();
+    if (socket_.state() != QLocalSocket::UnconnectedState) {
+        socket_.abort();
+    }
     lastKernelNs_ = 0;
     lastRttNs_ = 0;
     clearPingHistory();
+}
+
+void WrightKernelClient::clearShmSlotBinding() {
+    shmBoundSlotId_ = -1;
+    shmBoundSessionId_.clear();
 }
 
 bool WrightKernelClient::isConnected() const {
@@ -1455,7 +1629,8 @@ bool WrightKernelClient::rdeSessionOpen(const QString& actorId, const QString& r
     }
     if (!resp) { err = e; return false; }
     const auto* m = std::get_if<MsgMap>(&resp->data);
-    if (!m || !asBool(mapFind(*m, QStringLiteral("ok")))) { err = asQString(mapFind(*m, QStringLiteral("error"))); return false; }
+    if (!m) { err = QStringLiteral("malformed rde_session_open response"); return false; }
+    if (!asBool(mapFind(*m, QStringLiteral("ok")))) { err = asQString(mapFind(*m, QStringLiteral("error"))); return false; }
     out.sessionId = asQString(mapFind(*m, QStringLiteral("session_id")));
     out.sessionToken = asQString(mapFind(*m, QStringLiteral("session_token")));
     out.actorId = asQString(mapFind(*m, QStringLiteral("actor_id")));
@@ -1469,7 +1644,12 @@ bool WrightKernelClient::rdeSessionOpen(const QString& actorId, const QString& r
         // Operator UI spawning a subordinate session passes attachSlotToSelf=false so the
         // operator's Tier-3 SHM channel is never overwritten by a lower-tier subordinate slot.
         out.shmAttached = attachShmSlot(static_cast<uint16_t>(out.shmSlot), out.sessionToken, timeoutMs);
-        if (!out.shmAttached) err = lastError_;
+        if (out.shmAttached) {
+            shmBoundSlotId_ = out.shmSlot;
+            shmBoundSessionId_ = out.sessionId;
+        } else {
+            err = lastError_;
+        }
     }
     return true;
 }
@@ -1586,6 +1766,19 @@ WrightKernelClient::RdePrincipalRevokeResult WrightKernelClient::rdePrincipalRev
 bool WrightKernelClient::attachShmSlot(uint16_t slotId, const QString& sessionToken, int timeoutMs) {
     QString err;
     int shmFd = -1;
+    auto failSlot = [this, &shmFd](const QString& why) -> bool {
+        lastError_ = why;
+        if (shmFd >= 0) {
+            ::close(shmFd);
+            shmFd = -1;
+        }
+        // A failed slot attach must not retain a previous channel (whose slot identity
+        // may now be stale and whose bearer token is stripped by callRpc). Detach so
+        // the client falls back cleanly to the UDS token path.
+        removeShm(this);
+        clearShmSlotBinding();
+        return false;
+    };
     MsgMap m;
     m.emplace_back(MsgValue::fromStr("method"), MsgValue::fromStr("negotiate_shm"));
     m.emplace_back(MsgValue::fromStr("slot_id"), MsgValue(static_cast<uint64_t>(slotId)));
@@ -1594,15 +1787,14 @@ bool WrightKernelClient::attachShmSlot(uint16_t slotId, const QString& sessionTo
     }
     const auto resp = callUdsRpcWithFd(MsgValue(std::move(m)), timeoutMs, err, shmFd);
     if (!resp) {
-        lastError_ = err;
-        if (shmFd >= 0) ::close(shmFd);
-        return false;
+        return failSlot(err.isEmpty() ? QStringLiteral("negotiate_shm: no response") : err);
     }
     const auto* rm = std::get_if<MsgMap>(&resp->data);
-    if (!rm || !asBool(mapFind(*rm, QStringLiteral("ok"))) || !asBool(mapFind(*rm, QStringLiteral("attached")))) {
-        lastError_ = asQString(mapFind(*rm, QStringLiteral("error")));
-        if (shmFd >= 0) ::close(shmFd);
-        return false;
+    if (!rm) {
+        return failSlot(QStringLiteral("malformed negotiate_shm response"));
+    }
+    if (!asBool(mapFind(*rm, QStringLiteral("ok"))) || !asBool(mapFind(*rm, QStringLiteral("attached")))) {
+        return failSlot(asQString(mapFind(*rm, QStringLiteral("error"))));
     }
     const std::size_t shmBytes = static_cast<std::size_t>(asUint(mapFind(*rm, QStringLiteral("shm_bytes"))));
     const uint32_t reqOff = static_cast<uint32_t>(asUint(mapFind(*rm, QStringLiteral("req_offset"))));
@@ -1613,13 +1805,14 @@ bool WrightKernelClient::attachShmSlot(uint16_t slotId, const QString& sessionTo
     auto chan = std::make_shared<ShmChannel>();
     const bool attached = shmFd >= 0 &&
                           chan->attachFd(shmFd, shmBytes, reqOff, respOff, cap, nextSeq, key, true);
+    // attachFd takes ownership unconditionally (closing on failure); never double-close.
     shmFd = -1;
     if (!attached) {
-        lastError_ = QStringLiteral("failed to attach sealed memfd slot");
-        return false;
+        return failSlot(QStringLiteral("failed to attach sealed memfd slot"));
     }
-    std::lock_guard<std::mutex> lock(g_shmMutex);
-    g_shmChannels[this] = std::move(chan);
+    setShm(this, std::move(chan));
+    clearShmSlotBinding();
+    shmBoundSlotId_ = static_cast<int>(slotId);
     return true;
 }
 
@@ -1628,13 +1821,26 @@ bool WrightKernelClient::rdeSessionClose(const QString& sessionId, int timeoutMs
     const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("rde_session_close")}, {MsgValue::fromStr("session_id"), MsgValue(sessionId)}});
     const auto resp = callRpc(req, timeoutMs, e);
     const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
-    return m && asBool(mapFind(*m, QStringLiteral("ok")));
+    const bool ok = m && asBool(mapFind(*m, QStringLiteral("ok")));
+    if (!shmBoundSessionId_.isEmpty() && shmBoundSessionId_ == sessionId) {
+        // The slot binding belonged to this closed RDE session; drop it so later RPCs
+        // do not strip the bearer token and write into a closed slot arena.
+        removeShm(this);
+        clearShmSlotBinding();
+    }
+    return ok;
 }
 
 bool WrightKernelClient::rdeSessionRevoke(const QString& sessionId, int timeoutMs) {
     QString e;
     const MsgValue req(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("rde_session_revoke")}, {MsgValue::fromStr("session_id"), MsgValue(sessionId)}});
     const auto resp = callRpc(req, timeoutMs, e);
+    if (!shmBoundSessionId_.isEmpty() && shmBoundSessionId_ == sessionId) {
+        // Revocation tears down the slot on the daemon side; detach locally regardless of
+        // the reply so callers immediately fall back to UDS instead of timing out on SHM.
+        removeShm(this);
+        clearShmSlotBinding();
+    }
     const auto* m = resp ? std::get_if<MsgMap>(&resp->data) : nullptr;
     if (!m) {
         lastError_ = e.isEmpty() ? QStringLiteral("rde_session_revoke: no response") : e;
@@ -1777,8 +1983,9 @@ bool WrightKernelClient::attachShmFd(int fd, std::size_t ringBytes, uint32_t req
     }
     auto chan = std::make_shared<ShmChannel>();
     if (!chan->attachFd(fd, ringBytes, reqOffset, respOffset, slotPayloadCap, nextSeq, key, slotChannel)) return false;
-    std::lock_guard<std::mutex> lock(g_shmMutex);
-    g_shmChannels[this] = std::move(chan);
+    setShm(this, std::move(chan));
+    // Direct fd attachment has no RDE session binding; replace any stale session tracking.
+    clearShmSlotBinding();
     return true;
 }
 
@@ -1793,8 +2000,14 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
     const MsgValue& request,
     int timeoutMs,
     QString& errOut,
-    const std::atomic<bool>* cancelFlag) {
-    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+    const std::atomic<bool>* cancelFlag,
+    const std::atomic<bool>* cancelAllFlag) {
+    const auto isCancelled = [cancelFlag, cancelAllFlag]() {
+        return (cancelFlag && cancelFlag->load(std::memory_order_acquire)) ||
+               (cancelAllFlag && cancelAllFlag->load(std::memory_order_acquire));
+    };
+    const bool cancellable = cancelFlag != nullptr || cancelAllFlag != nullptr;
+    if (isCancelled()) {
         errOut = QStringLiteral("CANCELLED");
         return std::nullopt;
     }
@@ -1843,7 +2056,7 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
         return std::nullopt;
     }
     while (socket_.bytesToWrite() > 0) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        if (isCancelled()) {
             errOut = QStringLiteral("CANCELLED");
             return std::nullopt;
         }
@@ -1852,7 +2065,7 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
             errOut = QStringLiteral("timed out writing RPC frame (%1 ms)").arg(timeoutMs);
             return std::nullopt;
         }
-        const int slice = cancelFlag ? std::min(rem, 50) : rem;
+        const int slice = cancellable ? std::min(rem, 50) : rem;
         if (!socket_.waitForBytesWritten(slice) && remainingMs() <= 0) {
             errOut = QStringLiteral("timed out writing RPC frame (%1 ms)").arg(timeoutMs);
             return std::nullopt;
@@ -1861,7 +2074,7 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
 
     QByteArray rx;
     while (rx.size() < 4) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        if (isCancelled()) {
             errOut = QStringLiteral("CANCELLED");
             return std::nullopt;
         }
@@ -1871,9 +2084,9 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
                 errOut = QStringLiteral("timed out waiting for frame header: ") + socket_.errorString();
                 return std::nullopt;
             }
-            const int slice = cancelFlag ? std::min(rem, 50) : rem;
+            const int slice = cancellable ? std::min(rem, 50) : rem;
             if (!socket_.waitForReadyRead(slice) && !socket_.bytesAvailable()) {
-                if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                if (isCancelled()) {
                     errOut = QStringLiteral("CANCELLED");
                     return std::nullopt;
                 }
@@ -1897,7 +2110,7 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
         return std::nullopt;
     }
     while (static_cast<uint32_t>(rx.size()) < 4u + bodyLen) {
-        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        if (isCancelled()) {
             errOut = QStringLiteral("CANCELLED");
             return std::nullopt;
         }
@@ -1907,9 +2120,9 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpc(
                 errOut = QStringLiteral("timed out reading response payload: ") + socket_.errorString();
                 return std::nullopt;
             }
-            const int slice = cancelFlag ? std::min(rem, 50) : rem;
+            const int slice = cancellable ? std::min(rem, 50) : rem;
             if (!socket_.waitForReadyRead(slice) && !socket_.bytesAvailable()) {
-                if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+                if (isCancelled()) {
                     errOut = QStringLiteral("CANCELLED");
                     return std::nullopt;
                 }
@@ -1975,6 +2188,20 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpcWithFd(
         errOut = QStringLiteral("socket has no raw descriptor");
         return std::nullopt;
     }
+    // RAII framing guard: `recvmsg` reads directly from the descriptor, so any
+    // abort/timeout after bytes are sent would leave an unread reply queued on
+    // the stream. Abort the socket on every non-success path to prevent that
+    // late reply from desynchronizing a later RPC.
+    struct RawFramingGuard {
+        QLocalSocket& sock;
+        bool armed{true};
+        ~RawFramingGuard() {
+            if (armed) {
+                sock.abort();
+            }
+        }
+        void disarm() { armed = false; }
+    } rawGuard{socket_};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeoutMs));
     auto remainingMs = [&deadline]() -> int {
         const auto now = std::chrono::steady_clock::now();
@@ -1994,15 +2221,21 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpcWithFd(
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            const int rem = remainingMs();
-            if (rem <= 0) {
-                errOut = QStringLiteral("timed out writing RPC frame (%1 ms)").arg(timeoutMs);
-                return std::nullopt;
-            }
             pollfd pfd{};
             pfd.fd = static_cast<int>(rawFd);
             pfd.events = POLLOUT;
-            if (::poll(&pfd, 1, rem) <= 0) {
+            int prc = 0;
+            for (;;) {
+                const int rem = remainingMs();
+                if (rem <= 0) {
+                    errOut = QStringLiteral("timed out writing RPC frame (%1 ms)").arg(timeoutMs);
+                    return std::nullopt;
+                }
+                prc = ::poll(&pfd, 1, rem);
+                if (prc < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (prc <= 0) {
                 errOut = QStringLiteral("timed out writing RPC frame (%1 ms)").arg(timeoutMs);
                 return std::nullopt;
             }
@@ -2014,7 +2247,6 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpcWithFd(
 
     QByteArray rx;
     rx.reserve(256);
-    uint32_t expectedTotal = 0;
     uint8_t buf[512];
     alignas(cmsghdr) uint8_t cbuf[64];
     auto fail = [&receivedFd, &errOut](const QString& why) -> std::optional<MsgValue> {
@@ -2025,33 +2257,7 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpcWithFd(
         errOut = why;
         return std::nullopt;
     };
-
-    for (;;) {
-        const int rem = remainingMs();
-        if (rem <= 0) {
-            return fail(QStringLiteral("timed out waiting for RPC response (%1 ms)").arg(timeoutMs));
-        }
-        pollfd pfd{};
-        pfd.fd = static_cast<int>(rawFd);
-        pfd.events = POLLIN;
-        const int prc = ::poll(&pfd, 1, rem);
-        if (prc < 0 && errno == EINTR) continue;
-        if (prc <= 0) {
-            return fail(QStringLiteral("timed out waiting for RPC response (%1 ms)").arg(timeoutMs));
-        }
-        iovec iov{};
-        iov.iov_base = buf;
-        iov.iov_len = sizeof(buf);
-        msghdr msg{};
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cbuf;
-        msg.msg_controllen = sizeof(cbuf);
-        const ssize_t n = ::recvmsg(static_cast<int>(rawFd), &msg, MSG_CMSG_CLOEXEC);
-        if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            return fail(QStringLiteral("socket read failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno))));
-        }
+    auto drainReceivedControl = [&receivedFd](msghdr& msg) -> bool {
         for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
             if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
                 const std::size_t dataLen =
@@ -2069,28 +2275,73 @@ std::optional<MsgValue> WrightKernelClient::callUdsRpcWithFd(
                 }
             }
         }
+        // MSG_CTRUNC means the ancillary fd list was truncated by the control buffer:
+        // fail closed so callers close collected fds and framing aborts the socket.
+        return (msg.msg_flags & MSG_CTRUNC) == 0;
+    };
+
+    uint32_t expectedTotal = 0;
+    for (;;) {
+        const std::size_t target = expectedTotal == 0 ? 4u : static_cast<std::size_t>(expectedTotal);
+        if (static_cast<std::size_t>(rx.size()) >= target) {
+            if (expectedTotal == 0) {
+                const uint32_t bodyLen = readU32BE(reinterpret_cast<const uint8_t*>(rx.constData()));
+                if (bodyLen > kMaxFrameBytes) {
+                    return fail(QStringLiteral("response frame exceeds max size"));
+                }
+                expectedTotal = 4u + bodyLen;
+                continue;
+            }
+            break;
+        }
+        const std::size_t need = target - static_cast<std::size_t>(rx.size());
+        pollfd pfd{};
+        pfd.fd = static_cast<int>(rawFd);
+        pfd.events = POLLIN;
+        int prc = 0;
+        for (;;) {
+            const int rem = remainingMs();
+            if (rem <= 0) {
+                return fail(QStringLiteral("timed out waiting for RPC response (%1 ms)").arg(timeoutMs));
+            }
+            prc = ::poll(&pfd, 1, rem);
+            if (prc < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (prc <= 0) {
+            return fail(QStringLiteral("timed out waiting for RPC response (%1 ms)").arg(timeoutMs));
+        }
+        iovec iov{};
+        iov.iov_base = buf;
+        // Never request more bytes than this frame still needs: any coalesced trailing
+        // bytes remain queued on the socket, keeping the stream framed for the next RPC.
+        iov.iov_len = std::min(need, sizeof(buf));
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        const ssize_t n = ::recvmsg(static_cast<int>(rawFd), &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return fail(QStringLiteral("socket read failed: %1").arg(QString::fromLocal8Bit(std::strerror(errno))));
+        }
+        if (!drainReceivedControl(msg)) {
+            return fail(QStringLiteral("truncated ancillary data (MSG_CTRUNC) on RPC response"));
+        }
         if (n == 0) {
             return fail(QStringLiteral("socket closed while reading response"));
         }
         rx.append(reinterpret_cast<const char*>(buf), static_cast<qsizetype>(n));
-        if (expectedTotal == 0 && rx.size() >= 4) {
-            const uint32_t bodyLen = readU32BE(reinterpret_cast<const uint8_t*>(rx.constData()));
-            if (bodyLen > kMaxFrameBytes) {
-                return fail(QStringLiteral("response frame exceeds max size"));
-            }
-            expectedTotal = 4u + bodyLen;
-        }
-        if (expectedTotal > 0 && static_cast<uint32_t>(rx.size()) >= expectedTotal) {
-            break;
-        }
     }
-    auto decoded = decodeFrame(rx.left(static_cast<qsizetype>(expectedTotal)));
+    auto decoded = decodeFrame(rx);
     if (!decoded) {
         return fail(QStringLiteral("invalid MessagePack response frame"));
     }
     if (const auto* m = std::get_if<MsgMap>(&decoded->data)) {
         lastKernelNs_ = asUint(mapFind(*m, QStringLiteral("kernel_ns")));
     }
+    rawGuard.disarm();
     return decoded;
 }
 
@@ -2126,6 +2377,7 @@ std::optional<MsgValue> WrightKernelClient::callRpc(const MsgValue& request, int
                 }
             } else if (errOut == QStringLiteral("kernel SHM shutdown")) {
                 removeShm(this);
+                clearShmSlotBinding();
             } else {
                 return std::nullopt;
             }
@@ -2145,13 +2397,34 @@ uint64_t WrightKernelClient::enqueueAsyncRpc(
     std::shared_ptr<std::atomic<bool>> cancelFlag,
     QObject* receiver,
     std::function<void(std::optional<MsgValue>, QString)> callback) {
+    return enqueueAsyncRpcOn(
+        *asyncWorker_, request, timeoutMs, std::move(cancelFlag), receiver, std::move(callback));
+}
+
+uint64_t WrightKernelClient::enqueueFastAsyncRpc(
+    const MsgValue& request,
+    int timeoutMs,
+    std::shared_ptr<std::atomic<bool>> cancelFlag,
+    QObject* receiver,
+    std::function<void(std::optional<MsgValue>, QString)> callback) {
+    return enqueueAsyncRpcOn(
+        *fastAsyncWorker_, request, timeoutMs, std::move(cancelFlag), receiver, std::move(callback));
+}
+
+uint64_t WrightKernelClient::enqueueAsyncRpcOn(
+    AsyncWorkerState& worker,
+    const MsgValue& request,
+    int timeoutMs,
+    std::shared_ptr<std::atomic<bool>> cancelFlag,
+    QObject* receiver,
+    std::function<void(std::optional<MsgValue>, QString)> callback) {
     const uint64_t reqId = nextAsyncReqId_.fetch_add(1, std::memory_order_relaxed);
-    asyncWorker_->startIfNeeded(socketPath_, sessionToken_);
+    worker.startIfNeeded(socketPath_, sessionToken_);
     {
-        std::lock_guard<std::mutex> lk(asyncWorker_->mu);
-        asyncWorker_->targetSocketPath = socketPath_;
-        asyncWorker_->sessionToken = sessionToken_;
-        if (asyncWorker_->queue.size() >= kMaxPendingAsyncRpc) {
+        std::lock_guard<std::mutex> lk(worker.mu);
+        worker.targetSocketPath = socketPath_;
+        worker.sessionToken = sessionToken_;
+        if (worker.queue.size() >= kMaxPendingAsyncRpc) {
             if (receiver && callback) {
                 QPointer<QObject> rec(receiver);
                 QMetaObject::invokeMethod(
@@ -2175,34 +2448,92 @@ uint64_t WrightKernelClient::enqueueAsyncRpc(
         task.request = request;
         task.timeoutMs = std::max(1, timeoutMs);
         task.cancelFlag = std::move(cancelFlag);
+        task.cancelState = std::make_shared<std::atomic<bool>>(false);
         task.receiverAlive = std::move(alive);
         task.receiver = QPointer<QObject>(receiver);
         task.callback = std::move(callback);
         task.enqueuedAt = std::chrono::steady_clock::now();
-        asyncWorker_->queue.push_back(std::move(task));
+        task.connectionEpoch = connectionEpoch_ ? connectionEpoch_->load(std::memory_order_acquire) : 0;
+        task.workerGeneration = worker.generation;
+        worker.queue.push_back(std::move(task));
     }
-    asyncWorker_->cv.notify_one();
+    worker.cv.notify_one();
     return reqId;
 }
 
-void WrightKernelClient::cancelAllAsyncRpc() {
-    if (!asyncWorker_) return;
+std::size_t WrightKernelClient::cancelAllAsyncRpc() {
+    // Owning-thread serialization assumption: callers enqueue and cancel from the same
+    // UI thread. Holding both worker mutexes while advancing the generation makes the
+    // epoch bump and the queued/in-flight snapshot atomic with respect to worker pop,
+    // clear, and enqueue bookkeeping.
+    std::size_t cancelled = 0;
     std::deque<AsyncRpcTask> dropped;
-    {
-        std::lock_guard<std::mutex> lk(asyncWorker_->mu);
-        dropped = std::move(asyncWorker_->queue);
+    if (asyncWorker_ && fastAsyncWorker_) {
+        std::unique_lock<std::mutex> lkAsync(asyncWorker_->mu, std::defer_lock);
+        std::unique_lock<std::mutex> lkFast(fastAsyncWorker_->mu, std::defer_lock);
+        std::lock(lkAsync, lkFast);
+        if (connectionEpoch_) {
+            connectionEpoch_->fetch_add(1, std::memory_order_acq_rel);
+        }
+        auto cancelWorkerLocked = [&cancelled, &dropped](AsyncWorkerState* w) {
+            if (!w) return;
+            ++w->generation;
+            if (auto& inFlight = w->inFlightCancel) {
+                // Snapshot/clear in-flight bookkeeping under the lock so repeated
+                // cancelAllAsyncRpc calls cannot double-count the same task while the
+                // worker still observes cancellation through its local cancelState.
+                const bool alreadyCancelled = inFlight->exchange(true, std::memory_order_acq_rel);
+                if (!alreadyCancelled) {
+                    ++cancelled;
+                }
+                inFlight.reset();
+                w->inFlightRequestId = 0;
+            }
+            cancelled += w->queue.size();
+            for (auto& t : w->queue) {
+                dropped.push_back(std::move(t));
+            }
+            w->queue.clear();
+        };
+        cancelWorkerLocked(asyncWorker_.get());
+        cancelWorkerLocked(fastAsyncWorker_.get());
+    } else {
+        if (connectionEpoch_) {
+            connectionEpoch_->fetch_add(1, std::memory_order_acq_rel);
+        }
     }
+    // Deliver explicit CANCELLED completions asynchronously (never synchronously and
+    // never while holding worker->mu) so receivers such as PtyWritePump::inFlight_
+    // and TerminalDiagnosticsController::pollInFlight_ always clear their latches.
     for (auto& t : dropped) {
+        if (t.cancelState) {
+            t.cancelState->store(true, std::memory_order_release);
+        }
         if (t.cancelFlag) {
             t.cancelFlag->store(true, std::memory_order_release);
         }
+        postAsyncCallbackToMainThread(
+            std::move(t.receiverAlive),
+            std::move(t.receiver),
+            std::move(t.callback),
+            std::nullopt,
+            QStringLiteral("CANCELLED"),
+            connectionEpoch_,
+            t.connectionEpoch);
     }
+    return cancelled;
 }
 
 std::size_t WrightKernelClient::pendingAsyncRpcCount() const {
-    if (!asyncWorker_) return 0;
-    std::lock_guard<std::mutex> lk(asyncWorker_->mu);
-    return asyncWorker_->queue.size();
+    std::size_t pending = 0;
+    auto countQueue = [&pending](AsyncWorkerState* w) {
+        if (!w) return;
+        std::lock_guard<std::mutex> lk(w->mu);
+        pending += w->queue.size();
+    };
+    countQueue(asyncWorker_.get());
+    countQueue(fastAsyncWorker_.get());
+    return pending;
 }
 
 PingResult WrightKernelClient::parsePingResponse(const std::optional<MsgValue>& resp, const QString& err) {
@@ -6483,6 +6814,7 @@ static WrightKernelClient::SwarmPipelineRunResult decodeSwarmRunMap(
                 ti.taskId = asQString(mapFind(*tm, QStringLiteral("task_id")));
                 ti.name = asQString(mapFind(*tm, QStringLiteral("name")));
                 ti.actorId = asQString(mapFind(*tm, QStringLiteral("actor_id")));
+                ti.dependsOn = parseStringList(mapFind(*tm, QStringLiteral("depends_on")));
                 ti.role = asQString(mapFind(*tm, QStringLiteral("role")));
                 ti.kind = asQString(mapFind(*tm, QStringLiteral("kind")));
                 ti.thermalWeight = static_cast<uint32_t>(asUint(mapFind(*tm, QStringLiteral("thermal_weight"))));
@@ -8306,6 +8638,339 @@ WrightKernelClient::ToolsInventoryResult WrightKernelClient::toolsInventorySearc
     return res;
 }
 
+namespace {
+
+// Default async deadlines: compliance_status is a Tier 0 read; the evidence pack is a
+// Tier 3 operation that may hash and persist a bundle before answering.
+constexpr int kComplianceStatusTimeoutMs = 8000;
+constexpr int kComplianceEvidencePackTimeoutMs = 30000;
+
+bool readRequiredStringField(
+    const MsgMap& m,
+    const char* key,
+    QString& out,
+    QString& err,
+    const char* context) {
+    const MsgValue* v = mapFind(m, QString::fromLatin1(key));
+    if (!v) {
+        err = QStringLiteral("missing '%1' in %2 response")
+                  .arg(QString::fromLatin1(key), QString::fromLatin1(context));
+        return false;
+    }
+    const auto* s = std::get_if<QString>(&v->data);
+    if (!s) {
+        err = QStringLiteral("malformed '%1' in %2 response (expected string)")
+                  .arg(QString::fromLatin1(key), QString::fromLatin1(context));
+        return false;
+    }
+    out = *s;
+    return true;
+}
+
+bool readRequiredUintField(
+    const MsgMap& m,
+    const char* key,
+    uint64_t& out,
+    QString& err,
+    const char* context) {
+    const MsgValue* v = mapFind(m, QString::fromLatin1(key));
+    if (!v) {
+        err = QStringLiteral("missing '%1' in %2 response")
+                  .arg(QString::fromLatin1(key), QString::fromLatin1(context));
+        return false;
+    }
+    if (const auto* u = std::get_if<uint64_t>(&v->data)) {
+        out = *u;
+        return true;
+    }
+    if (const auto* i = std::get_if<int64_t>(&v->data); i && *i >= 0) {
+        out = static_cast<uint64_t>(*i);
+        return true;
+    }
+    err = QStringLiteral("malformed '%1' in %2 response (expected non-negative integer)")
+              .arg(QString::fromLatin1(key), QString::fromLatin1(context));
+    return false;
+}
+
+bool readOptionalBoolField(
+    const MsgMap& m,
+    const char* key,
+    bool& out,
+    QString& err,
+    const char* context) {
+    const MsgValue* v = mapFind(m, QString::fromLatin1(key));
+    if (!v) {
+        out = false;  // Absence is reported as explicit false, never as success.
+        return true;
+    }
+    if (const auto* b = std::get_if<bool>(&v->data)) {
+        out = *b;
+        return true;
+    }
+    err = QStringLiteral("malformed '%1' in %2 response (expected boolean)")
+              .arg(QString::fromLatin1(key), QString::fromLatin1(context));
+    return false;
+}
+
+/// Validates the common ok/error envelope. Returns the response map only for ok=true;
+/// otherwise fills `errOut` with a transport, envelope or kernel error.
+const MsgMap* beginComplianceResponse(
+    const std::optional<MsgValue>& resp,
+    const QString& transportErr,
+    const char* methodName,
+    QString& errOut) {
+    if (!resp) {
+        errOut = transportErr.isEmpty()
+                     ? QStringLiteral("no %1 response").arg(QString::fromLatin1(methodName))
+                     : transportErr;
+        return nullptr;
+    }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) {
+        errOut = QStringLiteral("malformed %1 response").arg(QString::fromLatin1(methodName));
+        return nullptr;
+    }
+    errOut = asQString(mapFind(*m, QStringLiteral("error")));
+    bool okVal = false;
+    if (!asRequiredBool(mapFind(*m, QStringLiteral("ok")), okVal)) {
+        if (errOut.isEmpty()) {
+            errOut = QStringLiteral("missing 'ok' boolean in %1 response")
+                        .arg(QString::fromLatin1(methodName));
+        }
+        return nullptr;
+    }
+    if (!okVal) {
+        if (errOut.isEmpty()) {
+            errOut = QStringLiteral("%1 returned ok=false").arg(QString::fromLatin1(methodName));
+        }
+        return nullptr;
+    }
+    return m;
+}
+
+ComplianceStatusResult parseComplianceStatusResponse(
+    const std::optional<MsgValue>& resp,
+    const QString& transportErr) {
+    ComplianceStatusResult res;
+    const MsgMap* m = beginComplianceResponse(resp, transportErr, "compliance_status", res.error);
+    if (!m) {
+        return res;
+    }
+    const MsgValue* controlsVal = mapFind(*m, QStringLiteral("controls"));
+    const auto* controls = controlsVal ? std::get_if<MsgArray>(&controlsVal->data) : nullptr;
+    if (!controls) {
+        res.error = QStringLiteral("missing 'controls' array in compliance_status response");
+        return res;
+    }
+    res.controls.reserve(controls->size());
+    for (std::size_t i = 0; i < controls->size(); ++i) {
+        const auto* cm = std::get_if<MsgMap>(&(*controls)[i].data);
+        if (!cm) {
+            res.error = QStringLiteral("malformed controls[%1] in compliance_status response (expected object)")
+                            .arg(static_cast<qulonglong>(i));
+            res.controls.clear();
+            return res;
+        }
+        ComplianceControlInfo info;
+        if (!readRequiredStringField(*cm, "id", info.id, res.error, "compliance_status controls") ||
+            !readRequiredStringField(*cm, "framework", info.framework, res.error, "compliance_status controls") ||
+            !readRequiredStringField(*cm, "title", info.title, res.error, "compliance_status controls") ||
+            !readRequiredStringField(*cm, "state", info.state, res.error, "compliance_status controls") ||
+            !readRequiredStringField(*cm, "evidence", info.evidence, res.error, "compliance_status controls")) {
+            res.controls.clear();
+            return res;
+        }
+        res.controls.push_back(std::move(info));
+    }
+    const MsgValue* auditVal = mapFind(*m, QStringLiteral("audit"));
+    const auto* audit = auditVal ? std::get_if<MsgMap>(&auditVal->data) : nullptr;
+    if (!audit) {
+        res.error = QStringLiteral("missing 'audit' object in compliance_status response");
+        return res;
+    }
+    if (!readRequiredStringField(*audit, "head", res.auditHead, res.error, "compliance_status audit") ||
+        !readRequiredStringField(*audit, "anchor", res.auditAnchor, res.error, "compliance_status audit") ||
+        !readRequiredUintField(*audit, "records", res.auditRecords, res.error, "compliance_status audit") ||
+        !readRequiredUintField(*audit, "retained", res.auditRetained, res.error, "compliance_status audit") ||
+        !readRequiredUintField(*audit, "cap", res.auditCap, res.error, "compliance_status audit") ||
+        !readOptionalBoolField(*audit, "verified", res.auditVerified, res.error, "compliance_status audit") ||
+        !readOptionalBoolField(*audit, "persisted", res.auditPersisted, res.error, "compliance_status audit")) {
+        return res;
+    }
+    if (!readRequiredUintField(*m, "generated_epoch_ms", res.generatedEpochMs, res.error, "compliance_status")) {
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+ComplianceEvidenceResult parseComplianceEvidenceResponse(
+    const std::optional<MsgValue>& resp,
+    const QString& transportErr) {
+    ComplianceEvidenceResult res;
+    const MsgMap* m =
+        beginComplianceResponse(resp, transportErr, "compliance_evidence_pack", res.error);
+    if (!m) {
+        return res;
+    }
+    if (!readRequiredStringField(*m, "artifact_id", res.artifactId, res.error, "compliance_evidence_pack") ||
+        !readRequiredUintField(*m, "revision", res.revision, res.error, "compliance_evidence_pack") ||
+        !readRequiredStringField(*m, "head", res.head, res.error, "compliance_evidence_pack")) {
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+}  // namespace
+
+std::shared_ptr<std::atomic<bool>> WrightKernelClient::armComplianceAsync(
+    QObject* receiver,
+    const QString& workspaceRoot,
+    bool evidencePack) {
+    pruneComplianceAsyncPending();
+    auto it = complianceAsyncPending_.find(receiver);
+    if (it != complianceAsyncPending_.end() && it->receiver.data() != receiver) {
+        it = complianceAsyncPending_.erase(it);  // stale entry: receiver address was reused
+    }
+    if (it == complianceAsyncPending_.end()) {
+        ComplianceAsyncPending pending;
+        pending.receiver = receiver;
+        pending.workspaceRoot = workspaceRoot;
+        it = complianceAsyncPending_.insert(receiver, std::move(pending));
+    }
+    auto cancelOp = [](ComplianceAsyncOp& op) {
+        if (op.cancel) {
+            op.cancel->store(true, std::memory_order_release);
+        }
+        if (op.destroyConn) {
+            QObject::disconnect(op.destroyConn);
+        }
+        op = ComplianceAsyncOp{};
+    };
+    if (it->workspaceRoot != workspaceRoot) {
+        // Workspace changed: results for the previous root are stale for both kinds.
+        cancelOp(it->status);
+        cancelOp(it->pack);
+        it->workspaceRoot = workspaceRoot;
+    }
+    auto& op = evidencePack ? it->pack : it->status;
+    // A newer request of the same kind supersedes the older one.
+    cancelOp(op);
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    op.cancel = cancelFlag;
+    // Weak receiver lifetime: same destroyed-connection idiom as enqueueAsyncRpc.
+    // The connection is tracked and released once this request settles.
+    op.destroyConn = QObject::connect(receiver, &QObject::destroyed, receiver, [cancelFlag]() {
+        cancelFlag->store(true, std::memory_order_release);
+    });
+    return cancelFlag;
+}
+
+void WrightKernelClient::finishComplianceAsync(
+    QObject* receiver,
+    bool evidencePack,
+    const std::shared_ptr<std::atomic<bool>>& cancelFlag) {
+    if (!receiver) {
+        return;
+    }
+    auto it = complianceAsyncPending_.find(receiver);
+    if (it == complianceAsyncPending_.end() || it->receiver.data() != receiver) {
+        return;
+    }
+    auto& op = evidencePack ? it->pack : it->status;
+    if (op.cancel == cancelFlag) {
+        if (op.destroyConn) {
+            QObject::disconnect(op.destroyConn);
+        }
+        op = ComplianceAsyncOp{};
+    }
+    if (!it->status.cancel && !it->pack.cancel) {
+        complianceAsyncPending_.erase(it);
+    }
+}
+
+void WrightKernelClient::pruneComplianceAsyncPending() {
+    for (auto it = complianceAsyncPending_.begin(); it != complianceAsyncPending_.end();) {
+        if (it->receiver.isNull() || (!it->status.cancel && !it->pack.cancel)) {
+            // Stale receiver or settled request: release any surviving connections.
+            if (it->status.destroyConn) {
+                QObject::disconnect(it->status.destroyConn);
+            }
+            if (it->pack.destroyConn) {
+                QObject::disconnect(it->pack.destroyConn);
+            }
+            it = complianceAsyncPending_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void WrightKernelClient::complianceStatusAsync(
+    const QString& workspaceRoot,
+    QObject* receiver,
+    std::function<void(ComplianceStatusResult)> callback) {
+    if (!receiver || !callback) {
+        return;  // No delivery target: the weak-receiver contract would drop the callback.
+    }
+    const auto cancelFlag = armComplianceAsync(receiver, workspaceRoot, false);
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("compliance_status")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    QPointer<WrightKernelClient> weakSelf(this);
+    (void)enqueueAsyncRpc(
+        MsgValue(std::move(req)),
+        kComplianceStatusTimeoutMs,
+        cancelFlag,
+        receiver,
+        [weakSelf,
+         receiverKey = QPointer<QObject>(receiver),
+         cancelFlag,
+         callback = std::move(callback)](std::optional<MsgValue> respOpt, QString err) mutable {
+            if (weakSelf) {
+                weakSelf->finishComplianceAsync(receiverKey.data(), false, cancelFlag);
+            }
+            ComplianceStatusResult out = parseComplianceStatusResponse(respOpt, err);
+            if (callback) {
+                callback(std::move(out));
+            }
+        });
+}
+
+void WrightKernelClient::complianceEvidencePackAsync(
+    const QString& workspaceRoot,
+    QObject* receiver,
+    std::function<void(ComplianceEvidenceResult)> callback) {
+    if (!receiver || !callback) {
+        return;
+    }
+    const auto cancelFlag = armComplianceAsync(receiver, workspaceRoot, true);
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("compliance_evidence_pack")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    };
+    QPointer<WrightKernelClient> weakSelf(this);
+    (void)enqueueAsyncRpc(
+        MsgValue(std::move(req)),
+        kComplianceEvidencePackTimeoutMs,
+        cancelFlag,
+        receiver,
+        [weakSelf,
+         receiverKey = QPointer<QObject>(receiver),
+         cancelFlag,
+         callback = std::move(callback)](std::optional<MsgValue> respOpt, QString err) mutable {
+            if (weakSelf) {
+                weakSelf->finishComplianceAsync(receiverKey.data(), true, cancelFlag);
+            }
+            ComplianceEvidenceResult out = parseComplianceEvidenceResponse(respOpt, err);
+            if (callback) {
+                callback(std::move(out));
+            }
+        });
+}
+
 WrightKernelClient::MdeSimpleResult WrightKernelClient::ossTargetRegister(
     const QString& workspaceRoot,
     const QString& targetId,
@@ -9595,6 +10260,9 @@ WrightKernelClient::ReceiptChainRpcResult WrightKernelClient::ossAuditVerifyChai
 }  // namespace wright::ipc
 
 #ifdef WRIGHT_IPC_TEST_MAIN
+#include <csignal>
+#include <signal.h>
+#include <sys/time.h>
 namespace {
 
 uint64_t percentileU64(std::vector<uint64_t> vals, double pct) {
@@ -10755,6 +11423,813 @@ bool testH4ShmTimeoutNoHang() {
     return true;
 }
 
+// CDRM-R6: cancelAllAsyncRpc must deliver exactly one explicit CANCELLED completion
+// for every queued task (never silently drop), clear pending count synchronously,
+// respect receiver lifetime, and leave the worker lane usable afterwards.
+bool runAsyncCancelContractTest(const QString& sockPath) {
+    using namespace wright::ipc;
+    if (QCoreApplication::instance() == nullptr) return false;
+    WrightKernelClient cli;
+    if (!cli.connectToKernel(sockPath, 3000, false)) {
+        std::cerr << "FAIL async-cancel: connect failed: " << cli.lastError().toStdString() << "\n";
+        return false;
+    }
+    QObject recv;
+    std::atomic<int> calls{0};
+    std::atomic<int> cancelled{0};
+    std::atomic<int> okResults{0};
+    std::atomic<int> otherFailures{0};
+    constexpr int kTasks = 40;
+    const auto pingRequest = []() {
+        return MsgValue(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("ping")}});
+    };
+    for (int i = 0; i < kTasks; ++i) {
+        cli.enqueueAsyncRpc(
+            pingRequest(),
+            5000,
+            nullptr,
+            &recv,
+            [&](std::optional<MsgValue> r, QString err) {
+                const int n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                (void)n;
+                if (!r && err == QStringLiteral("CANCELLED")) {
+                    cancelled.fetch_add(1, std::memory_order_relaxed);
+                } else if (r) {
+                    okResults.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    otherFailures.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+    }
+    const std::size_t queuedBefore = cli.pendingAsyncRpcCount();
+    const std::size_t reported = cli.cancelAllAsyncRpc();
+    const std::size_t queuedAfter = cli.pendingAsyncRpcCount();
+    if (queuedAfter != 0 || queuedBefore > static_cast<std::size_t>(kTasks) ||
+        reported > static_cast<std::size_t>(kTasks)) {
+        std::cerr << "FAIL async-cancel: queue accounting before=" << queuedBefore
+                  << " after=" << queuedAfter << " reported=" << reported << "\n";
+        return false;
+    }
+    QElapsedTimer wait;
+    wait.start();
+    while (calls.load() < kTasks && wait.elapsed() < 3000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    QElapsedTimer settle;
+    settle.start();
+    while (settle.elapsed() < 50) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    if (calls.load() != kTasks || cancelled.load() + okResults.load() != kTasks ||
+        otherFailures.load() != 0) {
+        std::cerr << "FAIL async-cancel: callbacks=" << calls.load()
+                  << " cancelled=" << cancelled.load() << " ok=" << okResults.load()
+                  << " other=" << otherFailures.load() << "\n";
+        return false;
+    }
+    std::atomic<bool> recovered{false};
+    std::atomic<bool> recoveredOk{false};
+    cli.enqueueAsyncRpc(
+        pingRequest(),
+        5000,
+        nullptr,
+        &recv,
+        [&](std::optional<MsgValue> r, QString e) {
+            if (r) {
+                const PingResult p = WrightKernelClient::parsePingResponse(r, e);
+                if (p.ok) recoveredOk.store(true, std::memory_order_relaxed);
+            }
+            recovered.store(true, std::memory_order_release);
+        });
+    wait.restart();
+    while (!recovered.load(std::memory_order_acquire) && wait.elapsed() < 3000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    if (!recovered.load() || !recoveredOk.load()) {
+        std::cerr << "FAIL async-cancel: post-cancel worker lane did not recover\n";
+        return false;
+    }
+    std::atomic<int> deadCalls{0};
+    auto* dead = new QObject();
+    for (int i = 0; i < 4; ++i) {
+        cli.enqueueAsyncRpc(
+            pingRequest(),
+            5000,
+            nullptr,
+            dead,
+            [&](std::optional<MsgValue>, QString) {
+                deadCalls.fetch_add(1, std::memory_order_relaxed);
+            });
+    }
+    delete dead;
+    (void)cli.cancelAllAsyncRpc();
+    wait.restart();
+    while (wait.elapsed() < 100) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    if (deadCalls.load() != 0) {
+        std::cerr << "FAIL async-cancel: callback fired for destroyed receiver\n";
+        return false;
+    }
+    cli.disconnectFromKernel();
+    std::cout << "PASS async-cancel: queued_before=" << queuedBefore << " reported=" << reported
+              << " callbacks=" << kTasks << " cancelled=" << cancelled.load()
+              << " ok=" << okResults.load() << " post_cancel_ok=1 receiver_guard=1\n";
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// F7 (M1 remediation) regression tests: kernel_client C2-07/10/20/22/23/24.
+// Test-only; uses existing anonymous-namespace seams (ShmChannel, findShm) and
+// local AF_UNIX fake servers in isolated /tmp sandboxes. No daemon needed for
+// the ShmChannel/UDS framing tests; slot-lifecycle and cancel tests use the
+// live test socket passed via --socket.
+// ---------------------------------------------------------------------------
+
+int makeF7SealedArena(const char* name, std::size_t ringBytes, uint32_t reqOff, uint32_t respOff,
+                      uint32_t payloadCap) {
+    const int fd = ::memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return -1;
+    if (::ftruncate(fd, static_cast<off_t>(ringBytes)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    void* mem = ::mmap(nullptr, ringBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) {
+        ::close(fd);
+        return -1;
+    }
+    std::memset(mem, 0,
+                std::min<std::size_t>(ringBytes, sizeof(wright::ipc::ShmGlobalHeader) + 4096u));
+    auto* hdr = reinterpret_cast<wright::ipc::ShmGlobalHeader*>(mem);
+    hdr->magic = wright::ipc::kShmMagic;
+    hdr->version = wright::ipc::kShmVersion;
+    hdr->req_offset = reqOff;
+    hdr->resp_offset = respOff;
+    hdr->slot_payload_cap = payloadCap;
+    ::munmap(mem, ringBytes);
+    constexpr int kSeals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+    if (::fcntl(fd, F_ADD_SEALS, kSeals) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int f7CountOpenFds() {
+    int n = 0;
+    std::error_code ec;
+    std::filesystem::directory_iterator it("/proc/self/fd", ec);
+    if (ec) return -1;
+    const std::filesystem::directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) return -1;
+        ++n;
+    }
+    return n;
+}
+
+struct F7UdsFakeServer {
+    M10aSandbox sb;
+    std::string sockPath;
+    int listenFd{-1};
+    pid_t child{-1};
+
+    F7UdsFakeServer() : sb("f7_uds") {}
+
+    ~F7UdsFakeServer() {
+        if (listenFd >= 0) {
+            ::close(listenFd);
+            listenFd = -1;
+        }
+        if (child > 0) {
+            ::kill(child, SIGTERM);
+            int status = 0;
+            (void)::waitpid(child, &status, 0);
+            child = -1;
+        }
+    }
+
+    F7UdsFakeServer(const F7UdsFakeServer&) = delete;
+    F7UdsFakeServer& operator=(const F7UdsFakeServer&) = delete;
+
+    /// Bind a local AF_UNIX listener and fork a child that accepts one test
+    /// connection, optionally delays, then sends `wire` (optionally with 16
+    /// SCM_RIGHTS fds to force MSG_CTRUNC on the client's 64-byte cbuf).
+    bool start(const char* fileTag, const QByteArray& wire, int delayMs, bool scatter16) {
+        sockPath = (sb.root / (std::string(fileTag) + ".sock")).string();
+        sockaddr_un probe{};
+        if (sockPath.size() >= sizeof(probe.sun_path)) return false;
+        listenFd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (listenFd < 0) return false;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, sockPath.c_str(), sockPath.size() + 1);
+        if (::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(listenFd, 1) != 0) {
+            ::close(listenFd);
+            listenFd = -1;
+            return false;
+        }
+        child = ::fork();
+        if (child < 0) {
+            ::close(listenFd);
+            listenFd = -1;
+            return false;
+        }
+        if (child == 0) {
+            ::alarm(10);
+            const int c = ::accept(listenFd, nullptr, nullptr);
+            ::close(listenFd);
+            if (c < 0) ::_exit(2);
+            if (delayMs > 0) {
+                timespec ts{};
+                ts.tv_sec = delayMs / 1000;
+                ts.tv_nsec = static_cast<long>(delayMs % 1000) * 1000000L;
+                ::nanosleep(&ts, nullptr);
+            }
+            const auto wireLen = static_cast<std::size_t>(wire.size());
+            if (!scatter16) {
+                std::size_t sent = 0;
+                while (sent < wireLen) {
+                    const ssize_t n = ::send(c, wire.constData() + sent, wireLen - sent, MSG_NOSIGNAL);
+                    if (n <= 0) break;
+                    sent += static_cast<std::size_t>(n);
+                }
+                if (sent != wireLen) ::_exit(4);
+            } else {
+                int fds[16];
+                for (int i = 0; i < 16; ++i) {
+                    fds[i] = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                    if (fds[i] < 0) {
+                        for (int j = 0; j < i; ++j) ::close(fds[j]);
+                        ::_exit(3);
+                    }
+                }
+                iovec iov{};
+                iov.iov_base = const_cast<char*>(wire.constData());
+                iov.iov_len = wireLen;
+                alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 16)];
+                std::memset(cbuf, 0, sizeof(cbuf));
+                msghdr msg{};
+                msg.msg_iov = &iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cbuf;
+                msg.msg_controllen = sizeof(cbuf);
+                cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+                cm->cmsg_level = SOL_SOCKET;
+                cm->cmsg_type = SCM_RIGHTS;
+                cm->cmsg_len = CMSG_LEN(sizeof(int) * 16);
+                std::memcpy(CMSG_DATA(cm), fds, sizeof(fds));
+                const ssize_t sr = ::sendmsg(c, &msg, MSG_NOSIGNAL);
+                for (int i = 0; i < 16; ++i) ::close(fds[i]);
+                if (sr < 0) {
+                    ::close(c);
+                    ::_exit(4);
+                }
+            }
+            char drain[256];
+            while (::read(c, drain, sizeof(drain)) > 0) {
+            }
+            ::close(c);
+            ::_exit(0);
+        }
+        return true;
+    }
+
+    bool finish() {
+        if (listenFd >= 0) {
+            ::close(listenFd);
+            listenFd = -1;
+        }
+        if (child <= 0) return false;
+        int status = 0;
+        pid_t r = -1;
+        do {
+            r = ::waitpid(child, &status, 0);
+        } while (r < 0 && errno == EINTR);
+        child = -1;
+        return r > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+};
+
+bool f7BuildCoalescedWire(QByteArray& wire) {
+    using namespace wright::ipc;
+    const auto neg = encodeFrame(MsgValue(MsgMap{
+        {MsgValue::fromStr("ok"), MsgValue(false)},
+        {MsgValue::fromStr("attached"), MsgValue(false)},
+        {MsgValue::fromStr("error"), MsgValue::fromStr("shm_lease_busy")},
+    }));
+    const auto ping = encodeFrame(MsgValue(MsgMap{
+        {MsgValue::fromStr("ok"), MsgValue(true)},
+        {MsgValue::fromStr("status"), MsgValue::fromStr("ok")},
+        {MsgValue::fromStr("version"), MsgValue::fromStr("4.0.0")},
+        {MsgValue::fromStr("indexed_tools"), MsgValue(uint64_t{200})},
+    }));
+    if (!neg.has_value() || !ping.has_value()) return false;
+    wire = *neg;
+    wire.append(*ping);
+    return true;
+}
+
+// C2-24: ShmChannel::attachFd validates/maps the incoming arena before replacing;
+// failures close only the incoming fd and leave the old working channel intact.
+bool testF7ShmAttachFdValidationPreservesOldChannel() {
+    using namespace wright::ipc;
+    constexpr std::size_t kRing = 4u * 1024u * 1024u;
+    constexpr uint32_t kReqOff = 4096u;
+    constexpr uint32_t kRespOff = 2u * 1024u * 1024u;
+    constexpr uint32_t kCap = static_cast<uint32_t>(kShmMaxPayloadBytes);
+    const int fdOld = makeF7SealedArena("wright-f7-attach-old", kRing, kReqOff, kRespOff, kCap);
+    if (fdOld < 0) return false;
+    ShmChannel ch;
+    if (!ch.attachFd(fdOld, kRing, kReqOff, kRespOff, kCap, 1, std::nullopt, false)) {
+        ::close(fdOld);
+        return false;
+    }
+    const int boundOldFd = ch.fd;
+    uint8_t* const oldPtr = ch.ptr;
+    auto oldIntact = [&]() -> bool {
+        struct stat st{};
+        return ch.isMapped() && ch.fd == boundOldFd && ch.ptr == oldPtr &&
+               ::fstat(boundOldFd, &st) == 0 && st.st_size == static_cast<off_t>(kRing);
+    };
+    if (!oldIntact()) return false;
+
+    const int fdNull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fdNull < 0) return false;
+    if (ch.attachFd(fdNull, kRing, kReqOff, kRespOff, kCap, 1, std::nullopt, false)) {
+        std::cerr << "FAIL F7-ATTACHFD: unsealed /dev/null accepted\n";
+        return false;
+    }
+    if (::fcntl(fdNull, F_GETFD) != -1 || errno != EBADF) {
+        std::cerr << "FAIL F7-ATTACHFD: failed replacement leaked incoming fd\n";
+        return false;
+    }
+    if (!oldIntact()) {
+        std::cerr << "FAIL F7-ATTACHFD: failed replacement damaged old channel\n";
+        return false;
+    }
+
+    const int fdWrongSize = makeF7SealedArena("wright-f7-attach-wrongsize", kRing, kReqOff, kRespOff, kCap);
+    if (fdWrongSize < 0) return false;
+    if (ch.attachFd(fdWrongSize, kRing / 2, kReqOff, kRespOff, kCap, 1, std::nullopt, false)) {
+        std::cerr << "FAIL F7-ATTACHFD: mismatched arena size accepted\n";
+        return false;
+    }
+    if (::fcntl(fdWrongSize, F_GETFD) != -1 || !oldIntact()) {
+        std::cerr << "FAIL F7-ATTACHFD: size-validation failure leaked fd or damaged old channel\n";
+        return false;
+    }
+
+    const int fdBadHdr = makeF7SealedArena("wright-f7-attach-badhdr", kRing, kReqOff, kRespOff, kCap);
+    if (fdBadHdr < 0) return false;
+    if (ch.attachFd(fdBadHdr, kRing, kReqOff + 64u, kRespOff, kCap, 1, std::nullopt, false)) {
+        std::cerr << "FAIL F7-ATTACHFD: header offset mismatch accepted\n";
+        return false;
+    }
+    if (::fcntl(fdBadHdr, F_GETFD) != -1 || !oldIntact()) {
+        std::cerr << "FAIL F7-ATTACHFD: header-validation failure leaked fd or damaged old channel\n";
+        return false;
+    }
+
+    if (ch.attachFd(-3, kRing, kReqOff, kRespOff, kCap, 1, std::nullopt, false) || !oldIntact()) {
+        std::cerr << "FAIL F7-ATTACHFD: negative fd damaged old channel\n";
+        return false;
+    }
+
+    const int fdNew = makeF7SealedArena("wright-f7-attach-new", kRing, kReqOff, kRespOff, kCap);
+    if (fdNew < 0) return false;
+    if (!ch.attachFd(fdNew, kRing, kReqOff, kRespOff, kCap, 7, std::nullopt, false)) {
+        std::cerr << "FAIL F7-ATTACHFD: valid replacement failed\n";
+        return false;
+    }
+    if (ch.fd != fdNew || !ch.isMapped() || ch.ptr == oldPtr || ch.nextSeq != 7 ||
+        ::fcntl(boundOldFd, F_GETFD) != -1) {
+        std::cerr << "FAIL F7-ATTACHFD: valid replacement did not install new channel / close old\n";
+        return false;
+    }
+    ch.closeChannel();
+    if (ch.isMapped() || ch.fd >= 0 || ::fcntl(fdNew, F_GETFD) != -1) {
+        std::cerr << "FAIL F7-ATTACHFD: closeChannel did not release replacement\n";
+        return false;
+    }
+    std::cout << "PASS F7-ATTACHFD: invalid replacements fail closed (incoming fd closed, old channel preserved); valid replaces atomically\n";
+    return true;
+}
+
+// C2-24 public API: attachShmFd invalid replacement preserves existing channel and
+// closes the incoming fd; disconnect clears the attached mapping.
+bool testF7ClientAttachShmFdPreservesWorkingChannel() {
+    using namespace wright::ipc;
+    constexpr std::size_t kRing = 4u * 1024u * 1024u;
+    constexpr uint32_t kReqOff = 4096u;
+    constexpr uint32_t kRespOff = 2u * 1024u * 1024u;
+    constexpr uint32_t kCap = static_cast<uint32_t>(kShmMaxPayloadBytes);
+    const int fdGood = makeF7SealedArena("wright-f7-client-old", kRing, kReqOff, kRespOff, kCap);
+    if (fdGood < 0) return false;
+    WrightKernelClient cli;
+    if (!cli.attachShmFd(fdGood, kRing, kReqOff, kRespOff, kCap)) {
+        ::close(fdGood);
+        std::cerr << "FAIL F7-CLIENT-ATTACHFD: valid attach failed\n";
+        return false;
+    }
+    auto before = findShm(&cli);
+    if (!cli.isShmAttached() || !before || before->fd != fdGood) {
+        std::cerr << "FAIL F7-CLIENT-ATTACHFD: attached channel not registered\n";
+        return false;
+    }
+    uint8_t* const ptrBefore = before->ptr;
+    const int badFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (badFd < 0) return false;
+    if (cli.attachShmFd(badFd, kRing, kReqOff, kRespOff, kCap)) {
+        std::cerr << "FAIL F7-CLIENT-ATTACHFD: invalid replacement accepted\n";
+        return false;
+    }
+    if (::fcntl(badFd, F_GETFD) != -1 || errno != EBADF) {
+        std::cerr << "FAIL F7-CLIENT-ATTACHFD: incoming fd not closed on failed replacement\n";
+        return false;
+    }
+    auto after = findShm(&cli);
+    if (!after || after->fd != fdGood || after->ptr != ptrBefore || !cli.isShmAttached()) {
+        std::cerr << "FAIL F7-CLIENT-ATTACHFD: failed replacement damaged working channel\n";
+        return false;
+    }
+    if (cli.attachShmFd(-1) || !cli.isShmAttached()) {
+        std::cerr << "FAIL F7-CLIENT-ATTACHFD: negative fd damaged working channel\n";
+        return false;
+    }
+    before.reset();
+    after.reset();
+    cli.disconnectFromKernel();
+    if (cli.isShmAttached() || ::fcntl(fdGood, F_GETFD) != -1) {
+        std::cerr << "FAIL F7-CLIENT-ATTACHFD: disconnect did not detach/close channel\n";
+        return false;
+    }
+    std::cout << "PASS F7-CLIENT-ATTACHFD: invalid replacement preserves old channel, closes incoming fd; disconnect detaches\n";
+    return true;
+}
+
+// C2-10: callUdsRpcWithFd (exercised via connectToKernel's negotiate_shm call)
+// reads exactly the 4-byte header then exactly body_len bytes; a second frame
+// coalesced into the same server write stays queued for the next UDS RPC.
+bool testF7UdsCoalescedTrailingFramePreserved() {
+    using namespace wright::ipc;
+    QByteArray wire;
+    if (!f7BuildCoalescedWire(wire)) return false;
+    F7UdsFakeServer srv;
+    if (!srv.start("coalesce", wire, 0, false)) {
+        std::cerr << "FAIL F7-UDS-COALESCE: fake server start failed\n";
+        return false;
+    }
+    WrightKernelClient cli;
+    const bool connected = cli.connectToKernel(QString::fromStdString(srv.sockPath), 2000, true);
+    if (!connected || cli.isShmAttached()) {
+        std::cerr << "FAIL F7-UDS-COALESCE: negotiate fallback failed: " << cli.lastError().toStdString() << "\n";
+        cli.disconnectFromKernel();
+        (void)srv.finish();
+        return false;
+    }
+    const PingResult p = cli.ping(1000);
+    const bool ok = p.ok && p.status == QStringLiteral("ok") && p.version == QStringLiteral("4.0.0") &&
+                    p.indexedTools == 200;
+    if (!ok) {
+        std::cerr << "FAIL F7-UDS-COALESCE: ping via preserved trailing frame failed: " << p.error.toStdString() << "\n";
+    }
+    cli.disconnectFromKernel();
+    const bool srvOk = srv.finish();
+    if (!ok || !srvOk) return false;
+    std::cout << "PASS F7-UDS-COALESCE: exact-length header/body read preserved coalesced trailing frame\n";
+    return true;
+}
+
+// C2-20: MSG_CTRUNC on the response ancillary buffer fails closed: negotiation
+// returns false with MSG_CTRUNC error, the socket is aborted, and all received
+// fds are closed (no fd-count growth).
+bool testF7UdsMsgCtruncFailsClosed() {
+    using namespace wright::ipc;
+    const auto wireOpt = encodeFrame(MsgValue(MsgMap{
+        {MsgValue::fromStr("ok"), MsgValue(true)},
+        {MsgValue::fromStr("attached"), MsgValue(true)},
+    }));
+    if (!wireOpt.has_value()) return false;
+    const int fdsBefore = f7CountOpenFds();
+    F7UdsFakeServer srv;
+    if (!srv.start("ctrunc", *wireOpt, 0, true)) {
+        std::cerr << "FAIL F7-UDS-CTRUNC: fake server start failed\n";
+        return false;
+    }
+    WrightKernelClient cli;
+    const bool connected = cli.connectToKernel(QString::fromStdString(srv.sockPath), 2000, true);
+    const bool stillConnected = cli.isConnected();
+    const QString err = cli.lastError();
+    cli.disconnectFromKernel();
+    const bool srvOk = srv.finish();
+    const int fdsAfter = f7CountOpenFds();
+    if (connected || stillConnected) {
+        std::cerr << "FAIL F7-UDS-CTRUNC: truncated ancillary response was accepted\n";
+        return false;
+    }
+    if (!err.contains(QStringLiteral("MSG_CTRUNC"))) {
+        std::cerr << "FAIL F7-UDS-CTRUNC: missing MSG_CTRUNC error: " << err.toStdString() << "\n";
+        return false;
+    }
+    if (!srvOk) {
+        std::cerr << "FAIL F7-UDS-CTRUNC: fake server exited abnormally\n";
+        return false;
+    }
+    if (fdsBefore < 0 || fdsAfter < 0 || fdsAfter > fdsBefore) {
+        std::cerr << "FAIL F7-UDS-CTRUNC: leaked fds before=" << fdsBefore << " after=" << fdsAfter << "\n";
+        return false;
+    }
+    std::cout << "PASS F7-UDS-CTRUNC: MSG_CTRUNC aborted socket, closed received fds (fd count "
+              << fdsBefore << "->" << fdsAfter << "), connect failed closed\n";
+    return true;
+}
+
+volatile std::sig_atomic_t gF7EintrSignals = 0;
+void f7EintrHandler(int) { gF7EintrSignals = gF7EintrSignals + 1; }
+
+// C2-22: EINTR retry paths in callUdsRpcWithFd poll/read loops. A 1 ms SIGALRM
+// storm (no SA_RESTART) runs across a server-delayed response so blocking poll/
+// recvmsg calls observe EINTR and must retry with a recomputed deadline.
+bool testF7UdsEintrRetry() {
+    using namespace wright::ipc;
+    QByteArray wire;
+    if (!f7BuildCoalescedWire(wire)) return false;
+    F7UdsFakeServer srv;
+    if (!srv.start("eintr", wire, 25, false)) {
+        std::cerr << "FAIL F7-UDS-EINTR: fake server start failed\n";
+        return false;
+    }
+    struct SigAlarmRestore {
+        struct sigaction old{};
+        bool armed{false};
+        void stop() {
+            if (!armed) return;
+            itimerval off{};
+            ::setitimer(ITIMER_REAL, &off, nullptr);
+            ::sigaction(SIGALRM, &old, nullptr);
+            armed = false;
+        }
+        ~SigAlarmRestore() { stop(); }
+    } restore;
+    struct sigaction sa{};
+    sa.sa_handler = f7EintrHandler;
+    ::sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (::sigaction(SIGALRM, &sa, &restore.old) != 0) {
+        std::cerr << "FAIL F7-UDS-EINTR: sigaction failed\n";
+        return false;
+    }
+    restore.armed = true;
+    gF7EintrSignals = 0;
+    itimerval tv{};
+    tv.it_interval.tv_sec = 0;
+    tv.it_interval.tv_usec = 1000;
+    tv.it_value.tv_sec = 0;
+    tv.it_value.tv_usec = 1000;
+    if (::setitimer(ITIMER_REAL, &tv, nullptr) != 0) {
+        std::cerr << "FAIL F7-UDS-EINTR: setitimer failed\n";
+        return false;
+    }
+    WrightKernelClient cli;
+    const bool connected = cli.connectToKernel(QString::fromStdString(srv.sockPath), 3000, true);
+    PingResult p;
+    if (connected) p = cli.ping(1000);
+    cli.disconnectFromKernel();
+    restore.stop();
+    const bool srvOk = srv.finish();
+    const long signalCount = static_cast<long>(gF7EintrSignals);
+    if (!connected || !p.ok || p.version != QStringLiteral("4.0.0") || signalCount <= 0 || !srvOk) {
+        std::cerr << "FAIL F7-UDS-EINTR: connected=" << connected << " ok=" << p.ok
+                  << " signals=" << signalCount << " err=" << p.error.toStdString() << "\n";
+        return false;
+    }
+    std::cout << "PASS F7-UDS-EINTR: response completed across " << signalCount
+              << " EINTR signal deliveries\n";
+    return true;
+}
+
+// C2-23: exact-once cancel accounting and double-count guard. Immediate
+// repeated cancelAllAsyncRpc calls must report 0; each enqueued task receives
+// exactly one completion callback; in-flight first-cancel counts at most 1 and
+// a second cancel never re-counts that same in-flight task.
+bool runF7CancelAllDoubleCountGuard(const QString& sockPath) {
+    using namespace wright::ipc;
+    if (QCoreApplication::instance() == nullptr) return false;
+    WrightKernelClient cli;
+    if (!cli.connectToKernel(sockPath, 3000, false)) {
+        std::cerr << "FAIL F7-CANCEL: connect failed: " << cli.lastError().toStdString() << "\n";
+        return false;
+    }
+    if (cli.cancelAllAsyncRpc() != 0 || cli.cancelAllAsyncRpc() != 0) {
+        std::cerr << "FAIL F7-CANCEL: idle cancelAllAsyncRpc must report 0 exactly\n";
+        return false;
+    }
+    QObject recv;
+    std::atomic<int> calls{0};
+    std::atomic<int> cancelled{0};
+    std::atomic<int> okResults{0};
+    std::atomic<int> otherFailures{0};
+    const auto pingRequest = []() {
+        return MsgValue(MsgMap{{MsgValue::fromStr("method"), MsgValue::fromStr("ping")}});
+    };
+    constexpr int kTaskCount = 12;
+    for (int i = 0; i < kTaskCount; ++i) {
+        cli.enqueueAsyncRpc(pingRequest(), 5000, nullptr, &recv,
+                            [&](std::optional<MsgValue> r, QString err) {
+                                calls.fetch_add(1, std::memory_order_relaxed);
+                                if (!r && err == QStringLiteral("CANCELLED")) {
+                                    cancelled.fetch_add(1, std::memory_order_relaxed);
+                                } else if (r) {
+                                    okResults.fetch_add(1, std::memory_order_relaxed);
+                                } else {
+                                    otherFailures.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            });
+    }
+    const std::size_t first = cli.cancelAllAsyncRpc();
+    const std::size_t second = cli.cancelAllAsyncRpc();
+    const std::size_t third = cli.cancelAllAsyncRpc();
+    if (first > static_cast<std::size_t>(kTaskCount) || second != 0 || third != 0 ||
+        cli.pendingAsyncRpcCount() != 0) {
+        std::cerr << "FAIL F7-CANCEL: repeated cancel accounting first=" << first
+                  << " second=" << second << " third=" << third
+                  << " pending=" << cli.pendingAsyncRpcCount() << "\n";
+        return false;
+    }
+    QElapsedTimer wait;
+    wait.start();
+    while (calls.load() < kTaskCount && wait.elapsed() < 3000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    QElapsedTimer settle;
+    settle.start();
+    while (settle.elapsed() < 50) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    if (calls.load() != kTaskCount || cancelled.load() + okResults.load() != kTaskCount ||
+        otherFailures.load() != 0) {
+        std::cerr << "FAIL F7-CANCEL: callbacks=" << calls.load() << " cancelled=" << cancelled.load()
+                  << " ok=" << okResults.load() << " other=" << otherFailures.load() << "\n";
+        return false;
+    }
+
+    // In-flight single-task probe: wait until the worker has popped the task (queue
+    // empty), then cancel twice; the second call must not double-count it.
+    std::atomic<int> singleCalls{0};
+    std::atomic<int> singleOther{0};
+    cli.enqueueAsyncRpc(pingRequest(), 5000, nullptr, &recv,
+                        [&](std::optional<MsgValue> r, QString err) {
+                            singleCalls.fetch_add(1, std::memory_order_relaxed);
+                            if (!r && err != QStringLiteral("CANCELLED")) {
+                                singleOther.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        });
+    QElapsedTimer popWait;
+    popWait.start();
+    while (cli.pendingAsyncRpcCount() != 0 && popWait.elapsed() < 3000) {
+        QThread::msleep(1);
+    }
+    if (cli.pendingAsyncRpcCount() != 0) {
+        std::cerr << "FAIL F7-CANCEL: worker never popped in-flight probe\n";
+        return false;
+    }
+    const std::size_t inflightFirst = cli.cancelAllAsyncRpc();
+    const std::size_t inflightSecond = cli.cancelAllAsyncRpc();
+    if (inflightFirst > 1 || inflightSecond != 0) {
+        std::cerr << "FAIL F7-CANCEL: in-flight double count first=" << inflightFirst
+                  << " second=" << inflightSecond << "\n";
+        return false;
+    }
+    QElapsedTimer singleWait;
+    singleWait.start();
+    while (singleCalls.load() < 1 && singleWait.elapsed() < 3000) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    QElapsedTimer singleSettle;
+    singleSettle.start();
+    while (singleSettle.elapsed() < 50) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    if (singleCalls.load() != 1 || singleOther.load() != 0) {
+        std::cerr << "FAIL F7-CANCEL: in-flight probe callbacks=" << singleCalls.load()
+                  << " other=" << singleOther.load() << "\n";
+        return false;
+    }
+    cli.disconnectFromKernel();
+    std::cout << "PASS F7-CANCEL: queued first=" << first
+              << " repeated=0 idle=0 in-flight first=" << inflightFirst
+              << " repeated=0 callbacks exact-once\n";
+    return true;
+}
+
+// C2-07: slot-bound SHM detaches on matching RDE session close and revoke
+// (transport falls back to UDS), an unrelated session id close preserves the
+// bound channel, and a failed attach stays on the UDS fallback path.
+bool runF7RdeShmSlotLifecycle(const QString& sockPath) {
+    using namespace wright::ipc;
+    {
+        WrightKernelClient cli;
+        if (!cli.connectToKernel(sockPath, 3000)) {
+            std::cerr << "FAIL F7-RDE-SLOT: close-block connect failed\n";
+            return false;
+        }
+        WrightKernelClient::RdeSession s;
+        QString e;
+        if (!cli.rdeSessionOpen(QStringLiteral("f7-slot-close"), QStringLiteral("HumanOperator"), 3,
+                                QStringLiteral("f7-close"), true, s, e)) {
+            std::cerr << "FAIL F7-RDE-SLOT: open for close failed: " << e.toStdString() << "\n";
+            return false;
+        }
+        cli.setSessionToken(s.sessionToken);
+        if (!cli.isShmAttached() || cli.transportLabel() != QStringLiteral("SHM")) {
+            std::cerr << "FAIL F7-RDE-SLOT: session open did not arm SHM slot (transport="
+                      << cli.transportLabel().toStdString() << ")\n";
+            return false;
+        }
+        if (!cli.rdeSessionClose(s.sessionId)) {
+            std::cerr << "FAIL F7-RDE-SLOT: rdeSessionClose failed\n";
+            return false;
+        }
+        if (cli.isShmAttached() || cli.transportLabel() != QStringLiteral("UDS")) {
+            std::cerr << "FAIL F7-RDE-SLOT: close did not detach slot SHM / fall back to UDS\n";
+            return false;
+        }
+    }
+    {
+        WrightKernelClient cli;
+        if (!cli.connectToKernel(sockPath, 3000)) {
+            std::cerr << "FAIL F7-RDE-SLOT: revoke-block connect failed\n";
+            return false;
+        }
+        WrightKernelClient::RdeSession s;
+        QString e;
+        if (!cli.rdeSessionOpen(QStringLiteral("f7-slot-revoke"), QStringLiteral("HumanOperator"), 3,
+                                QStringLiteral("f7-revoke"), true, s, e)) {
+            std::cerr << "FAIL F7-RDE-SLOT: open for revoke failed: " << e.toStdString() << "\n";
+            return false;
+        }
+        cli.setSessionToken(s.sessionToken);
+        if (!cli.isShmAttached()) {
+            std::cerr << "FAIL F7-RDE-SLOT: open for revoke did not attach SHM slot\n";
+            return false;
+        }
+        (void)cli.rdeSessionClose(QStringLiteral("f7-unrelated-session"));
+        if (!cli.isShmAttached()) {
+            std::cerr << "FAIL F7-RDE-SLOT: unrelated close detached bound slot\n";
+            return false;
+        }
+        if (!cli.rdeSessionRevoke(s.sessionId)) {
+            std::cerr << "FAIL F7-RDE-SLOT: rdeSessionRevoke failed\n";
+            return false;
+        }
+        if (cli.isShmAttached() || cli.transportLabel() != QStringLiteral("UDS")) {
+            std::cerr << "FAIL F7-RDE-SLOT: revoke did not detach slot SHM / fall back to UDS\n";
+            return false;
+        }
+    }
+    {
+        WrightKernelClient cli;
+        if (!cli.connectToKernel(sockPath, 3000, false)) {
+            std::cerr << "FAIL F7-RDE-SLOT: UDS-only connect failed\n";
+            return false;
+        }
+        if (cli.isShmAttached() || cli.transportLabel() != QStringLiteral("UDS")) {
+            std::cerr << "FAIL F7-RDE-SLOT: negotiateShm=false did not remain on UDS\n";
+            return false;
+        }
+        const int badFd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (badFd < 0) return false;
+        if (cli.attachShmFd(badFd, 4u * 1024u * 1024u, 4096u, 2u * 1024u * 1024u,
+                            WrightKernelClient::kDefaultShmSlotPayloadCap, 1, QString(), false)) {
+            std::cerr << "FAIL F7-RDE-SLOT: invalid attachShmFd unexpectedly succeeded\n";
+            return false;
+        }
+        if (::fcntl(badFd, F_GETFD) != -1 || cli.isShmAttached() ||
+            cli.transportLabel() != QStringLiteral("UDS")) {
+            std::cerr << "FAIL F7-RDE-SLOT: failed attach leaked fd or left UDS fallback\n";
+            return false;
+        }
+        const PingResult p = cli.ping(1000);
+        if (!p.ok) {
+            std::cerr << "FAIL F7-RDE-SLOT: UDS fallback ping failed: " << p.error.toStdString() << "\n";
+            return false;
+        }
+    }
+    std::cout << "PASS F7-RDE-SLOT: close/revoke detach slot SHM to UDS; unrelated close preserves; failed attach stays UDS\n";
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -10769,6 +12244,21 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!runH11SameUidCannotMapArena()) {
+        return 1;
+    }
+    if (!testF7ShmAttachFdValidationPreservesOldChannel()) {
+        return 1;
+    }
+    if (!testF7ClientAttachShmFdPreservesWorkingChannel()) {
+        return 1;
+    }
+    if (!testF7UdsCoalescedTrailingFramePreserved()) {
+        return 1;
+    }
+    if (!testF7UdsMsgCtruncFailsClosed()) {
+        return 1;
+    }
+    if (!testF7UdsEintrRetry()) {
         return 1;
     }
 
@@ -10786,6 +12276,12 @@ int main(int argc, char** argv) {
     }
 
     if (!sockPath.isEmpty()) {
+        if (!runAsyncCancelContractTest(sockPath)) {
+            return 1;
+        }
+        if (!runF7CancelAllDoubleCountGuard(sockPath)) {
+            return 1;
+        }
         if (!runFalsification2ShmLeaseContention(sockPath)) {
             return 1;
         }
@@ -10866,6 +12362,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!testH4ShmTimeoutNoHang()) {
+            return 1;
+        }
+        if (!runF7RdeShmSlotLifecycle(sockPath)) {
             return 1;
         }
     }

@@ -490,6 +490,13 @@ fn json_extract_bool(line: &str, key: &str) -> Option<bool> {
     }
 }
 
+/// Explicitly provision the sealed OSS fleet journal store in `<workspace>/.wright`.
+/// Runtime reads and writes reject an uninitialized or missing store.
+pub fn initialize_fleet_store(ws_root: &Path) -> Result<(), OssFleetError> {
+    crate::maia_ir::sealed::provision_journal_named(ws_root, <FleetRegistry as Stream>::NAME)
+        .map_err(OssFleetError::from)
+}
+
 #[derive(Default)]
 pub struct OssFleetManager;
 
@@ -1037,6 +1044,7 @@ mod tests {
     #[test]
     fn fleet_registration_rbac_kill_switch_and_tamper_fail_closed() {
         let root = scratch();
+        initialize_fleet_store(&root).expect("provision OSS fleet store");
         let broker = RbacBroker::new();
         let op = broker
             .open_session("operator", "HumanOperator", 3, "oss", false)

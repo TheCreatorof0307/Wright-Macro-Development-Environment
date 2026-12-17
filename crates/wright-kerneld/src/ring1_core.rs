@@ -724,6 +724,17 @@ impl Ring1Core {
         Ok((e_inet, e_unix, e_x32, e_unlink))
     }
 
+    /// Probes `openat2` inside the isolated Ring 1 child process; must return `EPERM`
+    /// because Ring 1's default-deny allowlist intentionally excludes all filesystem access.
+    pub fn probe_worker_seccomp_openat2(&self) -> Result<i32, String> {
+        let req = MsgValue::Map(vec![(
+            MsgValue::Str("op".into()),
+            MsgValue::Str("probe_seccomp".into()),
+        )]);
+        let resp = self.shared.proc_sup.call_worker(&req)?;
+        Ok(msg_map_i64(&resp, "openat2_errno").unwrap_or(-1) as i32)
+    }
+
     /// Sends real `SIGKILL` to the isolated Ring 1 child process, verifies zero-zombie reap
     /// and automatic respawn of a fresh distinct OS PID (`(old_pid, new_pid, worker_respawns)`).
     pub fn kill_isolated_worker_for_test(&self) -> Result<(u32, u32, u64), String> {
@@ -1770,14 +1781,19 @@ struct Ring1SockFprog {
     filter: *const Ring1SockFilter,
 }
 
-/// Fail-closed x86_64 cBPF `seccomp` filter for the isolated Ring 1 worker process:
+/// Builds the strict fail-closed x86_64 cBPF allowlist for the isolated Ring 1 worker process:
 /// - Enforces `AUDIT_ARCH_X86_64` (non-x86_64 -> `SECCOMP_RET_KILL_PROCESS`).
 /// - Blocks x32 ABI (`nr >= 0x4000_0000 -> EPERM`).
-/// - Blocks all network/socket creation, `io_uring`, `ptrace`, `execve`/`fork`, and
-///   destructive filesystem syscalls (`unlink*`, `rename*`, `mkdir*`, `rmdir`, `chmod*`,
-///   `truncate*`, `symlink*`, `link*`) -> `EPERM`.
+/// - Default-denies every syscall not in the pure-IPC + allocator + exit allowlist,
+///   including all filesystem resolution (`open`, `openat`, `openat2`), network/socket,
+///   `io_uring`, `ptrace`, and `execve`/`fork` -> `EPERM`.
+///
+/// `SYS_openat2` is intentionally NOT allowlisted here: Ring 1 has no filesystem
+/// confinement role and must stay unable to resolve paths at all. C2 dirfd-relative
+/// path resolution runs in default-allow profiles (`install_strict_plugin_seccomp` /
+/// `install_net_seccomp_filter`) where `SYS_openat2` is permitted.
 #[cfg(target_arch = "x86_64")]
-unsafe fn install_ring1_seccomp_filter() -> bool {
+fn build_ring1_seccomp_filter_program() -> Vec<Ring1SockFilter> {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JEQ_K: u16 = 0x15;
     const BPF_JMP_JGE_K: u16 = 0x35;
@@ -1787,9 +1803,6 @@ unsafe fn install_ring1_seccomp_filter() -> bool {
     const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
     const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
-    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
-    const PR_SET_SECCOMP: libc::c_int = 22;
-    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
 
     // Strict default-DENY x86_64 cBPF allowlist: ONLY pure IPC + allocator + exit syscalls
     // are permitted. Every filesystem (open/openat/openat2/creat/unlink*/rename*/pwrite*/writev),
@@ -1854,7 +1867,16 @@ unsafe fn install_ring1_seccomp_filter() -> bool {
     prog.push(Ring1SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
     // allow_idx
     prog.push(Ring1SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+    prog
+}
 
+#[cfg(target_arch = "x86_64")]
+unsafe fn install_ring1_seccomp_filter() -> bool {
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+    const PR_SET_SECCOMP: libc::c_int = 22;
+    const SECCOMP_MODE_FILTER: libc::c_ulong = 2;
+
+    let prog = build_ring1_seccomp_filter_program();
     let fprog = Ring1SockFprog {
         len: prog.len() as u16,
         filter: prog.as_ptr(),
@@ -1996,6 +2018,32 @@ pub fn run_internal_ring1_worker(args: &[String]) -> i32 {
                         std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
                     }
                 };
+                let e_openat2 = unsafe {
+                    #[repr(C)]
+                    struct OpenHow {
+                        flags: u64,
+                        mode: u64,
+                        resolve: u64,
+                    }
+                    let how = OpenHow {
+                        flags: 0,
+                        mode: 0,
+                        resolve: 0,
+                    };
+                    let rc = libc::syscall(
+                        libc::SYS_openat2,
+                        libc::AT_FDCWD,
+                        b"/dev/null\0".as_ptr().cast::<libc::c_char>(),
+                        (&how as *const OpenHow).cast::<libc::c_void>(),
+                        std::mem::size_of::<OpenHow>(),
+                    );
+                    if rc >= 0 {
+                        libc::close(rc as i32);
+                        0
+                    } else {
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                    }
+                };
                 let e_kill = unsafe {
                     let rc = libc::kill(libc::getpid(), 0);
                     if rc == 0 {
@@ -2011,6 +2059,7 @@ pub fn run_internal_ring1_worker(args: &[String]) -> i32 {
                     (MsgValue::Str("x32_errno".into()), MsgValue::Int(e_x32 as i64)),
                     (MsgValue::Str("unlinkat_errno".into()), MsgValue::Int(e_unlink as i64)),
                     (MsgValue::Str("openat_errno".into()), MsgValue::Int(e_openat as i64)),
+                    (MsgValue::Str("openat2_errno".into()), MsgValue::Int(e_openat2 as i64)),
                     (MsgValue::Str("kill_errno".into()), MsgValue::Int(e_kill as i64)),
                 ])
             }
@@ -2081,7 +2130,10 @@ mod tests {
     fn test_ring1_containment_keys_on_verified_session_not_claimed_actor() {
         let bus = Arc::new(WrightBus::new());
         let leases = ResourceLeaseManager::new(Arc::clone(&bus));
+        crate::vcs::ensure_test_machine_anchor_key();
         let rbac = Arc::new(RbacBroker::new());
+        assert_eq!(rbac.init_error(), None);
+        assert_eq!(rbac.audit_persistence_error(), None);
 
         // Victim owns two non-human sessions; the caller owns one non-human session.
         let victim_t1 = rbac
@@ -2187,7 +2239,10 @@ mod tests {
         };
         let bus = Arc::new(WrightBus::new());
         let leases = ResourceLeaseManager::new(Arc::clone(&bus));
+        crate::vcs::ensure_test_machine_anchor_key();
         let rbac = Arc::new(RbacBroker::new());
+        assert_eq!(rbac.init_error(), None);
+        assert_eq!(rbac.audit_persistence_error(), None);
         let resolver = {
             let r = Arc::clone(&rbac);
             Arc::new(move |sid: &str| r.resolve_verified_session_identity(sid))
@@ -2225,6 +2280,13 @@ mod tests {
         assert_eq!(e_unix, libc::EPERM, "socket(AF_UNIX) must fail with EPERM");
         assert_eq!(e_x32, libc::EPERM, "x32 syscall bit must fail with EPERM");
         assert_eq!(e_unlink, libc::EPERM, "unlinkat must fail with EPERM");
+        assert_eq!(
+            ring1
+                .probe_worker_seccomp_openat2()
+                .expect("probe_seccomp openat2"),
+            libc::EPERM,
+            "openat2 must fail with EPERM (Ring 1 has no filesystem access)"
+        );
 
         // 2. Kill isolated Ring 1 PID via SIGKILL; verify instant reap + respawn to distinct PID.
         let t0 = Instant::now();
@@ -2256,5 +2318,90 @@ mod tests {
 
         ring1.shutdown();
         bus.shutdown_all();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn eval_ring1_seccomp_program(prog: &[Ring1SockFilter], arch: u32, nr: u32) -> u32 {
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_JMP_JGE_K: u16 = 0x35;
+        const BPF_RET_K: u16 = 0x06;
+        let mut a: u32 = 0;
+        let mut pc: usize = 0;
+        for _ in 0..1024 {
+            assert!(pc < prog.len(), "Ring 1 BPF pc out of bounds: {pc}");
+            let ins = prog[pc];
+            match ins.code {
+                BPF_LD_W_ABS => {
+                    a = match ins.k {
+                        0 => nr,
+                        4 => arch,
+                        other => panic!("unsupported Ring 1 BPF load offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    let cond = a == ins.k;
+                    pc += 1 + if cond { ins.jt as usize } else { ins.jf as usize };
+                }
+                BPF_JMP_JGE_K => {
+                    let cond = a >= ins.k;
+                    pc += 1 + if cond { ins.jt as usize } else { ins.jf as usize };
+                }
+                BPF_RET_K => return ins.k,
+                other => panic!("unsupported Ring 1 BPF opcode {other:#x}"),
+            }
+        }
+        panic!("Ring 1 BPF program did not terminate");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_r10_ring1_seccomp_allowlist_denies_openat2_and_keeps_pure_ipc() {
+        const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        const RET_KILL_PROCESS: u32 = 0x8000_0000;
+        const RET_ALLOW: u32 = 0x7FFF_0000;
+        const RET_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+
+        let prog = build_ring1_seccomp_filter_program();
+        // Pure IPC + allocator + exit allowlist stays intact.
+        for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_close, libc::SYS_exit_group] {
+            assert_eq!(
+                eval_ring1_seccomp_program(&prog, AUDIT_ARCH_X86_64, nr as u32),
+                RET_ALLOW,
+                "allowed Ring 1 nr {nr}"
+            );
+        }
+        // Filesystem resolution (including openat2), network, io_uring, exec/fork all stay
+        // default-denied; do not weaken Ring 1 to allow C2 openat2.
+        for nr in [
+            libc::SYS_open,
+            libc::SYS_openat,
+            libc::SYS_openat2,
+            libc::SYS_socket,
+            libc::SYS_io_uring_setup,
+            libc::SYS_execve,
+            libc::SYS_fork,
+            libc::SYS_unlinkat,
+        ] {
+            assert_eq!(
+                eval_ring1_seccomp_program(&prog, AUDIT_ARCH_X86_64, nr as u32),
+                RET_EPERM,
+                "Ring 1 nr {nr} must be default-denied"
+            );
+        }
+        assert_eq!(
+            eval_ring1_seccomp_program(&prog, 0xdead_beef, libc::SYS_read as u32),
+            RET_KILL_PROCESS
+        );
+        assert_eq!(
+            eval_ring1_seccomp_program(
+                &prog,
+                AUDIT_ARCH_X86_64,
+                (libc::SYS_read as u32) | X32_SYSCALL_BIT
+            ),
+            RET_EPERM
+        );
     }
 }

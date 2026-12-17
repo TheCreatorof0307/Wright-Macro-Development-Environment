@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QLocalSocket>
 #include <QObject>
 #include <QPointer>
@@ -1031,6 +1032,39 @@ struct WorkspaceReplaceResult {
     QString error;
 };
 
+// ---- Compliance posture & evidence (typed async results) ----
+/// One compliance control row from `compliance_status`. All fields are required
+/// strings in a well-formed kernel response.
+struct ComplianceControlInfo {
+    QString id;
+    QString framework;
+    QString title;
+    QString state;
+    QString evidence;
+};
+
+struct ComplianceStatusResult {
+    bool ok{false};
+    std::vector<ComplianceControlInfo> controls;
+    QString auditHead;
+    QString auditAnchor;
+    uint64_t auditRecords{0};
+    uint64_t auditRetained{0};
+    uint64_t auditCap{0};
+    uint64_t generatedEpochMs{0};
+    bool auditVerified{false};
+    bool auditPersisted{false};
+    QString error;
+};
+
+struct ComplianceEvidenceResult {
+    bool ok{false};
+    QString artifactId;
+    QString head;
+    uint64_t revision{0};
+    QString error;
+};
+
 class WrightKernelClient : public QObject {
     Q_OBJECT
 
@@ -1044,6 +1078,11 @@ public:
         const QString& socketPath = defaultSocketPath(),
         int timeoutMs = 3000,
         bool negotiateShm = true);
+    /// Deterministically close the UDS socket and any attached SHM memfd/mapping
+    /// for this connection, and cancel all outstanding async RPCs for the old
+    /// connection generation. Cancelled callbacks are marshalled asynchronously
+    /// (never invoked inline) with error "CANCELLED". Safe to call repeatedly and
+    /// cannot deadlock with cancelAllAsyncRpc().
     void disconnectFromKernel();
     [[nodiscard]] bool isConnected() const;
     [[nodiscard]] bool isShmAttached() const;
@@ -1116,7 +1155,9 @@ public:
     static_assert(kDefaultShmSlotPayloadCap == 2092992U, "SHM default slot cap mismatch");
 
     /// Attach to a sealed anonymous memfd arena received over SCM_RIGHTS. Takes ownership of
-    /// `fd`. There is deliberately no name-based attach path.
+    /// `fd` unconditionally (closes it on any validation or attach failure) and closes any
+    /// previously attached channel for this client deterministically on replacement.
+    /// There is deliberately no name-based attach path.
     bool attachShmFd(int fd, std::size_t ringBytes = 4 * 1024 * 1024,
                      uint32_t reqOffset = 4096, uint32_t respOffset = 2 * 1024 * 1024,
                      uint32_t slotPayloadCap = kDefaultShmSlotPayloadCap, uint64_t nextSeq = 1,
@@ -1161,14 +1202,49 @@ public:
     bool reindexCancel(const QString& workspaceRoot = {}, int timeoutMs = 2000);
 
     // Non-blocking QThread async RPC dispatcher (bounded queue, deadlines, cancellation)
+    /// Maximum queued async requests per worker lane (general and fast). Enqueueing
+    /// beyond this bound fails immediately (asynchronously) with "BUSY_BACKPRESSURE".
     static constexpr std::size_t kMaxPendingAsyncRpc = 64;
+    /// Enqueue one async RPC. Callbacks are always delivered on the main thread via a
+    /// queued invocation and only while `receiver` is alive (QPointer/destroyed guard).
+    /// Exactly one completion callback is issued per enqueued task: a network result,
+    /// "BUSY_BACKPRESSURE" if the queue bound is hit, a deadline error, or "CANCELLED"
+    /// when cancelAllAsyncRpc()/disconnectFromKernel() supersedes the task's generation.
     uint64_t enqueueAsyncRpc(
         const MsgValue& request,
         int timeoutMs,
         std::shared_ptr<std::atomic<bool>> cancelFlag,
         QObject* receiver,
         std::function<void(std::optional<MsgValue>, QString)> callback);
-    void cancelAllAsyncRpc();
+    /// Dedicated low-latency async lane for interactive PTY I/O (job_read /
+    /// job_write / job_resize). It runs on its own worker thread + UDS
+    /// connection so long bulk RPCs (workspace graph indexing, diagnostics)
+    /// on the general async lane can never starve or block terminal output
+    /// and keystrokes. Shares the same bounded-queue, cancellation, and
+    /// generation-completion contract as enqueueAsyncRpc().
+    uint64_t enqueueFastAsyncRpc(
+        const MsgValue& request,
+        int timeoutMs,
+        std::shared_ptr<std::atomic<bool>> cancelFlag,
+        QObject* receiver,
+        std::function<void(std::optional<MsgValue>, QString)> callback);
+    /// Cancel every outstanding async RPC on both lanes. Queued tasks are drained
+    /// and deliver an explicit "CANCELLED" completion asynchronously to their
+    /// receiver (never dropped silently, never invoked synchronously); an in-flight
+    /// task is flagged and observes the cancellation at the next poll slice before
+    /// delivering "CANCELLED". Callbacks queued for delivery from a superseded
+    /// connection generation are converted to "CANCELLED" rather than delivering a
+    /// stale result. Receiver QPointer/alive guards are respected; destroyed
+    /// receivers observe no callback. Does not block on worker threads, so it is
+    /// deadlock-safe from disconnect/shutdown paths.
+    /// Returns the number of outstanding tasks for which cancellation was requested
+    /// (drained queued tasks plus any in-flight task newly flagged; an already
+    /// flagged in-flight task is never counted twice by repeated calls).
+    /// pendingAsyncRpcCount() counts queued tasks only (not an in-flight task) and
+    /// is 0 immediately after this call returns when no concurrent enqueue occurs on
+    /// another thread, while cancelled callbacks drain through the event loop.
+    /// Call from the client's owning thread (the same serialization domain as enqueue).
+    std::size_t cancelAllAsyncRpc();
     [[nodiscard]] std::size_t pendingAsyncRpcCount() const;
     [[nodiscard]] static PingResult parsePingResponse(const std::optional<MsgValue>& resp, const QString& err);
     [[nodiscard]] static IndexWorkspaceGraphResult parseIndexWorkspaceResponse(const std::optional<MsgValue>& resp, const QString& err);
@@ -2148,6 +2224,7 @@ public:
         QString taskId;
         QString name;
         QString actorId;
+        QStringList dependsOn;
         QString role;
         QString kind;
         uint32_t thermalWeight{2};
@@ -3531,13 +3608,35 @@ public:
     [[nodiscard]] ReceiptChainRpcResult ossAuditVerifyChain(
         int timeoutMs = 4000);
 
+    // ---- Compliance posture & evidence (non-blocking typed wrappers) ----
+    /// Enqueue exactly one `compliance_status` RPC (params: workspace_root) on the bounded
+    /// async worker and deliver the strictly parsed result through `callback`.
+    ///
+    /// Delivery inherits the async dispatcher's weak-receiver contract: the callback runs on
+    /// the main thread only while `receiver` is alive, and the session token is injected by
+    /// the existing dispatch path (never by the caller). A pending request is cancelled - its
+    /// callback then observes ok=false with error "CANCELLED" - when `receiver` is destroyed,
+    /// when the same receiver issues another request of the same kind, or when a request for
+    /// the same receiver targets a different workspace root. There are no retries.
+    /// Must be called from the client's owning thread.
+    void complianceStatusAsync(
+        const QString& workspaceRoot,
+        QObject* receiver,
+        std::function<void(ComplianceStatusResult)> callback);
+    /// Same contract as complianceStatusAsync, for `compliance_evidence_pack`.
+    void complianceEvidencePackAsync(
+        const QString& workspaceRoot,
+        QObject* receiver,
+        std::function<void(ComplianceEvidenceResult)> callback);
+
 private:
     std::optional<MsgValue> callRpc(const MsgValue& request, int timeoutMs, QString& errOut);
     std::optional<MsgValue> callUdsRpc(
         const MsgValue& request,
         int timeoutMs,
         QString& errOut,
-        const std::atomic<bool>* cancelFlag = nullptr);
+        const std::atomic<bool>* cancelFlag = nullptr,
+        const std::atomic<bool>* cancelAllFlag = nullptr);
     /// Raw-fd variant used for SCM_RIGHTS descriptor handoff (sealed memfd SHM arenas).
     /// Reads directly from the socket descriptor so ancillary data is never discarded.
     std::optional<MsgValue> callUdsRpcWithFd(
@@ -3547,11 +3646,39 @@ private:
         int& receivedFd);
     /// Fetch a session slot's sealed memfd over SCM_RIGHTS and arm it for slot-bound identity.
     bool attachShmSlot(uint16_t slotId, const QString& sessionToken, int timeoutMs);
+    /// Clear the tracked RDE session/slot binding for this client's SHM channel.
+    void clearShmSlotBinding();
+
+    // Compliance async bookkeeping (owning thread only): one pending entry per receiver,
+    // tracking at most one in-flight request of each kind.
+    struct ComplianceAsyncOp {
+        std::shared_ptr<std::atomic<bool>> cancel;
+        QMetaObject::Connection destroyConn;
+    };
+    struct ComplianceAsyncPending {
+        QPointer<QObject> receiver;
+        QString workspaceRoot;
+        ComplianceAsyncOp status;
+        ComplianceAsyncOp pack;
+    };
+    [[nodiscard]] std::shared_ptr<std::atomic<bool>> armComplianceAsync(
+        QObject* receiver,
+        const QString& workspaceRoot,
+        bool evidencePack);
+    void finishComplianceAsync(
+        QObject* receiver,
+        bool evidencePack,
+        const std::shared_ptr<std::atomic<bool>>& cancelFlag);
+    void pruneComplianceAsyncPending();
 
     QLocalSocket socket_;
     QString socketPath_;
     QString lastError_;
     QString sessionToken_;
+    /// Slot-bound SHM lifecycle state (owning thread): the RDE session/slot that
+    /// owns the currently attached SHM channel, or empty/-1 for a general channel.
+    int shmBoundSlotId_{-1};
+    QString shmBoundSessionId_;
     uint64_t lastKernelNs_{0};
     uint64_t lastRttNs_{0};
     std::array<uint64_t, 16> recentPingRttNs_{};
@@ -3561,8 +3688,21 @@ private:
     uint64_t lastPingRttNs_{0};
 
     struct AsyncWorkerState;
+    uint64_t enqueueAsyncRpcOn(
+        AsyncWorkerState& worker,
+        const MsgValue& request,
+        int timeoutMs,
+        std::shared_ptr<std::atomic<bool>> cancelFlag,
+        QObject* receiver,
+        std::function<void(std::optional<MsgValue>, QString)> callback);
+    /// Shared monotonically increasing connection/async generation. Incremented by
+    /// cancelAllAsyncRpc()/disconnectFromKernel(); worker callbacks capture the value
+    /// at enqueue time and stale completions are converted to "CANCELLED" on delivery.
+    std::shared_ptr<std::atomic<uint64_t>> connectionEpoch_;
     std::unique_ptr<AsyncWorkerState> asyncWorker_;
+    std::unique_ptr<AsyncWorkerState> fastAsyncWorker_;
     std::atomic<uint64_t> nextAsyncReqId_{1};
+    QHash<QObject*, ComplianceAsyncPending> complianceAsyncPending_;
 };
 
 }  // namespace wright::ipc

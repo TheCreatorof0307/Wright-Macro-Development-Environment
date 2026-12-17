@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_int};
 use std::fs;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -149,14 +149,26 @@ impl OutputRing {
         }
         self.total_bytes += chunk.len() as u64;
 
-        // Incrementally feed complete lines into the diagnostic parser.
-        for &b in chunk {
-            if b == b'\n' {
+        // Incrementally feed complete lines into the diagnostic parser using
+        // slice-based scanning instead of per-byte dispatch. Each segment ends
+        // with '\n' except possibly the trailing segment.
+        const PENDING_LINE_CAP: usize = 16 * 1024;
+        for segment in chunk.split_inclusive(|&b| b == b'\n') {
+            let has_newline = segment.last() == Some(&b'\n');
+            let body = if has_newline {
+                &segment[..segment.len() - 1]
+            } else {
+                segment
+            };
+            if !body.is_empty() && self.pending_line.len() < PENDING_LINE_CAP {
+                let room = PENDING_LINE_CAP - self.pending_line.len();
+                let take = body.len().min(room);
+                self.pending_line.extend_from_slice(&body[..take]);
+            }
+            if has_newline {
                 let line = String::from_utf8_lossy(&self.pending_line).into_owned();
                 self.pending_line.clear();
                 self.feed_diag_line(&line);
-            } else if self.pending_line.len() < 16 * 1024 {
-                self.pending_line.push(b);
             }
         }
     }
@@ -781,6 +793,10 @@ impl JobSupervisor {
                 MAX_JOB_WRITE_BYTES
             )));
         }
+        // K6-07: duplicate the descriptor while holding the jobs lock so cancel_job
+        // closing/recycling the JobRecord's numeric fd can never turn this write into
+        // a use-after-close or cross-job write. The owned duplicate keeps the original
+        // open file description alive until this call finishes.
         let write_fd = {
             let guard = self.inner.lock_jobs();
             let job = guard
@@ -789,19 +805,22 @@ impl JobSupervisor {
             if job.state != JobState::Running {
                 return Err(SupervisorError::InvalidArg("job is not running".into()));
             }
-            if job.use_pty {
+            let raw_fd = if job.use_pty {
                 job.master_or_stdout_fd
             } else {
                 job.stdin_fd
+            };
+            if raw_fd < 0 {
+                return Err(SupervisorError::InvalidArg("stdin unavailable".into()));
             }
+            dup_owned_fd_cloexec(raw_fd)?
         };
-        if write_fd < 0 {
-            return Err(SupervisorError::InvalidArg("stdin unavailable".into()));
-        }
+        let write_fd = write_fd.as_raw_fd();
         let mut written = 0usize;
         let deadline = Instant::now() + Duration::from_millis(200);
         while written < data.len() {
-            // SAFETY: `write_fd` is valid open non-blocking descriptor.
+            // SAFETY: `write_fd` is a live dup'd descriptor owned by the OwnedFd guard
+            // above; `data[written..]` is a valid readable slice.
             let n = unsafe {
                 libc::write(
                     write_fd,
@@ -827,6 +846,8 @@ impl JobSupervisor {
     }
 
     pub fn resize_pty(&self, job_id: u64, cols: u16, rows: u16) -> Result<(), SupervisorError> {
+        // K6-07: duplicate the PTY master under the jobs lock; never hand a bare fd
+        // number to the C ioctl after releasing the lock.
         let (fd, pid) = {
             let guard = self.inner.lock_jobs();
             let job = guard
@@ -835,13 +856,16 @@ impl JobSupervisor {
             if !job.use_pty {
                 return Err(SupervisorError::InvalidArg("job was spawned without PTY".into()));
             }
+            if job.state != JobState::Running {
+                return Err(SupervisorError::InvalidArg("job is not running".into()));
+            }
             if job.master_or_stdout_fd < 0 {
                 return Err(SupervisorError::InvalidArg("PTY master already closed".into()));
             }
-            (job.master_or_stdout_fd, job.pid)
+            (dup_owned_fd_cloexec(job.master_or_stdout_fd)?, job.pid)
         };
-        // SAFETY: `fd` is a valid PTY master fd and `pid` is its pgid.
-        let rc = unsafe { wright_pty_resize(fd, pid, cols, rows) };
+        // SAFETY: `fd` is a live owned duplicate of the PTY master and `pid` is its pgid.
+        let rc = unsafe { wright_pty_resize(fd.as_raw_fd(), pid, cols, rows) };
         if rc != 0 {
             return Err(SupervisorError::Syscall(rc));
         }
@@ -1319,7 +1343,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                     }
                 }
                 if let Some(job) = guard.get_mut(&jid) {
-                    let eof = drain_fd_nonblocking(job);
+                    let eof = drain_fd_bounded(job, MAX_DRAIN_BYTES_PER_TICK);
                     let (done, code, sig) = poll_reap_pid(job.pid);
                     if done {
                         let st = if job.cancel_requested {
@@ -1350,6 +1374,10 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                 if let Some((st, code, sig_opt)) = mark_finished
                     && let Some(job) = guard.get_mut(&jid)
                 {
+                    // The process is reaped; consume the remaining kernel-buffered
+                    // tail before the descriptors close so the per-tick read
+                    // budget can never truncate final output.
+                    let _ = drain_fd_nonblocking(job);
                     job.close_fds();
                     job.ring.flush_pending_diag();
                     job.state = st;
@@ -1413,25 +1441,48 @@ fn record_completed(
     }
 }
 
+/// Per-tick read budget for one job descriptor. A child that writes
+/// continuously would otherwise keep the drain loop -- and the jobs lock --
+/// busy indefinitely, starving readers and every other job in the poll set.
+/// Leftover kernel-buffered data is picked up by the next poll tick, which
+/// returns immediately while the descriptor stays readable.
+const MAX_DRAIN_BYTES_PER_TICK: usize = 256 * 1024;
+
+/// Unbounded drain used where the producer is already gone or being killed
+/// (reap/cancel paths) and only a finite kernel-buffered tail can remain.
 fn drain_fd_nonblocking(job: &mut JobRecord) -> bool {
+    drain_fd_bounded(job, usize::MAX)
+}
+
+/// Reads until EOF, would-block, or `max_bytes` have been consumed; returns
+/// whether EOF was observed. The budget bounds how long one sustained-output
+/// child can hold the supervisor thread and the jobs lock in a single pass.
+fn drain_fd_bounded(job: &mut JobRecord, max_bytes: usize) -> bool {
     if job.master_or_stdout_fd < 0 {
         return true;
     }
     let mut tmp = [0u8; 8192];
     let mut saw_eof = false;
     let mut read_any = false;
+    let mut budget = max_bytes;
     loop {
+        if budget == 0 {
+            break;
+        }
+        let want = tmp.len().min(budget);
         // SAFETY: `job.master_or_stdout_fd` is non-blocking and valid; `tmp` is writable.
         let n = unsafe {
             libc::read(
                 job.master_or_stdout_fd,
                 tmp.as_mut_ptr().cast::<libc::c_void>(),
-                tmp.len(),
+                want,
             )
         };
         if n > 0 {
-            job.ring.append(&tmp[..n as usize]);
+            let n = n as usize;
+            job.ring.append(&tmp[..n]);
             read_any = true;
+            budget -= n;
         } else if n == 0 {
             saw_eof = true;
             break;
@@ -1452,6 +1503,22 @@ fn drain_fd_nonblocking(job: &mut JobRecord) -> bool {
         job.signal_wake();
     }
     saw_eof
+}
+
+/// Duplicates an open descriptor owned by a `JobRecord` under the jobs lock so callers
+/// can perform blocking/retrying I/O without keeping the lock or touching a raw fd that
+/// `cancel_job`/the poll loop may close and the kernel may recycle concurrently.
+fn dup_owned_fd_cloexec(fd: RawFd) -> Result<OwnedFd, SupervisorError> {
+    if fd < 0 {
+        return Err(SupervisorError::InvalidArg("descriptor unavailable".into()));
+    }
+    // SAFETY: caller holds the jobs lock and `fd` is an open descriptor at this instant.
+    let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(SupervisorError::Syscall(-unsafe { *libc::__errno_location() }));
+    }
+    // SAFETY: `dup_fd` is a newly created owned descriptor with CLOEXEC set.
+    Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) })
 }
 
 fn poll_reap_pid(pid: i32) -> (bool, i32, i32) {
@@ -2709,5 +2776,488 @@ mod tests {
             "delayed PTY output missing after 450ms pause (wakes={wakes}): {acc:?}"
         );
         let _ = sup.cancel_job(sh.job_id, true);
+    }
+
+    fn ring_content(ring: &OutputRing) -> Vec<u8> {
+        ring.buf.iter().copied().collect()
+    }
+
+    #[test]
+    fn test_m29_output_ring_exact_cap_boundary_and_one_byte_eviction() {
+        let mut ring = OutputRing::default();
+        ring.append(&vec![b'A'; MAX_JOB_RING_BYTES]);
+        assert_eq!(ring.head_offset, 0);
+        assert_eq!(ring.dropped_bytes, 0);
+        assert_eq!(ring.total_bytes, MAX_JOB_RING_BYTES as u64);
+        assert_eq!(ring.buf.len(), MAX_JOB_RING_BYTES);
+
+        // One byte past the cap evicts exactly one byte from the head.
+        ring.append(b"B");
+        assert_eq!(ring.total_bytes, MAX_JOB_RING_BYTES as u64 + 1);
+        assert_eq!(ring.dropped_bytes, 1);
+        assert_eq!(ring.head_offset, 1);
+        assert_eq!(ring.buf.len(), MAX_JOB_RING_BYTES);
+        assert_eq!(ring.buf.back(), Some(&b'B'));
+
+        let (data, next) = ring.read_since(0, MAX_JOB_READ_BYTES);
+        assert_eq!(data.len(), MAX_JOB_READ_BYTES);
+        assert_eq!(data[0], b'A');
+        assert_eq!(next, 1 + data.len() as u64);
+        assert!(next >= ring.head_offset, "read must never rewind behind head");
+        assert!(next <= ring.total_bytes);
+    }
+
+    #[test]
+    fn test_m29_output_ring_oversized_chunk_keeps_newest_tail() {
+        let mut ring = OutputRing::default();
+        ring.append(b"old");
+        let big: Vec<u8> = (0..MAX_JOB_RING_BYTES + 100).map(|i| (i % 251) as u8).collect();
+        ring.append(&big);
+
+        assert_eq!(ring.buf.len(), MAX_JOB_RING_BYTES);
+        assert_eq!(ring.dropped_bytes, 3 + 100);
+        assert_eq!(ring.head_offset, ring.dropped_bytes);
+        assert_eq!(ring.total_bytes, 3 + big.len() as u64);
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"old");
+        expected.extend_from_slice(&big);
+        let tail = &expected[expected.len() - MAX_JOB_RING_BYTES..];
+        assert_eq!(ring_content(&ring).as_slice(), tail);
+
+        let (data, next) = ring.read_since(ring.head_offset, MAX_JOB_READ_BYTES);
+        assert_eq!(data.as_slice(), &tail[..MAX_JOB_READ_BYTES]);
+        assert_eq!(next, ring.head_offset + MAX_JOB_READ_BYTES as u64);
+    }
+
+    #[test]
+    fn test_m29_output_ring_mid_chunk_reads_are_contiguous_and_monotonic() {
+        let mut ring = OutputRing::default();
+        let chunks: [&[u8]; 3] = [b"first-", b"second-chunk-", b"third"];
+        let mut expected = Vec::new();
+        for c in chunks {
+            ring.append(c);
+            expected.extend_from_slice(c);
+        }
+
+        let mut collected = Vec::new();
+        let mut off = 0u64;
+        loop {
+            let (data, next) = ring.read_since(off, 5);
+            assert!(next >= off, "next_offset rewound below the requested offset");
+            assert!(next <= ring.total_bytes);
+            if data.is_empty() {
+                break;
+            }
+            collected.extend_from_slice(&data);
+            off = next;
+        }
+        assert_eq!(collected, expected);
+        assert_eq!(off, ring.total_bytes);
+
+        // Tail read at the stream end is idempotent.
+        let (tail, next) = ring.read_since(off, 5);
+        assert!(tail.is_empty());
+        assert_eq!(next, off);
+    }
+
+    #[test]
+    fn test_m29_output_ring_stale_offset_clamps_to_head_without_rewind() {
+        let mut ring = OutputRing::default();
+        ring.append(&vec![b'a'; MAX_JOB_RING_BYTES + 64]);
+        let (early, off1) = ring.read_since(0, 32);
+        assert_eq!(early.len(), 32);
+        // The oversized append already evicted its first 64 bytes, so a stale
+        // offset 0 is clamped to head_offset before the read advances 32 bytes.
+        assert_eq!(ring.head_offset, 64);
+        assert_eq!(off1, ring.head_offset + 32);
+
+        ring.append(&vec![b'b'; 128]);
+        assert!(ring.head_offset > off1, "consumer offset must now be stale");
+
+        let (data, next) = ring.read_since(off1, 64);
+        assert_eq!(data.len(), 64);
+        assert_eq!(next, ring.head_offset + 64);
+        assert!(next > off1, "stale offset must advance, never rewind");
+        assert!(next <= ring.total_bytes);
+    }
+
+    #[test]
+    fn test_m29_output_ring_offset_accounting_invariant_across_appends() {
+        let mut ring = OutputRing::default();
+        let sizes = [
+            1usize,
+            7,
+            4096,
+            MAX_JOB_RING_BYTES / 2,
+            MAX_JOB_RING_BYTES,
+            MAX_JOB_RING_BYTES + 1,
+            3,
+        ];
+        let mut appended = 0u64;
+        for (i, &n) in sizes.iter().enumerate() {
+            ring.append(&vec![(i % 251) as u8; n]);
+            appended += n as u64;
+            assert_eq!(ring.total_bytes, appended);
+            assert_eq!(ring.head_offset, ring.dropped_bytes);
+            assert_eq!(ring.head_offset, ring.total_bytes - ring.buf.len() as u64);
+            assert!(ring.buf.len() <= MAX_JOB_RING_BYTES);
+        }
+
+        // Reading [head, total) yields exactly the retained bytes.
+        let mut collected = Vec::new();
+        let mut off = ring.head_offset;
+        while off < ring.total_bytes {
+            let (data, next) = ring.read_since(off, 1000);
+            assert!(!data.is_empty());
+            assert!(next > off);
+            collected.extend_from_slice(&data);
+            off = next;
+        }
+        assert_eq!(off, ring.total_bytes);
+        assert_eq!(collected, ring_content(&ring));
+    }
+
+    #[test]
+    fn test_m29_job_read_offsets_monotonic_across_live_eviction() {
+        let sb = M9Sandbox::new("f7_offsets");
+        let sup = setup_sup(&sb);
+        let info = sup
+            .spawn_job(
+                "/usr/bin/python3",
+                &[
+                    "-c".into(),
+                    "import sys\nfor _ in range(64): sys.stdout.write('x'*65536)".into(),
+                ],
+                Some(&sb.0),
+                false,
+                80,
+                24,
+                None,
+                Some(10000),
+            )
+            .unwrap();
+
+        let mut off = 0u64;
+        let mut prev_stream = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let r = sup.read_job(info.job_id, off, 4096).unwrap();
+            assert!(
+                r.next_offset >= off,
+                "job_read rewound a valid consumer offset: off={off} next={}",
+                r.next_offset
+            );
+            assert!(r.next_offset >= r.head_offset);
+            assert!(r.next_offset <= r.stream_offset);
+            assert!(r.stream_offset >= prev_stream, "stream offset regressed");
+            assert_eq!(r.dropped_bytes, r.head_offset);
+            assert!(r.stream_offset - r.head_offset <= MAX_JOB_RING_BYTES as u64);
+            prev_stream = r.stream_offset;
+            off = r.next_offset;
+            if r.state != JobState::Running && r.data.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "job read loop timed out");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // 4 MiB written through a 2 MiB ring: eviction necessarily occurred.
+        assert!(prev_stream > MAX_JOB_RING_BYTES as u64);
+    }
+
+    #[test]
+    fn test_pty_transport_burst_varied_chunks_exact_tail_and_offsets() {
+        let mut ring = OutputRing::default();
+        let chunk_sizes = [4096usize, 131_072, 65_537];
+        let total_target = 3 * 1024 * 1024 + 123;
+        let mut expected = Vec::with_capacity(total_target);
+        let mut written = 0usize;
+        let mut ci = 0usize;
+        let mut prev_head = 0u64;
+        let mut prev_dropped = 0u64;
+        while written < total_target {
+            let want = chunk_sizes[ci % chunk_sizes.len()].min(total_target - written);
+            let chunk: Vec<u8> = (written..written + want)
+                .map(|i| ((i * 31 + (i >> 8) * 17) % 251) as u8)
+                .collect();
+            ring.append(&chunk);
+            expected.extend_from_slice(&chunk);
+            written += want;
+            ci += 1;
+            assert_eq!(ring.total_bytes, written as u64);
+            assert_eq!(ring.head_offset, ring.dropped_bytes);
+            assert!(ring.head_offset >= prev_head, "head_offset must not regress");
+            assert!(ring.dropped_bytes >= prev_dropped, "dropped_bytes must not regress");
+            assert!(ring.buf.len() <= MAX_JOB_RING_BYTES);
+            prev_head = ring.head_offset;
+            prev_dropped = ring.dropped_bytes;
+        }
+        assert!(ring.dropped_bytes > 0, "multi-megabyte burst must evict bytes");
+        assert_eq!(ring.head_offset, ring.total_bytes - ring.buf.len() as u64);
+        let tail = &expected[expected.len() - MAX_JOB_RING_BYTES..];
+        assert_eq!(ring_content(&ring).as_slice(), tail);
+        let (data, next) = ring.read_since(0, MAX_JOB_READ_BYTES);
+        assert_eq!(data.as_slice(), &tail[..MAX_JOB_READ_BYTES]);
+        assert_eq!(next, ring.head_offset + MAX_JOB_READ_BYTES as u64);
+    }
+
+    #[test]
+    fn test_pty_transport_read_since_clamps_and_monotonic_under_eviction() {
+        let mut ring = OutputRing::default();
+        let mut expected = Vec::new();
+        let first: Vec<u8> = (0..MAX_JOB_RING_BYTES + 300_000)
+            .map(|i| (i % 241) as u8)
+            .collect();
+        ring.append(&first);
+        expected.extend_from_slice(&first);
+        assert_eq!(ring.head_offset, 300_000);
+
+        // A stale offset behind head is clamped forward, never rewound.
+        let (clamped, off0) = ring.read_since(0, 65_536);
+        assert_eq!(clamped.len(), 65_536);
+        assert_eq!(clamped[0], expected[ring.head_offset as usize]);
+        assert_eq!(off0, ring.head_offset + 65_536);
+        assert!(off0 > ring.head_offset);
+
+        // Read while the producer keeps evicting; the consumer offset must
+        // advance monotonically and stay within [head_offset, total_bytes].
+        let mut off = off0;
+        let mut prev_off = off0;
+        for round in 0..8u8 {
+            let chunk: Vec<u8> = (0..200_000usize)
+                .map(|i| ((i * 7 + round as usize) % 239) as u8)
+                .collect();
+            ring.append(&chunk);
+            expected.extend_from_slice(&chunk);
+            assert!(ring.head_offset > off, "producer must overtake consumer");
+            assert_eq!(ring.head_offset, ring.total_bytes - ring.buf.len() as u64);
+
+            let (data, next) = ring.read_since(off, 65_536);
+            assert!(!data.is_empty());
+            assert!(next >= off, "read_since returned next_offset below requested offset");
+            assert!(next >= prev_off, "next_offset must be monotonic under eviction");
+            assert!(next >= ring.head_offset);
+            assert!(next <= ring.total_bytes);
+            let start = off.max(ring.head_offset);
+            let expected_slice = &expected[start as usize..start as usize + data.len()];
+            assert_eq!(data.as_slice(), expected_slice);
+            prev_off = next;
+            off = next;
+        }
+
+        // At the stream end, a read returns empty data and an idempotent offset.
+        let (end_data, end_next) = ring.read_since(ring.total_bytes, 1024);
+        assert!(end_data.is_empty());
+        assert_eq!(end_next, ring.total_bytes);
+    }
+
+    #[test]
+    fn test_pty_transport_cross_chunk_diagnostics_parsing_and_dedup() {
+        let sample = concat!(
+            "\x1b[1m\x1b[31merror[E0308]\x1b[0m: mismatched types\n",
+            " \x1b[34m-->\x1b[0m src/lib.rs:14:9\n",
+            "\x1b[1msrc/ffi.c:22:5: \x1b[31merror:\x1b[0m use of undeclared identifier 'x'\n",
+            "pkg/calc.go:31:12: undefined: missingVar\n",
+            "  File \"tests/test_mod.py\", line 44, in test_run\n",
+            "AssertionError: expected 1 == 2\n",
+            "tests/test_inline.py:12: ValueError: negative domain\n",
+        );
+        let bytes = sample.as_bytes();
+        let mut ring = OutputRing::default();
+        // Split across chunk boundaries that fall mid-line and mid-ANSI escape.
+        let cuts = [3usize, 1, 11, 29, 64, 5, 97, 13, 200, 7];
+        let mut pos = 0usize;
+        let mut ci = 0usize;
+        while pos < bytes.len() {
+            let take = cuts[ci % cuts.len()].min(bytes.len() - pos);
+            ring.append(&bytes[pos..pos + take]);
+            pos += take;
+            ci += 1;
+        }
+        assert!(ring.pending_line.is_empty());
+        assert_eq!(ring.diagnostics.len(), 5);
+        let diags = &ring.diagnostics;
+        assert!(diags.iter().any(|d| d.tool == "rustc" && d.file == "src/lib.rs" && d.line == 14 && d.col == 9 && d.code == "E0308"));
+        assert!(diags.iter().any(|d| d.tool == "clang/gcc" && d.file == "src/ffi.c" && d.line == 22 && d.col == 5));
+        assert!(diags.iter().any(|d| d.tool == "go" && d.file == "pkg/calc.go" && d.line == 31 && d.col == 12));
+        assert!(diags.iter().any(|d| d.tool == "python" && d.file == "tests/test_mod.py" && d.line == 44 && d.code == "AssertionError"));
+        assert!(diags.iter().any(|d| d.tool == "pytest" && d.file == "tests/test_inline.py" && d.line == 12 && d.code == "ValueError"));
+
+        // Re-feeding the same diagnostics in a single chunk dedups unchanged.
+        ring.append(bytes);
+        assert_eq!(ring.diagnostics.len(), 5);
+        assert_eq!(ring.diag_seen.len(), 5);
+    }
+
+    #[test]
+    fn test_pty_transport_pending_line_16k_cap_truncation_preserved() {
+        const CAP: usize = 16 * 1024;
+        let prefix = "src/huge.c:7:3: error: ";
+        let mut line = Vec::with_capacity(prefix.len() + 20 * 1024);
+        line.extend_from_slice(prefix.as_bytes());
+        line.resize(prefix.len() + 20 * 1024, b'x');
+        let mut ring = OutputRing::default();
+        // Feed the oversized line in two chunks without the newline.
+        let split = 10_000usize;
+        ring.append(&line[..split]);
+        assert_eq!(ring.pending_line.len(), split);
+        ring.append(&line[split..]);
+        assert_eq!(ring.pending_line.len(), CAP, "pending_line must cap at 16 KiB");
+        assert_eq!(&ring.pending_line[..prefix.len()], prefix.as_bytes());
+        assert!(ring.pending_line[prefix.len()..].iter().all(|&b| b == b'x'));
+
+        // A trailing segment beyond the cap is ignored, including extra bytes
+        // before the newline that finally flushes the buffered line.
+        ring.append(b"IGNORED-TAIL\n");
+        assert!(ring.pending_line.is_empty());
+        assert_eq!(ring.diagnostics.len(), 1);
+        assert_eq!(ring.diagnostics[0].file, "src/huge.c");
+        assert_eq!(ring.diagnostics[0].line, 7);
+        assert_eq!(ring.diagnostics[0].col, 3);
+        assert_eq!(ring.diagnostics[0].severity, "error");
+        assert_eq!(ring.diagnostics[0].message.len(), CAP - prefix.len());
+        assert!(ring.diagnostics[0].message.bytes().all(|b| b == b'x'));
+
+        // A trailing segment without a newline also appends up to the cap only.
+        let mut trailing = OutputRing::default();
+        trailing.append(&vec![b'z'; CAP + 512]);
+        assert_eq!(trailing.pending_line.len(), CAP);
+        trailing.append(b"more");
+        assert_eq!(trailing.pending_line.len(), CAP);
+        trailing.flush_pending_diag();
+        assert!(trailing.pending_line.is_empty());
+        assert!(trailing.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_k6_07_dup_owned_fd_survives_close_and_reuse() {
+        use std::os::fd::AsRawFd;
+        let sb = M9Sandbox::new("k6_07_dup_fd");
+        let mut pipe_fds = [-1i32; 2];
+        // SAFETY: `pipe_fds` is a valid two-element stack array.
+        let rc = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "pipe2 failed: {}", std::io::Error::last_os_error());
+
+        let dup = dup_owned_fd_cloexec(pipe_fds[1]).expect("duplicate pipe write end");
+        // Close the original descriptor exactly as close_fds() does, then allocate a new
+        // file descriptor that can occupy the recycled slot.
+        // SAFETY: `pipe_fds[1]` is the owned original write end, closed once.
+        unsafe { libc::close(pipe_fds[1]) };
+        let target = sb.0.join("reused_fd_target.bin");
+        let reused = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&target)
+            .expect("create descriptor-reuse target");
+        let _ = reused.as_raw_fd();
+
+        let marker = b"K6_07_DUP_SAFE\n";
+        // SAFETY: `dup` is an owned open pipe write end; marker bytes are valid.
+        let n = unsafe {
+            libc::write(
+                dup.as_raw_fd(),
+                marker.as_ptr().cast::<libc::c_void>(),
+                marker.len(),
+            )
+        };
+        assert_eq!(n as usize, marker.len(), "dup write failed: {}", std::io::Error::last_os_error());
+        let mut buf = [0u8; 64];
+        // SAFETY: `pipe_fds[0]` is the owned read end; buf is valid writable memory.
+        let n = unsafe {
+            libc::read(
+                pipe_fds[0],
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+            )
+        };
+        assert_eq!(n as usize, marker.len());
+        assert_eq!(&buf[..marker.len()], marker);
+        assert_eq!(
+            reused.metadata().expect("target metadata").len(),
+            0,
+            "write through dup must not land in a recycled descriptor"
+        );
+        // SAFETY: `pipe_fds[0]` is the owned read end, closed once.
+        unsafe { libc::close(pipe_fds[0]) };
+    }
+
+    #[test]
+    fn test_k6_07_concurrent_write_resize_cancel_never_leaks_into_reused_fd() {
+        let sb = M9Sandbox::new("k6_07_fd_race");
+        let sup = setup_sup(&sb);
+        const ROUNDS: usize = 12;
+        const OLD_MARKER: &[u8] = b"K6_07_FOREIGN_MARKER\n";
+        const NEW_PAYLOAD: &[u8] = b"K6_07_NEW_JOB_OK\n";
+
+        for round in 0..ROUNDS {
+            let old = sup
+                .spawn_shell(Some(&sb.0), 80, 24)
+                .expect("spawn old PTY shell");
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    barrier.wait();
+                    for i in 0..2000usize {
+                        if sup.write_job(old.job_id, OLD_MARKER).is_err() {
+                            break;
+                        }
+                        if sup
+                            .resize_pty(old.job_id, 80 + (i % 20) as u16, 24)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                barrier.wait();
+                // Let the writer enter write_job/resize_pty before cancel closes the fds.
+                std::thread::yield_now();
+                let _ = sup.cancel_job(old.job_id, true);
+                let new_job = sup
+                    .spawn_job(
+                        "/usr/bin/cat",
+                        &[],
+                        Some(&sb.0),
+                        false,
+                        80,
+                        24,
+                        None,
+                        None,
+                    )
+                    .expect("spawn replacement cat");
+                let wrote = sup
+                    .write_job(new_job.job_id, NEW_PAYLOAD)
+                    .expect("write replacement job");
+                assert_eq!(wrote, NEW_PAYLOAD.len());
+
+                let mut data = Vec::new();
+                let mut off = 0u64;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    let rd = sup
+                        .read_job(new_job.job_id, off, 65536)
+                        .expect("read replacement job");
+                    off = rd.next_offset;
+                    data.extend_from_slice(&rd.data);
+                    if data.windows(NEW_PAYLOAD.len()).any(|w| w == NEW_PAYLOAD) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert!(
+                    data.windows(NEW_PAYLOAD.len()).any(|w| w == NEW_PAYLOAD),
+                    "round {round}: replacement job missing payload: {:?}",
+                    String::from_utf8_lossy(&data)
+                );
+                assert!(
+                    !data.windows(OLD_MARKER.len()).any(|w| w == OLD_MARKER),
+                    "round {round}: fd reuse leaked old job write into replacement job: {:?}",
+                    String::from_utf8_lossy(&data)
+                );
+                let _ = sup.cancel_job(new_job.job_id, true);
+                let _ = writer.join();
+            });
+        }
     }
 }

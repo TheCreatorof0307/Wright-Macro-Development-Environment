@@ -4,10 +4,15 @@
 #include "wright_mde_panel.hpp"
 #include "wright_cicd_panel.hpp"
 #include "wright_artifacts_panel.hpp"
+#include "wright_compliance_panel.hpp"
 #include "wright_policy_panel.hpp"
 #include "wright_tools_panel.hpp"
 #include "wright_oss_panel.hpp"
 #include "wright_agent_chat_panel.hpp"
+#include "wright_opencode_panel.hpp"
+#include "wright_creative_panel.hpp"
+#include "wright_cad_panel.hpp"
+#include "wright_swarm_panel.hpp"
 
 #include "kernel_client.hpp"
 #include "wright_docking.hpp"
@@ -131,7 +136,7 @@ public:
         const std::vector<ipc::ProximitySpan>& moduleSig);
     void setInlineDiagnostics(const std::vector<ipc::InlineDiagnostic>& diags);
     void refreshSyntaxHighlighting();
-    /// Apply editor.* settings (font size, tab width, line height) live.
+    /// Apply editor.* settings (font size, tab width) live without touching content or undo.
     void applyEditorSettings();
     [[nodiscard]] const std::vector<ipc::InlineDiagnostic>& inlineDiagnostics() const {
         return inlineDiagnostics_;
@@ -315,7 +320,8 @@ public:
         uint64_t indexedFiles,
         uint64_t indexedSymbols,
         uint64_t ffiEdges,
-        bool agentsEnabled);
+        bool agentsEnabled,
+        bool connecting = false);
 
     [[nodiscard]] std::vector<QLabel*> cardValueLabels() const {
         return {transportVal_, toolsVal_, semanticVal_, securityVal_};
@@ -368,9 +374,17 @@ public:
     [[nodiscard]] QPushButton* policyButton() const { return policyBtn_; }
     [[nodiscard]] QPushButton* toolsButton() const { return toolsBtn_; }
     [[nodiscard]] QPushButton* ossButton() const { return ossBtn_; }
+    [[nodiscard]] QPushButton* agentsButton() const { return agentsBtn_; }
+    [[nodiscard]] QPushButton* openCodeButton() const { return openCodeBtn_; }
+    [[nodiscard]] QPushButton* creativeButton() const { return creativeBtn_; }
+    [[nodiscard]] QPushButton* cadButton() const { return cadBtn_; }
+    [[nodiscard]] QPushButton* swarmButton() const { return swarmBtn_; }
+    [[nodiscard]] QPushButton* complianceButton() const { return complianceBtn_; }
+    [[nodiscard]] QPushButton* settingsButton() const { return settingsBtn_; }
 
 signals:
     void leftTabClicked(int index);
+    void utilityWindowRequested(const QString& windowId);
     void toggleRightRequested();
     void toggleBottomRequested();
     void systemProbeRequested();
@@ -386,6 +400,13 @@ private:
     QPushButton* policyBtn_{nullptr};
     QPushButton* toolsBtn_{nullptr};
     QPushButton* ossBtn_{nullptr};
+    QPushButton* agentsBtn_{nullptr};
+    QPushButton* openCodeBtn_{nullptr};
+    QPushButton* creativeBtn_{nullptr};
+    QPushButton* cadBtn_{nullptr};
+    QPushButton* swarmBtn_{nullptr};
+    QPushButton* complianceBtn_{nullptr};
+    QPushButton* settingsBtn_{nullptr};
     QPushButton* bottomToggleBtn_{nullptr};
     QPushButton* rightToggleBtn_{nullptr};
     QPushButton* probeBtn_{nullptr};
@@ -411,7 +432,8 @@ public:
         uint64_t p50KernelUs,
         std::size_t sampleCount,
         const QString& lastOpName,
-        uint64_t lastOpDurationUs);
+        uint64_t lastOpDurationUs,
+        bool connecting = false);
 
     [[nodiscard]] QPushButton* workspacePill() const { return workspaceBtn_; }
     [[nodiscard]] QPushButton* paletteTrigger() const { return paletteBtn_; }
@@ -420,6 +442,10 @@ public:
     [[nodiscard]] QPushButton* layoutBtn() const { return layoutBtn_; }
     [[nodiscard]] QPushButton* reconnectButton() const { return reconnectBtn_; }
     [[nodiscard]] QPushButton* transportPill() const { return transportPill_; }
+    [[nodiscard]] QPushButton* windowMinimizeButton() const { return windowMinBtn_; }
+    [[nodiscard]] QPushButton* windowMaximizeButton() const { return windowMaxBtn_; }
+    [[nodiscard]] QPushButton* windowCloseButton() const { return windowCloseBtn_; }
+    void setMaximizedState(bool maximized);
 
 signals:
     void openFolderRequested();
@@ -429,6 +455,10 @@ signals:
     void layoutPresetRequested(const QString& presetId);
     void reconnectRequested();
 
+protected:
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseDoubleClickEvent(QMouseEvent* event) override;
+
 private:
     QPushButton* workspaceBtn_{nullptr};
     QPushButton* paletteBtn_{nullptr};
@@ -437,6 +467,10 @@ private:
     QPushButton* layoutBtn_{nullptr};
     QPushButton* reconnectBtn_{nullptr};
     QPushButton* transportPill_{nullptr};
+    QPushButton* windowMinBtn_{nullptr};
+    QPushButton* windowMaxBtn_{nullptr};
+    QPushButton* windowCloseBtn_{nullptr};
+    bool windowMaximized_{false};
 };
 
 class ExplorerFilterProxyModel final : public QSortFilterProxyModel {
@@ -959,6 +993,17 @@ public:
     void appendKernelEvent(const QString& msg, bool isError = false);
 
     ipc::JobSpawnResult startInteractiveShell(bool forceRestart = false);
+    /// Defer the initial auto-start until the dock layout has settled so the
+    /// PTY is spawned with the final viewport grid (no SIGWINCH mid startup
+    /// script output). Rescheduled on each grid resize while pending.
+    void scheduleInteractiveShellStart(int settleMs = 90);
+    /// Reconcile the active terminal job against the connected kernel's
+    /// `job_list` (call on kernel connect/reconnect). If the previous daemon's
+    /// job is gone or no longer running, stale shell/wake/input state is
+    /// cleared and an interactive shell is auto-respawned once via the existing
+    /// single-shot settle timer (no duplicate spawn loop, no idle timer).
+    void reconcileOrRespawnShell();
+    [[nodiscard]] bool needsShellReconcile() const { return needsReconcile_; }
     void refreshDiagnosticsOnce();
     bool sendInterrupt();
     void dispatchShellText(const QString& cmd);
@@ -994,11 +1039,17 @@ public:
     [[nodiscard]] bool isPolling() const { return pollTimer_ && pollTimer_->isActive(); }
     [[nodiscard]] bool hasEventWake() const { return wakeNotifier_ != nullptr && wakeFd_ >= 0; }
     [[nodiscard]] bool isJobRunning() const { return jobRunning_; }
-    [[nodiscard]] bool isShellActive() const { return shellMode_ && jobRunning_; }
+    [[nodiscard]] bool isShellActive() const {
+        return shellMode_ && jobRunning_ && activeJobId_ > 0 && client_.isConnected();
+    }
     [[nodiscard]] uint64_t activeJobId() const { return activeJobId_; }
+    [[nodiscard]] uint64_t shellSessionEpoch() const { return sessionEpoch_; }
     [[nodiscard]] QString consoleText() const { return termGrid_ ? termGrid_->plainScreenText() : QString(); }
     [[nodiscard]] int diagnosticCount() const { return diagTree_ ? diagTree_->topLevelItemCount() : 0; }
     [[nodiscard]] const std::vector<ipc::DiagnosticItem>& diagnostics() const { return lastDiagnostics_; }
+    [[nodiscard]] uint64_t ptyBytesReceived() const { return ptyBytesReceived_; }
+    [[nodiscard]] uint64_t ptyReadCalls() const { return ptyReadCalls_; }
+    [[nodiscard]] uint64_t lastPtyChunkBytes() const { return lastPtyChunkBytes_; }
     [[nodiscard]] QLineEdit* promptEdit() const { return nullptr; }
     [[nodiscard]] QPushButton* submitButton() const { return nullptr; }
     [[nodiscard]] QPushButton* cancelButton() const { return cancelBtn_; }
@@ -1029,6 +1080,10 @@ private:
     void attachJobWakeNotifier(uint64_t jobId);
     void drainJobAndCheckExit();
     void stopPolling();
+    void scheduleShellStartInternal(int settleMs);
+    void handleKernelDisconnect();
+    void resetStaleJobState(const QString& statusText);
+    void observeKernelConnection(const QString& eventText);
     void appendRawPtyBytes(const QByteArray& raw);
     void populateDiagnostics(const std::vector<ipc::DiagnosticItem>& diags);
 
@@ -1036,15 +1091,25 @@ private:
     QString defaultCwd_;
     QString surfaceId_;
     uint64_t activeJobId_{0};
+    int64_t activeJobPid_{0};
     uint64_t streamOffset_{0};
+    uint64_t sessionEpoch_{0};
+    uint64_t reconcileGen_{0};
     bool jobRunning_{false};
     bool shellMode_{false};
+    bool shellDesired_{false};
+    bool needsReconcile_{false};
+    bool lastKernelConnected_{false};
+    bool observeGuard_{false};
     bool pollInFlight_{false};
     bool drainPending_{false};
     int wakeFd_{-1};
     class QSocketNotifier* wakeNotifier_{nullptr};
     uint64_t lastDroppedBytes_{0};
     int idleDrainTicks_{0};
+    uint64_t ptyBytesReceived_{0};
+    uint64_t ptyReadCalls_{0};
+    uint64_t lastPtyChunkBytes_{0};
     QString shellProfile_;
     class QComboBox* shellProfileCombo_{nullptr};
     QList<QString> shellProfiles_;
@@ -1052,6 +1117,10 @@ private:
 public:
     void setShellProfile(const QString& p) { shellProfile_ = p; }
     QTimer* pollTimer_{nullptr};
+private:
+    QTimer* shellStartTimer_{nullptr};
+    bool shellStartPending_{false};
+public:
 
     QPointer<QWidget> terminalWidget_;
     QLabel* jobStatusLabel_{nullptr};
@@ -1198,8 +1267,13 @@ public:
     [[nodiscard]] ActivityRail* activityRail() const { return activityRail_; }
     [[nodiscard]] wright::daily::WrightArtifactsPanel* artifactsPanel() const { return artifactsPanel_; }
     [[nodiscard]] wright::daily::WrightPolicyPanel* policyPanel() const { return policyPanel_; }
+    [[nodiscard]] wright::daily::WrightCompliancePanel* compliancePanel() const { return compliancePanel_; }
     [[nodiscard]] wright::daily::WrightToolsPanel* toolsPanel() const { return toolsPanel_; }
     [[nodiscard]] wright::oss::WrightOssPanel* ossPanel() const { return ossPanel_; }
+    [[nodiscard]] wright::swarm::WrightSwarmPanel* swarmPanel() const { return swarmPanel_; }
+    wright::daily::WrightCompliancePanel* ensureCompliancePanel();
+    wright::swarm::WrightSwarmPanel* ensureSwarmPanel();
+    wright::agents::WrightAgentChatPanel* ensureAgentChatPanel();
     void applyOssLayoutMorph(const ipc::WrightKernelClient::OssLayoutMorphInfo& morph);
     void handleOssNlsUiAction(const QString& action);
     bool openMarkdownPreviewTab(const QString& title, const QString& markdown);
@@ -1260,6 +1334,11 @@ public:
     [[nodiscard]] bool isReconnectingDaemon() const { return daemonReconnecting_; }
     [[nodiscard]] int daemonRestartAttempts() const { return daemonRestartAttempts_; }
     [[nodiscard]] QString daemonStderrExcerpt() const { return daemonStderrTail_; }
+    void showSettingsDialog();
+    void showOpenCodeWindow();
+    void showCreativeWindow();
+    void showCadWindow();
+    void openUtilityWindow(const QString& windowId);
 
     // M23 v2.3.0 Zero-Poll eventfd Vertical Control Bus Lifecycle & F18 Inspection
     void attachBusWake();
@@ -1272,6 +1351,7 @@ public:
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
+    void changeEvent(QEvent* event) override;
 
 public slots:
     void showCommandPalette();
@@ -1313,10 +1393,17 @@ private:
     wright::cicd::CiCdPanel* cicdPanel_{nullptr};
     wright::daily::WrightArtifactsPanel* artifactsPanel_{nullptr};
     wright::daily::WrightPolicyPanel* policyPanel_{nullptr};
+    wright::daily::WrightCompliancePanel* compliancePanel_{nullptr};
     wright::daily::WrightToolsPanel* toolsPanel_{nullptr};
     wright::oss::WrightOssPanel* ossPanel_{nullptr};
     wright::agents::WrightAgentChatPanel* agentChatPanel_{nullptr};
+    wright::swarm::WrightSwarmPanel* swarmPanel_{nullptr};
+    QWidget* complianceHost_{nullptr};
+    QWidget* swarmHost_{nullptr};
+    QWidget* agentChatHost_{nullptr};
     QString kernelVersion_{QStringLiteral("unknown")};
+    bool kernelConnecting_{false};
+    QString kernelConnectError_;
     ipc::WrightKernelClient client_;
     QProcess* ownedDaemon_{nullptr};
     QString ownedShmName_;
@@ -1335,6 +1422,13 @@ private:
 
     CommandHeader* commandHeader_{nullptr};
     ActivityRail* activityRail_{nullptr};
+    QPointer<QDialog> settingsDialog_;
+    QPointer<QDialog> openCodeDialog_;
+    QPointer<wright::agents::WrightOpenCodePanel> openCodePanel_;
+    QPointer<QDialog> creativeDialog_;
+    QPointer<QDialog> cadDialog_;
+    QPointer<wright::creative::WrightCreativePanel> creativePanel_;
+    QPointer<wright::cad::WrightCadPanel> cadPanel_;
     dock::DockWorkspaceHost* dockHost_{nullptr};
     QFrame* bannerFrame_{nullptr};
     QLabel* bannerLabel_{nullptr};
@@ -1399,7 +1493,7 @@ private:
     wright::intel::HoverCard* hoverCard_{nullptr};
     wright::intel::PeekDefinitionOverlay* peekOverlay_{nullptr};
     wright::intel::QuickFixPopup* quickFixPopup_{nullptr};
-    QString lspStatusSummary_{QStringLiteral("Tier A Native")};
+    QString lspStatusSummary_{QStringLiteral("Tier A native")};
 
     QElapsedTimer stallDispatchTimer_;
     bool stallWatchdogInstalled_{false};

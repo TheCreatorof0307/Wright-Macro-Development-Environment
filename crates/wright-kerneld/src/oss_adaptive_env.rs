@@ -45,6 +45,7 @@ const MAX_SUBJECT_LEN: usize = 512;
 const MAX_PREWARM: usize = 3;
 const MAX_PREWARM_LEN: usize = 128;
 const MAX_RATIONALE_LEN: usize = 200;
+const MAX_HOOK_FAILURE_LEN: usize = 512;
 const MAX_TOP_TOOLS: usize = 8;
 const MAX_RECENT_INTENTS: usize = 8;
 /// A single observation can never describe more than one day of activity.
@@ -290,6 +291,32 @@ struct SignalRecord {
     epoch_ms: u64,
 }
 
+/// A durable two-phase evolution intent awaiting hook confirmation.
+#[derive(Clone)]
+enum PendingEvolution {
+    Apply {
+        record: EvolutionRecord,
+        /// Durable marker set when the hook failed after the external ledger
+        /// may have been mutated (or after its anchor became unverifiable).
+        hook_failure: Option<String>,
+    },
+    Revert {
+        evolution_id: String,
+        hook_failure: Option<String>,
+    },
+}
+
+/// Durable pending reconciliation view exposed to operators and reconcilers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingEvolutionReconciliation {
+    /// `"apply"` or `"revert"`.
+    pub action: String,
+    pub evolution_id: String,
+    /// Hook failure detail recorded when hook error left the external ledger
+    /// outcome ambiguous; `None` when only confirmation persistence failed.
+    pub hook_failure: Option<String>,
+}
+
 /// Authenticated accumulator for one context.
 #[derive(Clone, Debug, Default)]
 struct ContextWeight {
@@ -311,6 +338,8 @@ struct OperatorModel {
     total_observations: u64,
     evolutions_applied: u64,
     evolutions_reverted: u64,
+    /// At most one authenticated intent may be in flight.
+    pending: Option<PendingEvolution>,
 }
 
 impl OperatorModel {
@@ -429,6 +458,55 @@ impl OperatorModel {
                     weight.weight_milli.saturating_mul(OTHER_DECAY_PER_MILLE) / 1_000;
             }
         }
+    }
+
+    fn ensure_no_pending(&self) -> Result<(), Error> {
+        if self.pending.is_some() {
+            return Err(Error::integrity(
+                "unresolved evolution intent requires reconciliation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_evolution(&mut self, record: EvolutionRecord) -> Result<(), Error> {
+        if self
+            .evolutions
+            .iter()
+            .any(|existing| existing.evolution_id == record.evolution_id)
+        {
+            return Err(journal::blocked("evolution ID already recorded"));
+        }
+        if self.evolutions.len() == EVOLUTION_RING {
+            self.evolutions.pop_front();
+        }
+        let weight = self.weights.entry(record.context.clone()).or_default();
+        weight.accepts = weight.accepts.saturating_add(1);
+        self.evolutions.push_back(record);
+        self.evolutions_applied = self.evolutions_applied.saturating_add(1);
+        Ok(())
+    }
+
+    fn commit_revert(&mut self, signer: &Signer, evolution_id: &str) -> Result<(), Error> {
+        let position = self
+            .evolutions
+            .iter()
+            .rposition(|record| record.evolution_id == evolution_id && !record.reverted)
+            .ok_or_else(|| Error::integrity("missing pending revert target"))?;
+        let mut record = self
+            .evolutions
+            .get(position)
+            .cloned()
+            .ok_or_else(|| Error::integrity("missing evolution record"))?;
+        record.reverted = true;
+        record.entry_mac = seal_evolution(signer, &record);
+        self.evolutions[position] = record.clone();
+        self.evolutions_reverted = self.evolutions_reverted.saturating_add(1);
+        let weight = self.weights.entry(record.context).or_default();
+        weight.weight_milli =
+            weight.weight_milli.saturating_mul(REJECT_DECAY_PER_MILLE) / 1_000;
+        weight.rejects = weight.rejects.saturating_add(1);
+        Ok(())
     }
 
     /// Immutable projection used by every public read path.
@@ -631,6 +709,80 @@ fn evolution_id(
     format!("evo-{serial}-{short}")
 }
 
+fn parse_evolution_record(signer: &Signer, fields: &[&str]) -> Result<EvolutionRecord, Error> {
+    let [
+        evolution_id,
+        context,
+        previous,
+        left,
+        center,
+        right,
+        bottom,
+        left_panel,
+        bottom_panel,
+        right_panel,
+        prewarm,
+        rationale,
+        epoch,
+    ] = fields
+    else {
+        return Err(invalid("invalid evolution fields"));
+    };
+    if !id(evolution_id) {
+        return Err(invalid("invalid evolution ID"));
+    }
+    let context = OperationalContext::from_str_opt(context)
+        .ok_or_else(|| invalid("unknown operational context"))?;
+    let previous_context = OperationalContext::from_str_opt(previous)
+        .ok_or_else(|| invalid("unknown previous context"))?;
+    let pct = |raw: &str| -> Result<u8, Error> {
+        u8::try_from(number(raw)?).map_err(|_| invalid("layout percentage out of range"))
+    };
+    let morph = LayoutMorphSpec {
+        context: context.as_str().to_owned(),
+        left_pct: pct(left)?,
+        center_pct: pct(center)?,
+        right_pct: pct(right)?,
+        bottom_pct: pct(bottom)?,
+        primary_left_panel: (*left_panel).to_owned(),
+        primary_bottom_panel: (*bottom_panel).to_owned(),
+        primary_right_panel: (*right_panel).to_owned(),
+        prewarm_targets: parse_prewarm(prewarm)?,
+        rationale: (*rationale).to_owned(),
+    };
+    if !morph.is_valid() {
+        return Err(invalid("invalid layout morph specification"));
+    }
+    let applied_epoch_ms = number(epoch)?;
+    let mut record = EvolutionRecord {
+        evolution_id: (*evolution_id).to_owned(),
+        context: context.as_str().to_owned(),
+        previous_context: previous_context.as_str().to_owned(),
+        morph,
+        applied_epoch_ms,
+        reverted: false,
+        entry_mac: String::new(),
+    };
+    record.entry_mac = seal_evolution(signer, &record);
+    Ok(record)
+}
+
+fn restored_view(
+    signer: &Signer,
+    stored: &EvolutionRecord,
+    top_tools: &[String],
+) -> Result<EvolutionRecord, Error> {
+    let restored = OperationalContext::from_str_opt(&stored.previous_context)
+        .ok_or_else(|| Error::integrity("stored evolution has invalid previous context"))?;
+    let mut view = stored.clone();
+    view.context = stored.previous_context.clone();
+    view.previous_context = stored.context.clone();
+    view.morph = layout_for_context(restored, top_tools);
+    view.reverted = true;
+    view.entry_mac = seal_evolution(signer, &view);
+    Ok(view)
+}
+
 impl Stream for OperatorModel {
     const NAME: &'static str = ADAPTIVE_ENV_STREAM;
     const LIMIT: u64 = JOURNAL_LIMIT;
@@ -642,6 +794,20 @@ impl Stream for OperatorModel {
         kind: &str,
         fields: &[&str],
     ) -> Result<(), Error> {
+        let resolves_or_annotates_pending = matches!(
+            kind,
+            "evolve_confirm"
+                | "evolve_abort"
+                | "evolve_hook_failed"
+                | "revert_confirm"
+                | "revert_abort"
+                | "revert_hook_failed"
+        );
+        if self.pending.is_some() && !resolves_or_annotates_pending {
+            return Err(Error::integrity(
+                "unresolved evolution intent requires reconciliation",
+            ));
+        }
         match (kind, fields) {
             ("signal", [signal_kind, subject, duration, context, epoch]) => {
                 if !valid_signal_kind(signal_kind) || !text(subject, MAX_SUBJECT_LEN) {
@@ -657,76 +823,176 @@ impl Stream for OperatorModel {
                 self.record_signal(context, signal_kind, subject, duration_ms, epoch_ms);
                 Ok(())
             }
-            (
-                "evolve",
-                [
-                    evolution_id,
-                    context,
-                    previous,
-                    left,
-                    center,
-                    right,
-                    bottom,
-                    left_panel,
-                    bottom_panel,
-                    right_panel,
-                    prewarm,
-                    rationale,
-                    epoch,
-                ],
-            ) => {
-                if !id(evolution_id) {
-                    return Err(invalid("invalid evolution ID"));
-                }
-                let context = OperationalContext::from_str_opt(context)
-                    .ok_or_else(|| invalid("unknown operational context"))?;
-                let previous_context = OperationalContext::from_str_opt(previous)
-                    .ok_or_else(|| invalid("unknown previous context"))?;
-                let pct = |raw: &str| -> Result<u8, Error> {
-                    u8::try_from(number(raw)?)
-                        .map_err(|_| invalid("layout percentage out of range"))
+            ("evolve", fields) => {
+                // Legacy authenticated journals (pre-v5) recorded only
+                // (evolution_id, context, epoch_ms). Their entry MACs already
+                // bind the exact legacy payload; reconstruct the deterministic
+                // view from the authenticated context and retained signals.
+                let record = if fields.len() == 13 {
+                    parse_evolution_record(signer, fields)?
+                } else if let [evolution_id, context, epoch] = fields {
+                    if !id(evolution_id) {
+                        return Err(invalid("invalid evolution ID"));
+                    }
+                    let context = OperationalContext::from_str_opt(context)
+                        .ok_or_else(|| invalid("unknown operational context"))?;
+                    let applied_epoch_ms = number(epoch)?;
+                    let previous = self.dominant();
+                    let morph = layout_for_context(context, &self.top_tools());
+                    let mut record = EvolutionRecord {
+                        evolution_id: (*evolution_id).to_owned(),
+                        context: context.as_str().to_owned(),
+                        previous_context: previous.as_str().to_owned(),
+                        morph,
+                        applied_epoch_ms,
+                        reverted: false,
+                        entry_mac: String::new(),
+                    };
+                    record.entry_mac = seal_evolution(signer, &record);
+                    record
+                } else {
+                    return Err(invalid("invalid evolution fields"));
                 };
-                let morph = LayoutMorphSpec {
-                    context: context.as_str().to_owned(),
-                    left_pct: pct(left)?,
-                    center_pct: pct(center)?,
-                    right_pct: pct(right)?,
-                    bottom_pct: pct(bottom)?,
-                    primary_left_panel: (*left_panel).to_owned(),
-                    primary_bottom_panel: (*bottom_panel).to_owned(),
-                    primary_right_panel: (*right_panel).to_owned(),
-                    prewarm_targets: parse_prewarm(prewarm)?,
-                    rationale: (*rationale).to_owned(),
-                };
-                if !morph.is_valid() {
-                    return Err(invalid("invalid layout morph specification"));
-                }
-                let applied_epoch_ms = number(epoch)?;
+                self.commit_evolution(record)
+            }
+            ("evolve_intent", fields) => {
+                let record = parse_evolution_record(signer, fields)?;
                 if self
                     .evolutions
                     .iter()
-                    .any(|record| record.evolution_id == *evolution_id)
+                    .any(|existing| existing.evolution_id == record.evolution_id)
                 {
                     return Err(journal::blocked("evolution ID already recorded"));
                 }
-                if self.evolutions.len() == EVOLUTION_RING {
-                    self.evolutions.pop_front();
-                }
-                let mut record = EvolutionRecord {
-                    evolution_id: (*evolution_id).to_owned(),
-                    context: context.as_str().to_owned(),
-                    previous_context: previous_context.as_str().to_owned(),
-                    morph,
-                    applied_epoch_ms,
-                    reverted: false,
-                    entry_mac: String::new(),
-                };
-                record.entry_mac = seal_evolution(signer, &record);
-                let weight = self.weights.entry(record.context.clone()).or_default();
-                weight.accepts = weight.accepts.saturating_add(1);
-                self.evolutions.push_back(record);
-                self.evolutions_applied = self.evolutions_applied.saturating_add(1);
+                self.pending = Some(PendingEvolution::Apply {
+                    record,
+                    hook_failure: None,
+                });
                 Ok(())
+            }
+            ("evolve_confirm", [evolution_id]) => {
+                if !id(evolution_id) {
+                    return Err(invalid("invalid evolution ID"));
+                }
+                let Some(PendingEvolution::Apply { record, .. }) = self.pending.take() else {
+                    return Err(Error::integrity("missing pending evolve intent"));
+                };
+                if record.evolution_id != *evolution_id {
+                    return Err(Error::integrity("mismatched evolve confirmation"));
+                }
+                self.commit_evolution(record)
+            }
+            ("evolve_abort", [evolution_id]) => {
+                if !id(evolution_id) {
+                    return Err(invalid("invalid evolution ID"));
+                }
+                match self.pending.take() {
+                    Some(PendingEvolution::Apply { record, .. })
+                        if record.evolution_id == *evolution_id =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(Error::integrity("missing matching evolve intent to abort")),
+                }
+            }
+            ("evolve_hook_failed", [evolution_id, reason]) => {
+                if !id(evolution_id) {
+                    return Err(invalid("invalid evolution ID"));
+                }
+                if !text(reason, MAX_HOOK_FAILURE_LEN) {
+                    return Err(invalid("invalid evolve hook failure detail"));
+                }
+                match self.pending.as_mut() {
+                    Some(PendingEvolution::Apply {
+                        record,
+                        hook_failure,
+                    }) if record.evolution_id == *evolution_id => {
+                        if hook_failure.is_some() {
+                            return Err(Error::integrity(
+                                "evolve hook failure already recorded",
+                            ));
+                        }
+                        *hook_failure = Some((*reason).to_owned());
+                        Ok(())
+                    }
+                    _ => Err(Error::integrity(
+                        "missing matching evolve intent for hook failure",
+                    )),
+                }
+            }
+            ("revert_intent", [evolution_id, epoch]) => {
+                if !id(evolution_id) {
+                    return Err(invalid("invalid evolution ID"));
+                }
+                let _reverted_epoch_ms = number(epoch)?;
+                if !self
+                    .evolutions
+                    .iter()
+                    .any(|record| record.evolution_id == *evolution_id && !record.reverted)
+                {
+                    return Err(Error::new(
+                        "NOT_FOUND",
+                        "no un-reverted evolution with that ID",
+                    ));
+                }
+                self.pending = Some(PendingEvolution::Revert {
+                    evolution_id: (*evolution_id).to_owned(),
+                    hook_failure: None,
+                });
+                Ok(())
+            }
+            ("revert_confirm", [evolution_id]) => {
+                if !id(evolution_id) {
+                    return Err(invalid("invalid evolution ID"));
+                }
+                let Some(PendingEvolution::Revert {
+                    evolution_id: pending_id,
+                    ..
+                }) = self.pending.take()
+                else {
+                    return Err(Error::integrity("missing pending revert intent"));
+                };
+                if pending_id != *evolution_id {
+                    return Err(Error::integrity("mismatched revert confirmation"));
+                }
+                self.commit_revert(signer, evolution_id)
+            }
+            ("revert_abort", [evolution_id]) => {
+                if !id(evolution_id) {
+                    return Err(invalid("invalid evolution ID"));
+                }
+                match self.pending.take() {
+                    Some(PendingEvolution::Revert {
+                        evolution_id: pending_id,
+                        ..
+                    }) if pending_id == *evolution_id => Ok(()),
+                    _ => Err(Error::integrity("missing matching revert intent to abort")),
+                }
+            }
+            ("revert_hook_failed", [evolution_id, reason]) => {
+                if !id(evolution_id) {
+                    return Err(invalid("invalid evolution ID"));
+                }
+                if !text(reason, MAX_HOOK_FAILURE_LEN) {
+                    return Err(invalid("invalid revert hook failure detail"));
+                }
+                match self.pending.as_mut() {
+                    Some(PendingEvolution::Revert {
+                        evolution_id: pending_id,
+                        hook_failure,
+                    }) if pending_id == *evolution_id => {
+                        if hook_failure.is_some() {
+                            return Err(Error::integrity(
+                                "revert hook failure already recorded",
+                            ));
+                        }
+                        *hook_failure = Some((*reason).to_owned());
+                        Ok(())
+                    }
+                    _ => Err(Error::integrity(
+                        "missing matching revert intent for hook failure",
+                    )),
+                }
             }
             ("revert", [evolution_id, epoch]) => {
                 if !id(evolution_id) {
@@ -754,6 +1020,21 @@ impl Stream for OperatorModel {
                     weight.weight_milli.saturating_mul(REJECT_DECAY_PER_MILLE) / 1_000;
                 weight.rejects = weight.rejects.saturating_add(1);
                 Ok(())
+            }
+            ("revert", [epoch]) => {
+                // Legacy authenticated journals recorded only the revert epoch;
+                // the target is the most recent un-reverted retained evolution.
+                let _reverted_epoch_ms = number(epoch)?;
+                let evolution_id = self
+                    .evolutions
+                    .iter()
+                    .rev()
+                    .find(|record| !record.reverted)
+                    .map(|record| record.evolution_id.clone())
+                    .ok_or_else(|| {
+                        Error::new("NOT_FOUND", "no un-reverted evolution to revert")
+                    })?;
+                self.commit_revert(signer, &evolution_id)
             }
             _ => Err(invalid("unknown operator model event")),
         }
@@ -811,6 +1092,13 @@ pub fn layout_for_context(context: OperationalContext, top_tools: &[String]) -> 
     }
 }
 
+/// Explicitly provision the sealed operator-model store in `<workspace>/.wright`.
+/// Runtime reads and writes never create this store implicitly.
+pub fn initialize_operator_model_store(workspace_root: &Path) -> Result<(), AdaptiveEnvError> {
+    crate::maia_ir::sealed::provision_journal_named(workspace_root, ADAPTIVE_ENV_STREAM)
+        .map_err(AdaptiveEnvError::from)
+}
+
 /// Record one operator signal and return the refreshed authenticated model.
 pub fn observe_signal(
     workspace_root: &Path,
@@ -838,6 +1126,7 @@ pub fn observe_signal(
     }
     let context = classify_signal(signal_kind, subject);
     Ok(journal::update::<OperatorModel, _>(workspace_root, |edit| {
+        edit.state.ensure_no_pending()?;
         let epoch_ms = now()?.to_string();
         let duration = duration_ms.to_string();
         let (model, anchor) = edit.append(
@@ -853,7 +1142,117 @@ pub fn snapshot_model(
     workspace_root: &Path,
 ) -> Result<OperatorModelSnapshot, AdaptiveEnvError> {
     let (model, anchor) = journal::read::<OperatorModel>(workspace_root)?;
+    model.ensure_no_pending()?;
     Ok(model.snapshot(anchor))
+}
+
+/// Fail closed before mutating the operator model if the execution ledger is
+/// uninitialized or fails its anchor/MAC verification (for example after tamper).
+/// Returns the verified ledger anchor so a hook error can be checked against it.
+fn preflight_kinematic_ledger(workspace_root: &Path) -> Result<String, AdaptiveEnvError> {
+    crate::oss_kinematics::list_kinematic_executions(workspace_root, 1)
+        .map(|snapshot| snapshot.anchor_mac)
+        .map_err(|e| AdaptiveEnvError(e.0))
+}
+
+fn hook_failure_detail(raw: &str) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() || ch.is_whitespace() { ' ' } else { ch })
+        .collect();
+    let trimmed = collapsed.trim();
+    let mut detail = if trimmed.is_empty() {
+        "hook failed without detail".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    if detail.len() > MAX_HOOK_FAILURE_LEN {
+        let mut end = MAX_HOOK_FAILURE_LEN;
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+    }
+    let detail = detail.trim_end().to_owned();
+    if detail.is_empty() {
+        "hook failed without detail".to_owned()
+    } else {
+        detail
+    }
+}
+
+/// Resolve a hook error without assuming distributed atomicity.
+///
+/// If the verified external ledger anchor is unchanged, the durable abort event
+/// can be appended safely. If the anchor changed or can no longer be verified,
+/// the pending intent is retained and annotated with a durable hook-failure
+/// marker so every read/write stays fail-closed until explicit reconciliation.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_after_hook_failure(
+    workspace_root: &Path,
+    ledger_anchor_before: &str,
+    action: &str,
+    abort_event: &str,
+    marker_event: &str,
+    evolution_id: &str,
+    original: Error,
+) -> AdaptiveEnvError {
+    let ledger_anchor_after =
+        crate::oss_kinematics::list_kinematic_executions(workspace_root, 1)
+            .map(|snapshot| snapshot.anchor_mac);
+    let external_ledger_unchanged = matches!(
+        ledger_anchor_after,
+        Ok(ref anchor_after) if anchor_after.as_str() == ledger_anchor_before
+    );
+    if external_ledger_unchanged {
+        return match journal::update::<OperatorModel, _>(workspace_root, |edit| {
+            edit.append(abort_event, &[evolution_id])?;
+            Ok(())
+        }) {
+            Ok(()) => AdaptiveEnvError::from(original),
+            Err(abort_err) => AdaptiveEnvError::from(Error::integrity(format!(
+                "{action} hook failed ({original}) and abort failed ({abort_err}); pending intent requires reconciliation"
+            ))),
+        };
+    }
+    let reason = hook_failure_detail(&original.to_string());
+    let marker = journal::update::<OperatorModel, _>(workspace_root, |edit| {
+        edit.append(marker_event, &[evolution_id, &reason])?;
+        Ok(())
+    });
+    match marker {
+        Ok(()) => AdaptiveEnvError::new(
+            original.code,
+            format!(
+                "{}; {action} hook failed after the external ledger may have been mutated; durable pending intent requires explicit reconciliation via reconcile_pending_evolution",
+                original.message
+            ),
+        ),
+        Err(marker_err) => AdaptiveEnvError::from(Error::integrity(format!(
+            "{action} hook failed ({original}) and reconciliation marker persistence failed ({marker_err}); durable pending intent remains and requires reconciliation"
+        ))),
+    }
+}
+
+fn hook_failure(raw: String) -> Error {
+    let trimmed = raw.trim();
+    let (code, message) = match trimmed.split_once(':') {
+        Some((code, message)) if !code.trim().is_empty() => (code.trim(), message.trim()),
+        _ => ("INTEGRITY_ERROR", trimmed),
+    };
+    let message = if message.is_empty() {
+        trimmed.to_owned()
+    } else {
+        message.to_owned()
+    };
+    match code {
+        "INTEGRITY_ERROR" => Error::integrity(message),
+        "POLICY_BLOCKED" => Error::new("POLICY_BLOCKED", message),
+        "INVALID_ARGUMENT" | "INVALID_INPUT" => Error::new("INVALID_ARGUMENT", message),
+        "IO_ERROR" => Error::new("IO_ERROR", message),
+        "LIMIT_EXCEEDED" => Error::new("LIMIT_EXCEEDED", message),
+        _ => Error::integrity(trimmed),
+    }
 }
 
 /// Apply a layout evolution for the dominant or an explicit context.
@@ -861,6 +1260,39 @@ pub fn apply_evolution(
     workspace_root: &Path,
     explicit_context: Option<&str>,
 ) -> Result<EvolutionRecord, AdaptiveEnvError> {
+    apply_evolution_with_hook(workspace_root, explicit_context, |_| Ok(()))
+}
+
+/// Apply a layout evolution using a durable two-phase intent/confirm protocol.
+///
+/// Phase 1 persists an `evolve_intent` journal event without changing visible
+/// model state. Phase 2 invokes `hook`. Phase 3 persists `evolve_confirm`
+/// when the hook succeeds.
+///
+/// Exact guarantees: the hook cannot run unless the intent is durable. On a hook
+/// error, the kinematic ledger anchor is re-verified: if it is unchanged, a
+/// durable `evolve_abort` is appended and the visible model state is unchanged
+/// (although the authenticated journal anchor advances). If the external ledger
+/// anchor changed or cannot be verified, a durable `evolve_hook_failed` marker
+/// is recorded and the pending intent is retained, so reads and writes fail
+/// closed with `INTEGRITY_ERROR` until explicit
+/// [`reconcile_pending_evolution`] confirms or aborts it. If the confirmation
+/// phase fails after hook success, the pending intent likewise fails closed
+/// until explicit reconciliation.
+///
+/// This is not distributed atomic commit: after a hook error with a changed or
+/// unverifiable external ledger, or a crash between hook success and confirming
+/// phase 3, the external outcome is ambiguous and must be resolved explicitly by
+/// the operator/reconciler. Mutations outside the kinematic ledger are not
+/// observable here and must not be assumed to be rolled back.
+pub fn apply_evolution_with_hook<F>(
+    workspace_root: &Path,
+    explicit_context: Option<&str>,
+    hook: F,
+) -> Result<EvolutionRecord, AdaptiveEnvError>
+where
+    F: FnOnce(&EvolutionRecord) -> Result<(), String>,
+{
     let explicit = match explicit_context {
         Some(raw) => Some(OperationalContext::from_str_opt(raw).ok_or_else(|| {
             AdaptiveEnvError::new(
@@ -870,7 +1302,9 @@ pub fn apply_evolution(
         })?),
         None => None,
     };
-    Ok(journal::update::<OperatorModel, _>(workspace_root, |edit| {
+    let ledger_anchor_before = preflight_kinematic_ledger(workspace_root)?;
+    let record = journal::update::<OperatorModel, _>(workspace_root, |edit| {
+        edit.state.ensure_no_pending()?;
         let previous = edit.state.dominant();
         let chosen = explicit.unwrap_or(previous);
         let morph = layout_for_context(chosen, &edit.state.top_tools());
@@ -879,15 +1313,43 @@ pub fn apply_evolution(
         let evolution_id = evolution_id(chosen, previous, epoch_ms, serial, &morph);
         let fields = evolve_fields(&evolution_id, chosen, previous, &morph, epoch_ms);
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-        let (model, _) = edit.append("evolve", &refs)?;
-        model
-            .evolutions
-            .iter()
-            .rev()
-            .find(|record| record.evolution_id == evolution_id)
-            .cloned()
-            .ok_or_else(|| Error::integrity("missing applied evolution"))
-    })?)
+        let (model, _) = edit.append("evolve_intent", &refs)?;
+        match model.pending {
+            Some(PendingEvolution::Apply { record, .. }) => Ok(record),
+            _ => Err(Error::integrity("missing staged evolve intent")),
+        }
+    })?;
+    if let Err(raw) = hook(&record) {
+        let original = hook_failure(raw);
+        return Err(reconcile_after_hook_failure(
+            workspace_root,
+            &ledger_anchor_before,
+            "apply",
+            "evolve_abort",
+            "evolve_hook_failed",
+            &record.evolution_id,
+            original,
+        ));
+    }
+    let id = record.evolution_id.clone();
+    match journal::update::<OperatorModel, _>(workspace_root, |edit| {
+        let (_, _) = edit.append("evolve_confirm", &[&id])?;
+        Ok(())
+    }) {
+        Ok(()) => Ok(record),
+        Err(err) => {
+            if let Ok((model, _)) = journal::read::<OperatorModel>(workspace_root)
+                && model.pending.is_none()
+                && model
+                    .evolutions
+                    .iter()
+                    .any(|existing| existing.evolution_id == record.evolution_id)
+            {
+                return Ok(record);
+            }
+            Err(AdaptiveEnvError::from(err))
+        }
+    }
 }
 
 /// Revert the most recent un-reverted evolution.
@@ -899,7 +1361,31 @@ pub fn apply_evolution(
 pub fn revert_last_evolution(
     workspace_root: &Path,
 ) -> Result<EvolutionRecord, AdaptiveEnvError> {
-    Ok(journal::update::<OperatorModel, _>(workspace_root, |edit| {
+    revert_last_evolution_with_hook(workspace_root, |_| Ok(()))
+}
+
+/// Revert the most recent un-reverted evolution using the same durable
+/// two-phase intent/confirm protocol as [`apply_evolution_with_hook`].
+///
+/// A hook error with a verified-unchanged kinematic ledger anchor is followed
+/// by a durable `revert_abort`, leaving the evolution un-reverted and no weight
+/// decay or `reject` counter applied. A hook error whose external ledger anchor
+/// changed or cannot be verified records a durable `revert_hook_failed` marker
+/// and retains the pending intent, so reads/writes fail closed until explicit
+/// [`reconcile_pending_evolution`]. If confirmation fails after hook success,
+/// the pending intent fails closed for explicit reconciliation; crash-window
+/// outcome ambiguity is the same as for apply and is resolved explicitly, never
+/// silently. This is not distributed atomic commit.
+pub fn revert_last_evolution_with_hook<F>(
+    workspace_root: &Path,
+    hook: F,
+) -> Result<EvolutionRecord, AdaptiveEnvError>
+where
+    F: FnOnce(&EvolutionRecord) -> Result<(), String>,
+{
+    let ledger_anchor_before = preflight_kinematic_ledger(workspace_root)?;
+    let (evolution_id, view) = journal::update::<OperatorModel, _>(workspace_root, |edit| {
+        edit.state.ensure_no_pending()?;
         let stored = edit
             .state
             .evolutions
@@ -908,18 +1394,106 @@ pub fn revert_last_evolution(
             .find(|record| !record.reverted)
             .cloned()
             .ok_or_else(|| Error::new("NOT_FOUND", "no applied evolution to revert"))?;
-        let restored = OperationalContext::from_str_opt(&stored.previous_context)
-            .ok_or_else(|| Error::integrity("stored evolution has invalid previous context"))?;
-        let mut view = stored.clone();
-        view.context = stored.previous_context.clone();
-        view.previous_context = stored.context.clone();
-        view.morph = layout_for_context(restored, &edit.state.top_tools());
-        view.reverted = true;
-        view.entry_mac = seal_evolution(edit.signer, &view);
+        let view = restored_view(edit.signer, &stored, &edit.state.top_tools())?;
         let epoch_ms = now()?.to_string();
-        let _ = edit.append("revert", &[&stored.evolution_id, &epoch_ms])?;
-        Ok(view)
+        let (_, _) = edit.append("revert_intent", &[&stored.evolution_id, &epoch_ms])?;
+        Ok((stored.evolution_id, view))
+    })?;
+    if let Err(raw) = hook(&view) {
+        let original = hook_failure(raw);
+        return Err(reconcile_after_hook_failure(
+            workspace_root,
+            &ledger_anchor_before,
+            "revert",
+            "revert_abort",
+            "revert_hook_failed",
+            &evolution_id,
+            original,
+        ));
+    }
+    match journal::update::<OperatorModel, _>(workspace_root, |edit| {
+        let (_, _) = edit.append("revert_confirm", &[&evolution_id])?;
+        Ok(())
+    }) {
+        Ok(()) => Ok(view),
+        Err(err) => {
+            if let Ok((model, _)) = journal::read::<OperatorModel>(workspace_root)
+                && model.pending.is_none()
+                && model
+                    .evolutions
+                    .iter()
+                    .any(|record| record.evolution_id == evolution_id && record.reverted)
+            {
+                return Ok(view);
+            }
+            Err(AdaptiveEnvError::from(err))
+        }
+    }
+}
+
+/// Explicitly confirm (`confirm = true`) or abort (`confirm = false`) a durable
+/// pending evolution intent after a hook error with possible external ledger
+/// mutation, a crash, or a failed confirmation phase. The caller must inspect
+/// the external durable store and choose the outcome that matches it; this
+/// function never guesses, never re-runs the original hook, and never rolls back
+/// or mutates the external ledger.
+pub fn reconcile_pending_evolution(
+    workspace_root: &Path,
+    confirm: bool,
+) -> Result<(), AdaptiveEnvError> {
+    let _ledger_anchor_before = preflight_kinematic_ledger(workspace_root)?;
+    Ok(journal::update::<OperatorModel, _>(workspace_root, |edit| {
+        let pending = edit.state.pending.clone().ok_or_else(|| {
+            Error::new("NOT_FOUND", "no pending evolution intent to reconcile")
+        })?;
+        match (pending, confirm) {
+            (PendingEvolution::Apply { record, .. }, true) => {
+                let id = record.evolution_id;
+                edit.append("evolve_confirm", &[&id])?;
+                Ok(())
+            }
+            (PendingEvolution::Apply { record, .. }, false) => {
+                let id = record.evolution_id;
+                edit.append("evolve_abort", &[&id])?;
+                Ok(())
+            }
+            (PendingEvolution::Revert { evolution_id, .. }, true) => {
+                edit.append("revert_confirm", &[&evolution_id])?;
+                Ok(())
+            }
+            (PendingEvolution::Revert { evolution_id, .. }, false) => {
+                edit.append("revert_abort", &[&evolution_id])?;
+                Ok(())
+            }
+        }
     })?)
+}
+
+/// Read the durable pending reconciliation marker, if any, without mutating or
+/// resolving it. Reads fail closed on a tampered or uninitialized store; this
+/// query exists so an operator can inspect why normal reads/writes are blocked.
+pub fn pending_evolution_reconciliation(
+    workspace_root: &Path,
+) -> Result<Option<PendingEvolutionReconciliation>, AdaptiveEnvError> {
+    let (model, _) = journal::read::<OperatorModel>(workspace_root)?;
+    Ok(model.pending.map(|pending| match pending {
+        PendingEvolution::Apply {
+            record,
+            hook_failure,
+        } => PendingEvolutionReconciliation {
+            action: "apply".to_owned(),
+            evolution_id: record.evolution_id,
+            hook_failure,
+        },
+        PendingEvolution::Revert {
+            evolution_id,
+            hook_failure,
+        } => PendingEvolutionReconciliation {
+            action: "revert".to_owned(),
+            evolution_id,
+            hook_failure,
+        },
+    }))
 }
 
 #[cfg(test)]
@@ -938,9 +1512,20 @@ mod tests {
             .expect("context score present")
     }
 
+    fn init_model(root: &Path) {
+        initialize_operator_model_store(root).expect("provision operator model store");
+    }
+
+    fn init_all(root: &Path) {
+        init_model(root);
+        crate::maia_ir::sealed::provision_journal_named(root, "oss_kinematics")
+            .expect("provision kinematic ledger");
+    }
+
     #[test]
     fn firmware_drill_signals_converge_to_firmware_and_oss() {
         let root = scratch();
+        init_model(&root);
         let mut last = None;
         for index in 0..12 {
             let subject = if index % 2 == 0 {
@@ -974,6 +1559,7 @@ mod tests {
     #[test]
     fn sentinel_policy_signals_shift_dominant_context_to_security() {
         let root = scratch();
+        init_model(&root);
         for _ in 0..12 {
             observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed firmware");
         }
@@ -997,6 +1583,7 @@ mod tests {
     #[test]
     fn apply_then_revert_restores_prior_context_and_decays_rejected_weight() {
         let root = scratch();
+        init_all(&root);
         for _ in 0..6 {
             observe_signal(&root, "firmware_drill", "wros.elf", 1_000).expect("firmware");
         }
@@ -1042,6 +1629,7 @@ mod tests {
     #[test]
     fn explicit_override_morphs_and_respects_center_floor() {
         let root = scratch();
+        init_all(&root);
         let record = apply_evolution(&root, Some("SecurityAndAudit")).expect("explicit morph");
         assert_eq!(record.context, "SecurityAndAudit");
         assert_eq!(record.previous_context, "SystemsKernel");
@@ -1079,6 +1667,7 @@ mod tests {
     #[test]
     fn tampered_sqlite_row_fails_closed() {
         let root = scratch();
+        init_model(&root);
         observe_signal(&root, "file_open", "src/lib.rs", 250).expect("seed signal");
         let db = rusqlite::Connection::open(root.join(".wright/oss_operator_model.db"))
             .expect("open sealed db");
@@ -1096,10 +1685,10 @@ mod tests {
     fn cross_workspace_transplant_fails_closed() {
         let workspace_a = scratch();
         let workspace_b = scratch();
+        init_model(&workspace_a);
+        init_model(&workspace_b);
         observe_signal(&workspace_a, "firmware_drill", "qemu.elf", 1_000).expect("seed A");
         let target_dir = workspace_b.join(".wright");
-        fs::create_dir_all(&target_dir).expect("create .wright");
-        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o700)).expect("private dir");
         for name in ["oss_operator_model.db", "oss_operator_model.anchor"] {
             let destination = target_dir.join(name);
             fs::copy(workspace_a.join(".wright").join(name), &destination).expect("copy state");
@@ -1124,14 +1713,107 @@ mod tests {
             observe_signal(&root, &"a".repeat(MAX_SIGNAL_KIND_LEN + 1), "src/lib.rs", 10).is_err()
         );
         assert!(observe_signal(&root, "file_open", "src/lib.rs", MAX_DURATION_MS + 1).is_err());
+        assert!(!root.join(".wright").exists());
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("uninitialized store must fail closed")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert!(!root.join(".wright").exists());
+        init_model(&root);
         let snapshot = snapshot_model(&root).expect("empty snapshot");
         assert_eq!(snapshot.total_observations, 0);
+    }
+
+    #[test]
+    fn missing_operator_model_store_fails_closed_without_recreation() {
+        let root = scratch();
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("uninitialized read")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            observe_signal(&root, "file_open", "src/lib.rs", 10)
+                .expect_err("uninitialized write")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
         assert!(!root.join(".wright").exists());
+
+        init_model(&root);
+        observe_signal(&root, "file_open", "src/lib.rs", 10).expect("seed signal");
+        let dir = root.join(".wright");
+        let held_dir = scratch();
+        fs::rename(&dir, held_dir.join(".wright")).expect("remove all state");
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("deleted .wright read")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            observe_signal(&root, "file_open", "src/lib.rs", 10)
+                .expect_err("deleted .wright write")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert!(!dir.exists());
+        fs::rename(held_dir.join(".wright"), &dir).expect("restore .wright");
+
+        let held_files = scratch();
+        let mut moved = Vec::new();
+        for entry in fs::read_dir(&dir).expect("read .wright") {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            fs::rename(dir.join(&name), held_files.join(&name)).expect("move runtime file");
+            moved.push(name);
+        }
+        assert!(!moved.is_empty());
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("missing all files read")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            observe_signal(&root, "file_open", "src/lib.rs", 10)
+                .expect_err("missing all files write")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(fs::read_dir(&dir).expect("empty dir").count(), 0);
+        for name in &moved {
+            fs::rename(held_files.join(name), dir.join(name)).expect("restore runtime file");
+        }
+        assert!(snapshot_model(&root).is_ok());
+
+        let marker = dir.join("oss_operator_model.initialized");
+        fs::rename(&marker, held_files.join("marker")).expect("remove marker");
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("missing provisioning marker")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            observe_signal(&root, "file_open", "src/lib.rs", 10)
+                .expect_err("write without provisioning marker")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert!(!marker.exists());
+        // Re-provisioning is explicit. It cannot silently recreate state.
+        initialize_operator_model_store(&root).expect("explicit recovery");
+        assert!(snapshot_model(&root).is_ok());
     }
 
     #[test]
     fn signal_and_evolution_rings_stay_bounded() {
         let root = scratch();
+        init_all(&root);
         for _ in 0..(SIGNAL_RING + 8) {
             observe_signal(&root, "tool_run", "cargo check", 100).expect("signal");
         }
@@ -1172,5 +1854,533 @@ mod tests {
         );
         // Unknown text never guesses a default context.
         assert_eq!(resolve_context_hint("zzzz not a context"), None);
+    }
+}
+
+#[cfg(test)]
+mod ledger_hook_tests {
+    use super::*;
+    use crate::maia_ir::sealed::scratch;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn init_model(root: &Path) {
+        initialize_operator_model_store(root).expect("provision operator model store");
+    }
+
+    fn init_all(root: &Path) {
+        initialize_operator_model_store(root).expect("provision operator model store");
+        crate::maia_ir::sealed::provision_journal_named(root, "oss_kinematics")
+            .expect("provision kinematic ledger");
+    }
+
+    fn assert_same_visible_model(
+        after: &OperatorModelSnapshot,
+        before: &OperatorModelSnapshot,
+    ) {
+        assert_eq!(after.dominant_context, before.dominant_context);
+        assert_eq!(after.confidence_pct, before.confidence_pct);
+        assert_eq!(after.total_observations, before.total_observations);
+        assert_eq!(after.evolutions_applied, before.evolutions_applied);
+        assert_eq!(after.evolutions_reverted, before.evolutions_reverted);
+        assert_eq!(after.scores, before.scores);
+        assert_eq!(after.recommended_morph, before.recommended_morph);
+        assert_eq!(after.top_tools, before.top_tools);
+        assert_eq!(after.recent_intents, before.recent_intents);
+    }
+
+    #[test]
+    fn failed_ledger_hook_with_unchanged_ledger_aborts_after_verification() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let before = snapshot_model(&root).expect("before");
+        let err = apply_evolution_with_hook(&root, Some("SecurityAndAudit"), |_evo| {
+            Err("INTEGRITY_ERROR: journal sequence, bound or MAC mismatch".to_string())
+        })
+        .expect_err("failed ledger hook must abort evolve");
+        assert_eq!(err.code(), "INTEGRITY_ERROR", "{err:?}");
+        let after = snapshot_model(&root).expect("after");
+        assert_same_visible_model(&after, &before);
+        assert_eq!(after.evolutions_applied, before.evolutions_applied);
+        assert_ne!(
+            after.anchor_mac, before.anchor_mac,
+            "intent and abort events are journaled, but visible model is unchanged"
+        );
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("read model");
+        assert!(model.pending.is_none(), "failed hook must clear pending intent");
+        assert!(model.evolutions.is_empty(), "no evolution record may be persisted");
+        assert_eq!(score_accepts(&after, "SecurityAndAudit"), 0);
+    }
+
+    #[test]
+    fn successful_ledger_hook_receives_record_and_commits_once() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let mut seen = None;
+        let record = apply_evolution_with_hook(&root, Some("SecurityAndAudit"), |evo| {
+            seen = Some(evo.clone());
+            Ok(())
+        })
+        .expect("hook success");
+        assert_eq!(seen.as_ref(), Some(&record));
+        let snap = snapshot_model(&root).expect("snapshot");
+        assert_eq!(snap.evolutions_applied, 1);
+        assert_eq!(score_accepts(&snap, "SecurityAndAudit"), 1);
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("read model");
+        assert!(model.pending.is_none());
+        assert_eq!(model.evolutions.len(), 1);
+        assert_eq!(model.evolutions[0], record);
+    }
+
+    #[test]
+    fn failed_revert_hook_with_unchanged_ledger_aborts_after_verification() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let applied = apply_evolution(&root, Some("SecurityAndAudit")).expect("apply");
+        let before = snapshot_model(&root).expect("before revert");
+        let err = revert_last_evolution_with_hook(&root, |_rev| {
+            Err("INTEGRITY_ERROR: database differs from its external anchor".to_string())
+        })
+        .expect_err("failed ledger hook must abort revert");
+        assert_eq!(err.code(), "INTEGRITY_ERROR", "{err:?}");
+        let after = snapshot_model(&root).expect("after");
+        assert_same_visible_model(&after, &before);
+        assert_eq!(after.evolutions_reverted, 0);
+        assert_ne!(after.anchor_mac, before.anchor_mac);
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("read model");
+        assert!(model.pending.is_none(), "failed hook must clear pending intent");
+        assert_eq!(model.evolutions.len(), 1);
+        assert_eq!(model.evolutions[0], applied);
+        assert!(!model.evolutions[0].reverted);
+        assert_eq!(model.evolutions_reverted, 0);
+
+        // A later successful hook still reverts cleanly.
+        let mut seen = None;
+        let reverted = revert_last_evolution_with_hook(&root, |rev| {
+            seen = Some(rev.clone());
+            Ok(())
+        })
+        .expect("successful revert");
+        assert_eq!(seen.as_ref(), Some(&reverted));
+        let final_snap = snapshot_model(&root).expect("final");
+        assert_eq!(final_snap.evolutions_reverted, 1);
+        assert_eq!(score_rejects(&final_snap, "SecurityAndAudit"), 1);
+    }
+
+    #[test]
+    fn hook_error_after_partial_ledger_mutation_survives_restart_and_confirm_reconciles() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let before = snapshot_model(&root).expect("before");
+        let err = apply_evolution_with_hook(&root, Some("SecurityAndAudit"), |evo| {
+            crate::oss_kinematics::record_kinematic_execution(
+                &root,
+                "workspace.evolve_layout",
+                "Workspace",
+                "operator",
+                true,
+                &evo.previous_context,
+                &evo.context,
+                "APPLIED",
+                "partial external ledger mutation before hook failure",
+            )
+            .expect("mutate external ledger before failing");
+            Err("INTEGRITY_ERROR: simulated post-mutation hook failure".to_string())
+        })
+        .expect_err("hook failure must surface");
+        assert_eq!(err.code(), "INTEGRITY_ERROR", "{err:?}");
+        assert!(err.0.contains("reconciliation"), "{err:?}");
+
+        let ledger = crate::oss_kinematics::list_kinematic_executions(&root, 10)
+            .expect("external ledger remains readable");
+        assert_eq!(ledger.total_executions, 1);
+        assert_eq!(ledger.records[0].status, "APPLIED");
+
+        // Simulate restart: explicit provisioning verification and a fresh
+        // replay both observe the durable pending marker and fail closed.
+        initialize_operator_model_store(&root).expect("verified restart reopen");
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("pending apply blocks reads after restart")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            observe_signal(&root, "file_open", "src/lib.rs", 10)
+                .expect_err("pending apply blocks writes after restart")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        let pending = pending_evolution_reconciliation(&root)
+            .expect("read pending reconciliation marker")
+            .expect("pending marker survives restart");
+        assert_eq!(pending.action, "apply");
+        assert!(pending
+            .hook_failure
+            .as_deref()
+            .is_some_and(|detail| detail.contains("simulated post-mutation hook failure")));
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("replay model");
+        assert!(model.evolutions.is_empty());
+        assert_eq!(model.evolutions_applied, 0);
+
+        // Operator aligns the model with the durable external APPLIED entry.
+        reconcile_pending_evolution(&root, true).expect("confirm pending apply");
+        let after = snapshot_model(&root).expect("after reconciliation");
+        assert_eq!(after.evolutions_applied, before.evolutions_applied + 1);
+        assert_eq!(score_accepts(&after, "SecurityAndAudit"), 1);
+        assert!(
+            pending_evolution_reconciliation(&root)
+                .expect("read reconciliation state")
+                .is_none()
+        );
+        let ledger_after = crate::oss_kinematics::list_kinematic_executions(&root, 10)
+            .expect("external ledger after reconciliation");
+        assert_eq!(ledger_after.total_executions, 1);
+        assert_eq!(ledger_after.records[0].status, "APPLIED");
+    }
+
+    #[test]
+    fn revert_hook_error_after_partial_ledger_mutation_survives_restart_and_confirm_reconciles() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let applied = apply_evolution(&root, Some("SecurityAndAudit")).expect("apply");
+        let before = snapshot_model(&root).expect("before revert");
+        assert_eq!(before.evolutions_reverted, 0);
+        let err = revert_last_evolution_with_hook(&root, |rev| {
+            crate::oss_kinematics::record_kinematic_execution(
+                &root,
+                "workspace.restore_layout",
+                "Workspace",
+                "operator",
+                true,
+                &rev.context,
+                &rev.morph.context,
+                "ROLLED_BACK",
+                "partial external ledger revert before hook failure",
+            )
+            .expect("mutate external ledger before failing revert");
+            Err("IO_ERROR: simulated post-mutation revert failure".to_string())
+        })
+        .expect_err("revert hook failure must surface");
+        assert_eq!(err.code(), "IO_ERROR", "{err:?}");
+        assert!(err.0.contains("reconciliation"), "{err:?}");
+        let ledger = crate::oss_kinematics::list_kinematic_executions(&root, 10)
+            .expect("external ledger remains readable");
+        assert_eq!(ledger.total_executions, 1);
+        assert_eq!(ledger.records[0].status, "ROLLED_BACK");
+
+        initialize_operator_model_store(&root).expect("verified restart reopen");
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("pending revert blocks reads after restart")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        let pending = pending_evolution_reconciliation(&root)
+            .expect("read pending reconciliation marker")
+            .expect("pending revert marker survives restart");
+        assert_eq!(pending.action, "revert");
+        assert_eq!(pending.evolution_id, applied.evolution_id);
+        assert!(pending
+            .hook_failure
+            .as_deref()
+            .is_some_and(|detail| detail.contains("simulated post-mutation revert failure")));
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("replay model");
+        assert_eq!(model.evolutions[0], applied);
+        assert!(!model.evolutions[0].reverted);
+        assert_eq!(model.evolutions_reverted, 0);
+
+        reconcile_pending_evolution(&root, true).expect("confirm pending revert");
+        let after = snapshot_model(&root).expect("after revert reconciliation");
+        assert_eq!(after.evolutions_applied, 1);
+        assert_eq!(after.evolutions_reverted, 1);
+        assert_eq!(score_rejects(&after, "SecurityAndAudit"), 1);
+        assert!(
+            pending_evolution_reconciliation(&root)
+                .expect("read reconciliation state")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hook_error_after_partial_ledger_mutation_with_failed_marker_persistence_keeps_pending() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let before = snapshot_model(&root).expect("before");
+        let err = apply_evolution_with_hook(&root, Some("SecurityAndAudit"), |evo| {
+            crate::oss_kinematics::record_kinematic_execution(
+                &root,
+                "workspace.evolve_layout",
+                "Workspace",
+                "operator",
+                true,
+                &evo.previous_context,
+                &evo.context,
+                "APPLIED",
+                "partial external ledger mutation before forced marker failure",
+            )
+            .expect("mutate external ledger");
+            crate::maia_ir::sealed::fail_next_commit();
+            Err("INTEGRITY_ERROR: hook failed after mutation".to_string())
+        })
+        .expect_err("hook failure with marker persistence failure");
+        assert_eq!(err.code(), "INTEGRITY_ERROR", "{err:?}");
+        assert!(err.0.contains("requires reconciliation"), "{err:?}");
+
+        let ledger = crate::oss_kinematics::list_kinematic_executions(&root, 10)
+            .expect("external ledger remains readable");
+        assert_eq!(ledger.total_executions, 1);
+        assert_eq!(ledger.records[0].status, "APPLIED");
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("pending intent still blocks reads")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        let pending = pending_evolution_reconciliation(&root)
+            .expect("read pending reconciliation marker")
+            .expect("phase-1 pending intent survives marker failure");
+        assert_eq!(pending.action, "apply");
+        assert!(
+            pending.hook_failure.is_none(),
+            "forced commit failure rolls back only the marker event"
+        );
+
+        reconcile_pending_evolution(&root, false).expect("abort pending apply");
+        let after = snapshot_model(&root).expect("after abort");
+        assert_same_visible_model(&after, &before);
+        assert_eq!(after.evolutions_applied, 0);
+        assert!(
+            pending_evolution_reconciliation(&root)
+                .expect("read reconciliation state")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hook_success_then_forced_confirm_failure_blocks_and_reconciles() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let before = snapshot_model(&root).expect("before");
+        let mut calls = 0u32;
+        let err = apply_evolution_with_hook(&root, Some("SecurityAndAudit"), |_evo| {
+            calls += 1;
+            crate::maia_ir::sealed::fail_next_commit();
+            Ok(())
+        })
+        .expect_err("forced confirm failure after hook success");
+        assert_eq!(err.code(), "IO_ERROR", "{err:?}");
+        assert_eq!(calls, 1, "hook runs exactly once");
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("pending intent must fail closed")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            observe_signal(&root, "file_open", "src/lib.rs", 10)
+                .expect_err("pending intent blocks writes")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("pending model");
+        assert!(model.pending.is_some());
+        assert!(model.evolutions.is_empty());
+        assert_eq!(model.evolutions_applied, 0);
+
+        reconcile_pending_evolution(&root, true).expect("confirm pending apply");
+        let after = snapshot_model(&root).expect("after reconciliation");
+        assert_eq!(after.evolutions_applied, before.evolutions_applied + 1);
+        assert_eq!(score_accepts(&after, "SecurityAndAudit"), 1);
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("final model");
+        assert!(model.pending.is_none());
+        assert_eq!(model.evolutions.len(), 1);
+        assert_eq!(
+            reconcile_pending_evolution(&root, true)
+                .expect_err("no pending intent left")
+                .code(),
+            "NOT_FOUND"
+        );
+    }
+
+    #[test]
+    fn hook_success_then_forced_revert_confirm_failure_reconciles() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let applied = apply_evolution(&root, Some("SecurityAndAudit")).expect("apply");
+        let mut calls = 0u32;
+        let err = revert_last_evolution_with_hook(&root, |_rev| {
+            calls += 1;
+            crate::maia_ir::sealed::fail_next_commit();
+            Ok(())
+        })
+        .expect_err("forced revert confirmation failure after hook success");
+        assert_eq!(err.code(), "IO_ERROR", "{err:?}");
+        assert_eq!(calls, 1);
+        assert_eq!(
+            snapshot_model(&root)
+                .expect_err("pending revert must fail closed")
+                .code(),
+            "INTEGRITY_ERROR"
+        );
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("pending model");
+        assert!(model.pending.is_some());
+        assert_eq!(model.evolutions[0], applied);
+        assert!(!model.evolutions[0].reverted);
+        assert_eq!(model.evolutions_reverted, 0);
+
+        reconcile_pending_evolution(&root, true).expect("confirm pending revert");
+        let after = snapshot_model(&root).expect("after reconciliation");
+        assert_eq!(after.evolutions_reverted, 1);
+        assert_eq!(score_rejects(&after, "SecurityAndAudit"), 1);
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("final model");
+        assert!(model.pending.is_none());
+        assert!(model.evolutions[0].reverted);
+    }
+
+    #[test]
+    fn pending_intent_abort_reconciliation_leaves_model_unapplied() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        let before = snapshot_model(&root).expect("before");
+        apply_evolution_with_hook(&root, Some("SecurityAndAudit"), |_evo| {
+            crate::maia_ir::sealed::fail_next_commit();
+            Ok(())
+        })
+        .expect_err("forced confirm failure");
+        reconcile_pending_evolution(&root, false).expect("abort pending apply");
+        let after = snapshot_model(&root).expect("after abort");
+        assert_same_visible_model(&after, &before);
+        assert_eq!(after.evolutions_applied, 0);
+        assert_eq!(score_accepts(&after, "SecurityAndAudit"), 0);
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("final model");
+        assert!(model.pending.is_none());
+        assert!(model.evolutions.is_empty());
+    }
+
+    #[test]
+    fn tampered_kinematic_ledger_blocks_evolve_and_revert_before_mutation() {
+        let root = scratch();
+        init_all(&root);
+        observe_signal(&root, "firmware_drill", "qemu.elf", 800).expect("seed signal");
+        crate::oss_kinematics::record_kinematic_execution(
+            &root,
+            "workspace.evolve_layout",
+            "Workspace",
+            "operator",
+            true,
+            "SystemsKernel",
+            "SystemsKernel",
+            "APPLIED",
+            "seed ledger",
+        )
+        .expect("seed kinematic ledger");
+        let applied = apply_evolution(&root, Some("SecurityAndAudit")).expect("clean evolve");
+        let before = snapshot_model(&root).expect("before tamper");
+        {
+            let db = rusqlite::Connection::open(root.join(".wright/oss_kinematics.db"))
+                .expect("open kinematic ledger");
+            assert_eq!(
+                db.execute("UPDATE events SET fields=x'00' WHERE seq=1", [])
+                    .expect("tamper ledger"),
+                1
+            );
+        }
+        let err = apply_evolution(&root, Some("FirmwareAndOss"))
+            .expect_err("tampered ledger must block evolve");
+        assert_eq!(err.code(), "INTEGRITY_ERROR", "{err:?}");
+        let after = snapshot_model(&root).expect("after blocked evolve");
+        assert_eq!(after, before, "operator model must be unchanged when ledger preflight fails");
+        assert_eq!(after.evolutions_applied, 1);
+
+        let err = revert_last_evolution(&root).expect_err("tampered ledger must block revert");
+        assert_eq!(err.code(), "INTEGRITY_ERROR", "{err:?}");
+        let after_revert_block = snapshot_model(&root).expect("after blocked revert");
+        assert_eq!(after_revert_block, before);
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("read model");
+        assert_eq!(model.evolutions.len(), 1);
+        assert_eq!(model.evolutions[0], applied);
+        assert_eq!(model.evolutions_reverted, 0);
+    }
+
+    #[test]
+    fn legacy_three_field_evolve_and_one_field_revert_replay_authenticated() {
+        let root = scratch();
+        init_model(&root);
+        let signer = crate::maia_ir::sealed::signer_for_test(&root, ADAPTIVE_ENV_STREAM)
+            .expect("test signer");
+        let evolve_fields = ["evo_1_1797408731645", "SystemsKernel", "1797408731645"];
+        let revert_fields = ["1797408734333"];
+        let evolve_data = crate::maia_ir::sealed::frame(
+            &evolve_fields.iter().map(|s| s.as_bytes()).collect::<Vec<_>>(),
+        );
+        let sequence1 = 1u64.to_be_bytes();
+        let mac1 = signer.mac(
+            b"wright-journal-entry-v1",
+            &[b"", &sequence1, b"evolve", &evolve_data],
+        );
+        let revert_data = crate::maia_ir::sealed::frame(
+            &revert_fields.iter().map(|s| s.as_bytes()).collect::<Vec<_>>(),
+        );
+        let sequence2 = 2u64.to_be_bytes();
+        let mac2 = signer.mac(
+            b"wright-journal-entry-v1",
+            &[mac1.as_bytes(), &sequence2, b"revert", &revert_data],
+        );
+        {
+            let db = rusqlite::Connection::open(root.join(".wright/oss_operator_model.db"))
+                .expect("open operator model db");
+            db.execute(
+                "INSERT INTO events(seq,kind,fields,entry_mac) VALUES(1,'evolve',?1,?2)",
+                rusqlite::params![evolve_data, mac1],
+            )
+            .expect("insert legacy evolve");
+            db.execute(
+                "INSERT INTO events(seq,kind,fields,entry_mac) VALUES(2,'revert',?1,?2)",
+                rusqlite::params![revert_data, mac2],
+            )
+            .expect("insert legacy revert");
+        }
+        let anchor = signer.mac(
+            b"wright-journal-anchor-v1",
+            &[&2u64.to_be_bytes(), mac2.as_bytes()],
+        );
+        let anchor_path = root.join(".wright/oss_operator_model.anchor");
+        fs::write(&anchor_path, anchor).expect("write legacy anchor");
+        fs::set_permissions(&anchor_path, fs::Permissions::from_mode(0o600))
+            .expect("anchor mode");
+
+        let snapshot = snapshot_model(&root).expect("legacy journal replays");
+        assert_eq!(snapshot.evolutions_applied, 1);
+        assert_eq!(snapshot.evolutions_reverted, 1);
+        let (model, _) = journal::read::<OperatorModel>(&root).expect("read replayed model");
+        assert_eq!(model.evolutions.len(), 1);
+        assert!(model.evolutions[0].reverted);
+        assert_eq!(model.evolutions[0].evolution_id, "evo_1_1797408731645");
+    }
+
+    fn score_accepts(snapshot: &OperatorModelSnapshot, context: &str) -> u64 {
+        snapshot
+            .scores
+            .iter()
+            .find(|score| score.context == context)
+            .map_or(0, |score| score.accepts)
+    }
+
+    fn score_rejects(snapshot: &OperatorModelSnapshot, context: &str) -> u64 {
+        snapshot
+            .scores
+            .iter()
+            .find(|score| score.context == context)
+            .map_or(0, |score| score.rejects)
     }
 }

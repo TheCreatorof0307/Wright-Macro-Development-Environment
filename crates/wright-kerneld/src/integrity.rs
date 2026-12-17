@@ -1087,6 +1087,7 @@ mod rs_km_tests {
 
     #[test]
     fn test_m26_rs_km_heal_up_to_m_shards_fail_closed_m_plus_1_and_manifest_mac() {
+        crate::vcs::ensure_test_machine_anchor_key();
         let mut payload = Vec::with_capacity(65_537);
         for i in 0..65_537usize {
             payload.push(((i.wrapping_mul(131) ^ (i >> 3)) & 0xFF) as u8);
@@ -1153,6 +1154,7 @@ mod rs_km_tests {
 
     #[test]
     fn test_m26_rs_km_rejects_dot_artifact_id_symlink_dir_and_cross_dir_transplant() {
+        crate::vcs::ensure_test_machine_anchor_key();
         let dir_a = PathBuf::from(format!(
             "/mnt/kira1/build/wright-rskm-hardening-a-{}",
             std::process::id()
@@ -2825,43 +2827,105 @@ struct SockFprog {
     filter: *const SockFilter,
 }
 
-unsafe fn install_net_seccomp_filter() -> i32 {
+// `probe_airgap` children run arbitrary policy binaries, so this default-allow profile must
+// leave path resolution intact: `SYS_openat2`/`openat`/`open` (including C2 dirfd-relative
+// confinement) are intentionally allowed. It blocks only AF_INET/AF_INET6 socket creation and
+// io_uring setup/enter/register (io_uring can submit IORING_OP_SOCKET in kernel context and
+// would otherwise bypass the socket filter).
+const NET_SECCOMP_IO_URING_NRS: [u32; 3] = [
+    libc::SYS_io_uring_setup as u32,
+    libc::SYS_io_uring_enter as u32,
+    libc::SYS_io_uring_register as u32,
+];
+const NET_SECCOMP_PROG_LEN: usize = 5 + NET_SECCOMP_IO_URING_NRS.len() + 4 + 2;
+
+/// Builds the airgap network-deny cBPF program on the stack so `install_net_seccomp_filter`
+/// remains allocation-free/async-signal-safe inside `pre_exec`.
+fn build_net_seccomp_filter_program() -> [SockFilter; NET_SECCOMP_PROG_LEN] {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_JMP_JGE_K: u16 = 0x35;
     const BPF_RET_K: u16 = 0x06;
     const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+    const DENY_IDX: usize = 5 + NET_SECCOMP_IO_URING_NRS.len() + 4;
+    const ALLOW_IDX: usize = DENY_IDX + 1;
+
+    let mut prog_insns = [SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    }; NET_SECCOMP_PROG_LEN];
+    // 0: load seccomp_data.arch (offset 4)
+    prog_insns[0] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 };
+    // 1: require x86_64
+    prog_insns[1] = SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AUDIT_ARCH_X86_64 };
+    // 2: wrong arch -> EPERM
+    prog_insns[2] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
+    // 3: load seccomp_data.nr (offset 0)
+    prog_insns[3] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 };
+    // 4: deny x32 ABI (__X32_SYSCALL_BIT = 0x4000_0000) -> DENY
+    prog_insns[4] = SockFilter {
+        code: BPF_JMP_JGE_K,
+        jt: (DENY_IDX - 5) as u8,
+        jf: 0,
+        k: X32_SYSCALL_BIT,
+    };
+    // 5..: deny io_uring setup/enter/register -> DENY
+    for (i, &nr) in NET_SECCOMP_IO_URING_NRS.iter().enumerate() {
+        let cur = 5 + i;
+        prog_insns[cur] = SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: (DENY_IDX - (cur + 1)) as u8,
+            jf: 0,
+            k: nr,
+        };
+    }
+    // socket_idx: if SYS_socket continue (load domain), else ALLOW
+    let socket_idx = 5 + NET_SECCOMP_IO_URING_NRS.len();
+    prog_insns[socket_idx] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: 0,
+        jf: (ALLOW_IDX - (socket_idx + 1)) as u8,
+        k: libc::SYS_socket as u32,
+    };
+    // load args[0] = domain (offset 16 on LE x86_64)
+    prog_insns[socket_idx + 1] = SockFilter {
+        code: BPF_LD_W_ABS,
+        jt: 0,
+        jf: 0,
+        k: 16,
+    };
+    // block AF_INET (2) -> DENY
+    prog_insns[socket_idx + 2] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (DENY_IDX - (socket_idx + 3)) as u8,
+        jf: 0,
+        k: libc::AF_INET as u32,
+    };
+    // block AF_INET6 (10) -> DENY, else ALLOW
+    prog_insns[socket_idx + 3] = SockFilter {
+        code: BPF_JMP_JEQ_K,
+        jt: (DENY_IDX - (socket_idx + 4)) as u8,
+        jf: (ALLOW_IDX - (socket_idx + 4)) as u8,
+        k: libc::AF_INET6 as u32,
+    };
+    // DENY_IDX: deny with EPERM
+    prog_insns[DENY_IDX] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
+    // ALLOW_IDX: allow (including SYS_openat2 / open / openat path resolution)
+    prog_insns[ALLOW_IDX] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
+    prog_insns
+}
+
+unsafe fn install_net_seccomp_filter() -> i32 {
     const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
     const PR_SET_SECCOMP: libc::c_int = 22;
     const SECCOMP_MODE_FILTER: libc::c_int = 2;
 
-    const BPF_JMP_JGE_K: u16 = 0x35;
-    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-    let prog_insns: [SockFilter; 11] = [
-        // 0: load seccomp_data.arch (offset 4)
-        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 },
-        // 1: require x86_64
-        SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AUDIT_ARCH_X86_64 },
-        // 2: wrong arch -> EPERM
-        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM },
-        // 3: load seccomp_data.nr (offset 0)
-        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 },
-        // 4: deny x32 ABI (__X32_SYSCALL_BIT = 0x4000_0000) -> EPERM at idx 9
-        SockFilter { code: BPF_JMP_JGE_K, jt: 4, jf: 0, k: X32_SYSCALL_BIT },
-        // 5: if SYS_socket continue, else allow (idx 10)
-        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 4, k: libc::SYS_socket as u32 },
-        // 6: load args[0] = domain (offset 16 on LE x86_64)
-        SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 16 },
-        // 7: block AF_INET (2) -> deny (idx 9)
-        SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: libc::AF_INET as u32 },
-        // 8: block AF_INET6 (10) -> deny (idx 9), else allow (idx 10)
-        SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 1, k: libc::AF_INET6 as u32 },
-        // 9: deny with EPERM
-        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM },
-        // 10: allow
-        SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW },
-    ];
+    let prog_insns = build_net_seccomp_filter_program();
     let prog = SockFprog {
         len: prog_insns.len() as u16,
         filter: prog_insns.as_ptr(),
@@ -3121,6 +3185,7 @@ mod tests {
 
     #[test]
     fn test_m11b_f1_rs42_1shard_2shard_heal_and_3shard_abort() {
+        crate::vcs::ensure_test_machine_anchor_key();
         let sb = M11bSandbox::new("f1_ecc");
         let repo = sb.0.join("repo");
         fs::create_dir_all(repo.join("src")).unwrap();
@@ -3337,18 +3402,37 @@ mod tests {
 
         let py_net = vec![
             "-c".into(),
-            "import socket\n\
-             try:\n\
-                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
-                 s.settimeout(0.5)\n\
-                 s.connect(('192.0.2.1', 80))\n\
-                 print('NET_CONNECTED')\n\
-             except Exception as e:\n\
-                 print('NET_BLOCKED', repr(e))\n"
-                .into(),
+            concat!(
+                "import ctypes, os, socket\n",
+                "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n",
+                "libc.syscall.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]\n",
+                "libc.syscall.restype = ctypes.c_long\n",
+                "class H(ctypes.Structure):\n",
+                "    _fields_ = [('flags', ctypes.c_uint64), ('mode', ctypes.c_uint64), ('resolve', ctypes.c_uint64)]\n",
+                "how = H(0, 0, 0)\n",
+                "path = ctypes.create_string_buffer(b'/dev/null')\n",
+                "fd = libc.syscall(437, -100, ctypes.cast(path, ctypes.c_void_p), ctypes.cast(ctypes.pointer(how), ctypes.c_void_p), ctypes.sizeof(how))\n",
+                "if fd >= 0:\n",
+                "    os.close(fd)\n",
+                "    print('OPENAT2_OK', flush=True)\n",
+                "else:\n",
+                "    print('OPENAT2_ERR', ctypes.get_errno(), flush=True)\n",
+                "try:\n",
+                "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+                "    s.settimeout(0.5)\n",
+                "    s.connect(('192.0.2.1', 80))\n",
+                "    print('NET_CONNECTED')\n",
+                "except Exception as e:\n",
+                "    print('NET_BLOCKED', repr(e))\n",
+            )
+            .into(),
         ];
         let ag = probe_airgap(&db_path, "/usr/bin/python3", &py_net, Some(&sb.0), 5000).unwrap();
         assert!(ag.isolated && ag.network_blocked, "expected airgap network block: {ag:?}");
+        assert!(
+            ag.stdout.contains("OPENAT2_OK"),
+            "airgap seccomp profile must allow SYS_openat2 for C2 path resolution: {ag:?}"
+        );
     }
 
     #[test]
@@ -3480,5 +3564,135 @@ mod tests {
         assert_eq!(parse_c_type("long double"), AbiType::Float(128));
         assert_eq!(parse_c_type("unsigned long long int"), AbiType::UnsignedInt(64));
         assert_eq!(parse_c_type("ptrdiff_t"), AbiType::SignedInt(64));
+    }
+
+    #[derive(Clone, Copy)]
+    struct NetSeccompEvalInput {
+        arch: u32,
+        nr: u32,
+        args: [u64; 6],
+    }
+
+    fn eval_net_seccomp_program(prog: &[SockFilter], input: &NetSeccompEvalInput) -> u32 {
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_JMP_JGE_K: u16 = 0x35;
+        const BPF_RET_K: u16 = 0x06;
+        let mut a: u32 = 0;
+        let mut pc: usize = 0;
+        for _ in 0..1024 {
+            assert!(pc < prog.len(), "net BPF pc out of bounds: {pc}");
+            let ins = prog[pc];
+            match ins.code {
+                BPF_LD_W_ABS => {
+                    a = match ins.k {
+                        0 => input.nr,
+                        4 => input.arch,
+                        off if off >= 16 && (off - 16) % 8 == 0 => {
+                            let idx = ((off - 16) / 8) as usize;
+                            assert!(idx < input.args.len(), "net BPF arg index out of range: {idx}");
+                            input.args[idx] as u32
+                        }
+                        other => panic!("unsupported net BPF load offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    let cond = a == ins.k;
+                    pc += 1 + if cond { ins.jt as usize } else { ins.jf as usize };
+                }
+                BPF_JMP_JGE_K => {
+                    let cond = a >= ins.k;
+                    pc += 1 + if cond { ins.jt as usize } else { ins.jf as usize };
+                }
+                BPF_RET_K => return ins.k,
+                other => panic!("unsupported net BPF opcode {other:#x}"),
+            }
+        }
+        panic!("net BPF program did not terminate");
+    }
+
+    #[test]
+    fn test_r10_net_seccomp_allows_openat2_blocks_inet_and_io_uring() {
+        const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        const RET_ALLOW: u32 = 0x7FFF_0000;
+        const RET_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+
+        let make = |nr: i64, args: [u64; 6]| NetSeccompEvalInput {
+            arch: AUDIT_ARCH_X86_64,
+            nr: nr as u32,
+            args,
+        };
+        let prog = build_net_seccomp_filter_program();
+
+        // C2 path-resolution confinement uses openat2; this probe profile must not EPERM it.
+        assert_eq!(
+            eval_net_seccomp_program(&prog, &make(libc::SYS_openat2, [0; 6])),
+            RET_ALLOW,
+            "SYS_openat2 must be allowed by airgap probe profile"
+        );
+        assert_eq!(
+            eval_net_seccomp_program(&prog, &make(libc::SYS_openat, [0; 6])),
+            RET_ALLOW
+        );
+        assert_eq!(
+            eval_net_seccomp_program(&prog, &make(libc::SYS_open, [0; 6])),
+            RET_ALLOW
+        );
+        assert_eq!(
+            eval_net_seccomp_program(
+                &prog,
+                &make(libc::SYS_socket, [libc::AF_INET as u64, 0, 0, 0, 0, 0])
+            ),
+            RET_EPERM
+        );
+        assert_eq!(
+            eval_net_seccomp_program(
+                &prog,
+                &make(libc::SYS_socket, [libc::AF_INET6 as u64, 0, 0, 0, 0, 0])
+            ),
+            RET_EPERM
+        );
+        assert_eq!(
+            eval_net_seccomp_program(
+                &prog,
+                &make(libc::SYS_socket, [libc::AF_UNIX as u64, 0, 0, 0, 0, 0])
+            ),
+            RET_ALLOW
+        );
+        for nr in [
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            assert_eq!(
+                eval_net_seccomp_program(&prog, &make(nr, [0; 6])),
+                RET_EPERM,
+                "io_uring nr {nr} must be denied"
+            );
+        }
+        // x32 ABI bit and wrong architecture fail closed.
+        assert_eq!(
+            eval_net_seccomp_program(
+                &prog,
+                &make(
+                    ((libc::SYS_openat2 as u32) | X32_SYSCALL_BIT) as i64,
+                    [0; 6]
+                )
+            ),
+            RET_EPERM
+        );
+        assert_eq!(
+            eval_net_seccomp_program(
+                &prog,
+                &NetSeccompEvalInput {
+                    arch: 0xdead_beef,
+                    nr: libc::SYS_openat2 as u32,
+                    args: [0; 6],
+                }
+            ),
+            RET_EPERM
+        );
     }
 }

@@ -1,15 +1,21 @@
 #include "wright_agent_chat_panel.hpp"
 
 #include "kernel_client.hpp"
+#include "wright_fluid.hpp"
 #include "wright_settings.hpp"
+#include "wright_theme.hpp"
 
 #include <QComboBox>
 #include <QDialog>
+#include <QFont>
+#include <QFontMetrics>
 #include <QFormLayout>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QNetworkAccessManager>
@@ -17,11 +23,21 @@
 #include <QNetworkRequest>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QShortcut>
-#include <QSplitter>
+#include <QSizePolicy>
+#include <QStackedWidget>
+#include <QStyle>
+#include <QTextBlockFormat>
+#include <QTextCharFormat>
 #include <QTextCursor>
+#include <QTextDocument>
+#include <QTextEdit>
+#include <QTextOption>
+#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <QWidget>
 
 namespace wright::agents {
 
@@ -30,6 +46,7 @@ namespace {
 constexpr int kMaxTranscriptTurns = 24;
 constexpr int kMaxTurnBytes = 256 * 1024;
 constexpr int kMaxErrorBodyBytes = 4096;
+constexpr qsizetype kMaxPendingUiChars = 64 * 1024;
 
 QString elideBytes(const QString& text, int cap) {
     if (text.toUtf8().size() <= cap) {
@@ -40,10 +57,129 @@ QString elideBytes(const QString& text, int cap) {
     return out + QStringLiteral("\n[truncated]");
 }
 
+void repolish(QWidget* widget) {
+    if (widget == nullptr) {
+        return;
+    }
+    widget->style()->unpolish(widget);
+    widget->style()->polish(widget);
+    widget->update();
+}
+
+/// Local styling for the credentials dialog only. The panel never touches the
+/// application-wide stylesheet: the parent window owns the global theme.
+QString credentialDialogQss() {
+    const auto& m = wright::theme::metrics();
+    QString qss = QStringLiteral(R"QSS(
+QDialog {
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+        stop: 0 #141829, stop: 0.55 #101321, stop: 1 #0B0E1A);
+}
+QLabel {
+    color: #C8CEE0;
+    background: transparent;
+}
+QLabel#AgentDialogTitle {
+    color: #F1E9D9;
+    font-family: 'Newsreader', 'Noto Serif', serif;
+    font-weight: 500;
+}
+QLabel#AgentDialogHint {
+    color: #C8CEE0;
+}
+QLabel#AgentVaultState {
+    color: #C8CEE0;
+}
+QLabel#AgentDialogStatus {
+    color: #E5C28B;
+}
+QLineEdit, QComboBox {
+    background: rgba(27, 31, 46, 0.72);
+    color: #ECECF4;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-top-color: rgba(236, 240, 255, 0.20);
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_SM@px;
+}
+QLineEdit:focus, QComboBox:focus {
+    border-color: #B9BCFF;
+    border-top-color: #B9BCFF;
+}
+QLineEdit:disabled, QComboBox:disabled {
+    color: #6E7690;
+}
+QComboBox QAbstractItemView {
+    background: #191D2D;
+    color: #ECECF4;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    selection-background-color: rgba(185, 188, 255, 0.18);
+    selection-color: #FFFFFF;
+    outline: none;
+}
+QPushButton {
+    background: rgba(27, 31, 46, 0.64);
+    color: #ECECF4;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-top-color: rgba(236, 240, 255, 0.22);
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_MD@px;
+}
+QPushButton:hover {
+    background: rgba(185, 188, 255, 0.15);
+    border-color: rgba(205, 207, 255, 0.60);
+    color: #FFFFFF;
+}
+QPushButton:pressed {
+    background: rgba(185, 188, 255, 0.12);
+}
+QPushButton:disabled {
+    color: #6E7690;
+    border-color: rgba(255, 255, 255, 0.05);
+    background: transparent;
+}
+QPushButton#AgentUnlockButton {
+    background: #B9BCFF;
+    color: #10121B;
+    border-color: #B9BCFF;
+    border-top-color: #D5D7FF;
+    font-weight: 700;
+}
+QPushButton#AgentUnlockButton:hover {
+    background: #C9CBFF;
+    border-color: #C9CBFF;
+    color: #10121B;
+}
+QPushButton#AgentUnlockButton:pressed {
+    background: #A5A8F5;
+    border-color: #A5A8F5;
+}
+)QSS");
+    qss.replace(QStringLiteral("@RADIUS_SM@"), QString::number(m.radiusSm));
+    qss.replace(QStringLiteral("@PAD_XS@"), QString::number(m.spaceXs));
+    qss.replace(QStringLiteral("@PAD_SM@"), QString::number(m.spaceSm));
+    qss.replace(QStringLiteral("@PAD_MD@"), QString::number(m.spaceMd));
+    return qss;
+}
+
 }  // namespace
 
 WrightAgentChatPanel::WrightAgentChatPanel(QWidget* parent) : QWidget(parent) {
+    setObjectName(QStringLiteral("WrightAgentChatPanel"));
+    // QWidget subclasses only paint stylesheet backgrounds when this attribute
+    // is set; QFrame children handle their own surfaces.
+    setAttribute(Qt::WA_StyledBackground, true);
+    setMinimumWidth(0);
+    streamPacer_ = new wright::fluid::FramePacer(this);
     buildUi();
+    applyPanelStyle();
+    updateEmptyState();
+    updateSendEnabled();
+}
+
+WrightAgentChatPanel::~WrightAgentChatPanel() {
+    if (streamPacer_ != nullptr) {
+        streamPacer_->cancel();
+    }
 }
 
 QNetworkAccessManager* WrightAgentChatPanel::network() {
@@ -54,58 +190,199 @@ QNetworkAccessManager* WrightAgentChatPanel::network() {
 }
 
 void WrightAgentChatPanel::buildUi() {
+    const auto& m = wright::theme::metrics();
+
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(8, 8, 8, 8);
-    root->setSpacing(6);
+    root->setContentsMargins(m.spaceMd, m.spaceSm, m.spaceMd, m.spaceMd);
+    root->setSpacing(m.spaceSm);
 
-    auto* top = new QHBoxLayout();
-    providerCombo_ = new QComboBox(this);
-    providerCombo_->setMinimumWidth(150);
-    modelCombo_ = new QComboBox(this);
+    // ---- Header -----------------------------------------------------------
+    auto* header = new QHBoxLayout();
+    header->setContentsMargins(0, 0, 0, 0);
+    header->setSpacing(m.spaceSm);
+
+    auto* title = new QLabel(QStringLiteral("Agent"), this);
+    title->setObjectName(QStringLiteral("AgentTitle"));
+    title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+
+    settingsToggle_ = new QToolButton(this);
+    settingsToggle_->setObjectName(QStringLiteral("AgentSettingsToggle"));
+    settingsToggle_->setText(QStringLiteral("Setup"));
+    settingsToggle_->setCheckable(true);
+    settingsToggle_->setChecked(false);
+    settingsToggle_->setArrowType(Qt::RightArrow);
+    settingsToggle_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    settingsToggle_->setCursor(Qt::PointingHandCursor);
+    settingsToggle_->setToolTip(
+        QStringLiteral("Show or hide provider, model, endpoint and vault setup"));
+    settingsToggle_->setAccessibleName(QStringLiteral("Toggle provider setup"));
+
+    header->addWidget(title, 1);
+    header->addWidget(settingsToggle_, 0);
+    root->addLayout(header);
+
+    // ---- Collapsible setup sheet -----------------------------------------
+    settingsBody_ = new QFrame(this);
+    settingsBody_->setObjectName(QStringLiteral("AgentSettingsBody"));
+    settingsBody_->setFrameShape(QFrame::NoFrame);
+    auto* setup = new QVBoxLayout(settingsBody_);
+    setup->setContentsMargins(m.spaceMd, m.spaceMd, m.spaceMd, m.spaceMd);
+    setup->setSpacing(m.spaceSm);
+
+    const auto addFieldLabel = [this, setup](const QString& text) {
+        auto* label = new QLabel(text, settingsBody_);
+        label->setObjectName(QStringLiteral("AgentFieldLabel"));
+        setup->addWidget(label);
+    };
+
+    providerCombo_ = new QComboBox(settingsBody_);
+    providerCombo_->setObjectName(QStringLiteral("AgentProviderCombo"));
+    providerCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    providerCombo_->setMinimumContentsLength(6);
+    providerCombo_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    providerCombo_->setMinimumWidth(0);
+    providerCombo_->setToolTip(QStringLiteral("Agent provider preset"));
+    providerCombo_->setAccessibleName(QStringLiteral("Agent provider"));
+    addFieldLabel(QStringLiteral("Provider"));
+    setup->addWidget(providerCombo_);
+
+    modelCombo_ = new QComboBox(settingsBody_);
+    modelCombo_->setObjectName(QStringLiteral("AgentModelCombo"));
     modelCombo_->setEditable(true);
-    modelCombo_->setMinimumWidth(180);
-    baseUrlEdit_ = new QLineEdit(this);
+    modelCombo_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    modelCombo_->setMinimumContentsLength(6);
+    modelCombo_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    modelCombo_->setMinimumWidth(0);
+    modelCombo_->setToolTip(QStringLiteral("Model name (editable)"));
+    modelCombo_->setAccessibleName(QStringLiteral("Agent model"));
+    if (modelCombo_->lineEdit() != nullptr) {
+        modelCombo_->lineEdit()->setPlaceholderText(QStringLiteral("Model name"));
+    }
+    addFieldLabel(QStringLiteral("Model"));
+    setup->addWidget(modelCombo_);
+
+    baseUrlEdit_ = new QLineEdit(settingsBody_);
+    baseUrlEdit_->setObjectName(QStringLiteral("AgentEndpointEdit"));
+    baseUrlEdit_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    baseUrlEdit_->setMinimumWidth(0);
     baseUrlEdit_->setPlaceholderText(QStringLiteral("Provider base URL (overrides the preset)"));
-    credentialButton_ = new QPushButton(QStringLiteral("Credentials"), this);
-    modelsButton_ = new QPushButton(QStringLiteral("Models"), this);
-    vaultLabel_ = new QLabel(QStringLiteral("vault: unknown"), this);
-    top->addWidget(new QLabel(QStringLiteral("Provider"), this));
-    top->addWidget(providerCombo_);
-    top->addWidget(new QLabel(QStringLiteral("Model"), this));
-    top->addWidget(modelCombo_, 1);
-    top->addWidget(credentialButton_);
-    top->addWidget(modelsButton_);
-    top->addWidget(vaultLabel_);
-    root->addLayout(top);
+    baseUrlEdit_->setAccessibleName(QStringLiteral("Provider endpoint"));
+    addFieldLabel(QStringLiteral("Endpoint"));
+    setup->addWidget(baseUrlEdit_);
 
-    auto* urlRow = new QHBoxLayout();
-    urlRow->addWidget(new QLabel(QStringLiteral("Endpoint"), this));
-    urlRow->addWidget(baseUrlEdit_, 1);
-    root->addLayout(urlRow);
+    credentialButton_ = new QPushButton(QStringLiteral("Credentials"), settingsBody_);
+    credentialButton_->setObjectName(QStringLiteral("AgentCredentialsButton"));
+    credentialButton_->setToolTip(QStringLiteral("Unlock the vault and manage provider keys"));
+    modelsButton_ = new QPushButton(QStringLiteral("Models"), settingsBody_);
+    modelsButton_->setObjectName(QStringLiteral("AgentModelsButton"));
+    modelsButton_->setToolTip(QStringLiteral("Discover models exposed by the endpoint"));
+    setup->addWidget(credentialButton_);
+    setup->addWidget(modelsButton_);
 
-    auto* split = new QSplitter(Qt::Vertical, this);
-    transcript_ = new QPlainTextEdit(split);
+    vaultLabel_ = new QLabel(QStringLiteral("Vault: unknown"), settingsBody_);
+    vaultLabel_->setObjectName(QStringLiteral("AgentVaultChip"));
+    vaultLabel_->setWordWrap(true);
+    vaultLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    setup->addWidget(vaultLabel_);
+
+    auto* setupHint = new QLabel(
+        QStringLiteral("Ctrl+Enter sends. Keys stay in the encrypted vault."), settingsBody_);
+    setupHint->setObjectName(QStringLiteral("AgentSetupHint"));
+    setupHint->setWordWrap(true);
+    setup->addWidget(setupHint);
+
+    settingsBody_->setVisible(false);
+    root->addWidget(settingsBody_);
+
+    // ---- Conversation -----------------------------------------------------
+    transcriptStack_ = new QStackedWidget(this);
+    transcriptStack_->setObjectName(QStringLiteral("AgentTranscriptStack"));
+    transcriptStack_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+    transcriptStack_->setMinimumWidth(0);
+
+    emptyState_ = new QWidget(transcriptStack_);
+    emptyState_->setObjectName(QStringLiteral("AgentEmptyState"));
+    auto* empty = new QVBoxLayout(emptyState_);
+    empty->setContentsMargins(m.spaceMd, m.spaceMd, m.spaceMd, m.spaceMd);
+    empty->setSpacing(m.spaceSm);
+    empty->addStretch(1);
+
+    emptyTitle_ = new QLabel(QStringLiteral("Start a conversation"), emptyState_);
+    emptyTitle_->setObjectName(QStringLiteral("AgentEmptyTitle"));
+    emptyTitle_->setWordWrap(true);
+    emptyBody_ = new QLabel(emptyState_);
+    emptyBody_->setObjectName(QStringLiteral("AgentEmptyBody"));
+    emptyBody_->setWordWrap(true);
+    emptyBody_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    emptySetupButton_ = new QPushButton(QStringLiteral("Set up provider"), emptyState_);
+    emptySetupButton_->setObjectName(QStringLiteral("AgentEmptySetupButton"));
+    emptySetupButton_->setCursor(Qt::PointingHandCursor);
+    emptySetupButton_->setToolTip(
+        QStringLiteral("Open provider, model, endpoint and vault setup"));
+
+    empty->addWidget(emptyTitle_);
+    empty->addWidget(emptyBody_);
+    empty->addWidget(emptySetupButton_, 0, Qt::AlignLeft);
+    empty->addStretch(2);
+
+    transcript_ = new QTextEdit(transcriptStack_);
+    transcript_->setObjectName(QStringLiteral("AgentTranscript"));
     transcript_->setReadOnly(true);
-    transcript_->setPlaceholderText(
-        QStringLiteral("Chat with any agent provider. Credentials live in the encrypted vault."));
-    input_ = new QPlainTextEdit(split);
-    input_->setPlaceholderText(QStringLiteral("Message... (Ctrl+Enter to send)"));
-    input_->setMaximumHeight(120);
-    split->addWidget(transcript_);
-    split->addWidget(input_);
-    split->setStretchFactor(0, 4);
-    split->setStretchFactor(1, 1);
-    root->addWidget(split, 1);
+    transcript_->setFrameShape(QFrame::NoFrame);
+    transcript_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    transcript_->setLineWrapMode(QTextEdit::WidgetWidth);
+    transcript_->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    transcript_->setPlaceholderText(QStringLiteral("No messages yet."));
+    transcript_->setMinimumWidth(0);
+    transcript_->setMinimumHeight(m.base * 3);
+    transcript_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+    transcript_->document()->setDocumentMargin(m.spaceMd);
 
-    auto* bottom = new QHBoxLayout();
-    stopButton_ = new QPushButton(QStringLiteral("Stop"), this);
+    transcriptStack_->addWidget(emptyState_);
+    transcriptStack_->addWidget(transcript_);
+    transcriptStack_->setCurrentWidget(emptyState_);
+    root->addWidget(transcriptStack_, 1);
+
+    // ---- Composer (bottom-anchored) --------------------------------------
+    auto* composer = new QFrame(this);
+    composer->setObjectName(QStringLiteral("AgentComposer"));
+    composer->setFrameShape(QFrame::NoFrame);
+    auto* composerLayout = new QVBoxLayout(composer);
+    composerLayout->setContentsMargins(m.spaceMd, m.spaceSm, m.spaceSm, m.spaceSm);
+    composerLayout->setSpacing(m.spaceXs);
+
+    input_ = new QPlainTextEdit(composer);
+    input_->setObjectName(QStringLiteral("AgentComposerInput"));
+    input_->setPlaceholderText(QStringLiteral("Message the agent..."));
+    input_->setFrameShape(QFrame::NoFrame);
+    input_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    input_->setTabChangesFocus(true);
+    input_->setAccessibleName(QStringLiteral("Message composer"));
+    input_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    input_->setFixedHeight(input_->fontMetrics().lineSpacing() * 4 + m.spaceSm * 2);
+    composerLayout->addWidget(input_);
+
+    auto* footer = new QHBoxLayout();
+    footer->setContentsMargins(0, 0, 0, 0);
+    footer->setSpacing(m.spaceXs);
+    statusLabel_ = new QLabel(QStringLiteral("Ready"), composer);
+    statusLabel_->setObjectName(QStringLiteral("AgentComposerStatus"));
+    statusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    stopButton_ = new QPushButton(QStringLiteral("Stop"), composer);
+    stopButton_->setObjectName(QStringLiteral("AgentStopButton"));
     stopButton_->setEnabled(false);
-    sendButton_ = new QPushButton(QStringLiteral("Send"), this);
-    bottom->addStretch(1);
-    bottom->addWidget(stopButton_);
-    bottom->addWidget(sendButton_);
-    root->addLayout(bottom);
+    stopButton_->setVisible(false);
+    stopButton_->setToolTip(QStringLiteral("Stop the streaming response"));
+    sendButton_ = new QPushButton(QStringLiteral("Send"), composer);
+    sendButton_->setObjectName(QStringLiteral("AgentSendButton"));
+    sendButton_->setAccessibleName(QStringLiteral("Send message"));
+    footer->addWidget(statusLabel_, 1);
+    footer->addWidget(stopButton_);
+    footer->addWidget(sendButton_);
+    composerLayout->addLayout(footer);
+    root->addWidget(composer);
 
+    // ---- Wiring -----------------------------------------------------------
     connect(sendButton_, &QPushButton::clicked, this, &WrightAgentChatPanel::sendCurrentMessage);
     connect(stopButton_, &QPushButton::clicked, this, &WrightAgentChatPanel::abortActiveRequest);
     connect(credentialButton_, &QPushButton::clicked, this,
@@ -114,8 +391,203 @@ void WrightAgentChatPanel::buildUi() {
     connect(providerCombo_, &QComboBox::currentIndexChanged, this, [this](int index) {
         loadProviderIntoUi(index);
     });
-    auto* sendShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+Return")), input_);
-    connect(sendShortcut, &QShortcut::activated, this, &WrightAgentChatPanel::sendCurrentMessage);
+    connect(modelCombo_, &QComboBox::currentTextChanged, this,
+            [this](const QString&) { updateEmptyState(); });
+    connect(settingsToggle_, &QToolButton::toggled, this, &WrightAgentChatPanel::setSettingsExpanded);
+    connect(emptySetupButton_, &QPushButton::clicked, this, [this]() {
+        settingsToggle_->setChecked(true);
+    });
+    connect(input_, &QPlainTextEdit::textChanged, this, [this]() { updateSendEnabled(); });
+
+    const auto sendShortcut = [this](const QString& sequence) {
+        auto* shortcut = new QShortcut(QKeySequence(sequence), input_);
+        connect(shortcut, &QShortcut::activated, this, &WrightAgentChatPanel::sendCurrentMessage);
+    };
+    sendShortcut(QStringLiteral("Ctrl+Return"));
+    sendShortcut(QStringLiteral("Ctrl+Enter"));
+}
+
+void WrightAgentChatPanel::applyPanelStyle() {
+    // Panel-local tokens for the calm right-sidebar surface. Every rule is
+    // scoped to an object name owned by this panel, so the parent window's
+    // global (classic or atelier) stylesheet keeps governing everything else.
+    textColor_ = QColor(QStringLiteral("#ECECF4"));
+    mutedColor_ = QColor(QStringLiteral("#C8CEE0"));
+    accentColor_ = QColor(QStringLiteral("#B9BCFF"));
+    warmColor_ = QColor(QStringLiteral("#E5C28B"));
+
+    const auto& m = wright::theme::metrics();
+    QString qss = QStringLiteral(R"QSS(
+QWidget#WrightAgentChatPanel {
+    background: transparent;
+}
+QLabel#AgentTitle {
+    color: #F1E9D9;
+    font-family: 'Newsreader', 'Noto Serif', serif;
+    font-weight: 500;
+    letter-spacing: 0.3px;
+    background: transparent;
+}
+QToolButton#AgentSettingsToggle {
+    color: #C8CEE0;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: @RADIUS@px;
+    padding: @PAD_XS@px @PAD_SM@px;
+}
+QToolButton#AgentSettingsToggle:hover {
+    color: #ECECF4;
+    background: rgba(27, 31, 46, 0.55);
+    border-color: rgba(255, 255, 255, 0.10);
+}
+QToolButton#AgentSettingsToggle:checked {
+    color: #B9BCFF;
+    background: rgba(185, 188, 255, 0.12);
+    border-color: rgba(185, 188, 255, 0.36);
+}
+QFrame#AgentSettingsBody {
+    background: rgba(27, 31, 46, 0.58);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-top-color: rgba(236, 240, 255, 0.20);
+    border-radius: @RADIUS@px;
+}
+QLabel#AgentFieldLabel {
+    color: #C8CEE0;
+    font-weight: 600;
+    background: transparent;
+}
+QLabel#AgentSetupHint {
+    color: #C8CEE0;
+    background: transparent;
+}
+QLabel#AgentVaultChip {
+    color: #C8CEE0;
+    background: rgba(27, 31, 46, 0.60);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: @RADIUS@px;
+    padding: @PAD_XS@px @PAD_SM@px;
+}
+QLabel#AgentVaultChip[state="unlocked"] {
+    color: #B9BCFF;
+    background: rgba(185, 188, 255, 0.10);
+    border-color: rgba(185, 188, 255, 0.38);
+}
+QLabel#AgentVaultChip[state="locked"] {
+    color: #E5C28B;
+    background: rgba(229, 194, 139, 0.08);
+    border-color: rgba(229, 194, 139, 0.36);
+}
+QLabel#AgentVaultChip[state="offline"] {
+    color: #C8CEE0;
+}
+QStackedWidget#AgentTranscriptStack {
+    background: transparent;
+}
+QWidget#AgentEmptyState {
+    background: transparent;
+}
+QLabel#AgentEmptyTitle {
+    color: #ECECF4;
+    font-family: 'Newsreader', 'Noto Serif', serif;
+    font-weight: 500;
+    background: transparent;
+}
+QLabel#AgentEmptyBody {
+    color: #C8CEE0;
+    background: transparent;
+}
+QLabel#AgentEmptyBody[state="error"] {
+    color: #E5C28B;
+}
+QPushButton#AgentEmptySetupButton {
+    color: #B9BCFF;
+    background: transparent;
+    border: 1px solid rgba(185, 188, 255, 0.36);
+    border-radius: @RADIUS@px;
+    padding: @PAD_XS@px @PAD_SM@px;
+}
+QPushButton#AgentEmptySetupButton:hover {
+    background: rgba(185, 188, 255, 0.12);
+    border-color: #B9BCFF;
+    color: #FFFFFF;
+}
+QTextEdit#AgentTranscript {
+    background: transparent;
+    border: none;
+    color: #ECECF4;
+    selection-background-color: rgba(185, 188, 255, 0.28);
+    selection-color: #FFFFFF;
+}
+QTextEdit#AgentTranscript QWidget#qt_scrollarea_viewport,
+QPlainTextEdit#AgentComposerInput QWidget#qt_scrollarea_viewport {
+    background: transparent;
+}
+QFrame#AgentComposer {
+    background: rgba(27, 31, 46, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top-color: rgba(236, 240, 255, 0.22);
+    border-radius: @RADIUS@px;
+}
+QPlainTextEdit#AgentComposerInput {
+    background: transparent;
+    border: none;
+    color: #ECECF4;
+    selection-background-color: rgba(185, 188, 255, 0.28);
+    selection-color: #FFFFFF;
+}
+QLabel#AgentComposerStatus {
+    color: #C8CEE0;
+    background: transparent;
+}
+QLabel#AgentComposerStatus[state="active"] {
+    color: #B9BCFF;
+}
+QLabel#AgentComposerStatus[state="error"] {
+    color: #E5C28B;
+}
+QPushButton#AgentSendButton {
+    background: #B9BCFF;
+    color: #10121B;
+    border: 1px solid #B9BCFF;
+    border-top-color: #D5D7FF;
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_MD@px;
+    font-weight: 700;
+}
+QPushButton#AgentSendButton:hover {
+    background: #C9CBFF;
+    border-color: #C9CBFF;
+    color: #10121B;
+}
+QPushButton#AgentSendButton:pressed {
+    background: #A5A8F5;
+    border-color: #A5A8F5;
+    color: #10121B;
+}
+QPushButton#AgentSendButton:disabled {
+    background: rgba(255, 255, 255, 0.04);
+    color: #6E7690;
+    border-color: rgba(255, 255, 255, 0.06);
+}
+QPushButton#AgentStopButton {
+    background: transparent;
+    color: #C8CEE0;
+    border: 1px solid rgba(185, 188, 255, 0.28);
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_SM@px;
+}
+QPushButton#AgentStopButton:hover {
+    color: #ECECF4;
+    background: rgba(185, 188, 255, 0.10);
+    border-color: #B9BCFF;
+}
+)QSS");
+    qss.replace(QStringLiteral("@RADIUS@"), QString::number(m.radiusMd));
+    qss.replace(QStringLiteral("@RADIUS_SM@"), QString::number(m.radiusSm));
+    qss.replace(QStringLiteral("@PAD_XS@"), QString::number(m.spaceXs));
+    qss.replace(QStringLiteral("@PAD_SM@"), QString::number(m.spaceSm));
+    qss.replace(QStringLiteral("@PAD_MD@"), QString::number(m.spaceMd));
+    setStyleSheet(qss);
 }
 
 void WrightAgentChatPanel::attachKernel(wright::ipc::WrightKernelClient* client) {
@@ -134,14 +606,17 @@ QString WrightAgentChatPanel::currentProviderId() const {
 
 void WrightAgentChatPanel::refreshProviders() {
     if (!client_) {
+        updateEmptyState();
         return;
     }
     const auto res = client_->agentProvidersList();
     if (!res.ok) {
-        appendTranscript(QStringLiteral("system"),
-                         QStringLiteral("Provider registry unavailable: %1").arg(res.error));
+        setStatus(QStringLiteral("Registry error"), true);
+        appendSystemNotice(QStringLiteral("Provider registry unavailable: %1").arg(res.error),
+                           true);
         return;
     }
+    setupError_.clear();
     providers_ = QVector<wright::ipc::AgentProviderInfo>(res.providers.begin(),
                                                         res.providers.end());
     const QString previous = currentProviderId();
@@ -179,10 +654,12 @@ void WrightAgentChatPanel::refreshProviders() {
     providerCombo_->setCurrentIndex(restore);
     providerCombo_->blockSignals(false);
     loadProviderIntoUi(restore);
+    updateEmptyState();
 }
 
 void WrightAgentChatPanel::loadProviderIntoUi(int index) {
     if (index < 0 || index >= providers_.size()) {
+        updateEmptyState();
         return;
     }
     const auto& p = providers_[index];
@@ -206,21 +683,44 @@ void WrightAgentChatPanel::loadProviderIntoUi(int index) {
         p.defaultBaseUrl.isEmpty()
             ? QStringLiteral("Base URL required for this provider")
             : QStringLiteral("Default: %1").arg(p.defaultBaseUrl));
+    updateEmptyState();
 }
 
 void WrightAgentChatPanel::refreshVaultStatus() {
+    if (!vaultLabel_) {
+        return;
+    }
     if (!client_) {
-        vaultLabel_->setText(QStringLiteral("vault: kernel offline"));
+        vaultStateKnown_ = false;
+        vaultUnlocked_ = false;
+        vaultLabel_->setText(QStringLiteral("Vault: kernel offline"));
+        vaultLabel_->setProperty("state", QStringLiteral("offline"));
+        vaultLabel_->setToolTip(QString());
+        repolish(vaultLabel_);
+        updateEmptyState();
         return;
     }
     const auto st = client_->agentVaultStatus();
     if (!st.ok) {
-        vaultLabel_->setText(QStringLiteral("vault: error"));
+        vaultStateKnown_ = false;
+        vaultUnlocked_ = false;
+        vaultLabel_->setText(QStringLiteral("Vault: unavailable"));
+        vaultLabel_->setProperty("state", QStringLiteral("offline"));
+        vaultLabel_->setToolTip(st.error);
+        repolish(vaultLabel_);
+        updateEmptyState();
         return;
     }
-    vaultLabel_->setText(st.unlocked
-                             ? QStringLiteral("vault: unlocked (%1 credentials)").arg(st.credentialCount)
-                             : QStringLiteral("vault: locked"));
+    vaultStateKnown_ = true;
+    vaultUnlocked_ = st.unlocked;
+    vaultLabel_->setText(
+        st.unlocked ? QStringLiteral("Vault: unlocked (%1 credentials)").arg(st.credentialCount)
+                    : QStringLiteral("Vault: locked"));
+    vaultLabel_->setProperty("state", st.unlocked ? QStringLiteral("unlocked")
+                                                  : QStringLiteral("locked"));
+    vaultLabel_->setToolTip(QString());
+    repolish(vaultLabel_);
+    updateEmptyState();
 }
 
 QString WrightAgentChatPanel::selectedBaseUrl() const {
@@ -258,15 +758,230 @@ bool WrightAgentChatPanel::resolveCredential(QString& secret, QString& headerNam
 }
 
 void WrightAgentChatPanel::appendTranscript(const QString& who, const QString& text, bool asHtml) {
+    // Provider text is untrusted: it is always rendered as plain text, never
+    // as rich text, regardless of the legacy parameter.
     Q_UNUSED(asHtml);
-    transcript_->appendPlainText(QStringLiteral("[%1] %2").arg(who, text));
+    appendMessageBlock(who, text, textColor_);
+}
+
+void WrightAgentChatPanel::appendMessageBlock(const QString& who, const QString& text,
+                                              const QColor& bodyColor) {
+    if (!transcript_) {
+        return;
+    }
+    ensureTranscriptVisible();
+    const bool user = who == QLatin1String("you");
+    const bool assistant = who == QLatin1String("assistant");
+
+    QTextCursor cursor(transcript_->document());
+    cursor.movePosition(QTextCursor::End);
+    if (!transcript_->document()->isEmpty()) {
+        cursor.insertBlock();
+        QTextBlockFormat gap;
+        gap.setTopMargin(wright::theme::metrics().spaceLg);
+        cursor.setBlockFormat(gap);
+    }
+
+    QTextCharFormat labelFormat;
+    labelFormat.setForeground(user ? accentColor_ : mutedColor_);
+    QFont labelFont = font();
+    labelFont.setPointSize(wright::theme::metrics().smallFontPt());
+    labelFont.setWeight(QFont::DemiBold);
+    labelFormat.setFont(labelFont);
+    cursor.insertText(user ? QStringLiteral("You")
+                           : assistant ? QStringLiteral("Assistant")
+                                       : QStringLiteral("System"),
+                      labelFormat);
+
+    cursor.insertBlock();
+    QTextBlockFormat bodyBlock;
+    bodyBlock.setTopMargin(0);
+    cursor.setBlockFormat(bodyBlock);
+
+    QTextCharFormat bodyFormat;
+    bodyFormat.setForeground(bodyColor);
+    QFont bodyFont = font();
+    bodyFont.setPointSize(wright::theme::metrics().fontPt());
+    bodyFormat.setFont(bodyFont);
+    cursor.insertText(text, bodyFormat);
+
+    auto* bar = transcript_->verticalScrollBar();
+    bar->setValue(bar->maximum());
+}
+
+void WrightAgentChatPanel::appendSystemNotice(const QString& text, bool isError) {
+    if (isError && transcriptStack_ && transcriptStack_->currentWidget() == emptyState_) {
+        // Keep the inviting empty surface instead of replacing it with a bare
+        // error line; updateEmptyState() renders this as an attention state.
+        setupError_ = text;
+        updateEmptyState();
+    } else {
+        appendMessageBlock(QStringLiteral("system"), text,
+                           isError ? warmColor_ : mutedColor_);
+    }
+    if (isError) {
+        emit statusMessage(text, true);
+    }
+}
+
+void WrightAgentChatPanel::appendAssistantDelta(const QString& text) {
+    if (text.isEmpty() || !transcript_) {
+        return;
+    }
+    pendingUiDelta_ += text;
+    if (pendingUiDelta_.size() >= kMaxPendingUiChars) {
+        if (streamPacer_ != nullptr) {
+            streamPacer_->cancel();
+        }
+        flushAssistantUi();
+        return;
+    }
+    if (streamPacer_ == nullptr) {
+        flushAssistantUi();
+        return;
+    }
+    streamPacer_->schedule([this]() { flushAssistantUi(); }, false);
+}
+
+void WrightAgentChatPanel::flushAssistantUi() {
+    if (pendingUiDelta_.isEmpty() || !transcript_) {
+        return;
+    }
+    QString chunk;
+    chunk.swap(pendingUiDelta_);
+    auto* bar = transcript_->verticalScrollBar();
+    const bool follow = bar->value() >= bar->maximum() - wright::theme::metrics().spaceLg * 2;
+    const int previousValue = bar->value();
+    if (!assistantBlockOpen_) {
+        appendMessageBlock(QStringLiteral("assistant"), QString(), textColor_);
+        assistantBlockOpen_ = true;
+        setStatus(QStringLiteral("Streaming..."), false, true);
+    }
+    QTextCursor cursor(transcript_->document());
+    cursor.movePosition(QTextCursor::End);
+    QTextCharFormat bodyFormat;
+    bodyFormat.setForeground(textColor_);
+    QFont bodyFont = font();
+    bodyFont.setPointSize(wright::theme::metrics().fontPt());
+    bodyFormat.setFont(bodyFont);
+    cursor.insertText(chunk, bodyFormat);
+    ++streamFlushCount_;
+    if (follow) {
+        bar->setValue(bar->maximum());
+    } else {
+        bar->setValue(previousValue);
+    }
+}
+
+void WrightAgentChatPanel::rememberTurn(const QString& role, const QString& text) {
+    turns_.append(ChatTurn{role, text});
+    while (turns_.size() > kMaxTranscriptTurns) {
+        turns_.removeFirst();
+    }
+}
+
+void WrightAgentChatPanel::ensureTranscriptVisible() {
+    if (transcriptStack_ && transcript_ &&
+        transcriptStack_->currentWidget() != transcript_) {
+        transcriptStack_->setCurrentWidget(transcript_);
+    }
+}
+
+void WrightAgentChatPanel::updateEmptyState() {
+    if (!emptyBody_ || !emptyTitle_) {
+        return;
+    }
+    if (!setupError_.isEmpty()) {
+        emptyTitle_->setText(QStringLiteral("Setup needs attention"));
+        emptyBody_->setText(setupError_);
+        emptyBody_->setProperty("state", QStringLiteral("error"));
+        repolish(emptyBody_);
+        return;
+    }
+    const int index = providerCombo_ ? providerCombo_->currentIndex() : -1;
+    const QString provider =
+        (index >= 0 && index < providers_.size())
+            ? (providers_[index].label.isEmpty() ? providers_[index].id : providers_[index].label)
+            : QString();
+    QString body;
+    if (!client_) {
+        body = QStringLiteral("Connecting to the local kernel...");
+    } else if (provider.isEmpty()) {
+        body = QStringLiteral(
+            "No provider is registered yet. Open Setup to check the provider registry.");
+    } else {
+        const QString model = modelCombo_ ? modelCombo_->currentText().trimmed() : QString();
+        body = model.isEmpty()
+                   ? QStringLiteral(
+                         "Using %1. Choose a model in Setup, then write your first message.")
+                         .arg(provider)
+                   : QStringLiteral("Using %1 with %2.").arg(provider, model);
+    }
+    if (vaultStateKnown_ && !vaultUnlocked_ && !provider.isEmpty()) {
+        body += QStringLiteral(" Unlock the vault in Credentials before sending.");
+    }
+    emptyTitle_->setText(QStringLiteral("Start a conversation"));
+    emptyBody_->setText(body);
+    emptyBody_->setProperty("state", QString());
+    repolish(emptyBody_);
+}
+
+void WrightAgentChatPanel::updateSendEnabled() {
+    if (!sendButton_ || !input_) {
+        return;
+    }
+    const bool hasText = !input_->toPlainText().trimmed().isEmpty();
+    sendButton_->setEnabled(!busy_ && hasText);
+    sendButton_->setToolTip(busy_ ? QStringLiteral("Waiting for the current response")
+                                 : hasText ? QStringLiteral("Send message (Ctrl+Enter)")
+                                           : QStringLiteral("Write a message first"));
+}
+
+void WrightAgentChatPanel::setStatus(const QString& text, bool isError, bool isActive) {
+    if (!statusLabel_) {
+        return;
+    }
+    statusLabel_->setText(text);
+    statusLabel_->setToolTip(text);
+    statusLabel_->setProperty(
+        "state", isError ? QStringLiteral("error")
+                         : (isActive ? QStringLiteral("active") : QStringLiteral("idle")));
+    repolish(statusLabel_);
 }
 
 void WrightAgentChatPanel::setBusy(bool busy) {
     busy_ = busy;
-    sendButton_->setEnabled(!busy);
+    stopButton_->setVisible(busy);
     stopButton_->setEnabled(busy);
-    input_->setEnabled(!busy);
+    // Vault and model discovery mutate shared surfaces; keep them out of an
+    // in-flight stream so their output cannot interleave with live tokens.
+    credentialButton_->setEnabled(!busy);
+    modelsButton_->setEnabled(!busy && !modelsLoading_);
+    updateSendEnabled();
+    if (busy) {
+        setStatus(QStringLiteral("Waiting..."), false, true);
+    }
+}
+
+void WrightAgentChatPanel::setSettingsExpanded(bool expanded) {
+    if (settingsBody_) {
+        settingsBody_->setVisible(expanded);
+    }
+    if (settingsToggle_) {
+        settingsToggle_->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+        settingsToggle_->setText(expanded ? QStringLiteral("Done") : QStringLiteral("Setup"));
+    }
+    // The empty-state shortcut only makes sense while the sheet is closed.
+    if (emptySetupButton_) {
+        emptySetupButton_->setVisible(!expanded);
+    }
+    if (expanded) {
+        if (providerCombo_) {
+            providerCombo_->setFocus(Qt::OtherFocusReason);
+        }
+    } else if (input_) {
+        input_->setFocus(Qt::OtherFocusReason);
+    }
 }
 
 void WrightAgentChatPanel::sendCurrentMessage() {
@@ -281,8 +996,9 @@ void WrightAgentChatPanel::sendCurrentMessage() {
     const QString model = modelCombo_->currentText().trimmed();
     const QString baseUrl = selectedBaseUrl();
     if (providerId.isEmpty() || model.isEmpty() || baseUrl.isEmpty()) {
-        appendTranscript(QStringLiteral("system"),
-                         QStringLiteral("Select a provider, a model and an endpoint first."));
+        appendSystemNotice(
+            QStringLiteral("Select a provider, a model and an endpoint first."), true);
+        setStatus(QStringLiteral("Setup needed"), true);
         return;
     }
     // Frontier egress gate: fail closed on plain-HTTP non-loopback endpoints
@@ -296,12 +1012,14 @@ void WrightAgentChatPanel::sendCurrentMessage() {
         const bool tls = url.scheme() == QLatin1String("https");
         if (!loopback && !tls && !wright::settings::Store::instance().boolValue(
                                         QStringLiteral("agents.allowLoopback"))) {
-            appendTranscript(QStringLiteral("system"),
-                             QStringLiteral("Blocked: plain-HTTP endpoint %1 is not loopback "
-                                            "and would expose credentials in cleartext. Use an "
-                                            "HTTPS or loopback endpoint, or enable \"Allow "
-                                            "non-loopback chat endpoints\" in Settings.")
-                                 .arg(host));
+            appendSystemNotice(
+                QStringLiteral("Blocked: plain-HTTP endpoint %1 is not loopback and would "
+                               "expose credentials in cleartext. Use an HTTPS or loopback "
+                               "endpoint, or enable \"Allow non-loopback chat endpoints\" in "
+                               "Settings.")
+                    .arg(host),
+                true);
+            setStatus(QStringLiteral("Blocked"), true);
             return;
         }
     }
@@ -309,14 +1027,15 @@ void WrightAgentChatPanel::sendCurrentMessage() {
     QString headerName;
     QString error;
     if (!resolveCredential(secret, headerName, error)) {
-        appendTranscript(QStringLiteral("system"),
-                         QStringLiteral("Credential unavailable: %1").arg(error));
+        appendSystemNotice(QStringLiteral("Credential unavailable: %1").arg(error), true);
+        setStatus(QStringLiteral("No credential"), true);
         return;
     }
 
     const int index = providerCombo_->currentIndex();
     const QString dialect =
-        (index >= 0 && index < providers_.size()) ? providers_[index].dialect : QStringLiteral("openai");
+        (index >= 0 && index < providers_.size()) ? providers_[index].dialect
+                                                 : QStringLiteral("openai");
     activeDialect_ = dialect;
 
     QJsonArray messages;
@@ -342,7 +1061,8 @@ void WrightAgentChatPanel::sendCurrentMessage() {
                            {QStringLiteral("stream"), true}};
     }
     if (!url.isValid() || url.scheme().isEmpty()) {
-        appendTranscript(QStringLiteral("system"), QStringLiteral("Invalid endpoint URL."));
+        appendSystemNotice(QStringLiteral("Invalid endpoint URL."), true);
+        setStatus(QStringLiteral("Invalid endpoint"), true);
         return;
     }
 
@@ -350,7 +1070,8 @@ void WrightAgentChatPanel::sendCurrentMessage() {
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     const int pIndex = providerCombo_->currentIndex();
     const QString auth =
-        (pIndex >= 0 && pIndex < providers_.size()) ? providers_[pIndex].auth : QStringLiteral("bearer");
+        (pIndex >= 0 && pIndex < providers_.size()) ? providers_[pIndex].auth
+                                                   : QStringLiteral("bearer");
     if (auth == QLatin1String("bearer")) {
         request.setRawHeader("Authorization", QByteArray("Bearer ") + secret.toUtf8());
     } else if (auth == QLatin1String("anthropic_key")) {
@@ -361,27 +1082,38 @@ void WrightAgentChatPanel::sendCurrentMessage() {
         request.setRawHeader(name.toUtf8(), secret.toUtf8());
     }
 
+    setupError_.clear();
     appendTranscript(QStringLiteral("you"), text);
-    turns_.append(ChatTurn{QStringLiteral("user"), text});
-    while (turns_.size() > kMaxTranscriptTurns) {
-        turns_.removeFirst();
-    }
+    rememberTurn(QStringLiteral("user"), text);
     input_->clear();
+    if (streamPacer_ != nullptr) {
+        streamPacer_->cancel();
+    }
     pendingAssistantText_.clear();
+    pendingUiDelta_.clear();
     streamBuffer_.clear();
     streamDone_ = false;
+    assistantBlockOpen_ = false;
+    abortReason_ = AbortReason::None;
 
     activeReply_ = network()->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     setBusy(true);
-    connect(activeReply_, &QNetworkReply::readyRead, this, &WrightAgentChatPanel::onStreamReadyRead);
-    connect(activeReply_, &QNetworkReply::finished, this, &WrightAgentChatPanel::onStreamFinished);
+    connect(activeReply_, &QNetworkReply::readyRead, this,
+            &WrightAgentChatPanel::onStreamReadyRead);
+    connect(activeReply_, &QNetworkReply::finished, this,
+            &WrightAgentChatPanel::onStreamFinished);
     secret.fill(QChar(u'\0'));
 }
 
 void WrightAgentChatPanel::abortActiveRequest() {
-    if (activeReply_) {
-        activeReply_->abort();
+    if (!activeReply_) {
+        return;
     }
+    if (abortReason_ == AbortReason::None) {
+        abortReason_ = AbortReason::Operator;
+    }
+    setStatus(QStringLiteral("Stopping..."), false, true);
+    activeReply_->abort();
 }
 
 void WrightAgentChatPanel::onStreamReadyRead() {
@@ -396,6 +1128,7 @@ void WrightAgentChatPanel::onStreamReadyRead() {
         handleSseBlock(block);
     }
     if (streamBuffer_.size() > kMaxTurnBytes) {
+        abortReason_ = AbortReason::SizeCap;
         abortActiveRequest();
     }
 }
@@ -436,8 +1169,7 @@ void WrightAgentChatPanel::handleOpenAiEvent(const QJsonObject& obj) {
     const QString content = delta.value(QStringLiteral("content")).toString();
     if (!content.isEmpty()) {
         pendingAssistantText_ += content;
-        transcript_->moveCursor(QTextCursor::End);
-        transcript_->insertPlainText(content);
+        appendAssistantDelta(content);
     }
     if (choice.value(QStringLiteral("finish_reason")).isString()) {
         streamDone_ = true;
@@ -451,8 +1183,7 @@ void WrightAgentChatPanel::handleAnthropicEvent(const QJsonObject& obj) {
         const QString text = delta.value(QStringLiteral("text")).toString();
         if (!text.isEmpty()) {
             pendingAssistantText_ += text;
-            transcript_->moveCursor(QTextCursor::End);
-            transcript_->insertPlainText(text);
+            appendAssistantDelta(text);
         }
     } else if (type == QLatin1String("message_stop")) {
         streamDone_ = true;
@@ -480,34 +1211,67 @@ void WrightAgentChatPanel::onStreamFinished() {
     const QNetworkReply::NetworkError netError = reply->error();
     const QString netText = reply->errorString();
     reply->deleteLater();
+
+    // Flush the buffered UI tail before finalizing turn state so a completed
+    // or operator-stopped response shows every received token.
+    flushAssistantUi();
+    if (streamPacer_ != nullptr) {
+        streamPacer_->cancel();
+    }
+
+    const AbortReason reason = abortReason_;
+    abortReason_ = AbortReason::None;
+
+    // A partial answer stays in context only when it is deliberately kept:
+    // an operator stop (the text is already on screen) or a completed stream.
+    // Network/HTTP failures and the size-cap abort discard it, so a
+    // half-formed or oversized message cannot poison the next request.
+    const bool cancelled = netError == QNetworkReply::OperationCanceledError;
+    const bool keepPartial =
+        cancelled ? (reason == AbortReason::Operator)
+                  : ((netError == QNetworkReply::NoError || streamDone_) && httpStatus < 400);
+    if (keepPartial && !pendingAssistantText_.isEmpty()) {
+        rememberTurn(QStringLiteral("assistant"), pendingAssistantText_);
+    }
+    if (streamPacer_ != nullptr) {
+        streamPacer_->cancel();
+    }
+    pendingAssistantText_.clear();
+    pendingUiDelta_.clear();
+    streamBuffer_.clear();
+    assistantBlockOpen_ = false;
     setBusy(false);
 
-    if (netError != QNetworkReply::NoError && !streamDone_) {
-        transcript_->appendPlainText(QString());
-        appendTranscript(QStringLiteral("system"),
-                         QStringLiteral("Request failed: %1").arg(netText));
+    if (cancelled) {
+        if (reason == AbortReason::SizeCap) {
+            appendSystemNotice(
+                QStringLiteral("Response exceeded the size limit and was stopped."), true);
+            setStatus(QStringLiteral("Too long"), true);
+        } else {
+            appendSystemNotice(QStringLiteral("Stopped."), false);
+            setStatus(QStringLiteral("Stopped"), false);
+        }
+    } else if (netError != QNetworkReply::NoError && !streamDone_) {
+        appendSystemNotice(QStringLiteral("Request failed: %1").arg(netText), true);
+        setStatus(QStringLiteral("Failed"), true);
     } else if (httpStatus >= 400) {
         const QString body = elideBytes(QString::fromUtf8(rest), kMaxErrorBodyBytes);
-        appendTranscript(QStringLiteral("system"),
-                         QStringLiteral("Provider returned HTTP %1: %2").arg(httpStatus).arg(body));
-    } else if (!pendingAssistantText_.isEmpty()) {
-        turns_.append(ChatTurn{QStringLiteral("assistant"), pendingAssistantText_});
-        while (turns_.size() > kMaxTranscriptTurns) {
-            turns_.removeFirst();
-        }
+        appendSystemNotice(
+            QStringLiteral("Provider returned HTTP %1: %2").arg(httpStatus).arg(body), true);
+        setStatus(QStringLiteral("HTTP %1").arg(httpStatus), true);
+    } else {
+        setStatus(QStringLiteral("Ready"), false);
     }
-    transcript_->appendPlainText(QString());
-    pendingAssistantText_.clear();
-    streamBuffer_.clear();
 }
 
 void WrightAgentChatPanel::fetchModels() {
     if (!client_) {
+        appendSystemNotice(QStringLiteral("Kernel client is not attached."), true);
         return;
     }
     const QString baseUrl = selectedBaseUrl();
     if (baseUrl.isEmpty()) {
-        appendTranscript(QStringLiteral("system"), QStringLiteral("Set an endpoint first."));
+        appendSystemNotice(QStringLiteral("Set an endpoint first."), true);
         return;
     }
     QString secret;
@@ -516,9 +1280,11 @@ void WrightAgentChatPanel::fetchModels() {
     const bool haveCred = resolveCredential(secret, headerName, error);
     const int index = providerCombo_->currentIndex();
     const QString auth =
-        (index >= 0 && index < providers_.size()) ? providers_[index].auth : QStringLiteral("bearer");
+        (index >= 0 && index < providers_.size()) ? providers_[index].auth
+                                                  : QStringLiteral("bearer");
     const QString dialect =
-        (index >= 0 && index < providers_.size()) ? providers_[index].dialect : QStringLiteral("openai");
+        (index >= 0 && index < providers_.size()) ? providers_[index].dialect
+                                                  : QStringLiteral("openai");
 
     QNetworkRequest request(QUrl(
         baseUrl + (dialect == QLatin1String("anthropic") ? QStringLiteral("/v1/models")
@@ -535,14 +1301,26 @@ void WrightAgentChatPanel::fetchModels() {
         }
     }
     secret.fill(QChar(u'\0'));
+    setStatus(QStringLiteral("Loading models"), false, true);
+    modelsLoading_ = true;
+    modelsButton_->setEnabled(false);
     QNetworkReply* reply = network()->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         const QByteArray body = reply->readAll();
         const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         reply->deleteLater();
+        modelsLoading_ = false;
+        modelsButton_->setEnabled(!busy_);
         if (httpStatus >= 400 || body.isEmpty()) {
-            appendTranscript(QStringLiteral("system"),
-                             QStringLiteral("Model list unavailable (HTTP %1).").arg(httpStatus));
+            const QString message =
+                QStringLiteral("Model list unavailable (HTTP %1).").arg(httpStatus);
+            if (busy_) {
+                // A stream owns the transcript and status line right now.
+                emit statusMessage(message, true);
+            } else {
+                appendSystemNotice(message, true);
+                setStatus(QStringLiteral("No models"), true);
+            }
             return;
         }
         const QJsonDocument doc = QJsonDocument::fromJson(body);
@@ -566,29 +1344,59 @@ void WrightAgentChatPanel::fetchModels() {
                 modelCombo_->setCurrentText(preferred);
             }
         }
-        appendTranscript(QStringLiteral("system"),
-                         QStringLiteral("%1 model(s) discovered.").arg(ids.size()));
+        const QString summary = QStringLiteral("%1 model(s) discovered.").arg(ids.size());
+        if (busy_) {
+            // A stream owns the transcript and status line right now.
+            emit statusMessage(summary, false);
+        } else {
+            appendSystemNotice(summary, false);
+            setStatus(QStringLiteral("Ready"), false);
+            emit statusMessage(summary, false);
+        }
     });
 }
 
 void WrightAgentChatPanel::openCredentialManager() {
     QDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("Agent credentials"));
-    dialog.resize(520, 360);
+    dialog.setModal(true);
+    const auto& m = wright::theme::metrics();
+    dialog.setMinimumWidth(m.base * 26);
+    dialog.resize(m.base * 32, m.base * 22);
+    dialog.setStyleSheet(credentialDialogQss());
+
     auto* layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(m.spaceLg, m.spaceLg, m.spaceLg, m.spaceLg);
+    layout->setSpacing(m.spaceMd);
+
+    auto* title = new QLabel(QStringLiteral("Vault & provider credentials"), &dialog);
+    title->setObjectName(QStringLiteral("AgentDialogTitle"));
+    title->setWordWrap(true);
+    layout->addWidget(title);
+    auto* hint = new QLabel(
+        QStringLiteral("Secrets are sealed by the kernel vault. The chat panel never stores "
+                       "them."),
+        &dialog);
+    hint->setObjectName(QStringLiteral("AgentDialogHint"));
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
 
     auto* vaultRow = new QHBoxLayout();
     auto* passEdit = new QLineEdit(&dialog);
     passEdit->setEchoMode(QLineEdit::Password);
     passEdit->setPlaceholderText(QStringLiteral("Vault passphrase"));
+    passEdit->setAccessibleName(QStringLiteral("Vault passphrase"));
     auto* unlockBtn = new QPushButton(QStringLiteral("Unlock"), &dialog);
+    unlockBtn->setObjectName(QStringLiteral("AgentUnlockButton"));
     auto* lockBtn = new QPushButton(QStringLiteral("Lock"), &dialog);
-    auto* vaultState = new QLabel(QStringLiteral("vault: ?"), &dialog);
     vaultRow->addWidget(passEdit, 1);
     vaultRow->addWidget(unlockBtn);
     vaultRow->addWidget(lockBtn);
-    vaultRow->addWidget(vaultState);
     layout->addLayout(vaultRow);
+    auto* vaultState = new QLabel(QStringLiteral("vault: ?"), &dialog);
+    vaultState->setObjectName(QStringLiteral("AgentVaultState"));
+    vaultState->setWordWrap(true);
+    layout->addWidget(vaultState);
 
     auto* providerCombo = new QComboBox(&dialog);
     for (const auto& p : providers_) {
@@ -618,6 +1426,8 @@ void WrightAgentChatPanel::openCredentialManager() {
     buttons->addWidget(closeBtn);
     layout->addLayout(buttons);
     auto* status = new QLabel(&dialog);
+    status->setObjectName(QStringLiteral("AgentDialogStatus"));
+    status->setWordWrap(true);
     layout->addWidget(status);
 
     const auto refresh = [this, vaultState, status]() {
@@ -644,6 +1454,7 @@ void WrightAgentChatPanel::openCredentialManager() {
         refresh();
         refreshVaultStatus();
     });
+    connect(passEdit, &QLineEdit::returnPressed, unlockBtn, &QPushButton::click);
     connect(lockBtn, &QPushButton::clicked, &dialog, [this, status, refresh]() {
         if (client_) {
             (void)client_->agentVaultLock();

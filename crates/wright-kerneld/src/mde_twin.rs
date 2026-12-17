@@ -439,6 +439,13 @@ impl Snapshot for TwinStore {
     }
 }
 
+/// Explicitly provision the sealed digital-twin store in `<ws_root>/.wright`.
+/// Runtime reads and writes fail closed until this is invoked during workspace
+/// initialization or explicit recovery.
+pub fn initialize_twin_store(ws_root: &Path) -> Result<(), TwinError> {
+    sealed::provision::<TwinStore>(ws_root).map_err(TwinError::from)
+}
+
 #[derive(Default)]
 pub struct MdeTwinManager {
     mu: Mutex<()>,
@@ -869,6 +876,7 @@ mod tests {
     #[test]
     fn test_m28_digital_twin_cascade_deterministic_replay_tolerance_and_anchor_fail_closed() {
         let ws = sealed::scratch();
+        initialize_twin_store(&ws).expect("provision twin store");
         let mgr = MdeTwinManager::new();
 
         mgr.upsert_node(
@@ -993,6 +1001,7 @@ mod tests {
     #[test]
     fn test_m28_digital_twin_rejects_nan_and_out_of_range_inputs() {
         let ws = sealed::scratch();
+        initialize_twin_store(&ws).expect("provision twin store");
         let mgr = MdeTwinManager::new();
         mgr.upsert_node(&ws, sample_node("n1", 100.0, 0.0, 10.0, Some(0.05)))
             .unwrap();
@@ -1040,6 +1049,7 @@ mod tests {
     #[test]
     fn test_m28_digital_twin_cycle_non_amplification_multi_shock_and_orphan_anchor() {
         let ws = sealed::scratch();
+        initialize_twin_store(&ws).expect("provision twin store");
         let mgr = MdeTwinManager::new();
         mgr.upsert_node(&ws, sample_node("a", 100.0, 0.0, 1.0, Some(0.05)))
             .unwrap();
@@ -1133,6 +1143,7 @@ mod tests {
 
         // Cross-workspace transplant MUST fail closed with INTEGRITY_ERROR.
         let ws_other = sealed::scratch();
+        initialize_twin_store(&ws_other).expect("provision destination twin store");
         let dst_dir = ws_other.join(".wright");
         fs::create_dir_all(&dst_dir).unwrap();
         fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o700)).unwrap();

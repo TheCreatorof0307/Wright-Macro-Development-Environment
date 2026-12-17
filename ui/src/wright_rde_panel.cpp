@@ -1,5 +1,7 @@
 #include "wright_rde_panel.hpp"
 
+#include "wright_theme.hpp"
+
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QClipboard>
@@ -9,14 +11,18 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QLayout>
+#include <QMargins>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSocketNotifier>
 #include <QSpinBox>
+#include <QSizePolicy>
 #include <QSplitter>
 #include <QStringList>
 #include <QTableWidget>
@@ -25,12 +31,232 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <initializer_list>
+#include <utility>
 #include <unistd.h>
 
 namespace wright::rde {
 
 namespace {
 constexpr std::size_t kMaxBusFeedRows = 64;
+
+/// Label that keeps its full text (for tests/tooltips) but paints an elided
+/// form when the inspector dock narrows, so metrics never clip mid-glyph.
+class ElidedLabel : public QLabel {
+public:
+    explicit ElidedLabel(const QString& text, QWidget* parent = nullptr)
+        : QLabel(text, parent) {
+        setTextFormat(Qt::PlainText);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    }
+
+    QSize minimumSizeHint() const override {
+        return QSize(0, QLabel::minimumSizeHint().height());
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+        p.setPen(palette().color(QPalette::WindowText));
+        p.setFont(font());
+        const QRect cr = contentsRect();
+        const QString shown = fontMetrics().elidedText(text(), Qt::ElideRight, std::max(0, cr.width()));
+        p.drawText(cr, static_cast<int>(alignment()) | Qt::AlignVCenter, shown);
+    }
+};
+
+/// Minimal wrapping flow layout: controls reflow onto new lines instead of
+/// being clipped when the RDE panel is docked into a narrow inspector.
+class FlowLayout : public QLayout {
+public:
+    explicit FlowLayout(QWidget* parent = nullptr, int hSpacing = 6, int vSpacing = 4)
+        : QLayout(parent), hSpace_(hSpacing), vSpace_(vSpacing) {}
+    ~FlowLayout() override {
+        while (QLayoutItem* item = takeAt(0)) delete item;
+    }
+
+    void addItem(QLayoutItem* item) override { items_.append(item); }
+    int count() const override { return items_.size(); }
+    QLayoutItem* itemAt(int index) const override { return items_.value(index); }
+    QLayoutItem* takeAt(int index) override {
+        return (index >= 0 && index < items_.size()) ? items_.takeAt(index) : nullptr;
+    }
+    Qt::Orientations expandingDirections() const override { return {}; }
+    bool hasHeightForWidth() const override { return true; }
+    int heightForWidth(int width) const override {
+        return doLayout(QRect(0, 0, width, 0), true);
+    }
+    void setGeometry(const QRect& rect) override {
+        QLayout::setGeometry(rect);
+        doLayout(rect, false);
+    }
+    QSize sizeHint() const override { return minimumSize(); }
+    QSize minimumSize() const override {
+        QSize size(0, 0);
+        for (const QLayoutItem* item : items_) {
+            const QSize hint = item->sizeHint();
+            size = size.expandedTo(QSize(std::min(hint.width(), 160), hint.height()));
+        }
+        const QMargins margins = contentsMargins();
+        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom());
+        return size;
+    }
+    bool isEmpty() const override { return items_.isEmpty(); }
+
+private:
+    int hSpace() const { return hSpace_ >= 0 ? hSpace_ : 6; }
+    int vSpace() const { return vSpace_ >= 0 ? vSpace_ : 4; }
+
+    int doLayout(const QRect& rect, bool testOnly) const {
+        const QMargins margins = contentsMargins();
+        const QRect effective =
+            rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom());
+        const int maxWidth = std::max(0, effective.width());
+        int x = effective.x();
+        int y = effective.y();
+        int lineHeight = 0;
+        for (QLayoutItem* item : items_) {
+            QSize itemSize = item->sizeHint();
+            if (itemSize.width() > maxWidth) {
+                itemSize.setWidth(maxWidth);
+            }
+            int nextX = x + itemSize.width() + hSpace();
+            if (nextX - hSpace() > effective.x() + maxWidth && lineHeight > 0) {
+                x = effective.x();
+                y += lineHeight + vSpace();
+                lineHeight = 0;
+                nextX = x + itemSize.width() + hSpace();
+            }
+            if (!testOnly) {
+                item->setGeometry(QRect(QPoint(x, y), itemSize));
+            }
+            x = nextX;
+            lineHeight = std::max(lineHeight, itemSize.height());
+        }
+        const int contentBottom = items_.isEmpty() ? 0 : (y + lineHeight - rect.y());
+        return contentBottom + margins.top() + margins.bottom();
+    }
+
+    QList<QLayoutItem*> items_;
+    int hSpace_;
+    int vSpace_;
+};
+
+QString sectionHeaderStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "color: #C8CEE0; background: transparent; font-size: %1pt; font-weight: 600;")
+        .arg(m.smallFontPt());
+}
+
+QString summaryStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QLabel { background: rgba(14, 19, 36, 0.46); color: #C8CEE0; "
+               "border: 1px solid rgba(222, 230, 255, 0.12); "
+               "border-top-color: rgba(236, 240, 255, 0.20); border-radius: %1px; "
+               "padding: %2px %3px; font-size: %4pt; }")
+        .arg(m.radiusSm)
+        .arg(m.spaceSm)
+        .arg(m.spaceSm + m.spaceXs)
+        .arg(m.tinyFontPt());
+}
+
+QString tableStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(R"QSS(
+QTableWidget {
+    background: rgba(10, 15, 32, 0.46);
+    color: #ECECF4;
+    border: 1px solid rgba(222, 230, 255, 0.14);
+    border-top-color: rgba(238, 241, 255, 0.24);
+    border-radius: @RADIUS@px;
+    gridline-color: rgba(255, 255, 255, 0.075);
+    alternate-background-color: rgba(255, 255, 255, 0.022);
+    selection-background-color: rgba(185, 188, 255, 0.20);
+    selection-color: #FFFFFF;
+    outline: none;
+}
+QTableWidget:focus {
+    border-color: rgba(202, 206, 255, 0.60);
+    border-top-color: rgba(236, 240, 255, 0.78);
+}
+QHeaderView::section {
+    background: rgba(13, 18, 37, 0.56);
+    color: #C8CEE0;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    padding: @PADV@px @PADH@px;
+    font-size: @FONT@pt;
+    font-weight: 600;
+}
+QTableWidget::item {
+    padding: 1px @PADH@px;
+}
+QScrollBar:horizontal, QScrollBar:vertical {
+    background: transparent;
+    width: @SCROLL@px;
+    height: @SCROLL@px;
+    margin: 0;
+}
+QScrollBar::handle:horizontal, QScrollBar::handle:vertical {
+    background: rgba(200, 206, 224, 0.28);
+    border-radius: @SCROLL_R@px;
+    min-width: @SCROLL@px;
+    min-height: @SCROLL@px;
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0; height: 0; background: transparent;
+}
+)QSS")
+        .replace(QStringLiteral("@RADIUS@"), QString::number(m.radiusMd))
+        .replace(QStringLiteral("@PADV@"), QString::number(m.spaceXs))
+        .replace(QStringLiteral("@PADH@"), QString::number(m.spaceSm))
+        .replace(QStringLiteral("@FONT@"), QString::number(m.smallFontPt()))
+        .replace(QStringLiteral("@SCROLL@"), QString::number(m.scrollBar))
+        .replace(QStringLiteral("@SCROLL_R@"), QString::number(std::max(1, m.scrollBar / 2)));
+}
+
+void configureTable(QTableWidget* table,
+                    std::initializer_list<QHeaderView::ResizeMode> modes) {
+    if (!table) return;
+    const auto& m = wright::theme::metrics();
+    table->setFont(wright::theme::uiFont(m.smallFontPt()));
+    table->setStyleSheet(tableStyle());
+    table->setShowGrid(false);
+    table->setAlternatingRowColors(true);
+    table->setTextElideMode(Qt::ElideRight);
+    table->setWordWrap(false);
+    table->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    table->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    table->verticalHeader()->setDefaultSectionSize(std::max(24, m.base + m.spaceSm));
+    QHeaderView* header = table->horizontalHeader();
+    header->setMinimumSectionSize(std::max(28, m.base * 2));
+    header->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    header->setStretchLastSection(false);
+    int col = 0;
+    for (const QHeaderView::ResizeMode mode : modes) {
+        if (col < table->columnCount()) {
+            header->setSectionResizeMode(col, mode);
+            ++col;
+        }
+    }
+    if (col > 0) {
+        header->setStretchLastSection(
+            header->sectionResizeMode(col - 1) == QHeaderView::Stretch);
+    }
+}
+
+ElidedLabel* makeMetricLabel(const QString& text, QWidget* parent) {
+    const auto& m = wright::theme::metrics();
+    auto* label = new ElidedLabel(text, parent);
+    label->setFont(wright::theme::uiFont(m.smallFontPt()));
+    QPalette pal = label->palette();
+    pal.setColor(QPalette::WindowText, QColor(0xC8, 0xCE, 0xE0));
+    label->setPalette(pal);
+    return label;
+}
 
 void copyTextToClipboard(const QString& text) {
     if (text.isEmpty()) return;
@@ -146,30 +372,54 @@ void RdeSessionsPanel::buildUi() {
     root->setContentsMargins(6, 6, 6, 6);
     root->setSpacing(6);
 
-    auto* header = new QHBoxLayout();
-    header->setSpacing(8);
-    slotsLabel_ = new QLabel(QStringLiteral("SHM Slots: 0 / 16"), this);
-    sessionsLabel_ = new QLabel(QStringLiteral("Sessions: 0"), this);
-    blockedLabel_ = new QLabel(QStringLiteral("Blocked: 0"), this);
-    chainLabel_ = new QLabel(QStringLiteral("Chain: ?"), this);
-    slotsLabel_->setTextFormat(Qt::PlainText);
-    sessionsLabel_->setTextFormat(Qt::PlainText);
-    blockedLabel_->setTextFormat(Qt::PlainText);
-    chainLabel_->setTextFormat(Qt::PlainText);
-    auto* refreshBtn = new QPushButton(QStringLiteral("Refresh"), this);
-    header->addWidget(slotsLabel_);
-    header->addWidget(sessionsLabel_);
-    header->addWidget(blockedLabel_);
-    header->addWidget(chainLabel_);
-    header->addStretch(1);
-    header->addWidget(refreshBtn);
-    root->addLayout(header);
+    const auto& m = wright::theme::metrics();
+    auto* headerBox = new QWidget(this);
+    auto* headerLay = new QVBoxLayout(headerBox);
+    headerLay->setContentsMargins(0, 0, 0, 0);
+    headerLay->setSpacing(m.spaceXs + 1);
+
+    auto* titleRow = new QHBoxLayout();
+    titleRow->setSpacing(m.spaceSm);
+    auto* titleLabel = new ElidedLabel(QStringLiteral("RDE Sessions & Governance"), headerBox);
+    titleLabel->setFont(wright::theme::uiFont(std::max(9, m.fontPt() + 1), QFont::DemiBold));
+    {
+        QPalette pal = titleLabel->palette();
+        pal.setColor(QPalette::WindowText, QColor(0xEC, 0xEC, 0xF4));
+        titleLabel->setPalette(pal);
+    }
+    auto* refreshBtn = new QPushButton(QStringLiteral("Refresh"), headerBox);
+    refreshBtn->setMinimumHeight(m.controlHeight);
+    refreshBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    titleRow->addWidget(titleLabel, 1);
+    titleRow->addWidget(refreshBtn, 0);
+    headerLay->addLayout(titleRow);
+
+    auto* metricsRow = new QWidget(headerBox);
+    QSizePolicy metricsPolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    metricsPolicy.setHeightForWidth(true);
+    metricsRow->setSizePolicy(metricsPolicy);
+    auto* metricsFlow = new FlowLayout(metricsRow, m.spaceMd, m.spaceXs);
+    metricsFlow->setContentsMargins(0, 0, 0, 0);
+    slotsLabel_ = makeMetricLabel(QStringLiteral("SHM Slots: 0 / 16"), metricsRow);
+    sessionsLabel_ = makeMetricLabel(QStringLiteral("Sessions: 0"), metricsRow);
+    blockedLabel_ = makeMetricLabel(QStringLiteral("Blocked: 0"), metricsRow);
+    chainLabel_ = makeMetricLabel(QStringLiteral("Chain: ?"), metricsRow);
+    metricsFlow->addWidget(slotsLabel_);
+    metricsFlow->addWidget(sessionsLabel_);
+    metricsFlow->addWidget(blockedLabel_);
+    metricsFlow->addWidget(chainLabel_);
+    headerLay->addWidget(metricsRow);
+    root->addWidget(headerBox);
     connect(refreshBtn, &QPushButton::clicked, this, &RdeSessionsPanel::refresh);
 
     tabs_ = new QTabWidget(this);
-    tabs_->setElideMode(Qt::ElideNone);
+    tabs_->setElideMode(Qt::ElideRight);
     tabs_->setUsesScrollButtons(true);
-    tabs_->setStyleSheet(QStringLiteral("QTabBar::tab { padding: 4px 8px; }"));
+    tabs_->setStyleSheet(
+        QStringLiteral("QTabBar::tab { padding: %1px %2px; font-size: %3pt; }")
+            .arg(m.spaceSm)
+            .arg(m.spaceSm + m.spaceXs)
+            .arg(m.smallFontPt()));
     root->addWidget(tabs_, 1);
 
     // 1. Sessions & RBAC
@@ -184,7 +434,12 @@ void RdeSessionsPanel::buildUi() {
     sessionsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     sessionsTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     sessionsTable_->verticalHeader()->setVisible(false);
-    sessionsTable_->horizontalHeader()->setStretchLastSection(true);
+    configureTable(sessionsTable_,
+                   {QHeaderView::Interactive, QHeaderView::Interactive,
+                    QHeaderView::ResizeToContents, QHeaderView::ResizeToContents,
+                    QHeaderView::ResizeToContents, QHeaderView::Stretch});
+    sessionsTable_->setColumnWidth(0, m.base * 9);
+    sessionsTable_->setColumnWidth(1, m.base * 8);
     sessionsLay->addWidget(sessionsTable_, 1);
     connect(sessionsTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = sessionsTable_->indexAt(pos);
@@ -217,17 +472,17 @@ void RdeSessionsPanel::buildUi() {
         menu.addAction(QStringLiteral("Refresh"), this, &RdeSessionsPanel::refresh);
         menu.exec(sessionsTable_->viewport()->mapToGlobal(pos));
     });
-    auto* ops = new QHBoxLayout();
-    auto* spawnObserverBtn = new QPushButton(QStringLiteral("Spawn Observer (T0)"), sessionsPage);
-    auto* spawnNmiBtn = new QPushButton(QStringLiteral("Spawn NMI (T1)"), sessionsPage);
-    auto* testEscBtn = new QPushButton(QStringLiteral("Test Escalation"), sessionsPage);
-    revokeBtn_ = new QPushButton(QStringLiteral("Revoke"), sessionsPage);
+    auto* opsHost = new QWidget(sessionsPage);
+    auto* ops = new FlowLayout(opsHost, m.spaceSm, m.spaceXs);
+    auto* spawnObserverBtn = new QPushButton(QStringLiteral("Spawn Observer (T0)"), opsHost);
+    auto* spawnNmiBtn = new QPushButton(QStringLiteral("Spawn NMI (T1)"), opsHost);
+    auto* testEscBtn = new QPushButton(QStringLiteral("Test Escalation"), opsHost);
+    revokeBtn_ = new QPushButton(QStringLiteral("Revoke"), opsHost);
     ops->addWidget(spawnObserverBtn);
     ops->addWidget(spawnNmiBtn);
     ops->addWidget(testEscBtn);
     ops->addWidget(revokeBtn_);
-    ops->addStretch(1);
-    sessionsLay->addLayout(ops);
+    sessionsLay->addWidget(opsHost);
     connect(spawnObserverBtn, &QPushButton::clicked, this, &RdeSessionsPanel::spawnObserver);
     connect(spawnNmiBtn, &QPushButton::clicked, this, &RdeSessionsPanel::spawnNmiProposer);
     connect(testEscBtn, &QPushButton::clicked, this, &RdeSessionsPanel::testEscalation);
@@ -235,7 +490,8 @@ void RdeSessionsPanel::buildUi() {
 
     // Enrolled principals (out-of-band identities; safe public infos only — never secrets)
     auto* principalsHdr = new QLabel(QStringLiteral("Enrolled Principals"), sessionsPage);
-    principalsHdr->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px; font-weight: 600;"));
+    principalsHdr->setStyleSheet(sectionHeaderStyle());
+    principalsHdr->setWordWrap(true);
     sessionsLay->addWidget(principalsHdr);
     principalsTable_ = new QTableWidget(0, 7, sessionsPage);
     principalsTable_->setHorizontalHeaderLabels(
@@ -247,7 +503,14 @@ void RdeSessionsPanel::buildUi() {
     principalsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     principalsTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     principalsTable_->verticalHeader()->setVisible(false);
-    principalsTable_->horizontalHeader()->setStretchLastSection(true);
+    configureTable(principalsTable_,
+                   {QHeaderView::Interactive, QHeaderView::Interactive,
+                    QHeaderView::ResizeToContents, QHeaderView::ResizeToContents,
+                    QHeaderView::ResizeToContents, QHeaderView::Interactive,
+                    QHeaderView::Stretch});
+    principalsTable_->setColumnWidth(0, m.base * 9);
+    principalsTable_->setColumnWidth(1, m.base * 8);
+    principalsTable_->setColumnWidth(5, m.base * 10);
     sessionsLay->addWidget(principalsTable_, 1);
     connect(principalsTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = principalsTable_->indexAt(pos);
@@ -279,15 +542,15 @@ void RdeSessionsPanel::buildUi() {
         menu.addAction(QStringLiteral("Refresh Principals"), this, [this]() { populatePrincipals(); });
         menu.exec(principalsTable_->viewport()->mapToGlobal(pos));
     });
-    auto* principalOps = new QHBoxLayout();
-    enrollPrincipalBtn_ = new QPushButton(QStringLiteral("Enroll Principal"), sessionsPage);
-    revokePrincipalBtn_ = new QPushButton(QStringLiteral("Revoke Principal"), sessionsPage);
-    auto* refreshPrincipalsBtn = new QPushButton(QStringLiteral("Refresh Principals"), sessionsPage);
+    auto* principalOpsHost = new QWidget(sessionsPage);
+    auto* principalOps = new FlowLayout(principalOpsHost, m.spaceSm, m.spaceXs);
+    enrollPrincipalBtn_ = new QPushButton(QStringLiteral("Enroll Principal"), principalOpsHost);
+    revokePrincipalBtn_ = new QPushButton(QStringLiteral("Revoke Principal"), principalOpsHost);
+    auto* refreshPrincipalsBtn = new QPushButton(QStringLiteral("Refresh Principals"), principalOpsHost);
     principalOps->addWidget(enrollPrincipalBtn_);
     principalOps->addWidget(revokePrincipalBtn_);
     principalOps->addWidget(refreshPrincipalsBtn);
-    principalOps->addStretch(1);
-    sessionsLay->addLayout(principalOps);
+    sessionsLay->addWidget(principalOpsHost);
     connect(enrollPrincipalBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::enrollPrincipal);
     connect(revokePrincipalBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::revokeSelectedPrincipal);
     connect(refreshPrincipalsBtn, &QPushButton::clicked, this, [this]() { populatePrincipals(); });
@@ -304,7 +567,11 @@ void RdeSessionsPanel::buildUi() {
     slotsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     slotsTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     slotsTable_->verticalHeader()->setVisible(false);
-    slotsTable_->horizontalHeader()->setStretchLastSection(true);
+    configureTable(slotsTable_,
+                   {QHeaderView::ResizeToContents, QHeaderView::ResizeToContents,
+                    QHeaderView::Interactive, QHeaderView::ResizeToContents,
+                    QHeaderView::ResizeToContents, QHeaderView::Stretch});
+    slotsTable_->setColumnWidth(2, m.base * 10);
     slotsLay->addWidget(slotsTable_, 1);
     connect(slotsTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = slotsTable_->indexAt(pos);
@@ -344,7 +611,12 @@ void RdeSessionsPanel::buildUi() {
     auditTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     auditTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     auditTable_->verticalHeader()->setVisible(false);
-    auditTable_->horizontalHeader()->setStretchLastSection(true);
+    configureTable(auditTable_,
+                   {QHeaderView::ResizeToContents, QHeaderView::Interactive,
+                    QHeaderView::Interactive, QHeaderView::ResizeToContents,
+                    QHeaderView::Stretch});
+    auditTable_->setColumnWidth(1, m.base * 8);
+    auditTable_->setColumnWidth(2, m.base * 10);
     auditLay->addWidget(auditTable_, 1);
     connect(auditTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = auditTable_->indexAt(pos);
@@ -391,9 +663,7 @@ void RdeSessionsPanel::buildUi() {
         skPage);
     superKernelSummaryLabel_->setTextFormat(Qt::PlainText);
     superKernelSummaryLabel_->setWordWrap(true);
-    superKernelSummaryLabel_->setStyleSheet(
-        QStringLiteral("QLabel { background: #141923; color: #e2e8f0; border: 1px solid #2a3446; "
-                       "border-radius: 4px; padding: 6px 8px; font-family: monospace; font-size: 11px; }"));
+    superKernelSummaryLabel_->setStyleSheet(summaryStyle());
     skLay->addWidget(superKernelSummaryLabel_);
 
     auto* splitter = new QSplitter(Qt::Vertical, skPage);
@@ -405,7 +675,8 @@ void RdeSessionsPanel::buildUi() {
     leaseLay->setContentsMargins(0, 0, 0, 0);
     leaseLay->setSpacing(3);
     auto* leaseHdr = new QLabel(QStringLiteral("Hardware Leases & Swarm Overlays"), leaseBox);
-    leaseHdr->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px; font-weight: 600;"));
+    leaseHdr->setStyleSheet(sectionHeaderStyle());
+    leaseHdr->setWordWrap(true);
     leaseLay->addWidget(leaseHdr);
 
     leasesSwarmTable_ = new QTableWidget(0, 4, leaseBox);
@@ -415,11 +686,12 @@ void RdeSessionsPanel::buildUi() {
     leasesSwarmTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     leasesSwarmTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     leasesSwarmTable_->verticalHeader()->setVisible(false);
-    leasesSwarmTable_->verticalHeader()->setDefaultSectionSize(22);
-    leasesSwarmTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    leasesSwarmTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    leasesSwarmTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
-    leasesSwarmTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    configureTable(leasesSwarmTable_,
+                   {QHeaderView::Interactive, QHeaderView::Interactive,
+                    QHeaderView::Interactive, QHeaderView::Stretch});
+    leasesSwarmTable_->setColumnWidth(0, m.base * 10);
+    leasesSwarmTable_->setColumnWidth(1, m.base * 8);
+    leasesSwarmTable_->setColumnWidth(2, m.base * 9);
     leaseLay->addWidget(leasesSwarmTable_, 1);
     connect(leasesSwarmTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = leasesSwarmTable_->indexAt(pos);
@@ -453,7 +725,8 @@ void RdeSessionsPanel::buildUi() {
     busLay->setContentsMargins(0, 0, 0, 0);
     busLay->setSpacing(3);
     auto* busHdr = new QLabel(QStringLiteral("Recent Control Bus & Ring 1 Feed (Zero-Poll eventfd)"), busBox);
-    busHdr->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px; font-weight: 600;"));
+    busHdr->setStyleSheet(sectionHeaderStyle());
+    busHdr->setWordWrap(true);
     busLay->addWidget(busHdr);
 
     busFeedTable_ = new QTableWidget(0, 4, busBox);
@@ -463,11 +736,11 @@ void RdeSessionsPanel::buildUi() {
     busFeedTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     busFeedTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     busFeedTable_->verticalHeader()->setVisible(false);
-    busFeedTable_->verticalHeader()->setDefaultSectionSize(22);
-    busFeedTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    busFeedTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    busFeedTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    busFeedTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    configureTable(busFeedTable_,
+                   {QHeaderView::ResizeToContents, QHeaderView::Interactive,
+                    QHeaderView::Interactive, QHeaderView::Stretch});
+    busFeedTable_->setColumnWidth(1, m.base * 9);
+    busFeedTable_->setColumnWidth(2, m.base * 8);
     busLay->addWidget(busFeedTable_, 1);
     connect(busFeedTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = busFeedTable_->indexAt(pos);
@@ -512,9 +785,7 @@ void RdeSessionsPanel::buildUi() {
         qsPage);
     quorumOptimizerSummaryLabel_->setTextFormat(Qt::PlainText);
     quorumOptimizerSummaryLabel_->setWordWrap(true);
-    quorumOptimizerSummaryLabel_->setStyleSheet(
-        QStringLiteral("QLabel { background: #141923; color: #e2e8f0; border: 1px solid #2a3446; "
-                       "border-radius: 4px; padding: 6px 8px; font-family: monospace; font-size: 11px; }"));
+    quorumOptimizerSummaryLabel_->setStyleSheet(summaryStyle());
     qsLay->addWidget(quorumOptimizerSummaryLabel_);
 
     auto* qsSplit = new QSplitter(Qt::Vertical, qsPage);
@@ -526,7 +797,8 @@ void RdeSessionsPanel::buildUi() {
     qLay->setContentsMargins(0, 0, 0, 0);
     qLay->setSpacing(3);
     auto* qHdr = new QLabel(QStringLiteral("M-of-N Quorum Quarantine"), qBox);
-    qHdr->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px; font-weight: 600;"));
+    qHdr->setStyleSheet(sectionHeaderStyle());
+    qHdr->setWordWrap(true);
     qLay->addWidget(qHdr);
 
     quorumTable_ = new QTableWidget(0, 6, qBox);
@@ -538,13 +810,12 @@ void RdeSessionsPanel::buildUi() {
     quorumTable_->setSelectionMode(QAbstractItemView::SingleSelection);
     quorumTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     quorumTable_->verticalHeader()->setVisible(false);
-    quorumTable_->verticalHeader()->setDefaultSectionSize(22);
-    quorumTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    quorumTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    quorumTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    quorumTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    quorumTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
-    quorumTable_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Stretch);
+    configureTable(quorumTable_,
+                   {QHeaderView::Interactive, QHeaderView::ResizeToContents,
+                    QHeaderView::ResizeToContents, QHeaderView::Interactive,
+                    QHeaderView::ResizeToContents, QHeaderView::Stretch});
+    quorumTable_->setColumnWidth(0, m.base * 9);
+    quorumTable_->setColumnWidth(3, m.base * 10);
     qLay->addWidget(quorumTable_, 1);
     connect(quorumTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = quorumTable_->indexAt(pos);
@@ -578,16 +849,15 @@ void RdeSessionsPanel::buildUi() {
         menu.exec(quorumTable_->viewport()->mapToGlobal(pos));
     });
 
-    auto* qOps = new QHBoxLayout();
-    qOps->setSpacing(6);
-    approveQuorumBtn_ = new QPushButton(QStringLiteral("Approve (T3)"), qBox);
-    vetoQuorumBtn_ = new QPushButton(QStringLiteral("Veto / Reject"), qBox);
-    commitQuorumBtn_ = new QPushButton(QStringLiteral("Commit Quorum"), qBox);
+    auto* qOpsHost = new QWidget(qBox);
+    auto* qOps = new FlowLayout(qOpsHost, m.spaceSm, m.spaceXs);
+    approveQuorumBtn_ = new QPushButton(QStringLiteral("Approve (T3)"), qOpsHost);
+    vetoQuorumBtn_ = new QPushButton(QStringLiteral("Veto / Reject"), qOpsHost);
+    commitQuorumBtn_ = new QPushButton(QStringLiteral("Commit Quorum"), qOpsHost);
     qOps->addWidget(approveQuorumBtn_);
     qOps->addWidget(vetoQuorumBtn_);
     qOps->addWidget(commitQuorumBtn_);
-    qOps->addStretch(1);
-    qLay->addLayout(qOps);
+    qLay->addWidget(qOpsHost);
     connect(approveQuorumBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::approveSelectedQuorum);
     connect(vetoQuorumBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::vetoSelectedQuorum);
     connect(commitQuorumBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::commitSelectedQuorum);
@@ -598,7 +868,8 @@ void RdeSessionsPanel::buildUi() {
     sLay->setContentsMargins(0, 0, 0, 0);
     sLay->setSpacing(3);
     auto* sHdr = new QLabel(QStringLiteral("SwarmPipeline DAG & Contained Workers"), sBox);
-    sHdr->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px; font-weight: 600;"));
+    sHdr->setStyleSheet(sectionHeaderStyle());
+    sHdr->setWordWrap(true);
     sLay->addWidget(sHdr);
 
     swarmDagTable_ = new QTableWidget(0, 6, sBox);
@@ -609,13 +880,12 @@ void RdeSessionsPanel::buildUi() {
     swarmDagTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     swarmDagTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     swarmDagTable_->verticalHeader()->setVisible(false);
-    swarmDagTable_->verticalHeader()->setDefaultSectionSize(22);
-    swarmDagTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    swarmDagTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    swarmDagTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-    swarmDagTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-    swarmDagTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
-    swarmDagTable_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Stretch);
+    configureTable(swarmDagTable_,
+                   {QHeaderView::Interactive, QHeaderView::Interactive,
+                    QHeaderView::ResizeToContents, QHeaderView::ResizeToContents,
+                    QHeaderView::ResizeToContents, QHeaderView::Stretch});
+    swarmDagTable_->setColumnWidth(0, m.base * 9);
+    swarmDagTable_->setColumnWidth(1, m.base * 8);
     sLay->addWidget(swarmDagTable_, 1);
     connect(swarmDagTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = swarmDagTable_->indexAt(pos);
@@ -666,14 +936,12 @@ void RdeSessionsPanel::buildUi() {
         mcPage);
     missionSummaryLabel_->setTextFormat(Qt::PlainText);
     missionSummaryLabel_->setWordWrap(true);
-    missionSummaryLabel_->setStyleSheet(
-        QStringLiteral("QLabel { background: #141923; color: #e2e8f0; border: 1px solid #2a3446; "
-                       "border-radius: 4px; padding: 6px 8px; font-family: monospace; font-size: 11px; }"));
+    missionSummaryLabel_->setStyleSheet(summaryStyle());
     mcLay->addWidget(missionSummaryLabel_);
 
-    auto* mcOps = new QHBoxLayout();
-    mcOps->setSpacing(6);
-    modalityCombo_ = new QComboBox(mcPage);
+    auto* mcOpsHost = new QWidget(mcPage);
+    auto* mcOps = new FlowLayout(mcOpsHost, m.spaceSm, m.spaceXs);
+    modalityCombo_ = new QComboBox(mcOpsHost);
     modalityCombo_->addItems({
         QStringLiteral("SystemsFirmware"),
         QStringLiteral("AerospaceCad"),
@@ -692,8 +960,7 @@ void RdeSessionsPanel::buildUi() {
     mcOps->addWidget(toggleSyncStateBtn_);
     mcOps->addWidget(probeSeccompBtn_);
     mcOps->addWidget(respawnRing1Btn_);
-    mcOps->addStretch(1);
-    mcLay->addLayout(mcOps);
+    mcLay->addWidget(mcOpsHost);
     connect(switchModalityBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::hotSwitchModality);
     connect(toggleSyncStateBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::toggleSyncMeshState);
     connect(probeSeccompBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::probeRing1Seccomp);
@@ -707,7 +974,8 @@ void RdeSessionsPanel::buildUi() {
     maiaLay->setContentsMargins(0, 0, 0, 0);
     maiaLay->setSpacing(3);
     auto* maiaHdr = new QLabel(QStringLiteral("Maia Canonical IR Cross-Domain Violations & Neuro-Symbolic Hints"), maiaBox);
-    maiaHdr->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px; font-weight: 600;"));
+    maiaHdr->setStyleSheet(sectionHeaderStyle());
+    maiaHdr->setWordWrap(true);
     maiaLay->addWidget(maiaHdr);
     maiaViolationsTable_ = new QTableWidget(0, 5, maiaBox);
     maiaViolationsTable_->setHorizontalHeaderLabels(
@@ -717,8 +985,12 @@ void RdeSessionsPanel::buildUi() {
     maiaViolationsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     maiaViolationsTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     maiaViolationsTable_->verticalHeader()->setVisible(false);
-    maiaViolationsTable_->verticalHeader()->setDefaultSectionSize(22);
-    maiaViolationsTable_->horizontalHeader()->setStretchLastSection(true);
+    configureTable(maiaViolationsTable_,
+                   {QHeaderView::ResizeToContents, QHeaderView::ResizeToContents,
+                    QHeaderView::Interactive, QHeaderView::Interactive,
+                    QHeaderView::Stretch});
+    maiaViolationsTable_->setColumnWidth(2, m.base * 8);
+    maiaViolationsTable_->setColumnWidth(3, m.base * 8);
     maiaLay->addWidget(maiaViolationsTable_, 1);
     connect(maiaViolationsTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = maiaViolationsTable_->indexAt(pos);
@@ -757,7 +1029,8 @@ void RdeSessionsPanel::buildUi() {
     ossLay->setContentsMargins(0, 0, 0, 0);
     ossLay->setSpacing(3);
     auto* ossHdr = new QLabel(QStringLiteral("Operational Super System Signed Handoff Bundles (v3.0.0)"), ossBox);
-    ossHdr->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px; font-weight: 600;"));
+    ossHdr->setStyleSheet(sectionHeaderStyle());
+    ossHdr->setWordWrap(true);
     ossLay->addWidget(ossHdr);
     ossBundlesTable_ = new QTableWidget(0, 6, ossBox);
     ossBundlesTable_->setHorizontalHeaderLabels(
@@ -767,8 +1040,13 @@ void RdeSessionsPanel::buildUi() {
     ossBundlesTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     ossBundlesTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     ossBundlesTable_->verticalHeader()->setVisible(false);
-    ossBundlesTable_->verticalHeader()->setDefaultSectionSize(22);
-    ossBundlesTable_->horizontalHeader()->setStretchLastSection(true);
+    configureTable(ossBundlesTable_,
+                   {QHeaderView::Interactive, QHeaderView::Interactive,
+                    QHeaderView::ResizeToContents, QHeaderView::Interactive,
+                    QHeaderView::ResizeToContents, QHeaderView::Stretch});
+    ossBundlesTable_->setColumnWidth(0, m.base * 9);
+    ossBundlesTable_->setColumnWidth(1, m.base * 8);
+    ossBundlesTable_->setColumnWidth(3, m.base * 8);
     ossLay->addWidget(ossBundlesTable_, 1);
     connect(ossBundlesTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         const QModelIndex idx = ossBundlesTable_->indexAt(pos);
@@ -1545,7 +1823,8 @@ void RdeSessionsPanel::enrollPrincipal() {
         &dlg);
     hint->setWordWrap(true);
     hint->setTextFormat(Qt::PlainText);
-    hint->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px;"));
+    hint->setStyleSheet(QStringLiteral("color: #C8CEE0; font-size: %1pt;")
+                            .arg(wright::theme::metrics().smallFontPt()));
     lay->addWidget(hint);
     lay->addStretch(1);
     auto* row = new QHBoxLayout();

@@ -133,6 +133,13 @@ public:
     void setPanelBadge(const QString& panelId, const QString& badge);
     void setFocusedGroup(bool focused);
 
+    /// Collapse the group body to its header (state is preserved, not destroyed).
+    /// Auto-expands on focus or tab activation; toggled from the header button,
+    /// the tab context menu and the group overflow menu.
+    void setCollapsed(bool collapsed);
+    /// Restore a persisted collapse state without re-measuring the expanded span.
+    void restoreCollapsedState(bool collapsed, int span = 0);
+
     [[nodiscard]] int count() const { return static_cast<int>(panels_.size()); }
     [[nodiscard]] int currentIndex() const { return stack_->currentIndex(); }
     [[nodiscard]] const std::vector<DockPanel>& panels() const { return panels_; }
@@ -148,12 +155,24 @@ public:
     [[nodiscard]] DockPanel* findPanel(const QString& panelId);
     [[nodiscard]] DockRole defaultRole() const { return defaultRole_; }
     [[nodiscard]] bool isFocusedGroup() const { return focused_; }
+    [[nodiscard]] bool isCollapsed() const { return collapsed_; }
+    /// Last known size along the parent splitter axis while expanded. Used to
+    /// save a collapsed group as its real expanded size, and to rebalance the
+    /// splitter when it reopens.
+    [[nodiscard]] int expandedSpan() const { return expandedSpan_; }
+    /// Orientation of the parent splitter axis this group collapses along.
+    [[nodiscard]] Qt::Orientation collapseOrientation() const { return collapseOrientation_; }
+    /// Extent occupied by the group when collapsed: header height for
+    /// vertical splitters, compact control-rail width for horizontal
+    /// splitters (header/frame/margins included).
+    [[nodiscard]] int collapsedExtent() const;
     [[nodiscard]] const std::vector<DockTabButton*>& tabButtons() const { return tabButtons_; }
     [[nodiscard]] QPushButton* newTabBtn() const { return newTabBtn_; }
     [[nodiscard]] QPushButton* splitRightBtn() const { return splitRightBtn_; }
     [[nodiscard]] QPushButton* splitDownBtn() const { return splitDownBtn_; }
     [[nodiscard]] QPushButton* floatBtn() const { return floatBtn_; }
     [[nodiscard]] QPushButton* overflowBtn() const { return moreBtn_; }
+    [[nodiscard]] QPushButton* collapseBtn() const { return collapseBtn_; }
 
 signals:
     void currentPanelChanged(DockTabGroup* group, const QString& panelId);
@@ -166,6 +185,7 @@ signals:
     void floatRequested(DockTabGroup* group, const QString& panelId);
     void tabDragMoved(DockTabGroup* sourceGroup, const QString& panelId, const QPoint& globalPos);
     void tabDragDropped(DockTabGroup* sourceGroup, const QString& panelId, const QPoint& globalPos);
+    void collapseToggled(DockTabGroup* group, bool collapsed);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -177,6 +197,12 @@ private slots:
 private:
     void showTabContextMenu(const QString& panelId, const QPoint& globalPos);
     void refreshTabActiveStates();
+    void updateCollapseButton();
+    void applyCollapsed(bool collapsed, bool captureSpan);
+    /// Give the parent splitter a sane layout after a collapse/expand: pinned
+    /// header extents for collapsed vertical children, remembered spans for
+    /// the rest. Handles several collapsed children in one splitter.
+    void rebalanceParentSplitter();
     void updateHeaderActionButtons();
     /// Recompute the tab strip's scroll range after tab-set or title changes;
     /// without it a starved strip layout overlaps buttons and scrolling dies.
@@ -184,6 +210,14 @@ private:
 
     DockRole defaultRole_{DockRole::Tool};
     bool focused_{false};
+    bool collapsed_{false};
+    int expandedMinWidth_{0};
+    int expandedMaxWidth_{QWIDGETSIZE_MAX};
+    int expandedMinHeight_{0};
+    int expandedMaxHeight_{QWIDGETSIZE_MAX};
+    Qt::Orientation collapseOrientation_{Qt::Vertical};
+    int expandedSpan_{0};
+    int headerHeight_{0};
     QScrollArea* tabScrollArea_{nullptr};
     QHBoxLayout* tabStripLayout_{nullptr};
     QStackedWidget* stack_{nullptr};
@@ -194,6 +228,8 @@ private:
     QPushButton* splitDownBtn_{nullptr};
     QPushButton* floatBtn_{nullptr};
     QPushButton* moreBtn_{nullptr};
+    QPushButton* collapseBtn_{nullptr};
+    bool updatingHeader_{false};
 
     std::vector<DockPanel> panels_;
     std::vector<DockTabButton*> tabButtons_;
@@ -270,6 +306,7 @@ public:
     void resetToEmptyRoot(DockRole rootRole = DockRole::Editor);
 
     [[nodiscard]] static QString presetConfigDir();
+    static void setConfigDirOverride(const QString& dir);
     bool saveNamedLayout(const QString& name) const;
     bool loadNamedLayout(const QString& name);
 
@@ -300,6 +337,7 @@ private:
     std::unordered_map<DockTabGroup*, DockCompassOverlay*> overlays_;
     DockCompassOverlay* activeOverlay_{nullptr};
     QString currentDragPanelId_;
+    bool restoringLayout_{false};
 };
 
 }  // namespace wright::dock

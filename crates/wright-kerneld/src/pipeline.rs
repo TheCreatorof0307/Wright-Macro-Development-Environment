@@ -1963,6 +1963,7 @@ mod tests {
 
     #[test]
     fn test_m18_dag_recipes_quarantine_and_nmi_bridge() {
+        crate::vcs::ensure_test_machine_anchor_key();
         let sb = M18Sandbox::new("pipeline");
         let target_rs = sb.root.join("src/engine.rs");
         let orig_rs = "pub fn compute_mass(x: f128) -> f128 {\n    x\n}\n";
@@ -1976,7 +1977,8 @@ mod tests {
 
         let mut parser = UniversalParser::new().expect("parser");
         let mut vcs = VcsEngine::new();
-        let _ = vcs.init_repo(&sb.root);
+        vcs.init_repo(&sb.root)
+            .expect("init vcs repo with isolated test anchor key");
         let _ = vcs.snapshot(&sb.root, "init", &mut parser);
 
         let mut engine = PipelineEngine::default();

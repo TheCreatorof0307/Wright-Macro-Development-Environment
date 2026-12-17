@@ -194,7 +194,7 @@ QString buildTelemetryQss() {
     namespace th = wright::theme;
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightKonektikaTelemetryWidget {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QLabel#KonektikaTitle {
     color: @TEXT_PRIMARY@;

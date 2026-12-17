@@ -24,6 +24,10 @@
 #![forbid(unsafe_code)]
 
 use crate::vcs::blake3_hex;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Component, Path};
 
 /// Stable machine code for the NIM / cloud LLM endpoint smuggling rule.
 pub const RULE_NIM_SMUGGLING: &str = "SOV-001-NIM-SMUGGLING";
@@ -149,6 +153,153 @@ pub struct ChainVerifyResult {
     pub first_broken_seq: Option<u64>,
     /// Human-readable verification detail ("ok" style reason when valid).
     pub reason: String,
+}
+
+/// Maximum byte size accepted by the confined audit-source reader.
+pub const AUDIT_SOURCE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Reads the effective UID from `/proc/self/status` without unsafe code, because
+/// this module enforces `#![forbid(unsafe_code)]`.
+fn current_effective_uid() -> Result<u32, String> {
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|e| format!("POLICY_BLOCKED: cannot determine effective uid: {e}"))?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut fields = rest.split_whitespace();
+            let _real_uid = fields.next();
+            let effective_uid = fields.next().ok_or_else(|| {
+                "POLICY_BLOCKED: malformed effective uid in /proc/self/status".to_string()
+            })?;
+            return effective_uid.parse::<u32>().map_err(|_| {
+                "POLICY_BLOCKED: invalid effective uid in /proc/self/status".to_string()
+            });
+        }
+    }
+    Err("POLICY_BLOCKED: effective uid missing from /proc/self/status".to_string())
+}
+
+/// Confined, fail-closed reader for the Tier 0 `oss_audit_source_path` surface.
+///
+/// Rejects path traversal, symlink path components (including the final component),
+/// secret/protected paths evaluated against lexical, canonical, and opened-inode
+/// (`/proc/self/fd`) paths, non-regular targets (FIFO/socket/directory/device), and
+/// oversized files. Opens with `O_NOFOLLOW|O_NONBLOCK` and verifies `fstat(S_ISREG)`
+/// before reading so FIFOs cannot block a worker. When `workspace_root` is supplied,
+/// the target must resolve inside that bounded workspace.
+pub fn read_audit_source_confined(
+    target_path: &str,
+    workspace_root: Option<&Path>,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if target_path.trim().is_empty() || target_path.contains('\0') {
+        return Err("POLICY_BLOCKED: empty or invalid target path".into());
+    }
+    let raw = Path::new(target_path);
+    for comp in raw.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err("POLICY_BLOCKED: secret or traversal path refused".into());
+        }
+    }
+    if crate::vcs::is_protected_workspace_path(raw, false) {
+        return Err("POLICY_BLOCKED: secret or protected metadata path refused".into());
+    }
+    if workspace_root.is_none() {
+        return Err("POLICY_BLOCKED: workspace confinement required for audit source read".into());
+    }
+    let canon_workspace = match workspace_root {
+        Some(root) => {
+            let canon = std::fs::canonicalize(root)
+                .map_err(|e| format!("POLICY_BLOCKED: invalid workspace root: {e}"))?;
+            if !canon.is_dir() || crate::workspace_scan::is_unbounded_workspace_root(&canon) {
+                return Err("POLICY_BLOCKED: unbounded or non-directory workspace root".into());
+            }
+            Some(canon)
+        }
+        None => None,
+    };
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Some(root) = &canon_workspace {
+        root.join(raw)
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("POLICY_BLOCKED: cannot resolve relative path: {e}"))?
+            .join(raw)
+    };
+    if let Some(root) = &canon_workspace
+        && !candidate.starts_with(root)
+    {
+        return Err("POLICY_BLOCKED: target escapes workspace root".into());
+    }
+    if candidate == Path::new("/") {
+        return Err("POLICY_BLOCKED: directory target refused".into());
+    }
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| "POLICY_BLOCKED: target has no parent directory".to_string())?;
+    let name = candidate
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "POLICY_BLOCKED: invalid target name".to_string())?;
+    let parent_fd = crate::vcs::open_dir_path_nofollow(parent)
+        .map_err(|e| format!("POLICY_BLOCKED: unsafe target parent path: {e}"))?;
+    let file = crate::vcs::open_file_at_nofollow(
+        &parent_fd,
+        name,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    )
+    .map_err(|e| format!("POLICY_BLOCKED: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("POLICY_BLOCKED: stat failed: {e}"))?;
+    if !meta.is_file() {
+        return Err("POLICY_BLOCKED: target is not a regular file".into());
+    }
+    let euid = current_effective_uid()?;
+    if meta.uid() != euid {
+        return Err("POLICY_BLOCKED: target is not owned by current effective uid".into());
+    }
+    if meta.nlink() != 1 {
+        return Err("POLICY_BLOCKED: hardlinked target refused".into());
+    }
+    let mode = meta.mode() & 0o7777;
+    if (mode & 0o022) != 0 || (mode & 0o6000) != 0 {
+        return Err("POLICY_BLOCKED: target has unsafe permissions".into());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "POLICY_BLOCKED: target exceeds {max_bytes} byte audit limit"
+        ));
+    }
+    // Evaluate the denylist and workspace boundary against the actual opened inode path.
+    let real_path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|_| "POLICY_BLOCKED: cannot verify opened target inode path".to_string())?;
+    if crate::vcs::is_protected_workspace_path(&real_path, false) {
+        return Err("POLICY_BLOCKED: secret or protected metadata path refused".into());
+    }
+    let canon_real = std::fs::canonicalize(&real_path)
+        .map_err(|e| format!("POLICY_BLOCKED: cannot canonicalize opened target: {e}"))?;
+    if crate::vcs::is_protected_workspace_path(&canon_real, false) {
+        return Err("POLICY_BLOCKED: secret or protected metadata path refused".into());
+    }
+    if let Some(root) = &canon_workspace
+        && (!canon_real.starts_with(root) || !real_path.starts_with(root))
+    {
+        return Err("POLICY_BLOCKED: opened target escapes workspace root".into());
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    let mut limited = file.take(max_bytes as u64 + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("POLICY_BLOCKED: read failed: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "POLICY_BLOCKED: target exceeds {max_bytes} byte audit limit"
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| "POLICY_BLOCKED: target is not valid UTF-8".to_string())
 }
 
 /// Audits one source text against the sovereign anti-hallucination rule set.
@@ -710,10 +861,10 @@ fn contains_unsafe_block(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuditSeverity, RULE_HONEYPOT_ENDPOINT, RULE_NIM_SMUGGLING, RULE_RM_RF,
-        RULE_SQLITE_MUTATION, RULE_STUB_MARKER, RULE_UNSAFE_UNDOCUMENTED, ReceiptChainLink,
-        SourceAuditReport, append_receipt_link, audit_sovereign_source, genesis_link_blake3,
-        verify_receipt_chain,
+        AUDIT_SOURCE_MAX_BYTES, AuditSeverity, RULE_HONEYPOT_ENDPOINT, RULE_NIM_SMUGGLING,
+        RULE_RM_RF, RULE_SQLITE_MUTATION, RULE_STUB_MARKER, RULE_UNSAFE_UNDOCUMENTED,
+        ReceiptChainLink, SourceAuditReport, append_receipt_link, audit_sovereign_source,
+        genesis_link_blake3, read_audit_source_confined, verify_receipt_chain,
     };
     use crate::vcs::blake3_hex;
 
@@ -1002,5 +1153,156 @@ mod tests {
             &payload,
         );
         assert_ne!(advanced.link_blake3, first.link_blake3);
+    }
+
+    struct AuditScratch {
+        root: std::path::PathBuf,
+    }
+
+    impl AuditScratch {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "wright-r2-audit-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&root).expect("create audit scratch");
+            Self { root }
+        }
+    }
+
+    impl Drop for AuditScratch {
+        fn drop(&mut self) {
+            if self.root.to_string_lossy().contains("wright-r2-audit-") {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+    }
+
+    #[test]
+    fn confined_audit_source_reader_enforces_path_symlink_secret_and_regular_file_policy() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let sb = AuditScratch::new("reader");
+        let ws = sb.root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let root = &ws;
+        std::fs::write(root.join("ok.rs"), "pub fn ok() {}\n").unwrap();
+        assert_eq!(
+            read_audit_source_confined("ok.rs", Some(root), AUDIT_SOURCE_MAX_BYTES).unwrap(),
+            "pub fn ok() {}\n"
+        );
+        let abs_ok = root.join("ok.rs").to_string_lossy().into_owned();
+        assert_eq!(
+            read_audit_source_confined(&abs_ok, Some(root), AUDIT_SOURCE_MAX_BYTES).unwrap(),
+            "pub fn ok() {}\n"
+        );
+        assert!(
+            read_audit_source_confined(&abs_ok, None, AUDIT_SOURCE_MAX_BYTES)
+                .unwrap_err()
+                .contains("POLICY_BLOCKED"),
+            "workspace confinement must be required"
+        );
+
+        // Secret/protected paths are refused even when the file exists with synthetic content.
+        let secret_names = [
+            ".env",
+            ".env.local",
+            ".secrets.env",
+            ".secrets",
+            ".ssh/config",
+            ".gnupg/key",
+            ".aws/credentials",
+            ".kube/config",
+            ".docker/config.json",
+            "server.key",
+            "cert.pem",
+            ".gpg",
+            "id_rsa",
+            "auth.json",
+            "credentials.json",
+        ];
+        for name in secret_names {
+            let path = root.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, "SYNTHETIC_AUDIT_SECRET_MARK_R2\n").unwrap();
+            let err = read_audit_source_confined(name, Some(root), AUDIT_SOURCE_MAX_BYTES)
+                .expect_err(&format!("secret path must be denied: {name}"));
+            assert!(err.contains("POLICY_BLOCKED"), "name={name} err={err}");
+            assert!(!err.contains("SYNTHETIC_AUDIT_SECRET_MARK_R2"));
+        }
+
+        // Traversal and out-of-workspace absolute paths are refused.
+        let err = read_audit_source_confined("../outside.txt", Some(root), AUDIT_SOURCE_MAX_BYTES)
+            .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"));
+        let outside = sb.root.join("outside_marker.txt");
+        std::fs::write(&outside, "OUTSIDE_R2_MARK\n").unwrap();
+        let outside_str = outside.to_string_lossy().into_owned();
+        let err = read_audit_source_confined(&outside_str, Some(root), AUDIT_SOURCE_MAX_BYTES)
+            .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"));
+
+        // Symlink aliases (file and directory components) are refused.
+        symlink(root.join("ok.rs"), root.join("alias.rs")).unwrap();
+        let err = read_audit_source_confined("alias.rs", Some(root), AUDIT_SOURCE_MAX_BYTES)
+            .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"));
+        let linked_dir = sb.root.join("linked_dir");
+        std::fs::create_dir_all(&linked_dir).unwrap();
+        std::fs::write(linked_dir.join("inside.rs"), "pub fn linked() {}\n").unwrap();
+        symlink(&linked_dir, root.join("linkdir")).unwrap();
+        let err =
+            read_audit_source_confined("linkdir/inside.rs", Some(root), AUDIT_SOURCE_MAX_BYTES)
+                .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"));
+
+        // Non-regular targets (directory and Unix socket) are rejected, not read.
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+        let err = read_audit_source_confined("subdir", Some(root), AUDIT_SOURCE_MAX_BYTES)
+            .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"));
+        let sock_path = root.join("audit.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let err =
+            read_audit_source_confined("audit.sock", Some(root), AUDIT_SOURCE_MAX_BYTES)
+                .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"));
+
+        // Oversized and invalid-UTF8 files fail closed.
+        std::fs::write(root.join("big.txt"), b"0123456789").unwrap();
+        let err = read_audit_source_confined("big.txt", Some(root), 4).unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"));
+        std::fs::write(root.join("bad_utf8.txt"), [0xffu8, 0xfe, 0x00]).unwrap();
+        let err =
+            read_audit_source_confined("bad_utf8.txt", Some(root), AUDIT_SOURCE_MAX_BYTES)
+                .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"));
+        assert_eq!(
+            std::fs::read(root.join("ok.rs")).unwrap(),
+            b"pub fn ok() {}\n"
+        );
+
+        // Hardlink aliases of protected secret files must be refused by nlink verification.
+        let hardlink_alias = root.join("innocent_alias.rs");
+        std::fs::hard_link(root.join(".env"), &hardlink_alias).unwrap();
+        let err =
+            read_audit_source_confined("innocent_alias.rs", Some(root), AUDIT_SOURCE_MAX_BYTES)
+                .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"), "hardlink alias err={err}");
+        assert!(!err.contains("SYNTHETIC_AUDIT_SECRET_MARK_R2"));
+        std::fs::remove_file(&hardlink_alias).unwrap();
+
+        // Group/world-writable source files are rejected as unsafe mode.
+        let writable_path = root.join("writable.rs");
+        std::fs::write(&writable_path, "pub fn writable() {}\n").unwrap();
+        std::fs::set_permissions(&writable_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let err = read_audit_source_confined("writable.rs", Some(root), AUDIT_SOURCE_MAX_BYTES)
+            .unwrap_err();
+        assert!(err.contains("POLICY_BLOCKED"), "unsafe mode err={err}");
     }
 }

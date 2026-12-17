@@ -208,18 +208,19 @@ void WrightMdePanel::buildUi() {
     root->setContentsMargins(6, 6, 6, 6);
     root->setSpacing(6);
 
-    auto* hdr = new QHBoxLayout();
     summaryLabel_ = new QLabel(
-        QStringLiteral("MDE Federation: 0 orgs / 0 records | Twin: 0 nodes / 0 corridors (Resilience: 100.0%) | Sovereignty: ARMED"),
+        QStringLiteral("Federation · 0 orgs · 0 records\nTwin · 0 nodes · 0 corridors · Resilience 100.0%\nSovereignty · ARMED"),
         this);
     summaryLabel_->setTextFormat(Qt::PlainText);
     summaryLabel_->setWordWrap(true);
     summaryLabel_->setStyleSheet(
-        QStringLiteral("QLabel { background: #141923; color: #e2e8f0; border: 1px solid #2a3446; "
-                       "border-radius: 4px; padding: 6px 8px; font-family: monospace; font-size: 11px; }"));
+        QStringLiteral("QLabel { background: rgba(20, 25, 35, 0.72); color: #C4CBDF; border: 1px solid rgba(255, 255, 255, 0.10); "
+                       "border-radius: 6px; padding: 6px 8px; font-family: 'IBM Plex Sans', sans-serif; font-size: 9pt; font-weight: 500; }"));
+    auto* hdr = new QHBoxLayout();
     auto* refreshBtn = new QPushButton(QStringLiteral("Refresh MDE"), this);
-    hdr->addWidget(summaryLabel_, 1);
+    hdr->addStretch(1);
     hdr->addWidget(refreshBtn);
+    root->addWidget(summaryLabel_);
     root->addLayout(hdr);
     connect(refreshBtn, &QPushButton::clicked, this, &WrightMdePanel::refresh);
 
@@ -679,7 +680,7 @@ void WrightMdePanel::updateSummaryLabel() {
                               ? QStringLiteral("ML-DSA-65+TLS1.3(%1)").arg(pqFingerprintShort_)
                               : QStringLiteral("PQ_PENDING");
     summaryLabel_->setText(
-        QStringLiteral("MDE Federation: %1 orgs / %2 records | Twin: %3 nodes / %4 corridors (Resilience: %5%) | PQ: %6 | Sovereignty: %7")
+        QStringLiteral("Federation · %1 orgs · %2 records\nTwin · %3 nodes · %4 corridors · Resilience %5%\nPQ · %6 · Sovereignty · %7")
             .arg(orgCount_)
             .arg(provenanceCount_)
             .arg(twinNodeCount_)

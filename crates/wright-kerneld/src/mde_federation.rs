@@ -530,6 +530,14 @@ impl MdeFederationManager {
     }
 }
 
+/// Explicitly provision the sealed federation journal store in
+/// `<workspace>/.wright`. Runtime reads and writes fail closed until this is
+/// invoked during workspace initialization or an explicit recovery command.
+pub fn initialize_federation_store(workspace_root: &Path) -> Result<(), MdeFederationError> {
+    sealed::provision_journal_named(workspace_root, <Federation as Stream>::NAME)
+        .map_err(MdeFederationError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +596,7 @@ mod tests {
     #[test]
     fn quorum_binds_the_roster_fingerprint_and_parent_proofs() -> Test {
         let root = sealed::scratch();
+        initialize_federation_store(&root).expect("provision federation store");
         let m = MdeFederationManager::new();
         for key in ["a", "b", "c"] {
             m.enroll_org(&root, org(key))?;
@@ -646,6 +655,7 @@ mod tests {
     #[test]
     fn suspension_withdraws_positive_votes_and_disables_origin() -> Test {
         let root = sealed::scratch();
+        initialize_federation_store(&root).expect("provision federation store");
         let m = MdeFederationManager::new();
         for key in ["a", "b", "c"] {
             m.enroll_org(&root, org(key))?;
@@ -671,6 +681,7 @@ mod tests {
     #[test]
     fn authenticated_votes_reject_shared_authority_and_revocation() -> Test {
         let root = sealed::scratch();
+        initialize_federation_store(&root).expect("provision federation store");
         let m = MdeFederationManager::new();
         let broker = RbacBroker::new();
         let token = broker.bootstrap_operator_token();
@@ -723,6 +734,7 @@ mod tests {
     #[test]
     fn invalid_sbom_quorum_and_lineage_leave_no_record() -> Test {
         let root = sealed::scratch();
+        initialize_federation_store(&root).expect("provision federation store");
         let m = MdeFederationManager::new();
         m.enroll_org(&root, org("a"))?;
         assert!(
@@ -766,6 +778,7 @@ mod tests {
     #[test]
     fn federation_rejects_erased_veto_and_orphan_anchor() -> Test {
         let root = sealed::scratch();
+        initialize_federation_store(&root).expect("provision federation store");
         let m = MdeFederationManager::new();
         m.enroll_org(&root, org("a"))?;
         propose(&root, "r", &[], 1)?;

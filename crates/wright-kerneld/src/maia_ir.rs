@@ -254,7 +254,34 @@ pub(crate) mod sealed {
     const DB_BYTES: u64 = 32 * 1024 * 1024;
     const OPEN_FLAGS: i32 = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     const INTENT: &[u8] = b"wright-m25-anchor-transition-v1";
+    const PROVISION: &[u8] = b"wright-m25-provisioned-v1";
+    const JOURNAL_SCHEMA: &[&str] = &[
+        "CREATE TABLE events(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,fields BLOB NOT NULL,entry_mac TEXT NOT NULL) STRICT",
+    ];
     static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(test)]
+    thread_local! {
+        static FAIL_NEXT_COMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_commit() {
+        FAIL_NEXT_COMMIT.with(|flag| flag.set(true));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signer_for_test(
+        root: &Path,
+        name: &'static str,
+    ) -> Result<Signer, Error> {
+        Signer::new(root, name)
+    }
+
+    #[cfg(test)]
+    fn take_commit_failure() -> bool {
+        FAIL_NEXT_COMMIT.with(|flag| flag.replace(false))
+    }
 
     unsafe extern "C" {
         fn wright_blake3_keyed_hash_parts(
@@ -309,6 +336,10 @@ pub(crate) mod sealed {
 
         pub(crate) fn root(&self) -> &Path {
             &self.root
+        }
+
+        pub(crate) fn provision_mac(&self) -> String {
+            self.mac(PROVISION, &[])
         }
 
         pub(crate) fn mac(&self, domain: &[u8], fields: &[&[u8]]) -> String {
@@ -400,6 +431,23 @@ pub(crate) mod sealed {
             .open(path)?)
     }
 
+    fn verify_marker(signer: &Signer, path: &Path) -> Result<(), Error> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_FLAGS)
+            .open(path)
+            .map_err(|_| Error::integrity("cannot open provisioning marker"))?;
+        regular(&file.metadata()?, 64)?;
+        let mut raw = Vec::with_capacity(65);
+        file.take(65).read_to_end(&mut raw)?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| Error::integrity("invalid provisioning marker"))?;
+        if !matches_mac(text, &signer.provision_mac()) {
+            return Err(Error::integrity("invalid provisioning marker"));
+        }
+        Ok(())
+    }
+
     // Pin the directory before looking up state. Use its descriptor for all
     // filesystem operations except SQLite, which itself rejects symlink paths.
     struct Guard {
@@ -415,22 +463,19 @@ pub(crate) mod sealed {
         fn open<S: Snapshot>(
             signer: &Signer,
             write: bool,
-        ) -> Result<Option<(Self, Connection)>, Error> {
+        ) -> Result<(Self, Connection), Error> {
             let path = signer.root.join(".wright");
-            if write {
-                match fs::DirBuilder::new().mode(0o700).create(&path) {
-                    Ok(()) => File::open(&signer.root)?.sync_all()?,
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
             let directory = match OpenOptions::new()
                 .read(true)
                 .custom_flags(OPEN_FLAGS | libc::O_DIRECTORY)
                 .open(&path)
             {
                 Ok(file) => file,
-                Err(e) if e.kind() == ErrorKind::NotFound && !write => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(Error::integrity(
+                        "uninitialized sealed store: explicit provisioning required",
+                    ));
+                }
                 Err(_) => return Err(Error::integrity("unsafe .wright directory")),
             };
             let meta = directory.metadata()?;
@@ -441,22 +486,24 @@ pub(crate) mod sealed {
                 directory.set_permissions(Permissions::from_mode(0o700))?;
             }
             let dir_fd = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+            let marker_path = dir_fd.join(format!("{}.initialized", S::NAME));
+            if !present(&marker_path, 64)? {
+                return Err(Error::integrity(
+                    "uninitialized sealed store: explicit provisioning required",
+                ));
+            }
+            verify_marker(signer, &marker_path)?;
             let lock_path = dir_fd.join(format!("{}.lock", S::NAME));
             let db_name = format!("{}.db", S::NAME);
             let db_local = dir_fd.join(&db_name);
             let anchor_path = dir_fd.join(format!("{}.anchor", S::NAME));
-            let has_lock = present(&lock_path, 0)?;
-            if !has_lock && !write && !present(&db_local, DB_BYTES)? && !present(&anchor_path, 192)?
-            {
-                return Ok(None);
+            if !present(&lock_path, 0)? {
+                return Err(Error::integrity("missing sealed store lock"));
             }
-            // O_CREAT without truncation lets two first users converge on the same inode.
+            // Runtime reads and writes never create or truncate the lock file.
             let lock = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
                 .custom_flags(OPEN_FLAGS)
                 .open(&lock_path)?;
             regular(&lock.metadata()?, 0)?;
@@ -465,7 +512,8 @@ pub(crate) mod sealed {
             check_inode(&directory, &path)?;
 
             let exists = present(&db_local, DB_BYTES)?;
-            if exists != present(&anchor_path, 192)? {
+            let anchor_exists = present(&anchor_path, 192)?;
+            if exists != anchor_exists {
                 return Err(Error::integrity(
                     "database and external anchor must exist together",
                 ));
@@ -475,10 +523,13 @@ pub(crate) mod sealed {
                     return Err(Error::integrity("orphaned SQLite sidecar"));
                 }
             }
-            if !exists && !write {
-                return Ok(None);
+            if !exists {
+                return Err(Error::integrity(
+                    "missing sealed store database and anchor: explicit provisioning or recovery required",
+                ));
             }
-            let db_file = private_file(&db_local, !exists)?;
+            let db_file = private_file(&db_local, false)?;
+            regular(&db_file.metadata()?, DB_BYTES)?;
             let db_path = path.join(db_name);
             let guard = Self {
                 directory,
@@ -489,17 +540,26 @@ pub(crate) mod sealed {
                 anchor_path,
             };
             guard.check_paths()?;
+            let db = guard.open_connection(write, false)?;
+            Ok((guard, db))
+        }
+
+        fn open_connection(
+            &self,
+            write: bool,
+            fresh: bool,
+        ) -> Result<Connection, Error> {
             // Never give SQLite CREATE or URI authority, even for an initial database.
             let flags = if write {
                 OpenFlags::SQLITE_OPEN_READ_WRITE
             } else {
                 OpenFlags::SQLITE_OPEN_READ_ONLY
             };
-            let mut db = Connection::open_with_flags(
-                &guard.db_path,
+            let db = Connection::open_with_flags(
+                &self.db_path,
                 flags | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
-            guard.check_paths()?;
+            self.check_paths()?;
             db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
             db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
             // SAFETY: the connection is exclusively held here. Limit individual SQLite
@@ -511,10 +571,10 @@ pub(crate) mod sealed {
             db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;
                               PRAGMA mmap_size=0; PRAGMA cache_size=-1024; PRAGMA temp_store=MEMORY;")?;
             let mode: String = db.query_row(
-                if exists {
-                    "PRAGMA journal_mode"
-                } else {
+                if fresh {
                     "PRAGMA journal_mode=WAL"
+                } else {
+                    "PRAGMA journal_mode"
                 },
                 [],
                 |r| r.get(0),
@@ -530,15 +590,7 @@ pub(crate) mod sealed {
                 }
                 db.pragma_update(None, "max_page_count", DB_BYTES / page)?;
             }
-            if !exists {
-                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                for ddl in S::SCHEMA {
-                    tx.execute_batch(ddl)?;
-                }
-                tx.commit()?;
-                guard.publish(&S::default().anchor(signer))?;
-            }
-            Ok(Some((guard, db)))
+            Ok(db)
         }
 
         fn check_paths(&self) -> Result<(), Error> {
@@ -553,6 +605,15 @@ pub(crate) mod sealed {
         }
 
         fn publish(&self, text: &str) -> Result<(), Error> {
+            self.publish_to(&self.anchor_path, text, 192)
+        }
+
+        fn publish_to(
+            &self,
+            destination: &Path,
+            text: &str,
+            limit: u64,
+        ) -> Result<(), Error> {
             self.check_paths()?;
             let id = TEMP_ID.fetch_add(1, Ordering::Relaxed);
             let temp = self
@@ -561,9 +622,9 @@ pub(crate) mod sealed {
             let mut file = private_file(&temp, true)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
-            regular(&file.metadata()?, 192)?;
+            regular(&file.metadata()?, limit)?;
             check_inode(&file, &temp)?;
-            fs::rename(temp, &self.anchor_path)?;
+            fs::rename(temp, destination)?;
             self.directory.sync_all()?;
             Ok(())
         }
@@ -630,13 +691,245 @@ pub(crate) mod sealed {
         }
     }
 
+    fn verify_journal_store(
+        guard: &Guard,
+        db: &Connection,
+        signer: &Signer,
+    ) -> Result<(), Error> {
+        let mut schema = db.prepare("SELECT type,sql FROM sqlite_schema")?;
+        let mut rows = schema.query([])?;
+        let mut expected = JOURNAL_SCHEMA.to_vec();
+        while let Some(row) = rows.next()? {
+            let sql: String = row.get(1)?;
+            let index = expected
+                .iter()
+                .position(|ddl| *ddl == sql)
+                .ok_or_else(|| Error::integrity("unexpected journal schema"))?;
+            if row.get::<_, String>(0)? != "table" {
+                return Err(Error::integrity("unexpected journal schema object"));
+            }
+            expected.swap_remove(index);
+        }
+        if !expected.is_empty()
+            || db.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok"
+        {
+            return Err(Error::integrity("incomplete or corrupt journal database"));
+        }
+        let mut head = String::new();
+        let mut last_seq = 0u64;
+        let mut events =
+            db.prepare("SELECT seq,kind,fields,entry_mac FROM events ORDER BY seq")?;
+        let mut rows = events.query([])?;
+        while let Some(row) = rows.next()? {
+            let seq: u64 = row.get(0)?;
+            let kind: String = row.get(1)?;
+            let data: Vec<u8> = row.get(2)?;
+            let mac: String = row.get(3)?;
+            if seq != last_seq + 1 || kind.is_empty() || kind.len() > 128 || data.len() > 6144 {
+                return Err(Error::integrity("invalid journal event frame"));
+            }
+            let expected_mac = signer.mac(
+                b"wright-journal-entry-v1",
+                &[
+                    head.as_bytes(),
+                    &seq.to_be_bytes(),
+                    kind.as_bytes(),
+                    &data,
+                ],
+            );
+            if !matches_mac(&mac, &expected_mac) {
+                return Err(Error::integrity("journal entry MAC mismatch"));
+            }
+            head = mac;
+            last_seq = seq;
+        }
+        let anchor = signer.mac(
+            b"wright-journal-anchor-v1",
+            &[&last_seq.to_be_bytes(), head.as_bytes()],
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_FLAGS)
+            .open(&guard.anchor_path)
+            .map_err(|_| Error::integrity("cannot open external anchor"))?;
+        regular(&file.metadata()?, 192)?;
+        let mut raw = Vec::with_capacity(193);
+        file.take(193).read_to_end(&mut raw)?;
+        if !matches!(raw.len(), 64 | 192) || !raw.iter().all(u8::is_ascii_hexdigit) {
+            return Err(Error::integrity("invalid anchor encoding or length"));
+        }
+        let text = std::str::from_utf8(&raw).map_err(|_| Error::integrity("invalid anchor"))?;
+        if text.len() == 192 {
+            let (old, rest) = text.split_at(64);
+            let (new, proof) = rest.split_at(64);
+            let intent = signer.mac(INTENT, &[old.as_bytes(), new.as_bytes()]);
+            if !matches_mac(proof, &intent)
+                || !(matches_mac(old, &anchor) | matches_mac(new, &anchor))
+            {
+                return Err(Error::integrity("invalid anchor transition"));
+            }
+            guard.publish(&anchor)?;
+        } else if !matches_mac(text, &anchor) {
+            return Err(Error::integrity(
+                "journal database differs from its external anchor",
+            ));
+        }
+        guard.check_paths()?;
+        Ok(())
+    }
+
+    fn provision_signed(
+        signer: &Signer,
+        schema: &'static [&'static str],
+        default_anchor: &str,
+        verifier: Option<&dyn Fn(&Guard, &Connection, &Signer) -> Result<(), Error>>,
+    ) -> Result<(), Error> {
+        let path = signer.root.join(".wright");
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => File::open(&signer.root)?.sync_all()?,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_FLAGS | libc::O_DIRECTORY)
+            .open(&path)
+            .map_err(|_| Error::integrity("unsafe .wright directory"))?;
+        let meta = directory.metadata()?;
+        if !owned(&meta) {
+            return Err(Error::integrity("foreign .wright directory"));
+        }
+        if meta.mode() & 0o7777 != 0o700 {
+            directory.set_permissions(Permissions::from_mode(0o700))?;
+        }
+        let dir_fd = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let lock_path = dir_fd.join(format!("{}.lock", signer.name));
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(OPEN_FLAGS)
+            .open(&lock_path)?;
+        regular(&lock.metadata()?, 0)?;
+        lock.lock()?;
+        check_inode(&lock, &lock_path)?;
+        check_inode(&directory, &path)?;
+
+        let marker_path = dir_fd.join(format!("{}.initialized", signer.name));
+        let db_name = format!("{}.db", signer.name);
+        let db_local = dir_fd.join(&db_name);
+        let anchor_path = dir_fd.join(format!("{}.anchor", signer.name));
+        let marker_present = present(&marker_path, 64)?;
+        if marker_present {
+            verify_marker(signer, &marker_path)?;
+        }
+        let exists = present(&db_local, DB_BYTES)?;
+        if exists != present(&anchor_path, 192)? {
+            return Err(Error::integrity(
+                "database and external anchor must exist together",
+            ));
+        }
+        if marker_present {
+            if !exists {
+                return Err(Error::integrity(
+                    "provisioning marker present but store files are missing",
+                ));
+            }
+            if let Some(verify) = verifier {
+                let db_file = private_file(&db_local, false)?;
+                regular(&db_file.metadata()?, DB_BYTES)?;
+                let guard = Guard {
+                    directory,
+                    dir_fd,
+                    lock,
+                    db_file,
+                    db_path: path.join(&db_name),
+                    anchor_path,
+                };
+                guard.check_paths()?;
+                let db = guard.open_connection(true, false)?;
+                verify(&guard, &db, signer)?;
+            }
+            return Ok(());
+        }
+        if exists {
+            let Some(verify) = verifier else {
+                return Err(Error::integrity(
+                    "existing store without provisioning marker requires typed recovery",
+                ));
+            };
+            let db_file = private_file(&db_local, false)?;
+            regular(&db_file.metadata()?, DB_BYTES)?;
+            let guard = Guard {
+                directory,
+                dir_fd,
+                lock,
+                db_file,
+                db_path: path.join(&db_name),
+                anchor_path,
+            };
+            guard.check_paths()?;
+            let db = guard.open_connection(true, false)?;
+            verify(&guard, &db, signer)?;
+            guard.publish_to(&marker_path, &signer.provision_mac(), 64)?;
+            return Ok(());
+        }
+        let db_file = private_file(&db_local, true)?;
+        let guard = Guard {
+            directory,
+            dir_fd,
+            lock,
+            db_file,
+            db_path: path.join(&db_name),
+            anchor_path,
+        };
+        guard.check_paths()?;
+        let mut db = guard.open_connection(true, true)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for ddl in schema {
+            tx.execute_batch(ddl)?;
+        }
+        tx.commit()?;
+        guard.publish(default_anchor)?;
+        guard.publish_to(&marker_path, &signer.provision_mac(), 64)?;
+        Ok(())
+    }
+
+    pub(crate) fn provision<S: Snapshot>(root: &Path) -> Result<(), Error> {
+        let signer = Signer::new(root, S::NAME)?;
+        let default_anchor = S::default().anchor(&signer);
+        let verifier = |guard: &Guard, db: &Connection, signer: &Signer| -> Result<(), Error> {
+            guard.verify::<S>(db, signer)?;
+            Ok(())
+        };
+        provision_signed(&signer, S::SCHEMA, &default_anchor, Some(&verifier))
+    }
+
+    pub(crate) fn provision_journal_named(
+        root: &Path,
+        name: &'static str,
+    ) -> Result<(), Error> {
+        let signer = Signer::new(root, name)?;
+        let default_anchor = signer.mac(
+            b"wright-journal-anchor-v1",
+            &[&0u64.to_be_bytes(), b""],
+        );
+        let verifier = |guard: &Guard, db: &Connection, signer: &Signer| -> Result<(), Error> {
+            verify_journal_store(guard, db, signer)
+        };
+        provision_signed(
+            &signer,
+            JOURNAL_SCHEMA,
+            &default_anchor,
+            Some(&verifier),
+        )
+    }
+
     pub(crate) fn read<S: Snapshot>(root: &Path) -> Result<(S, String), Error> {
         let signer = Signer::new(root, S::NAME)?;
-        let Some((guard, mut db)) = Guard::open::<S>(&signer, false)? else {
-            let empty = S::default();
-            let mac = empty.anchor(&signer);
-            return Ok((empty, mac));
-        };
+        let (guard, mut db) = Guard::open::<S>(&signer, false)?;
         let tx = db.transaction()?;
         let verified = guard.verify(&tx, &signer)?;
         tx.commit()?;
@@ -648,12 +941,15 @@ pub(crate) mod sealed {
         mutate: impl FnOnce(&Connection, &Signer, &S) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let signer = Signer::new(root, S::NAME)?;
-        let (guard, mut db) = Guard::open::<S>(&signer, true)?
-            .ok_or_else(|| Error::integrity("missing write store"))?;
+        let (guard, mut db) = Guard::open::<S>(&signer, true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (before, old) = guard.verify::<S>(&tx, &signer)?;
         let result = mutate(&tx, &signer, &before)?;
         drop(before);
+        #[cfg(test)]
+        if take_commit_failure() {
+            return Err(Error::new("IO_ERROR", "forced outer commit failure"));
+        }
         let new = S::load(&tx, &signer)?.anchor(&signer);
         if old != new {
             let proof = signer.mac(INTENT, &[old.as_bytes(), new.as_bytes()]);
@@ -661,7 +957,11 @@ pub(crate) mod sealed {
         }
         tx.commit()?;
         if old != new {
-            guard.publish(&new)?;
+            // The durable transition anchor already authenticates only the old
+            // and new snapshots. If normalizing it fails after COMMIT, the
+            // transaction is still committed and the next verified open retries
+            // normalization; reporting failure here would invite a duplicate retry.
+            let _ = guard.publish(&new);
         }
         Ok(result)
     }
@@ -687,6 +987,9 @@ pub(crate) mod sealed {
             .mode(0o700)
             .create(&dir)
             .expect("private test workspace");
+        // Every scratch workspace uses the isolated test machine anchor key,
+        // never the real HOME key store.
+        crate::vcs::ensure_test_machine_anchor_key();
         dir
     }
 }
@@ -1252,6 +1555,12 @@ impl MaiaIrManager {
     }
 }
 
+/// Explicitly provision the sealed Maia IR store in `<workspace>/.wright`.
+/// Runtime reads and writes reject an uninitialized or missing store.
+pub fn initialize_maia_ir_store(ws_root: &Path) -> Result<(), MaiaError> {
+    sealed::provision::<Graph>(ws_root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1433,6 +1742,7 @@ mod tests {
     #[test]
     fn graph_roundtrip_rehash_and_atomic_rejection() -> TestResult {
         let root = scratch();
+        initialize_maia_ir_store(&root)?;
         let manager = MaiaIrManager::new();
         let mut src = node("a");
         src.unit = Some(PhysicalUnit::parse("mm")?);
@@ -1480,6 +1790,7 @@ mod tests {
         let manager = MaiaIrManager::new();
         for alter_node in [true, false] {
             let root = scratch();
+            initialize_maia_ir_store(&root)?;
             let mut a = manager.register_node(&root, node("a"))?;
             manager.register_node(&root, node("b"))?;
             manager.register_edge(&root, edge("a", "b"))?;
@@ -1520,6 +1831,7 @@ mod tests {
         let manager = MaiaIrManager::new();
         for file in ["maia_ir.db", "maia_ir.anchor"] {
             let root = scratch();
+            initialize_maia_ir_store(&root)?;
             manager.register_node(&root, node("a"))?;
             let path = root.join(".wright").join(file);
             fs::rename(&path, root.join("held"))?;
@@ -1585,10 +1897,16 @@ mod tests {
             "INVALID_UNIT"
         );
         assert!(!root.join(".wright").exists());
+        initialize_maia_ir_store(&root)?;
         manager.register_node(&root, node("a"))?;
         let dir = root.join(".wright");
         assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
-        for name in ["maia_ir.db", "maia_ir.anchor", "maia_ir.lock"] {
+        for name in [
+            "maia_ir.db",
+            "maia_ir.anchor",
+            "maia_ir.lock",
+            "maia_ir.initialized",
+        ] {
             assert_eq!(
                 dir.join(name).metadata()?.permissions().mode() & 0o777,
                 0o600
@@ -1625,6 +1943,7 @@ mod tests {
     #[test]
     fn signed_commit_intents_and_mac_domains() -> TestResult {
         let root = scratch();
+        initialize_maia_ir_store(&root)?;
         let manager = MaiaIrManager::new();
         let before = manager.list_graph(&root)?.2;
         manager.register_node(&root, node("a"))?;
@@ -1657,6 +1976,7 @@ mod tests {
     fn schema_and_state_file_guards() -> TestResult {
         let manager = MaiaIrManager::new();
         let root = scratch();
+        initialize_maia_ir_store(&root)?;
         manager.register_node(&root, node("a"))?;
         let dir = root.join(".wright");
         for name in ["maia_ir.lock", "maia_ir.anchor", "maia_ir.db"] {
@@ -1692,6 +2012,103 @@ mod tests {
                 .code,
             "INTEGRITY_ERROR"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn uninitialized_and_missing_all_files_fail_closed() -> TestResult {
+        let manager = MaiaIrManager::new();
+        let root = scratch();
+        assert_eq!(
+            manager
+                .list_graph(&root)
+                .expect_err("uninitialized read")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            manager
+                .register_node(&root, node("a"))
+                .expect_err("uninitialized write")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert!(!root.join(".wright").exists());
+
+        let root = scratch();
+        initialize_maia_ir_store(&root)?;
+        manager.register_node(&root, node("a"))?;
+        let dir = root.join(".wright");
+        let held_dir = scratch();
+        fs::rename(&dir, held_dir.join(".wright"))?;
+        assert_eq!(
+            manager
+                .list_graph(&root)
+                .expect_err("deleted .wright")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            manager
+                .register_node(&root, node("b"))
+                .expect_err("no genesis after deleted .wright")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert!(!dir.exists());
+        fs::rename(held_dir.join(".wright"), &dir)?;
+
+        let held_files = scratch();
+        let mut moved = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            fs::rename(dir.join(&name), held_files.join(&name))?;
+            moved.push(name);
+        }
+        assert!(!moved.is_empty());
+        assert_eq!(
+            manager
+                .list_graph(&root)
+                .expect_err("all runtime files missing")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            manager
+                .register_node(&root, node("b"))
+                .expect_err("no recreation with empty .wright")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        for name in &moved {
+            fs::rename(held_files.join(name), dir.join(name))?;
+        }
+        assert_eq!(manager.list_graph(&root)?.0.len(), 1);
+
+        let held_marker = scratch();
+        let marker = dir.join("maia_ir.initialized");
+        fs::rename(&marker, held_marker.join("marker"))?;
+        assert_eq!(
+            manager
+                .list_graph(&root)
+                .expect_err("missing provisioning marker")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            manager
+                .register_node(&root, node("b"))
+                .expect_err("no marker recreation")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert!(!marker.exists());
+        // Explicit provisioning is the only path that restores the marker, and
+        // it verifies the existing authenticated store before doing so.
+        initialize_maia_ir_store(&root)?;
+        assert_eq!(manager.list_graph(&root)?.0.len(), 1);
         Ok(())
     }
 }

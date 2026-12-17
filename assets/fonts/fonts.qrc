@@ -5,5 +5,6 @@
         <file alias="IBMPlexMono-Italic.ttf">IBMPlexMono-Italic.ttf</file>
         <file alias="VictorMono-Italic-Variable.ttf">VictorMono-Italic-Variable.ttf</file>
         <file alias="Newsreader-Variable.ttf">Newsreader-Variable.ttf</file>
+        <file alias="codicon.ttf">codicon.ttf</file>
     </qresource>
 </RCC>

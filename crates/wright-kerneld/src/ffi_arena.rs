@@ -3,9 +3,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -238,53 +238,237 @@ impl OwnedBuffer {
     }
 }
 
-/// Atomically writes `bytes` to `dest` via sibling temp file, `sync_all()`, mode preservation, and `rename()`.
-pub fn atomic_write_synced(dest: &Path, bytes: &[u8], explicit_mode: Option<u32>) -> Result<(), ArenaError> {
-    let parent = dest.parent().ok_or(ArenaError::OutOfBounds)?;
-    fs::create_dir_all(parent)?;
-    let canonical_parent = fs::canonicalize(parent)?;
-    let dest_name = dest.file_name().ok_or(ArenaError::OutOfBounds)?;
-    let canonical_dest = canonical_parent.join(dest_name);
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ExistingDestKind {
+    Missing,
+    Regular(u32),
+    Unsafe,
+}
 
+fn fstatat_dest_mode(dir: &File, name_c: &CString) -> Result<ExistingDestKind, std::io::Error> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `dir.as_raw_fd()` is an open directory fd, `name_c` is NUL-terminated, and `st`
+    // points to writable `libc::stat` storage for the duration of the call.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name_c.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(ExistingDestKind::Missing);
+        }
+        return Err(err);
+    }
+    // SAFETY: `fstatat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    let ftype = st.st_mode & libc::S_IFMT;
+    if ftype == libc::S_IFREG {
+        Ok(ExistingDestKind::Regular(
+            ((st.st_mode & 0o777) as u32) & 0o777,
+        ))
+    } else {
+        Ok(ExistingDestKind::Unsafe)
+    }
+}
+
+fn open_dir_for_atomic_write(parent: &Path) -> Result<File, std::io::Error> {
+    let start = if parent.is_absolute() { "/" } else { "." };
+    let mut cur = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(start)?;
+    for comp in parent.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::Normal(os) => {
+                let name = os.to_str().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "non-UTF8 parent component rejected",
+                    )
+                })?;
+                let c = CString::new(name).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "NUL in parent component rejected",
+                    )
+                })?;
+                let open_flags =
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                // SAFETY: `cur` is a valid open directory fd and `c` is a valid C string;
+                // openat returns a fresh descriptor or -1 and retains neither pointer.
+                let mut fd = unsafe { libc::openat(cur.as_raw_fd(), c.as_ptr(), open_flags) };
+                if fd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(err);
+                    }
+                    // SAFETY: `cur` is a valid dir fd and `c` is a valid NUL-terminated name.
+                    let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c.as_ptr(), 0o777) };
+                    if rc != 0 {
+                        let merr = std::io::Error::last_os_error();
+                        if merr.raw_os_error() != Some(libc::EEXIST) {
+                            return Err(merr);
+                        }
+                    }
+                    // SAFETY: same as the openat above.
+                    fd = unsafe { libc::openat(cur.as_raw_fd(), c.as_ptr(), open_flags) };
+                    if fd < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                // SAFETY: `fd` is a freshly opened valid descriptor owned exclusively here.
+                cur = unsafe { File::from_raw_fd(fd) };
+            }
+            std::path::Component::ParentDir => {
+                let dotdot = b"..\0";
+                // SAFETY: `cur` is a valid dir fd and the static byte string is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        cur.as_raw_fd(),
+                        dotdot.as_ptr().cast::<libc::c_char>(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: `fd` is a freshly opened valid descriptor owned exclusively here.
+                cur = unsafe { File::from_raw_fd(fd) };
+            }
+            std::path::Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "unsupported path prefix rejected",
+                ));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Atomically writes `bytes` to a direct child `name` of an already-open verified `dir` fd.
+/// Uses only dirfd-relative `openat`/`fstatat`/`fchmod`/`renameat`/`unlinkat` syscalls and
+/// never canonicalizes or re-walks mutable parent paths after the caller's validation.
+pub fn atomic_write_synced_at(
+    dir: &File,
+    name: &str,
+    bytes: &[u8],
+    explicit_mode: Option<u32>,
+) -> Result<(), ArenaError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(ArenaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid atomic-write destination name",
+        )));
+    }
+    let name_c = CString::new(name).map_err(|_| {
+        ArenaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "NUL in atomic-write destination name",
+        ))
+    })?;
     let perm_mode = if let Some(m) = explicit_mode {
         m & 0o777
-    } else if let Ok(meta) = fs::symlink_metadata(&canonical_dest) {
-        let existing = meta.permissions().mode() & 0o777;
-        if existing == 0 { 0o644 } else { existing }
     } else {
-        0o644
+        match fstatat_dest_mode(dir, &name_c)? {
+            ExistingDestKind::Regular(mode) => {
+                if mode == 0 { 0o644 } else { mode & 0o777 }
+            }
+            ExistingDestKind::Missing => 0o644,
+            ExistingDestKind::Unsafe => {
+                return Err(ArenaError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing atomic write over unsafe/non-regular destination",
+                )));
+            }
+        }
     };
 
-    let fname = dest_name.to_str().unwrap_or("file");
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = canonical_parent.join(format!(
-        ".{fname}.wright-tmp.{}.{nanos}.{seq}",
+    let tmp_name = format!(
+        ".{name}.wright-tmp.{}.{nanos}.{seq}",
         std::process::id()
-    ));
+    );
+    let tmp_c = CString::new(tmp_name).map_err(|_| {
+        ArenaError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid temporary file name",
+        ))
+    })?;
 
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp_path)?;
+        // SAFETY: `dir` is a valid directory fd and `tmp_c` is a valid NUL-terminated name;
+        // openat returns a fresh descriptor or -1 and retains neither pointer.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                tmp_c.as_ptr(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_EXCL
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a freshly opened valid descriptor owned exclusively here.
+        let mut f = unsafe { File::from_raw_fd(fd) };
         f.write_all(bytes)?;
         f.set_permissions(fs::Permissions::from_mode(perm_mode))?;
         f.sync_all()?;
-        fs::rename(&tmp_path, &canonical_dest)?;
-        File::open(&canonical_parent)?.sync_all()?;
+        drop(f);
+        // SAFETY: both fds are valid directory descriptors and both C strings are valid
+        // NUL-terminated names; renameat does not retain pointers after returning.
+        let rc = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir.as_raw_fd(),
+                name_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        dir.sync_all()?;
         Ok(())
     })();
 
     if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        // SAFETY: `dir` is a valid directory fd and `tmp_c` is a valid NUL-terminated name;
+        // cleanup targets only our own unique temp filename.
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), tmp_c.as_ptr(), 0);
+        }
         return Err(ArenaError::Io(e));
     }
     Ok(())
+}
+
+/// Atomically writes `bytes` to `dest` via verified dirfd-relative temp file, `sync_all()`,
+/// mode preservation, `renameat()`, and parent directory fsync. Never canonicalizes mutable
+/// parent paths; existing symlinked/non-directory path components fail closed.
+pub fn atomic_write_synced(dest: &Path, bytes: &[u8], explicit_mode: Option<u32>) -> Result<(), ArenaError> {
+    let parent = dest.parent().ok_or(ArenaError::OutOfBounds)?;
+    let dir = open_dir_for_atomic_write(parent)?;
+    let dest_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(ArenaError::OutOfBounds)?;
+    atomic_write_synced_at(&dir, dest_name, bytes, explicit_mode)
 }
 
 /// Read-only memory-mapped backing for explicitly immutable/sealed objects ONLY.
@@ -1101,4 +1285,76 @@ pub fn extract_fallback_proximity(source: &[u8], cursor_byte: u32) -> Vec<Proxim
         ));
     }
     spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "wright-ffi-arena-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create ffi arena scratch dir");
+        root
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn atomic_write_synced_rejects_swapped_parent_symlink_and_preserves_outside() {
+        let root = scratch_dir("swap");
+        let ws = root.join("ws");
+        let sub = ws.join("sub");
+        let outside = root.join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("marker.txt"), "OUTSIDE\n").unwrap();
+
+        fs::remove_dir(&sub).unwrap();
+        symlink(&outside, &sub).unwrap();
+
+        let res = atomic_write_synced(&sub.join("escaped.txt"), b"EVIL\n", None);
+        assert!(res.is_err(), "symlinked parent must fail closed");
+        assert!(!outside.join("escaped.txt").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("marker.txt")).unwrap(),
+            "OUTSIDE\n"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_synced_at_uses_held_dirfd_after_parent_swap() {
+        let root = scratch_dir("held");
+        let sub = root.join("sub");
+        let moved = root.join("moved");
+        let outside = root.join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let held = File::open(&sub).unwrap();
+
+        fs::rename(&sub, &moved).unwrap();
+        symlink(&outside, &sub).unwrap();
+
+        atomic_write_synced_at(&held, "inside.txt", b"HELD\n", Some(0o600)).unwrap();
+        assert_eq!(
+            fs::read_to_string(moved.join("inside.txt")).unwrap(),
+            "HELD\n"
+        );
+        assert!(!outside.join("inside.txt").exists());
+        assert_eq!(mode_of(&moved.join("inside.txt")), 0o600);
+        drop(held);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -1,0 +1,379 @@
+# WIP snapshot manifest — 2026-12-18
+
+- snapshot_utc: `2026-12-17T18:23:37Z`
+- base_commit: `ebbb31a477050ea430bc6bd4d83b9987606b78a6` (main)
+- branch: `wip/20261218-dirty-swarm` (experimental; expires 2027-01-18 or when triaged)
+- purpose: preserve the full uncommitted pre-P0 worktree before P0-only cleanup on main
+- merge policy: DO NOT merge wholesale into main; triage per slice with clean commits/tests
+- dirty entries captured: 325 (246 untracked)
+
+## Critical caveats
+
+- P4 Creative/CAD UI wiring is incomplete: `ui/src/wright_creative_panel.cpp`, `ui/src/wright_cad_panel.hpp`, `ui/src/wright_cad_panel.cpp` do not exist; `ui/src/main.cpp`, `CMakeLists.txt`, `ui/src/wright_window.hpp` reference them, so the UI build is broken on this snapshot. Backend modules (`creative_suite.rs`, `cad_core.rs`) passed isolated tests per earlier logs; preserved separately on `wip/20261218-p4-creative-cad`.
+- Release drafts (`build_release.py`, `verify_release.py`, `reproducibility_check.py`, `version_stage.py`, `cli.rs` pq CLI) are unverified drafts and are excluded from main P0 commits until re-ported and tested.
+- `docs/` is experimental and contains raw pod receipts with PolyARCH absolute paths (`/home/kira0/...`) and `/mnt/kira1/...`; scrub before any promotion to main.
+- Raw docs and scripts may reference untracked runtime state; never commit `.wright/` or credentials.
+
+## Declared groups
+
+### P4 Creative/CAD (preserve, WIP)
+
+- `crates/wright-kerneld/src/creative_suite.rs`
+- `crates/wright-kerneld/src/cad_core.rs`
+- `ui/src/wright_creative_panel.hpp`
+- `docs/swarm/CREATIVE_SUITE_ROADMAP.md`
+- `docs/swarm/waves/M1/reports/P4-CREATIVE-CORE.md`
+- `docs/swarm/waves/M1/reports/P4-CAD-CORE.md`
+- `docs/swarm/waves/M1/reports/P4-MESH3D.md`
+
+### P0 release drafts (unverified drafts; ports redone on main)
+
+- `.github/workflows/release.yml`
+- `.gitignore`
+- `scripts/build_release.py`
+- `scripts/verify_release.py`
+- `scripts/reproducibility_check.py`
+- `scripts/version_stage.py`
+- `crates/wright-kerneld/src/cli.rs`
+- `crates/wright-kerneld/src/semantic.rs`
+
+### Frontier/M1 new kernel modules
+
+- `crates/wright-kerneld/src/compliance.rs`
+- `crates/wright-kerneld/src/frontier_audit_assurance.rs`
+- `crates/wright-kerneld/src/frontier_cddrm.rs`
+- `crates/wright-kerneld/src/frontier_cdr.rs`
+- `crates/wright-kerneld/src/frontier_crypto_policy.rs`
+- `crates/wright-kerneld/src/frontier_ddil_maia.rs`
+- `crates/wright-kerneld/src/frontier_mils_policy.rs`
+- `crates/wright-kerneld/src/rapid_governance.rs`
+
+## Full dirty path inventory (git status --porcelain -uall)
+
+```text
+ M .github/workflows/release.yml
+ M .gitignore
+ M CMakeLists.txt
+ M assets/fonts/fonts.qrc
+ M crates/wright-kerneld/src/artifacts.rs
+ M crates/wright-kerneld/src/cicd.rs
+ M crates/wright-kerneld/src/cli.rs
+ M crates/wright-kerneld/src/crud.rs
+ M crates/wright-kerneld/src/ffi_arena.rs
+ M crates/wright-kerneld/src/flight_recorder.rs
+ M crates/wright-kerneld/src/git_workbench.rs
+ M crates/wright-kerneld/src/integrity.rs
+ M crates/wright-kerneld/src/lib.rs
+ M crates/wright-kerneld/src/maia_ir.rs
+ M crates/wright-kerneld/src/main.rs
+ M crates/wright-kerneld/src/mde_federation.rs
+ M crates/wright-kerneld/src/mde_policy.rs
+ M crates/wright-kerneld/src/mde_twin.rs
+ M crates/wright-kerneld/src/mesh_tls.rs
+ M crates/wright-kerneld/src/modalities.rs
+ M crates/wright-kerneld/src/oss_adaptive_env.rs
+ M crates/wright-kerneld/src/oss_audit_sentinel.rs
+ M crates/wright-kerneld/src/oss_fleet.rs
+ M crates/wright-kerneld/src/oss_kinematics.rs
+ M crates/wright-kerneld/src/oss_sentinel.rs
+ M crates/wright-kerneld/src/oss_sovereign_workflow.rs
+ M crates/wright-kerneld/src/pipeline.rs
+ M crates/wright-kerneld/src/policy_matrix.rs
+ M crates/wright-kerneld/src/pq_trust.rs
+ M crates/wright-kerneld/src/quorum.rs
+ M crates/wright-kerneld/src/rbac.rs
+ M crates/wright-kerneld/src/resource_lease.rs
+ M crates/wright-kerneld/src/ring1_core.rs
+ M crates/wright-kerneld/src/scheduled_tasks.rs
+ M crates/wright-kerneld/src/semantic.rs
+ M crates/wright-kerneld/src/super_system.rs
+ M crates/wright-kerneld/src/supervisor.rs
+ M crates/wright-kerneld/src/surfaces.rs
+ M crates/wright-kerneld/src/swarm_pipeline.rs
+ M crates/wright-kerneld/src/sync_mesh.rs
+ M crates/wright-kerneld/src/synthesis.rs
+ M crates/wright-kerneld/src/vcs.rs
+ M crates/wright-kerneld/src/vcs_bridge.rs
+ M crates/wright-kerneld/src/workspace_scan.rs
+ M scripts/build_release.py
+ M scripts/verify_release.py
+ M ui/src/kernel_client.cpp
+ M ui/src/kernel_client.hpp
+ M ui/src/main.cpp
+ M ui/src/sde_docks.cpp
+ M ui/src/wright_agent_chat_panel.cpp
+ M ui/src/wright_agent_chat_panel.hpp
+ M ui/src/wright_audit_sentinel_widget.cpp
+ M ui/src/wright_compute_mesh_widget.cpp
+ M ui/src/wright_docking.cpp
+ M ui/src/wright_docking.hpp
+ M ui/src/wright_icons.hpp
+ M ui/src/wright_konektika_immune_widget.cpp
+ M ui/src/wright_konektika_telemetry_widget.cpp
+ M ui/src/wright_maia_live_widget.cpp
+ M ui/src/wright_mde_panel.cpp
+ M ui/src/wright_metrics.hpp
+ M ui/src/wright_oss_command_hud.cpp
+ M ui/src/wright_oss_fabric_widget.cpp
+ M ui/src/wright_oss_panel.cpp
+ M ui/src/wright_rde_panel.cpp
+ M ui/src/wright_saasdex_workspace_widget.cpp
+ M ui/src/wright_settings.cpp
+ M ui/src/wright_settings.hpp
+ M ui/src/wright_settings_panel.cpp
+ M ui/src/wright_settings_panel.hpp
+ M ui/src/wright_sovereign_workflow_widget.cpp
+ M ui/src/wright_surfaces.cpp
+ M ui/src/wright_surfaces.hpp
+ M ui/src/wright_terminal.cpp
+ M ui/src/wright_terminal.hpp
+ M ui/src/wright_theme.hpp
+ M ui/src/wright_tools_panel.cpp
+ M ui/src/wright_window.hpp
+?? WIP-20261218-MANIFEST.md
+?? assets/backdrops/README.md
+?? assets/backdrops/cobalt-drift.jpg
+?? assets/backdrops/midnight-marble.jpg
+?? assets/fonts/LICENSE-codicon.txt
+?? assets/fonts/codicon.ttf
+?? contracts/crypto_abi.h
+?? contracts/data_management.h
+?? contracts/ddil_bundle.h
+?? contracts/frontier_cddrm.h
+?? contracts/frontier_cdr.h
+?? contracts/maia_ir_ext.h
+?? contracts/mils_policy.h
+?? contracts/telemetry_audit.h
+?? crates/wright-kerneld/src/cad_core.rs
+?? crates/wright-kerneld/src/compliance.rs
+?? crates/wright-kerneld/src/creative_suite.rs
+?? crates/wright-kerneld/src/frontier_audit_assurance.rs
+?? crates/wright-kerneld/src/frontier_cddrm.rs
+?? crates/wright-kerneld/src/frontier_cdr.rs
+?? crates/wright-kerneld/src/frontier_crypto_policy.rs
+?? crates/wright-kerneld/src/frontier_ddil_maia.rs
+?? crates/wright-kerneld/src/frontier_mils_policy.rs
+?? crates/wright-kerneld/src/rapid_governance.rs
+?? docs/swarm/CREATIVE_SUITE_ROADMAP.md
+?? docs/swarm/DATA_MANAGEMENT_INFRASTRUCTURE.md
+?? docs/swarm/FRONTIER_COMPLIANCE_IMPLEMENTATION.md
+?? docs/swarm/MEGA_SWARM_CHECKLIST.md
+?? docs/swarm/NBS_RDAEM_DESIGN.md
+?? docs/swarm/OPENCODE_ACP_INTEGRATION.md
+?? docs/swarm/OSS_GOVERNANCE_AUDIT.md
+?? docs/swarm/POD_LEASES.json
+?? docs/swarm/RRG_TTS_RESEARCH.md
+?? docs/swarm/RSS_MEMORY_ANALYSIS.md
+?? docs/swarm/SWARM_AUDIT_MATRIX.json
+?? docs/swarm/catastrophe/01_KERNEL_CRASH_RECOVERY.md
+?? docs/swarm/catastrophe/02_STATE_CORRUPTION.md
+?? docs/swarm/catastrophe/03_LEDGER_INTEGRITY.md
+?? docs/swarm/catastrophe/04_RESOURCE_EXHAUSTION.md
+?? docs/swarm/catastrophe/05_PRESSURE_GOVERNANCE.md
+?? docs/swarm/catastrophe/06_CONCURRENCY_RACES.md
+?? docs/swarm/catastrophe/07_IPC_PROTOCOL_ABUSE.md
+?? docs/swarm/catastrophe/08_WORKSPACE_FILESYSTEM.md
+?? docs/swarm/catastrophe/09_UI_CATASTROPHE.md
+?? docs/swarm/catastrophe/10_LAUNCH_PACKAGING.md
+?? docs/swarm/catastrophe/11_SECURITY_FAIL_CLOSED.md
+?? docs/swarm/catastrophe/12_CHAOS_SWEEP_MATRIX.md
+?? docs/swarm/catastrophe/FRONTIER_REFERENCE.md
+?? docs/swarm/catastrophe/REMEDIATION_PLAN.md
+?? docs/swarm/catastrophe/REMEDIATION_STATUS.md
+?? docs/swarm/catastrophe/SYNTHESIS.md
+?? docs/swarm/catastrophe/scripts/k10_common.sh
+?? docs/swarm/catastrophe/scripts/k10_fake_uds.py
+?? docs/swarm/catastrophe/scripts/k10_probe_binaries.sh
+?? docs/swarm/catastrophe/scripts/k10_probe_cli_args.sh
+?? docs/swarm/catastrophe/scripts/k10_probe_env.sh
+?? docs/swarm/catastrophe/scripts/k10_probe_stale_wire.sh
+?? docs/swarm/catastrophe/scripts/k11_probe.py
+?? docs/swarm/catastrophe/scripts/k12_chaos_harness.py
+?? docs/swarm/catastrophe/scripts/k12_cycles.py
+?? docs/swarm/catastrophe/scripts/k12_probe_core.py
+?? docs/swarm/catastrophe/scripts/k12_probe_power_multi.py
+?? docs/swarm/catastrophe/scripts/k12_probe_resources.py
+?? docs/swarm/catastrophe/scripts/k12_ui_config.py
+?? docs/swarm/catastrophe/scripts/k1_daemon_edges.sh
+?? docs/swarm/catastrophe/scripts/k1_rpc.py
+?? docs/swarm/catastrophe/scripts/k2_audit_probe.py
+?? docs/swarm/catastrophe/scripts/k2_capabilities_probe.py
+?? docs/swarm/catastrophe/scripts/k2_crash_limits.py
+?? docs/swarm/catastrophe/scripts/k2_extra_state.py
+?? docs/swarm/catastrophe/scripts/k2_rde_probe.py
+?? docs/swarm/catastrophe/scripts/k2_rpc.py
+?? docs/swarm/catastrophe/scripts/k2_state_matrix.py
+?? docs/swarm/catastrophe/scripts/k3_probe_extra.py
+?? docs/swarm/catastrophe/scripts/k3_probe_flight.py
+?? docs/swarm/catastrophe/scripts/k3_probe_gaps.py
+?? docs/swarm/catastrophe/scripts/k3_probe_kinematics.py
+?? docs/swarm/catastrophe/scripts/k3_probe_recovery.py
+?? docs/swarm/catastrophe/scripts/k3_probe_state.py
+?? docs/swarm/catastrophe/scripts/k3_rpc.py
+?? docs/swarm/catastrophe/scripts/k4_common.py
+?? docs/swarm/catastrophe/scripts/k4_probe_audit.py
+?? docs/swarm/catastrophe/scripts/k4_probe_audit_scale.py
+?? docs/swarm/catastrophe/scripts/k4_probe_fd.py
+?? docs/swarm/catastrophe/scripts/k4_probe_fd_retention.py
+?? docs/swarm/catastrophe/scripts/k4_probe_files.py
+?? docs/swarm/catastrophe/scripts/k4_probe_fsize.py
+?? docs/swarm/catastrophe/scripts/k4_probe_fsize2.py
+?? docs/swarm/catastrophe/scripts/k4_probe_fsize3.py
+?? docs/swarm/catastrophe/scripts/k4_probe_inputs.py
+?? docs/swarm/catastrophe/scripts/k4_probe_mem.py
+?? docs/swarm/catastrophe/scripts/k4_probe_mem_extra.py
+?? docs/swarm/catastrophe/scripts/k4_probe_partial_db.py
+?? docs/swarm/catastrophe/scripts/k4_probe_pty.py
+?? docs/swarm/catastrophe/scripts/k4_probe_queue.py
+?? docs/swarm/catastrophe/scripts/k4_probe_sessions.py
+?? docs/swarm/catastrophe/scripts/k4_probe_ui.py
+?? docs/swarm/catastrophe/scripts/k4_term_harness.cpp
+?? docs/swarm/catastrophe/scripts/k5_client.py
+?? docs/swarm/catastrophe/scripts/k5_pressure_probe.py
+?? docs/swarm/catastrophe/scripts/k6_build_ipc_async.sh
+?? docs/swarm/catastrophe/scripts/k6_build_ui_harness.sh
+?? docs/swarm/catastrophe/scripts/k6_common.py
+?? docs/swarm/catastrophe/scripts/k6_ipc_async.cpp
+?? docs/swarm/catastrophe/scripts/k6_probe1_storm.py
+?? docs/swarm/catastrophe/scripts/k6_probe2_disconnect.py
+?? docs/swarm/catastrophe/scripts/k6_probe2_ipc_async.py
+?? docs/swarm/catastrophe/scripts/k6_probe3_order.py
+?? docs/swarm/catastrophe/scripts/k6_probe3_pty.py
+?? docs/swarm/catastrophe/scripts/k6_probe4_ui.py
+?? docs/swarm/catastrophe/scripts/k6_probe5_workspace.py
+?? docs/swarm/catastrophe/scripts/k6_ui_harness.cpp
+?? docs/swarm/catastrophe/scripts/k7_extra.py
+?? docs/swarm/catastrophe/scripts/k7_group_b_to_e.py
+?? docs/swarm/catastrophe/scripts/k7_ipc_fuzz.py
+?? docs/swarm/catastrophe/scripts/k8_probe_a.py
+?? docs/swarm/catastrophe/scripts/k8_probe_b.py
+?? docs/swarm/catastrophe/scripts/k8_probe_c.py
+?? docs/swarm/catastrophe/scripts/k8_probe_d.py
+?? docs/swarm/catastrophe/scripts/k8_rpc.py
+?? docs/swarm/catastrophe/scripts/k9_dock_harness.cpp
+?? docs/swarm/catastrophe/scripts/k9_terminal_harness.cpp
+?? docs/swarm/catastrophe/scripts/k9_ui_sweep.py
+?? docs/swarm/cddrm/DIAGNOSTICS_AND_STATE_MACHINE.md
+?? docs/swarm/cddrm/DISCOVERY_ENGINE.md
+?? docs/swarm/cddrm/VERIFICATION_MATRIX.md
+?? docs/swarm/waves/M1/MANIFEST.md
+?? docs/swarm/waves/M1/reports/AT1.md
+?? docs/swarm/waves/M1/reports/AT2.md
+?? docs/swarm/waves/M1/reports/AT3.md
+?? docs/swarm/waves/M1/reports/AT4.md
+?? docs/swarm/waves/M1/reports/AT5.md
+?? docs/swarm/waves/M1/reports/AT6.md
+?? docs/swarm/waves/M1/reports/AUD1.md
+?? docs/swarm/waves/M1/reports/BG1.md
+?? docs/swarm/waves/M1/reports/BG2.md
+?? docs/swarm/waves/M1/reports/BG3.md
+?? docs/swarm/waves/M1/reports/BG4.md
+?? docs/swarm/waves/M1/reports/BG5.md
+?? docs/swarm/waves/M1/reports/C1.md
+?? docs/swarm/waves/M1/reports/C2.md
+?? docs/swarm/waves/M1/reports/C3.md
+?? docs/swarm/waves/M1/reports/CICD1.md
+?? docs/swarm/waves/M1/reports/CT1.md
+?? docs/swarm/waves/M1/reports/D1.md
+?? docs/swarm/waves/M1/reports/D2.md
+?? docs/swarm/waves/M1/reports/D3.md
+?? docs/swarm/waves/M1/reports/D4.md
+?? docs/swarm/waves/M1/reports/D5.md
+?? docs/swarm/waves/M1/reports/D6.md
+?? docs/swarm/waves/M1/reports/DOC1.md
+?? docs/swarm/waves/M1/reports/DOC2.md
+?? docs/swarm/waves/M1/reports/F1.md
+?? docs/swarm/waves/M1/reports/F2.md
+?? docs/swarm/waves/M1/reports/F3.md
+?? docs/swarm/waves/M1/reports/F4.md
+?? docs/swarm/waves/M1/reports/F5.md
+?? docs/swarm/waves/M1/reports/F6.md
+?? docs/swarm/waves/M1/reports/F7.md
+?? docs/swarm/waves/M1/reports/F8.md
+?? docs/swarm/waves/M1/reports/F9.md
+?? docs/swarm/waves/M1/reports/G1.md
+?? docs/swarm/waves/M1/reports/G2.md
+?? docs/swarm/waves/M1/reports/G3.md
+?? docs/swarm/waves/M1/reports/G4.md
+?? docs/swarm/waves/M1/reports/G5.md
+?? docs/swarm/waves/M1/reports/G6.md
+?? docs/swarm/waves/M1/reports/G7.md
+?? docs/swarm/waves/M1/reports/G8.md
+?? docs/swarm/waves/M1/reports/G9.md
+?? docs/swarm/waves/M1/reports/H1.md
+?? docs/swarm/waves/M1/reports/H2.md
+?? docs/swarm/waves/M1/reports/H3.md
+?? docs/swarm/waves/M1/reports/H6.md
+?? docs/swarm/waves/M1/reports/H7.md
+?? docs/swarm/waves/M1/reports/H8.md
+?? docs/swarm/waves/M1/reports/H9.md
+?? docs/swarm/waves/M1/reports/K1.md
+?? docs/swarm/waves/M1/reports/K2.md
+?? docs/swarm/waves/M1/reports/K3.md
+?? docs/swarm/waves/M1/reports/K4.md
+?? docs/swarm/waves/M1/reports/LEG1.md
+?? docs/swarm/waves/M1/reports/LEG2.md
+?? docs/swarm/waves/M1/reports/LEG3.md
+?? docs/swarm/waves/M1/reports/P4-CAD-CORE.md
+?? docs/swarm/waves/M1/reports/P4-CREATIVE-CORE.md
+?? docs/swarm/waves/M1/reports/P4-MESH3D.md
+?? docs/swarm/waves/M1/reports/R1A.md
+?? docs/swarm/waves/M1/reports/R2A.md
+?? docs/swarm/waves/M1/reports/R2B.md
+?? docs/swarm/waves/M1/reports/R2C.md
+?? docs/swarm/waves/M1/reports/R2D.md
+?? docs/swarm/waves/M1/reports/R2E.md
+?? docs/swarm/waves/M1/reports/SENT1.md
+?? docs/swarm/waves/M1/reports/T4.md
+?? docs/swarm/waves/M1/reports/T5.md
+?? docs/swarm/waves/M1/reports/T6a.md
+?? docs/swarm/waves/M1/reports/T6b.md
+?? docs/swarm/waves/M1/reports/T6c.md
+?? docs/swarm/waves/M1/reports/TH1.md
+?? docs/swarm/waves/M1/reports/TH2.md
+?? docs/swarm/waves/M1/reports/TH3.md
+?? docs/swarm/waves/M1/reports/TH4.md
+?? docs/swarm/waves/M1/reports/UT1.md
+?? docs/swarm/waves/M1/reports/UT2.md
+?? docs/swarm/waves/M1/reports/V1.md
+?? docs/swarm/waves/M1/reports/V2.md
+?? docs/swarm/waves/M1/reports/V3.md
+?? docs/swarm/waves/M1/reports/V3A.md
+?? docs/swarm/waves/M1/reports/V3B.md
+?? docs/swarm/waves/M1/reports/V4.md
+?? docs/swarm/waves/M1/reports/V5.md
+?? docs/swarm/waves/M1/reports/W1.md
+?? docs/swarm/waves/M2/MANIFEST.md
+?? scripts/reproducibility_check.py
+?? scripts/version_stage.py
+?? tests/catastrophe/README.md
+?? tests/catastrophe/catastrophe_cases.py
+?? tests/catastrophe/catastrophe_harness.py
+?? tests/catastrophe/run_catastrophe.py
+?? tests/catastrophe/seeds/fault_schedules.json
+?? tests/catastrophe/test_catastrophe.py
+?? tests/catastrophe/test_matrix_consistency.py
+?? tests/catastrophe/verify_matrix.json
+?? ui/src/wright_chords.hpp
+?? ui/src/wright_compliance_panel.cpp
+?? ui/src/wright_compliance_panel.hpp
+?? ui/src/wright_creative_panel.hpp
+?? ui/src/wright_dock_test.cpp
+?? ui/src/wright_fluid.cpp
+?? ui/src/wright_fluid.hpp
+?? ui/src/wright_opencode_panel.cpp
+?? ui/src/wright_opencode_panel.hpp
+?? ui/src/wright_opencode_test.cpp
+?? ui/src/wright_resource_governor.cpp
+?? ui/src/wright_resource_governor.hpp
+?? ui/src/wright_resource_governor_test.cpp
+?? ui/src/wright_swarm_graph.cpp
+?? ui/src/wright_swarm_graph.hpp
+?? ui/src/wright_swarm_panel.cpp
+?? ui/src/wright_swarm_panel.hpp
+?? ui/src/wright_swarm_test.cpp
+?? ui/src/wright_terminal_test.cpp
+?? ui/src/wright_test_time_scaling.cpp
+?? ui/src/wright_test_time_scaling.hpp
+?? ui/src/wright_test_time_scaling_test.cpp
+```

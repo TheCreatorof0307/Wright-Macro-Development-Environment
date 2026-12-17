@@ -41,8 +41,10 @@ struct Metrics {
         const qreal pt = QApplication::font().pointSizeF();
         return pt > 0 ? std::max(7, static_cast<int>(pt + 0.5)) : 10;
     }
-    [[nodiscard]] int smallFontPt() const { return std::max(7, fontPt() - 1); }
-    [[nodiscard]] int tinyFontPt() const { return std::max(6, fontPt() - 2); }
+    /// Informational labels never fall below 9 pt (desktop accessibility
+    /// floor); hierarchy comes from size/weight/colour, not miniature type.
+    [[nodiscard]] int smallFontPt() const { return std::max(9, fontPt()); }
+    [[nodiscard]] int tinyFontPt() const { return std::max(9, fontPt() - 1); }
     /// Used for hero numbers and titles.
     [[nodiscard]] int largeFontPt() const { return fontPt() + 2; }
     [[nodiscard]] int heroFontPt() const { return fontPt() + 10; }

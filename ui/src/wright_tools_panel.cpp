@@ -1,4 +1,5 @@
 #include "wright_tools_panel.hpp"
+#include "wright_settings.hpp"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -23,6 +24,7 @@
 #include <QVBoxLayout>
 #include <QVariant>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -55,6 +57,34 @@ QString tierDisplay(uint32_t tier, const QString& label) {
 WrightToolsPanel::WrightToolsPanel(wright::ipc::WrightKernelClient* client, QWidget* parent)
     : QWidget(parent), client_(client) {
     buildUi();
+    if (maxTierCombo_) {
+        auto& store = wright::settings::Store::instance();
+        const QString key = QStringLiteral("tools.defaultMaxTier");
+        const auto applyTier = [this](int tier) {
+            const int idx = maxTierCombo_->findData(std::clamp(tier, 0, 3));
+            if (idx >= 0 && maxTierCombo_->currentIndex() != idx) {
+                const QSignalBlocker blocker(maxTierCombo_);
+                maxTierCombo_->setCurrentIndex(idx);
+            }
+        };
+        applyTier(store.intValue(key));
+        connect(maxTierCombo_, &QComboBox::currentIndexChanged, this, [this, &store, key](int) {
+            const int tier = std::clamp(maxTierCombo_->currentData().toInt(), 0, 3);
+            if (store.intValue(key) != tier) {
+                store.setValue(key, tier);
+                if (isVisible() && (!searchEdit_ || searchEdit_->text().trimmed().isEmpty())) {
+                    // Keep an already-visible result list consistent with the new ceiling.
+                    runSearch();
+                }
+            }
+        });
+        connect(&store, &wright::settings::Store::changed, this,
+                [applyTier](const QString& changedKey, const QVariant& value) {
+                    if (changedKey == QStringLiteral("tools.defaultMaxTier")) {
+                        applyTier(value.toInt());
+                    }
+                });
+    }
 }
 
 void WrightToolsPanel::setWorkspaceRoot(const QString& wsRoot) {
@@ -113,6 +143,10 @@ void WrightToolsPanel::buildUi() {
     searchEdit_->setPlaceholderText(QStringLiteral("Search tools by name, path, or capability"));
     searchEdit_->setClearButtonEnabled(true);
     maxTierCombo_ = new QComboBox(this);
+    maxTierCombo_->setAccessibleName(QStringLiteral("Tool inventory tier ceiling"));
+    maxTierCombo_->setToolTip(QStringLiteral(
+        "Maximum capability tier requested from tools_inventory_search. Saved as the "
+        "Tools default ceiling in Settings."));
     maxTierCombo_->addItem(QStringLiteral("All T0-T3"), 3);
     maxTierCombo_->addItem(QStringLiteral("T0 Read Only"), 0);
     maxTierCombo_->addItem(QStringLiteral("T0-T1 Build"), 1);

@@ -132,7 +132,9 @@ pub fn is_hard_excluded_rel(rel: &Path, is_dir: bool) -> bool {
     false
 }
 
-/// Strictly confines `raw_path` under `canon_root` (rejects `..`, escapes, and symlinks outside root).
+/// Strictly confines `raw_path` under `canon_root` (rejects `..`, escapes, symlink
+/// components, special files, and secret/protected paths except internal `.wright`
+/// CI spec/deploy paths).
 pub fn resolve_confined_existing_or_target(
     canon_root: &Path,
     raw_path: &str,
@@ -140,12 +142,14 @@ pub fn resolve_confined_existing_or_target(
     if raw_path.is_empty() || raw_path.as_bytes().contains(&0) {
         return Err("POLICY_BLOCKED: empty or NUL path".into());
     }
+    let canon_root = fs::canonicalize(canon_root)
+        .map_err(|e| format!("POLICY_BLOCKED: invalid workspace root: {e}"))?;
     let candidate = Path::new(raw_path);
     let rel = if candidate.is_absolute() {
         // Canonicalize deepest existing ancestor first so symlinks inside root resolve accurately
         let canon_target = canonicalize_with_nonexistent_tail(candidate)?;
         canon_target
-            .strip_prefix(canon_root)
+            .strip_prefix(&canon_root)
             .map_err(|_| {
                 format!(
                     "POLICY_BLOCKED: path '{}' escapes workspace root '{}'",
@@ -168,15 +172,70 @@ pub fn resolve_confined_existing_or_target(
             }
         }
     }
+    let first_is_wright_internal = clean_rel
+        .components()
+        .next()
+        .is_some_and(|c| matches!(c, Component::Normal(s) if s == ".wright"));
+    let policy_rel = if first_is_wright_internal {
+        clean_rel.strip_prefix(".wright").unwrap_or(&clean_rel)
+    } else {
+        &clean_rel
+    };
+    if crate::vcs::is_protected_workspace_path(policy_rel, false)
+        || crate::vcs::is_protected_workspace_path(policy_rel, true)
+    {
+        return Err(format!(
+            "POLICY_BLOCKED: secret or protected path rejected: {raw_path}"
+        ));
+    }
     let full = if clean_rel.as_os_str().is_empty() {
-        canon_root.to_path_buf()
+        canon_root.clone()
     } else {
         canon_root.join(&clean_rel)
     };
+    let total = clean_rel.components().count();
+    let mut cursor = canon_root.clone();
+    for (idx, comp) in clean_rel.components().enumerate() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        cursor.push(seg);
+        let last = idx + 1 == total;
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "POLICY_BLOCKED: symlink path component rejected: {raw_path}"
+                    ));
+                }
+                if !last && !meta.is_dir() {
+                    return Err(format!(
+                        "POLICY_BLOCKED: non-directory ancestor rejected: {raw_path}"
+                    ));
+                }
+                if last && !meta.is_dir() && !meta.is_file() {
+                    return Err(format!(
+                        "POLICY_BLOCKED: unsupported special file rejected: {raw_path}"
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => {
+                return Err(format!(
+                    "POLICY_BLOCKED: cannot inspect path component for '{raw_path}': {e}"
+                ));
+            }
+        }
+    }
     let canon_full = canonicalize_with_nonexistent_tail(&full)?;
-    if !canon_full.starts_with(canon_root) {
+    if !canon_full.starts_with(&canon_root) {
         return Err(format!(
             "POLICY_BLOCKED: canonical target escapes workspace root: {raw_path}"
+        ));
+    }
+    if !clean_rel.as_os_str().is_empty() && canon_full != canon_root.join(&clean_rel) {
+        return Err(format!(
+            "POLICY_BLOCKED: symlink or alias target rejected: {raw_path}"
         ));
     }
     let rel_str = clean_rel.to_string_lossy().replace('\\', "/");

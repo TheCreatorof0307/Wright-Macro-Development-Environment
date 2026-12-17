@@ -111,7 +111,7 @@ QString buildSaasDexQss() {
     namespace th = wright::theme;
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightSaasDexWorkspaceWidget {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QPushButton#SaasPrimaryBtn {
     background: @ACCENT_SOLID@;

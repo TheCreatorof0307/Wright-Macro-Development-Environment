@@ -185,7 +185,7 @@ std::vector<WorkflowTemplateInfo> seedTemplates() {
 QString buildWorkflowQss() {
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightSovereignWorkflowWidget {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QLabel#WorkflowFieldLabel {
     color: @TEXT_MUTED@;

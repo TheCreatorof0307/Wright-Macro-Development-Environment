@@ -2,10 +2,12 @@ use super::{
     CachedFileManifest, ChunkRef, OperationRecord, RepoTreeFile, TMP_SEQ, VcsEngine, VcsError,
     acquire_workspace_vcs_lock, blake3_hash_parts, blake3_hex, collect_workspace_files,
     compute_op_hash, compute_repo_ast_merkle, compute_tree_hash, encode_chunks_blob,
-    encode_symbols_blob, extract_merkle_symbols, extract_symbol_name, fastcdc_chunk,
-    harden_oplog_and_sidecar, hex_32, latest_op, load_manifest_from_db, load_tree_files,
-    normalize_token_stream, now_ns, reconstruct_file_from_cas, resolve_confined_vcs_dest,
-    resolve_op, row_to_op, stage_vcs_head_anchor_pending, verify_current_head_against_anchor,
+    encode_symbols_blob, ensure_workspace_dir_path_nofollow, ensure_wright_subdir,
+    extract_merkle_symbols, extract_symbol_name, fastcdc_chunk, harden_oplog_and_sidecar, hex_32,
+    latest_op, load_manifest_from_db, load_tree_files, normalize_token_stream, now_ns,
+    open_dir_path_nofollow, open_file_at_nofollow, open_wright_dir_verified,
+    reconstruct_file_from_cas, renameat_nofollow, resolve_confined_vcs_dest, resolve_op, row_to_op,
+    stage_vcs_head_anchor_pending, unlinkat_quiet, verify_current_head_against_anchor,
     write_cas_chunk, write_vcs_head_anchor,
 };
 use crate::ffi_arena::{UniversalParser, detect_language, extract_fallback_proximity};
@@ -16,9 +18,45 @@ use std::ffi::{CStr, CString, c_char, c_int};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+/// Resolves the full confined materialization destination under `canon_root`.
+/// `resolve_confined_vcs_dest` validates existing components and rejects symlinks,
+/// traversal, and protected paths, but stops at the first missing component. Rebuild
+/// the complete normalized relative path after validation so nested missing
+/// directories can be created and the temp file renamed to the actual target file.
+fn confined_materialization_dest(
+    canon_root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, VcsError> {
+    let validated = resolve_confined_vcs_dest(canon_root, rel_path)?;
+    let mut clean = PathBuf::new();
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(VcsError::Integrity(format!(
+                    "path traversal or absolute VCS path rejected: '{rel_path}'"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(VcsError::Integrity(
+            "VCS path resolves to repo root".into(),
+        ));
+    }
+    let full = canon_root.join(&clean);
+    if !validated.starts_with(canon_root) || !full.starts_with(&validated) {
+        return Err(VcsError::Integrity(format!(
+            "confined VCS destination mismatch for '{rel_path}'"
+        )));
+    }
+    Ok(full)
+}
 
 #[repr(C)]
 struct WrightGitRepo {
@@ -584,8 +622,10 @@ pub fn vcs_merge(
     verify_current_head_against_anchor(&root, &handle.conn)?;
     let wright_dir = root.join(".wright");
     let cas_dir = wright_dir.join("cas");
-    let tmp_dir = cas_dir.join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
+    let wright_fd = open_wright_dir_verified(&root, false)?;
+    let _ = ensure_wright_subdir(&root, &wright_fd, &["cas"], 0o700)?;
+    let tmp_dir = ensure_wright_subdir(&root, &wright_fd, &["cas", "tmp"], 0o700)?;
+    let tmp_fd = open_dir_path_nofollow(&tmp_dir)?;
 
     let base_op = resolve_op(&handle.conn, base_sel)?;
     let ours_op = resolve_op(&handle.conn, ours_sel)?;
@@ -888,7 +928,7 @@ pub fn vcs_merge(
     // Confine all merged target paths BEFORE mutating any workspace file.
     let mut confined_targets = Vec::with_capacity(merged_files.len());
     for (rel_path, mode, _, bytes) in &merged_files {
-        let dest = resolve_confined_vcs_dest(&root, rel_path)?;
+        let dest = confined_materialization_dest(&root, rel_path)?;
         confined_targets.push((rel_path.as_str(), dest, *mode, bytes.as_slice()));
     }
 
@@ -896,24 +936,49 @@ pub fn vcs_merge(
     let mut keep_paths = BTreeSet::new();
     for (rel_path, dest, mode, bytes) in &confined_targets {
         keep_paths.insert(*rel_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-            let canon_parent = fs::canonicalize(parent)?;
-            if !canon_parent.starts_with(&root) {
-                return Err(VcsError::Integrity(format!(
-                    "merge target escaped workspace root: '{rel_path}'"
-                )));
-            }
+        let parent = dest.parent().ok_or_else(|| {
+            VcsError::Integrity(format!("merge target has no parent: '{rel_path}'"))
+        })?;
+        let rel_parent = Path::new(rel_path).parent().unwrap_or_else(|| Path::new(""));
+        if !rel_parent.as_os_str().is_empty() {
+            ensure_workspace_dir_path_nofollow(&root, rel_parent)?;
         }
+        if !parent.starts_with(&root) {
+            return Err(VcsError::Integrity(format!(
+                "merge parent escaped workspace root: '{rel_path}'"
+            )));
+        }
+        let canon_parent = fs::canonicalize(parent)?;
+        if !canon_parent.starts_with(&root) {
+            return Err(VcsError::Integrity(format!(
+                "merge target escaped workspace root: '{rel_path}'"
+            )));
+        }
+        let dest_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                VcsError::Integrity(format!("invalid merge target name: '{rel_path}'"))
+            })?;
+        let parent_fd = open_dir_path_nofollow(parent)?;
         let s = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_file = tmp_dir.join(format!("merge_{}_{}.tmp", std::process::id(), s));
+        let tmp_name = format!("merge_{}_{}.tmp", std::process::id(), s);
         {
-            let mut f = fs::File::create(&tmp_file)?;
+            let mut f = open_file_at_nofollow(
+                &tmp_fd,
+                &tmp_name,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NONBLOCK,
+                0o600,
+            )?;
             f.write_all(bytes)?;
+            let perm_mode = if (*mode & 0o777) == 0 { 0o644 } else { *mode & 0o777 };
+            f.set_permissions(fs::Permissions::from_mode(perm_mode))?;
+            f.sync_all()?;
         }
-        let perm_mode = if (*mode & 0o777) == 0 { 0o644 } else { *mode & 0o777 };
-        fs::set_permissions(&tmp_file, fs::Permissions::from_mode(perm_mode))?;
-        fs::rename(&tmp_file, dest)?;
+        if let Err(e) = renameat_nofollow(&tmp_fd, &tmp_name, &parent_fd, dest_name) {
+            unlinkat_quiet(&tmp_fd, &tmp_name);
+            return Err(VcsError::Io(e));
+        }
     }
     for (rel_path, abs_path, _) in collect_workspace_files(&root)? {
         if !keep_paths.contains(rel_path.as_str()) {
@@ -1217,8 +1282,10 @@ pub fn vcs_git_import(
     verify_current_head_against_anchor(&root, &handle.conn)?;
     let wright_dir = root.join(".wright");
     let cas_dir = wright_dir.join("cas");
-    let tmp_dir = cas_dir.join("tmp");
-    fs::create_dir_all(&tmp_dir)?;
+    let wright_fd = open_wright_dir_verified(&root, false)?;
+    let _ = ensure_wright_subdir(&root, &wright_fd, &["cas"], 0o700)?;
+    let tmp_dir = ensure_wright_subdir(&root, &wright_fd, &["cas", "tmp"], 0o700)?;
+    let tmp_fd = open_dir_path_nofollow(&tmp_dir)?;
 
     let git_repo = GitRepoHandle::open(git_dir)?;
     let branch_c = CString::new(branch.as_bytes())
@@ -1434,7 +1501,7 @@ pub fn vcs_git_import(
     // Confine EVERY imported path BEFORE mutating workspace (blocks traversal + symlink escapes).
     let mut confined_tip = Vec::with_capacity(tip_files.len());
     for (rel_path, mode, bytes) in &tip_files {
-        let dest = resolve_confined_vcs_dest(&root, rel_path)?;
+        let dest = confined_materialization_dest(&root, rel_path)?;
         confined_tip.push((rel_path.as_str(), dest, *mode, bytes.as_slice()));
     }
 
@@ -1442,24 +1509,49 @@ pub fn vcs_git_import(
     let mut keep_paths = BTreeSet::new();
     for (rel_path, dest, mode, bytes) in &confined_tip {
         keep_paths.insert(*rel_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-            let canon_parent = fs::canonicalize(parent)?;
-            if !canon_parent.starts_with(&root) {
-                return Err(VcsError::Integrity(format!(
-                    "git_import target escaped workspace root: '{rel_path}'"
-                )));
-            }
+        let parent = dest.parent().ok_or_else(|| {
+            VcsError::Integrity(format!("git_import target has no parent: '{rel_path}'"))
+        })?;
+        let rel_parent = Path::new(rel_path).parent().unwrap_or_else(|| Path::new(""));
+        if !rel_parent.as_os_str().is_empty() {
+            ensure_workspace_dir_path_nofollow(&root, rel_parent)?;
         }
+        if !parent.starts_with(&root) {
+            return Err(VcsError::Integrity(format!(
+                "git_import parent escaped workspace root: '{rel_path}'"
+            )));
+        }
+        let canon_parent = fs::canonicalize(parent)?;
+        if !canon_parent.starts_with(&root) {
+            return Err(VcsError::Integrity(format!(
+                "git_import target escaped workspace root: '{rel_path}'"
+            )));
+        }
+        let dest_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                VcsError::Integrity(format!("invalid git_import target name: '{rel_path}'"))
+            })?;
+        let parent_fd = open_dir_path_nofollow(parent)?;
         let s = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_file = tmp_dir.join(format!("import_{}_{}.tmp", std::process::id(), s));
+        let tmp_name = format!("import_{}_{}.tmp", std::process::id(), s);
         {
-            let mut f = fs::File::create(&tmp_file)?;
+            let mut f = open_file_at_nofollow(
+                &tmp_fd,
+                &tmp_name,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NONBLOCK,
+                0o600,
+            )?;
             f.write_all(bytes)?;
+            let perm_mode = if (*mode & 0o777) == 0 { 0o644 } else { *mode & 0o777 };
+            f.set_permissions(fs::Permissions::from_mode(perm_mode))?;
+            f.sync_all()?;
         }
-        let perm_mode = if (*mode & 0o777) == 0 { 0o644 } else { *mode & 0o777 };
-        fs::set_permissions(&tmp_file, fs::Permissions::from_mode(perm_mode))?;
-        fs::rename(&tmp_file, dest)?;
+        if let Err(e) = renameat_nofollow(&tmp_fd, &tmp_name, &parent_fd, dest_name) {
+            unlinkat_quiet(&tmp_fd, &tmp_name);
+            return Err(VcsError::Io(e));
+        }
     }
     if latest_op(&handle.conn)?.is_some() {
         harden_oplog_and_sidecar(&handle.conn, &root.join(".wright"))?;
@@ -1497,6 +1589,9 @@ mod tests {
                 .as_nanos();
             let p = PathBuf::from(format!("/tmp/wright-vcs-{name}-{}-{nanos}", std::process::id()));
             fs::create_dir_all(&p).unwrap();
+            // Every bridge test uses the isolated per-thread test anchor key store
+            // before any VcsEngine init/repo operation (never the real HOME state).
+            crate::vcs::ensure_test_machine_anchor_key();
             Self(p)
         }
     }

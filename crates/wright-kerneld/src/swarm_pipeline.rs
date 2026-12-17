@@ -135,6 +135,7 @@ pub struct SwarmTaskRecord {
     pub quorum_proposal_id: Option<String>,
     pub detail: String,
     pub duration_ms: u64,
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -558,6 +559,7 @@ impl SwarmPipelineManager {
                 quorum_proposal_id: None,
                 detail: String::new(),
                 duration_ms: 0,
+                depends_on: t.depends_on.clone(),
             })
             .collect();
 
@@ -1604,7 +1606,10 @@ mod tests {
 
         let rules = parse_premise_conf(DEFAULT_PREMISE_CONF);
         let bus = Arc::new(WrightBus::new());
+        crate::vcs::ensure_test_machine_anchor_key();
         let rbac = Arc::new(RbacBroker::new());
+        assert_eq!(rbac.init_error(), None);
+        assert_eq!(rbac.audit_persistence_error(), None);
         let leases = ResourceLeaseManager::new(Arc::clone(&bus));
         let sup = Arc::new(JobSupervisor::new(root.join("caps.db"), [0u8; 32]).unwrap());
         let cicd = Arc::new(CiCdManager::with_superkernel(

@@ -328,23 +328,32 @@ impl PqTrustAuthority {
 }
 
 pub fn default_pq_state_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
+    #[cfg(test)]
     {
-        return PathBuf::from(xdg).join("wright-sde").join("pq");
+        // Hermetic unit tests must never read or create PQ keys in the
+        // operator's real `$XDG_DATA_HOME` / `$HOME` trust store.
+        return crate::vcs::ensure_test_machine_anchor_key().join("pq");
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+    #[cfg(not(test))]
     {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("wright-sde")
-            .join("pq");
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("wright-sde").join("pq");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("wright-sde")
+                .join("pq");
+        }
+        // SAFETY: `geteuid` is always safe.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("wright-sde-pq-{uid}"))
     }
-    // SAFETY: `geteuid` is always safe.
-    let uid = unsafe { libc::geteuid() };
-    std::env::temp_dir().join(format!("wright-sde-pq-{uid}"))
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), PqTrustError> {
@@ -893,7 +902,7 @@ pub fn run_mesh_tls_delta_exchange(
 mod tests {
     use super::*;
     use crate::maia_ir::sealed;
-    use crate::sync_mesh::{DeltaKind, SyncPeerRecord};
+    use crate::sync_mesh::{DeltaKind, SyncPeerRecord, initialize_sync_mesh_store};
 
     #[test]
     fn pq_trust_authority_persists_reloads_and_verifies_audit_checkpoint() {
@@ -937,6 +946,8 @@ mod tests {
     fn live_pq_tls_mesh_exchange_blocks_state_a_and_transfers_verified_deltas_in_state_b() {
         let ws_a = sealed::scratch();
         let ws_b = sealed::scratch();
+        initialize_sync_mesh_store(&ws_a).expect("provision sender sync_mesh store");
+        initialize_sync_mesh_store(&ws_b).expect("provision receiver sync_mesh store");
         let sync = SyncMeshManager::new().with_channel_key([0x42; 32]).unwrap();
         let auth = PqTrustAuthority::ephemeral().unwrap();
         let peer = SyncPeerRecord {

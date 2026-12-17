@@ -1,0 +1,569 @@
+{
+  "schema": "wright-sde/swarm-pod-leases/v1",
+  "version": "1.0.0",
+  "owner": "M",
+  "maintainer_pod": "W3",
+  "repo": "/home/kira0/wright-sde",
+  "generated_utc": "2026-12-17T09:02:10Z",
+  "path_semantics": {
+    "base": "All paths are relative to the repository root and use POSIX separators.",
+    "file_lease": "A path not ending in '/' is an exclusive file lease.",
+    "directory_lease": "A path ending in '/' is an exclusive recursive directory lease covering all descendants.",
+    "matching": "Case-sensitive exact match or directory-prefix match; no '..', no absolute paths, no implicit glob expansion."
+  },
+  "overlap_policy": {
+    "rule": "Every exclusive_paths entry across all leases must be pairwise disjoint. A pod may create or modify only files inside its own exclusive_paths. Read-only paths may be shared by any pod but may not be written by a non-owner. Unleased repository paths default to read-only.",
+    "exclusive_write_disjoint": true,
+    "read_only_shared": true,
+    "unleased_default": "read-only",
+    "coordinator_reserved": "Coordinator exclusively owns CMakeLists.txt, Cargo.toml, crates/wright-kerneld/src/lib.rs, crates/wright-kerneld/src/main.rs, and docs/swarm/MEGA_SWARM_CHECKLIST.md unless M explicitly grants a carve-out recorded in a W3 lease amendment.",
+    "lease_identity": "Lease identity is the pair (wave, pod). The active rapid-governance Pod G (wave 0) and planned Wave 1 Pod G (wave 1) are distinct leases with distinct paths.",
+    "conflict_resolution": "On any path conflict or unleased write need: stop, do not edit, escalate to M and the coordinator, and amend only docs/swarm/POD_LEASES.json via Pod W3 with M's explicit approval.",
+    "enforcement": "Pre-edit gate: the target path must match exactly one lease's exclusive_paths (file or directory prefix). Post-edit receipt: git diff --stat must show changes only inside the writer pod's leased paths."
+  },
+  "leases": [
+    {
+      "pod": "COORDINATOR",
+      "lease_id": "wave0-coordinator",
+      "role": "Coordinator (main) — integration, build manifests, kernel module wiring, checklist governance, raw receipts; no commit/push without M sign-off.",
+      "exclusive_paths": [
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md"
+      ],
+      "read_only_paths": [],
+      "wave": 0,
+      "phase": "P0-P3",
+      "status": "active",
+      "hardware_gated": false,
+      "notes": "Coordinator reserved files are not writable by any other pod unless M explicitly grants a temporary carve-out recorded here by W3. Coordinator may read all repository paths for integration and verification."
+    },
+    {
+      "pod": "T",
+      "lease_id": "wave0-t",
+      "role": "Terminal & Launch (P0) — launch connection, kernel auto-spawn, interactive shell, PTY fast lane, terminal status/rendering.",
+      "exclusive_paths": [
+        "ui/src/main.cpp",
+        "ui/src/sde_docks.cpp",
+        "ui/src/wright_terminal.cpp",
+        "ui/src/wright_terminal.hpp",
+        "ui/src/kernel_client.cpp",
+        "ui/src/kernel_client.hpp",
+        "ui/src/wright_window.hpp"
+      ],
+      "read_only_paths": [
+        "CMakeLists.txt",
+        "crates/wright-kerneld/src/",
+        "contracts/",
+        "ui/src/wright_fluid.cpp",
+        "ui/src/wright_fluid.hpp"
+      ],
+      "wave": 0,
+      "phase": "P0",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "U",
+      "lease_id": "wave0-u",
+      "role": "Editor Workspace UI (P1) — docking/layout normalization, theme, settings, agent chat, compliance, and MDE panels.",
+      "exclusive_paths": [
+        "ui/src/wright_docking.cpp",
+        "ui/src/wright_docking.hpp",
+        "ui/src/wright_theme.hpp",
+        "ui/src/wright_settings.cpp",
+        "ui/src/wright_settings.hpp",
+        "ui/src/wright_settings_panel.cpp",
+        "ui/src/wright_settings_panel.hpp",
+        "ui/src/wright_agent_chat_panel.cpp",
+        "ui/src/wright_agent_chat_panel.hpp",
+        "ui/src/wright_compliance_panel.cpp",
+        "ui/src/wright_compliance_panel.hpp",
+        "ui/src/wright_mde_panel.cpp",
+        "ui/src/wright_mde_panel.hpp"
+      ],
+      "read_only_paths": [
+        "CMakeLists.txt",
+        "crates/wright-kerneld/src/",
+        "contracts/",
+        "ui/src/wright_fluid.cpp",
+        "ui/src/wright_fluid.hpp",
+        "ui/src/wright_terminal.hpp"
+      ],
+      "wave": 0,
+      "phase": "P1",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "R",
+      "lease_id": "wave0-r",
+      "role": "RRG + TTS Research — source inspection only; writes RRG_TTS_RESEARCH.md.",
+      "exclusive_paths": [
+        "docs/swarm/RRG_TTS_RESEARCH.md"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "ui/src/",
+        "crates/wright-kerneld/src/",
+        "contracts/",
+        "oss-session/"
+      ],
+      "wave": 0,
+      "phase": "P2",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "W0",
+      "lease_id": "wave0-w0",
+      "role": "Wave 0 Audit — Mega Swarm audit matrix.",
+      "exclusive_paths": [
+        "docs/swarm/SWARM_AUDIT_MATRIX.json"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "crates/wright-kerneld/src/",
+        "ui/src/"
+      ],
+      "wave": 0,
+      "phase": "P3-Wave0",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "W1",
+      "lease_id": "wave0-w1",
+      "role": "Wave 0 Contracts (Crypto + MILS) — crypto ABI and MILS policy contracts.",
+      "exclusive_paths": [
+        "contracts/crypto_abi.h",
+        "contracts/mils_policy.h"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "include/",
+        "crates/wright-kerneld/src/",
+        "ui/src/"
+      ],
+      "wave": 0,
+      "phase": "P3-Wave0",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "W2",
+      "lease_id": "wave0-w2",
+      "role": "Wave 0 Contracts (MAIA IR + DDIL + Telemetry Audit) — extended IR, DDIL bundle, and telemetry audit contracts.",
+      "exclusive_paths": [
+        "contracts/maia_ir_ext.h",
+        "contracts/ddil_bundle.h",
+        "contracts/telemetry_audit.h"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/crypto_abi.h",
+        "contracts/mils_policy.h",
+        "include/",
+        "crates/wright-kerneld/src/",
+        "ui/src/"
+      ],
+      "wave": 0,
+      "phase": "P3-Wave0",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "W3",
+      "lease_id": "wave0-w3",
+      "role": "Pod Leases — owns and maintains the exclusive pod lease registry.",
+      "exclusive_paths": [
+        "docs/swarm/POD_LEASES.json"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "contracts/",
+        "crates/wright-kerneld/src/",
+        "ui/src/"
+      ],
+      "wave": 0,
+      "phase": "P3-Wave0",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "G",
+      "lease_id": "wave0-g",
+      "role": "Rapid Governance Kernel Module — kernel-side rapid admission, thermal/memory/queue circuit breakers, and budget enforcement.",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/rapid_governance.rs"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "contracts/",
+        "crates/wright-kerneld/src/resource_lease.rs",
+        "crates/wright-kerneld/src/oss_sys_governor.rs",
+        "crates/wright-kerneld/src/oss_cognitive_scheduler.rs",
+        "crates/wright-kerneld/src/oss_compute_mesh.rs",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs"
+      ],
+      "wave": 0,
+      "phase": "P2",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "TTS",
+      "lease_id": "wave0-tts",
+      "role": "Test-Time Scaling UI/runtime — pressure controller, hysteresis, deterministic scaling, and tests.",
+      "exclusive_paths": [
+        "ui/src/wright_test_time_scaling.hpp",
+        "ui/src/wright_test_time_scaling.cpp",
+        "ui/src/wright_test_time_scaling_test.cpp"
+      ],
+      "read_only_paths": [
+        "CMakeLists.txt",
+        "contracts/",
+        "crates/wright-kerneld/src/resource_lease.rs",
+        "ui/src/wright_fluid.cpp",
+        "ui/src/wright_fluid.hpp",
+        "ui/src/wright_swarm_panel.cpp",
+        "ui/src/wright_swarm_panel.hpp"
+      ],
+      "wave": 0,
+      "phase": "P2",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "RRG-UI",
+      "lease_id": "wave0-rrg-ui",
+      "role": "Rapid Resource Governance UI/runtime — interactive Lane A vs background Lane B/C admission, budget pressure, and tests.",
+      "exclusive_paths": [
+        "ui/src/wright_resource_governor.hpp",
+        "ui/src/wright_resource_governor.cpp",
+        "ui/src/wright_resource_governor_test.cpp"
+      ],
+      "read_only_paths": [
+        "CMakeLists.txt",
+        "contracts/",
+        "crates/wright-kerneld/src/rapid_governance.rs",
+        "crates/wright-kerneld/src/resource_lease.rs",
+        "crates/wright-kerneld/src/oss_sys_governor.rs",
+        "ui/src/wright_swarm_panel.cpp",
+        "ui/src/wright_swarm_panel.hpp",
+        "ui/src/wright_agent_chat_panel.hpp",
+        "ui/src/wright_mde_panel.hpp"
+      ],
+      "wave": 0,
+      "phase": "P2",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "MEM",
+      "lease_id": "wave0-mem",
+      "role": "Memory/RSS Analysis — UI RSS regression analysis under the existing 160 MiB smoke gate without relaxing the gate.",
+      "exclusive_paths": [
+        "docs/swarm/RSS_MEMORY_ANALYSIS.md"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "CMakeLists.txt",
+        "ui/src/",
+        "crates/wright-kerneld/src/"
+      ],
+      "wave": 0,
+      "phase": "P1",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "OSS",
+      "lease_id": "wave0-oss",
+      "role": "OSS Governance Audit — governance and ecosystem audit against existing OSS kernel/UI surfaces.",
+      "exclusive_paths": [
+        "docs/swarm/OSS_GOVERNANCE_AUDIT.md"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "crates/wright-kerneld/src/",
+        "ui/src/",
+        "oss-session/"
+      ],
+      "wave": 0,
+      "phase": "P3-Wave0",
+      "status": "active",
+      "hardware_gated": false
+    },
+    {
+      "pod": "A",
+      "lease_id": "wave1-a-crypto",
+      "role": "Wave 1 Pod A — Crypto ABI implementation behind contracts/crypto_abi.h (post-quantum primitives, key/trust boundaries).",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/crypto/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/pq.rs",
+        "crates/wright-kerneld/src/pq_trust.rs",
+        "crates/wright-kerneld/src/mesh_tls.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "B",
+      "lease_id": "wave1-b-mils",
+      "role": "Wave 1 Pod B — MILS separation-policy implementation behind contracts/mils_policy.h (policy evaluation and enforcement helpers).",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/mils/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/rbac.rs",
+        "crates/wright-kerneld/src/policy_matrix.rs",
+        "crates/wright-kerneld/src/mde_policy.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "C",
+      "lease_id": "wave1-c-antitamper",
+      "role": "Wave 1 Pod C — Anti-tamper and integrity attestation (software integrity paths, sentinel evidence, tamper-evident checks).",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/antitamper/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/integrity.rs",
+        "crates/wright-kerneld/src/flight_recorder.rs",
+        "crates/wright-kerneld/src/oss_audit_sentinel.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": true,
+      "hardware_gated_boundaries": "TPM 2.0 measured-boot quote and TXT/SEV attestation paths are hardware-gated and must be marked unverified on CPU-only PolyARCH; software integrity paths only are testable here.",
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "D",
+      "lease_id": "wave1-d-maia-ir",
+      "role": "Wave 1 Pod D — MAIA IR extensions and lowering behind contracts/maia_ir_ext.h.",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/maia_ir/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/maia_ir.rs",
+        "crates/wright-kerneld/src/maia_compiler.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "E",
+      "lease_id": "wave1-e-ddil",
+      "role": "Wave 1 Pod E — DDIL bundle and degraded/link-constrained transport handling behind contracts/ddil_bundle.h.",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/ddil/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/sync_mesh.rs",
+        "crates/wright-kerneld/src/oss_fleet.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "F",
+      "lease_id": "wave1-f-telemetry-audit",
+      "role": "Wave 1 Pod F — Telemetry audit and tamper-evident evidence export behind contracts/telemetry_audit.h.",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/telemetry_audit/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/flight_recorder.rs",
+        "crates/wright-kerneld/src/oss_metrics_export.rs",
+        "crates/wright-kerneld/src/oss_telemetry_bridge.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "G",
+      "lease_id": "wave1-g-ring1",
+      "role": "Wave 1 Pod G — Ring-1 process isolation and seccomp/capability worker hardening additions.",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/ring1/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/ring1_core.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "H",
+      "lease_id": "wave1-h-sync-mesh",
+      "role": "Wave 1 Pod H — Sync mesh, quorum, replay, and state-continuum hardening additions.",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/sync_mesh/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/sync_mesh.rs",
+        "crates/wright-kerneld/src/quorum.rs",
+        "crates/wright-kerneld/src/oss_state_continuum.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "I",
+      "lease_id": "wave1-i-compliance",
+      "role": "Wave 1 Pod I — Compliance, RBAC, and policy-matrix enforcement additions.",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/compliance/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/compliance.rs",
+        "crates/wright-kerneld/src/rbac.rs",
+        "crates/wright-kerneld/src/mde_policy.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "entry_gate": "Wave 0 complete and P0-P2 verified; coordinator wires module into lib.rs."
+    },
+    {
+      "pod": "J",
+      "lease_id": "wave1-j-hw-trust",
+      "role": "Wave 1 Pod J — Hardware-gated trust roots and isolation interfaces (TPM 2.0/TXT/SEV, Intel CAT, PCIe IDE/TDISP, FPGA).",
+      "exclusive_paths": [
+        "crates/wright-kerneld/src/wave1/hw_trust/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/lib.rs",
+        "crates/wright-kerneld/src/main.rs",
+        "crates/wright-kerneld/src/pq_trust.rs"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": true,
+      "hardware_gated_boundaries": "TPM 2.0/TXT/SEV, Intel CAT, PCIe IDE/TDISP, FPGA, and ChipWhisperer work requires dedicated hardware; on CPU-only PolyARCH only interface stubs, compile-time gates, and explicitly labeled unverified documentation are allowed. No fabricated HW-verified claims.",
+      "entry_gate": "Wave 0 complete and P0-P2 verified; requires M approval and hardware availability for any hardware-verified claim."
+    },
+    {
+      "pod": "K",
+      "lease_id": "wave1-k-verification",
+      "role": "Wave 1 Pod K — Adversarial verification, Wave 1 integration tests, reproducible receipts, and hardware-gated test labeling.",
+      "exclusive_paths": [
+        "crates/wright-kerneld/tests/wave1/",
+        "docs/swarm/wave1/"
+      ],
+      "read_only_paths": [
+        "docs/swarm/MEGA_SWARM_CHECKLIST.md",
+        "docs/swarm/POD_LEASES.json",
+        "contracts/",
+        "CMakeLists.txt",
+        "Cargo.toml",
+        "crates/wright-kerneld/src/",
+        "ui/src/"
+      ],
+      "wave": 1,
+      "status": "planned",
+      "hardware_gated": false,
+      "hardware_gated_boundaries": "Hardware-dependent checks must be emitted as explicitly skipped/hardware-gated test cases; never report CPU-only results as hardware-verified.",
+      "entry_gate": "Wave 0 complete and P0-P2 verified; runs serially under -j 2 / GOMAXPROCS=2 caps."
+    }
+  ]
+}

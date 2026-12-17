@@ -121,7 +121,7 @@ QString buildImmuneQss() {
     namespace th = wright::theme;
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightKonektikaImmuneWidget {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QLabel#ImmuneTitle {
     color: @TEXT_PRIMARY@;

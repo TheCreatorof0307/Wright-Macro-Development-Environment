@@ -1,10 +1,19 @@
 pub mod agent_providers;
 pub mod artifacts;
+pub mod cad_core;
 pub mod cicd;
+pub mod compliance;
+pub mod creative_suite;
 pub mod crud;
 pub mod debugger;
 pub mod ffi_arena;
 pub mod flight_recorder;
+pub mod frontier_audit_assurance;
+pub mod frontier_cddrm;
+pub mod frontier_cdr;
+pub mod frontier_crypto_policy;
+pub mod frontier_ddil_maia;
+pub mod frontier_mils_policy;
 pub mod git_workbench;
 pub mod integrity;
 pub mod lsp_mux;
@@ -17,9 +26,11 @@ pub mod mesh_tls;
 pub mod modalities;
 pub mod oss_adaptive_env;
 pub mod oss_audit_sentinel;
+pub mod oss_cognitive_scheduler;
 pub mod oss_compute_mesh;
 pub mod oss_ecosystem;
 pub mod oss_fleet;
+pub mod oss_intent_capability;
 pub mod oss_kinematics;
 pub mod oss_konektika_feeder;
 pub mod oss_konektika_native;
@@ -31,6 +42,7 @@ pub mod oss_nls_v2_router;
 pub mod oss_saasdex_bridge;
 pub mod oss_sentinel;
 pub mod oss_sovereign_workflow;
+pub mod oss_state_continuum;
 pub mod oss_sys_governor;
 pub mod oss_telemetry_bridge;
 pub mod oss_tensa_immune;
@@ -40,6 +52,7 @@ pub mod policy_matrix;
 pub mod pq;
 pub mod pq_trust;
 pub mod quorum;
+pub mod rapid_governance;
 pub mod rbac;
 pub mod registry;
 pub mod resource_lease;
@@ -1060,6 +1073,7 @@ mod tests {
         use super::ffi_arena::UniversalParser;
         use super::vcs::{VcsEngine, VcsError, blake3_hex, zstd_compress, zstd_decompress};
 
+        super::vcs::ensure_test_machine_anchor_key();
         let payload = b"quad precision kahan telemetry block\n".repeat(400);
         let compressed = zstd_compress(&payload, 3).unwrap();
         assert!(compressed.len() < payload.len());
@@ -1134,6 +1148,7 @@ mod tests {
         use super::ffi_arena::UniversalParser;
         use super::vcs::VcsEngine;
 
+        super::vcs::ensure_test_machine_anchor_key();
         let repo = unique_vcs_dir("dedup");
         fs::create_dir_all(&repo).unwrap();
         let size = 2 * 1024 * 1024usize;
@@ -1192,6 +1207,7 @@ mod tests {
         use super::ffi_arena::UniversalParser;
         use super::vcs::VcsEngine;
 
+        super::vcs::ensure_test_machine_anchor_key();
         let repo = unique_vcs_dir("merkle");
         fs::create_dir_all(&repo).unwrap();
         let rs_file = repo.join("core.rs");
@@ -1253,6 +1269,7 @@ mod tests {
         use super::vcs::{CommitOutcome, VcsEngine, blake3_hex};
         use super::{DEFAULT_PREMISE_CONF, default_premise_rules};
 
+        super::vcs::ensure_test_machine_anchor_key();
         let repo = unique_vcs_dir("premise");
         fs::create_dir_all(&repo).unwrap();
         let file = repo.join("solver.rs");
@@ -1314,6 +1331,7 @@ mod tests {
         use super::ffi_arena::UniversalParser;
         use super::vcs::VcsEngine;
 
+        super::vcs::ensure_test_machine_anchor_key();
         let repo = unique_vcs_dir("timetravel");
         fs::create_dir_all(&repo).unwrap();
         let a_path = repo.join("a.rs");
@@ -1355,6 +1373,7 @@ mod tests {
         use super::ffi_arena::UniversalParser;
         use super::vcs::VcsEngine;
 
+        super::vcs::ensure_test_machine_anchor_key();
         let repo = unique_vcs_dir("bench");
         fs::create_dir_all(&repo).unwrap();
         let rs_file = repo.join("calc.rs");

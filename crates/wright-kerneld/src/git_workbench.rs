@@ -9,18 +9,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::pipeline::{BundlePatchItem, PipelineEngine, QuarantinedPatchBundle};
 use crate::semantic::{AstQueryEngine, classify_file_kind, validate_premise_ast};
 use crate::synthesis::synthesize_transform;
+use crate::vcs::{is_protected_workspace_path, open_dir_path_nofollow, open_file_at_nofollow};
 use crate::{PremiseRule, validate_patch_with_rules};
 
 const GIT_TIMEOUT_MS: u64 = 5_000;
 const RG_TIMEOUT_MS: u64 = 8_000;
 const MAX_SEARCH_MATCHES: usize = 500;
+const MAX_WORKSPACE_READ_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitFileStatus {
@@ -450,10 +452,88 @@ fn git_bin() -> Result<PathBuf, String> {
 }
 
 fn validate_rel_path(rel_path: &str) -> Result<&str, String> {
-    if rel_path.is_empty() || rel_path.starts_with('/') || rel_path.contains("..") {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\0')
+        || rel_path.contains("..")
+    {
         return Err(format!("invalid workspace relative path: {rel_path}"));
     }
+    let rel = Path::new(rel_path);
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("invalid workspace relative path: {rel_path}"));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!("invalid workspace relative path: {rel_path}"));
+    }
+    if is_protected_workspace_path(rel, false) || is_protected_workspace_path(rel, true) {
+        return Err(format!(
+            "POLICY_BLOCKED: secret or protected workspace path rejected: {rel_path}"
+        ));
+    }
     Ok(rel_path)
+}
+
+/// Opens a workspace regular file through a verified no-follow parent dirfd and
+/// bounds the size before any read is performed.
+fn open_confined_workspace_file(
+    canon_root: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, fs::File, fs::Metadata), String> {
+    let clean = validate_rel_path(rel_path)?;
+    let abs = canon_root.join(clean);
+    let parent = abs
+        .parent()
+        .ok_or_else(|| format!("POLICY_BLOCKED: path has no parent: {rel_path}"))?;
+    let name = abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("POLICY_BLOCKED: invalid file name: {rel_path}"))?;
+    let parent_fd = open_dir_path_nofollow(parent)
+        .map_err(|e| format!("POLICY_BLOCKED: unsafe parent path for '{rel_path}': {e}"))?;
+    let file = open_file_at_nofollow(&parent_fd, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+        .map_err(|e| format!("POLICY_BLOCKED: unsafe file '{rel_path}': {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("POLICY_BLOCKED: stat failed for '{rel_path}': {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "POLICY_BLOCKED: '{rel_path}' is not a regular file"
+        ));
+    }
+    if meta.len() > MAX_WORKSPACE_READ_BYTES as u64 {
+        return Err(format!(
+            "POLICY_BLOCKED: '{rel_path}' exceeds {} byte workspace read cap",
+            MAX_WORKSPACE_READ_BYTES
+        ));
+    }
+    Ok((abs, file, meta))
+}
+
+fn read_confined_workspace_file(
+    canon_root: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, Vec<u8>), String> {
+    let (abs, mut file, meta) = open_confined_workspace_file(canon_root, rel_path)?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_WORKSPACE_READ_BYTES as u64) as usize);
+    let mut limited = (&mut file).take((MAX_WORKSPACE_READ_BYTES as u64) + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("POLICY_BLOCKED: bounded read failed for '{rel_path}': {e}"))?;
+    if bytes.len() > MAX_WORKSPACE_READ_BYTES {
+        return Err(format!(
+            "POLICY_BLOCKED: '{rel_path}' exceeds {} byte workspace read cap",
+            MAX_WORKSPACE_READ_BYTES
+        ));
+    }
+    Ok((abs, bytes))
 }
 
 fn repo_toplevel(workspace_root: &Path) -> Result<Option<PathBuf>, String> {
@@ -616,10 +696,10 @@ pub fn git_diff_hunks(
     }
     let text = String::from_utf8_lossy(&out);
     if text.trim().is_empty() && !staged {
-        // Check if untracked text file cleanly
-        let abs = root.join(rel);
-        if abs.is_file()
-            && let Ok(bytes) = fs::read(&abs)
+        // Check if untracked text file cleanly (confined no-follow bounded read).
+        let root_canon = fs::canonicalize(&root)
+            .map_err(|e| format!("POLICY_BLOCKED: invalid repo root: {e}"))?;
+        if let Ok((abs, bytes)) = read_confined_workspace_file(&root_canon, rel)
             && !matches!(classify_file_kind(&abs, &bytes), "binary" | "image" | "pdf" | "media" | "mesh3d")
             && let Ok(content) = std::str::from_utf8(&bytes)
         {
@@ -1200,6 +1280,8 @@ pub fn workspace_search(
             workspace_root.display()
         ));
     }
+    let root_canon = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("POLICY_BLOCKED: invalid workspace root: {e}"))?;
 
     if let Some(rg_bin) = find_local_bin(&["rg"]) {
         let mut args = vec![
@@ -1214,6 +1296,44 @@ pub fn workspace_search(
             "--glob".into(),
             "!node_modules/**".into(),
         ];
+        for pat in [
+            "!.wright/**",
+            "!.ssh/**",
+            "!.gnupg/**",
+            "!.aws/**",
+            "!.kube/**",
+            "!.docker/**",
+            "!.gemini/**",
+            "!.agents/**",
+            "!.local/**",
+            "!.config/**",
+            "!.cache/**",
+            "!.env",
+            "!.env.*",
+            "!.secrets",
+            "!.secrets.*",
+            "!auth.json",
+            "!.npmrc",
+            "!.pypirc",
+            "!.git-credentials",
+            "!.netrc",
+            "!id_rsa",
+            "!id_ed25519",
+            "!id_ecdsa",
+            "!id_dsa",
+            "!credentials",
+            "!credentials.*",
+            "!.kubeconfig",
+            "!*.key",
+            "!*.pem",
+            "!*.p12",
+            "!*.pfx",
+            "!*.gpg",
+            "!*.kdbx",
+        ] {
+            args.push("--glob".into());
+            args.push(pat.into());
+        }
         if !regex {
             args.push("--fixed-strings".into());
         }
@@ -1237,6 +1357,7 @@ pub fn workspace_search(
         {
             let text = String::from_utf8_lossy(&out);
             let mut matches = Vec::new();
+            let mut path_cache: BTreeMap<String, bool> = BTreeMap::new();
             for line in text.lines() {
                 if matches.len() >= MAX_SEARCH_MATCHES {
                     break;
@@ -1251,6 +1372,15 @@ pub fn workspace_search(
                     })
                     .unwrap_or_default();
                 let clean_path = path.strip_prefix("./").unwrap_or(&path).to_string();
+                if clean_path.is_empty() {
+                    continue;
+                }
+                let allowed = *path_cache
+                    .entry(clean_path.clone())
+                    .or_insert_with(|| open_confined_workspace_file(&root_canon, &clean_path).is_ok());
+                if !allowed {
+                    continue;
+                }
                 let line_num = json_find_u32(line, "line_number").unwrap_or(1);
                 let line_text = line
                     .find("\"lines\":{\"text\":")
@@ -1266,35 +1396,51 @@ pub fn workspace_search(
                 } else {
                     (0, 0)
                 };
-                if !clean_path.is_empty() {
-                    matches.push(SearchMatch {
-                        file: clean_path,
-                        line: line_num,
-                        col: m_start + 1,
-                        line_text,
-                        match_start: m_start,
-                        match_end: m_end,
-                    });
-                }
+                matches.push(SearchMatch {
+                    file: clean_path,
+                    line: line_num,
+                    col: m_start + 1,
+                    line_text,
+                    match_start: m_start,
+                    match_end: m_end,
+                });
             }
             return Ok(matches);
         }
     }
 
     // Bounded native walker fallback if `rg` unavailable
-    let mut stack = vec![workspace_root.to_path_buf()];
+    let mut stack = vec![root_canon.clone()];
     let mut files = Vec::new();
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
-            let p = entry.path();
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if name.starts_with('.') || matches!(name, "target" | "build" | "node_modules") {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
                 continue;
             }
-            if p.is_dir() {
+            let p = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || matches!(name.as_ref(), "target" | "build" | "node_modules") {
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(&root_canon) else {
+                continue;
+            };
+            if ft.is_dir() {
+                if is_protected_workspace_path(rel, true)
+                    || crate::workspace_scan::is_hard_excluded_rel(rel, true)
+                {
+                    continue;
+                }
                 stack.push(p);
-            } else if p.is_file() {
+            } else if ft.is_file() {
+                if is_protected_workspace_path(rel, false)
+                    || crate::workspace_scan::is_hard_excluded_rel(rel, false)
+                {
+                    continue;
+                }
                 files.push(p);
             }
         }
@@ -1306,9 +1452,15 @@ pub fn workspace_search(
         if matches.len() >= MAX_SEARCH_MATCHES {
             break;
         }
-        let Ok(bytes) = fs::read(&p) else { continue };
+        let Ok(rel_path) = p.strip_prefix(&root_canon) else {
+            continue;
+        };
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        let Ok((abs, bytes)) = read_confined_workspace_file(&root_canon, &rel) else {
+            continue;
+        };
         if matches!(
-            classify_file_kind(&p, &bytes),
+            classify_file_kind(&abs, &bytes),
             "binary" | "image" | "pdf" | "media" | "mesh3d"
         ) {
             continue;
@@ -1316,11 +1468,6 @@ pub fn workspace_search(
         let Ok(content) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        let rel = p
-            .strip_prefix(workspace_root)
-            .unwrap_or(&p)
-            .to_string_lossy()
-            .replace('\\', "/");
         for (idx, raw_line) in content.lines().enumerate() {
             if matches.len() >= MAX_SEARCH_MATCHES {
                 break;
@@ -1446,8 +1593,10 @@ pub fn workspace_replace_quarantine(
     if query.is_empty() {
         return Err("search query cannot be empty".into());
     }
+    let root_canon = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("POLICY_BLOCKED: invalid workspace root: {e}"))?;
     let target_files: Vec<String> = if selected_files.is_empty() {
-        let hits = workspace_search(workspace_root, query, regex, case_sensitive, "")?;
+        let hits = workspace_search(&root_canon, query, regex, case_sensitive, "")?;
         let uniq: BTreeSet<String> = hits.into_iter().map(|m| m.file).collect();
         uniq.into_iter().collect()
     } else {
@@ -1464,8 +1613,7 @@ pub fn workspace_replace_quarantine(
         let Ok(clean_rel) = validate_rel_path(rel) else {
             continue;
         };
-        let abs = workspace_root.join(clean_rel);
-        let Ok(raw_bytes) = fs::read(&abs) else {
+        let Ok((abs, raw_bytes)) = read_confined_workspace_file(&root_canon, clean_rel) else {
             continue;
         };
         if matches!(
@@ -1479,7 +1627,7 @@ pub fn workspace_replace_quarantine(
         };
 
         let rg_spans = if regex {
-            collect_rg_line_spans(workspace_root, clean_rel, query, case_sensitive)
+            collect_rg_line_spans(&root_canon, clean_rel, query, case_sensitive)
         } else {
             BTreeMap::new()
         };
@@ -1529,7 +1677,7 @@ pub fn workspace_replace_quarantine(
         total_replacements += file_hits;
 
         let patch = synthesize_transform(
-            Some(workspace_root),
+            Some(&root_canon),
             clean_rel,
             "apply_candidate",
             None,

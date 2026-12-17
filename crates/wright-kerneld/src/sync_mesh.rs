@@ -201,6 +201,12 @@ impl Stream for Mesh {
     }
 }
 
+/// Explicitly provision the sealed delta-journal mesh store in `<root>/.wright`.
+/// Runtime reads and writes never create this store implicitly.
+pub fn initialize_sync_mesh_store(root: &Path) -> Result<(), SyncError> {
+    sealed::provision_journal_named(root, Mesh::NAME).map_err(SyncError::from)
+}
+
 impl SignedDeltaEnvelope {
     fn record(&self, edit: journal::Edit<'_,Mesh>, action:&str) -> Result<(),Error> {
         edit.append(action, &[&self.delta_id, &self.peer_id, self.kind.as_str(),
@@ -363,6 +369,7 @@ mod tests {
     #[test]
     fn mesh_airgap_reconnect_conflict_and_replay() -> Result<(),SyncError> {
         let root = sealed::scratch();
+        initialize_sync_mesh_store(&root)?;
         let m = SyncMeshManager::new();
         for state in [AirGappedStateA,PeeredMeshStateB] {
             assert_eq!(SyncState::parse(state.as_str()),Some(state));
@@ -394,6 +401,7 @@ mod tests {
     #[test]
     fn rejected_raw_bytes_never_enter_history() -> Result<(),SyncError> {
         let root=sealed::scratch();
+        initialize_sync_mesh_store(&root)?;
         let m=SyncMeshManager::new();
         m.register_peer(&root,peer())?;
         let forbidden = [
@@ -419,6 +427,8 @@ mod tests {
     fn mesh_channel_authentication_and_peer_revocation() -> Result<(),SyncError> {
         let a=sealed::scratch();
         let b=sealed::scratch();
+        initialize_sync_mesh_store(&a)?;
+        initialize_sync_mesh_store(&b)?;
         let source=SyncMeshManager::new().with_channel_key([7;32])?;
         let sink=SyncMeshManager::new().with_channel_key([7;32])?;
         source.register_peer(&a,peer())?;
@@ -455,6 +465,7 @@ mod tests {
     #[test]
     fn mesh_tampering_and_orphan_anchor_block_reads_and_writes() -> Result<(),Box<dyn std::error::Error>> {
         let root=sealed::scratch();
+        initialize_sync_mesh_store(&root)?;
         let m=SyncMeshManager::new();
         m.register_peer(&root,peer())?;
         m.set_state(&root,PeeredMeshStateB)?;

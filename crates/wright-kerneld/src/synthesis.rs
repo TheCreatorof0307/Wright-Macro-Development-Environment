@@ -1308,8 +1308,33 @@ struct SockFprog {
     filter: *const SockFilter,
 }
 
-/// Installs fail-closed `PR_SET_NO_NEW_PRIVS` + x86_64 cBPF `seccomp` filter blocking all socket/network syscalls.
-unsafe fn install_strict_plugin_seccomp() -> i32 {
+// Network-only deny list for external synthesis plugins. `SYS_openat2` is intentionally
+// absent (default-allow profile): C2 dirfd-relative path resolution must not silently EPERM.
+// io_uring setup/enter/register are denied too because io_uring can submit IORING_OP_SOCKET
+// in kernel context and would otherwise bypass the network syscall filters above.
+const STRICT_PLUGIN_BLOCKED_NRS: [u32; 16] = [
+    libc::SYS_socket as u32,
+    libc::SYS_connect as u32,
+    libc::SYS_bind as u32,
+    libc::SYS_listen as u32,
+    libc::SYS_accept as u32,
+    libc::SYS_accept4 as u32,
+    libc::SYS_sendto as u32,
+    libc::SYS_recvfrom as u32,
+    libc::SYS_sendmsg as u32,
+    libc::SYS_recvmsg as u32,
+    libc::SYS_setsockopt as u32,
+    libc::SYS_getsockopt as u32,
+    libc::SYS_shutdown as u32,
+    libc::SYS_io_uring_setup as u32,
+    libc::SYS_io_uring_enter as u32,
+    libc::SYS_io_uring_register as u32,
+];
+const STRICT_PLUGIN_BPF_LEN: usize = 5 + STRICT_PLUGIN_BLOCKED_NRS.len() + 2;
+
+/// Builds the x86_64 cBPF program for `install_strict_plugin_seccomp` on the stack so it
+/// remains allocation-free and async-signal-safe when installed from `pre_exec`.
+fn build_strict_plugin_seccomp_program() -> [SockFilter; STRICT_PLUGIN_BPF_LEN] {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JEQ_K: u16 = 0x15;
     const BPF_JMP_JGE_K: u16 = 0x35;
@@ -1318,32 +1343,15 @@ unsafe fn install_strict_plugin_seccomp() -> i32 {
     const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
-    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
-    const PR_SET_SECCOMP: libc::c_int = 22;
-    const SECCOMP_MODE_FILTER: libc::c_int = 2;
+    const DENY_IDX: usize = 5 + STRICT_PLUGIN_BLOCKED_NRS.len();
+    const ALLOW_IDX: usize = DENY_IDX + 1;
 
-    const BLOCKED_NRS: [u32; 13] = [
-        libc::SYS_socket as u32,
-        libc::SYS_connect as u32,
-        libc::SYS_bind as u32,
-        libc::SYS_listen as u32,
-        libc::SYS_accept as u32,
-        libc::SYS_accept4 as u32,
-        libc::SYS_sendto as u32,
-        libc::SYS_recvfrom as u32,
-        libc::SYS_sendmsg as u32,
-        libc::SYS_recvmsg as u32,
-        libc::SYS_setsockopt as u32,
-        libc::SYS_getsockopt as u32,
-        libc::SYS_shutdown as u32,
-    ];
-
-    let mut prog_insns: [SockFilter; 20] = [SockFilter {
+    let mut prog_insns = [SockFilter {
         code: BPF_RET_K,
         jt: 0,
         jf: 0,
         k: SECCOMP_RET_ALLOW,
-    }; 20];
+    }; STRICT_PLUGIN_BPF_LEN];
     // 0: load arch (offset 4)
     prog_insns[0] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 };
     // 1: require AUDIT_ARCH_X86_64 -> skip deny at idx 2
@@ -1352,24 +1360,40 @@ unsafe fn install_strict_plugin_seccomp() -> i32 {
     prog_insns[2] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
     // 3: load syscall nr (offset 0)
     prog_insns[3] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 };
-    // 4: deny x32 ABI (__X32_SYSCALL_BIT = 0x4000_0000) and high-bit syscalls -> deny at idx 18
-    prog_insns[4] = SockFilter { code: BPF_JMP_JGE_K, jt: 13, jf: 0, k: X32_SYSCALL_BIT };
-
-    // 5..=17: match any blocked network syscall -> jump to deny at idx 18
-    for (i, &nr) in BLOCKED_NRS.iter().enumerate() {
-        let is_last = i == BLOCKED_NRS.len() - 1;
-        prog_insns[5 + i] = SockFilter {
+    // 4: deny x32 ABI (__X32_SYSCALL_BIT = 0x4000_0000) and high-bit syscalls -> DENY
+    prog_insns[4] = SockFilter {
+        code: BPF_JMP_JGE_K,
+        jt: (DENY_IDX - 5) as u8,
+        jf: 0,
+        k: X32_SYSCALL_BIT,
+    };
+    // 5..: match any blocked network/io_uring syscall -> jump to DENY
+    for (i, &nr) in STRICT_PLUGIN_BLOCKED_NRS.iter().enumerate() {
+        let cur = 5 + i;
+        let is_last = i + 1 == STRICT_PLUGIN_BLOCKED_NRS.len();
+        prog_insns[cur] = SockFilter {
             code: BPF_JMP_JEQ_K,
-            jt: (BLOCKED_NRS.len() - 1 - i) as u8,
+            jt: (DENY_IDX - (cur + 1)) as u8,
             jf: if is_last { 1 } else { 0 },
             k: nr,
         };
     }
-    // 18: deny with EPERM
-    prog_insns[18] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
-    // 19: allow remaining non-network syscalls
-    prog_insns[19] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
+    // DENY_IDX (default deny for matched network/io_uring syscalls) -> EPERM
+    prog_insns[DENY_IDX] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
+    // ALLOW_IDX: allow remaining syscalls (including SYS_openat2 / open / openat / read / write)
+    prog_insns[ALLOW_IDX] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
+    prog_insns
+}
 
+/// Installs fail-closed `PR_SET_NO_NEW_PRIVS` + x86_64 cBPF `seccomp` filter blocking all
+/// socket/network syscalls and io_uring while leaving `SYS_openat2` permitted for C2 path
+/// resolution confinement.
+unsafe fn install_strict_plugin_seccomp() -> i32 {
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+    const PR_SET_SECCOMP: libc::c_int = 22;
+    const SECCOMP_MODE_FILTER: libc::c_int = 2;
+
+    let prog_insns = build_strict_plugin_seccomp_program();
     let prog = SockFprog {
         len: prog_insns.len() as u16,
         filter: prog_insns.as_ptr(),
@@ -1497,11 +1521,18 @@ struct CWrightPluginVTable {
 
 type CEntryFn = unsafe extern "C" fn() -> *const CWrightPluginVTable;
 
-/// Installs a second, stricter x86_64 cBPF `seccomp` filter INSIDE `--internal-plugin-worker`
-/// right AFTER `dlopen`/`dlsym` succeeds and BEFORE invoking any third-party plugin code.
-/// Enforces the C ABI `"plugins never write directly"` invariant at the Linux kernel level by
-/// returning `EPERM` on process creation/exec, filesystem mutation syscalls, and write-mode `open`/`openat`.
-unsafe fn install_so_worker_post_dlopen_seccomp() -> i32 {
+/// Builds the second, stricter x86_64 cBPF `seccomp` program installed INSIDE
+/// `--internal-plugin-worker` BEFORE `dlopen` (so even malicious ELF constructors cannot write
+/// to disk or spawn processes). Enforces the C ABI `"plugins never write directly"` invariant
+/// by returning `EPERM` on process creation/exec, filesystem mutation syscalls, and
+/// write-mode `open`/`openat`.
+///
+/// `SYS_openat2` stays unconditionally denied: classic cBPF cannot dereference the
+/// pointer-referenced `struct open_how` to inspect its flags, so a write-mode mask is
+/// impossible here. Read-only path resolution uses `open`/`openat` (flag-masked below) or
+/// runs in the default-allow strict-plugin profile (`install_strict_plugin_seccomp`), which
+/// explicitly permits `SYS_openat2` for C2 path-resolution confinement.
+fn build_so_worker_post_dlopen_seccomp_program() -> Vec<SockFilter> {
     const BPF_LD_W_ABS: u16 = 0x20;
     const BPF_JMP_JEQ_K: u16 = 0x15;
     const BPF_JMP_JGE_K: u16 = 0x35;
@@ -1511,9 +1542,6 @@ unsafe fn install_so_worker_post_dlopen_seccomp() -> i32 {
     const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
-    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
-    const PR_SET_SECCOMP: libc::c_int = 22;
-    const SECCOMP_MODE_FILTER: libc::c_int = 2;
     const WRITE_OPEN_FLAGS: u32 = (libc::O_WRONLY
         | libc::O_RDWR
         | libc::O_CREAT
@@ -1545,6 +1573,7 @@ unsafe fn install_so_worker_post_dlopen_seccomp() -> i32 {
         libc::SYS_symlink as u32,
         libc::SYS_symlinkat as u32,
         libc::SYS_creat as u32,
+        // Fail-closed: open_how.flags cannot be inspected by classic cBPF.
         libc::SYS_openat2 as u32,
         libc::SYS_io_uring_setup as u32,
         libc::SYS_io_uring_enter as u32,
@@ -1563,16 +1592,17 @@ unsafe fn install_so_worker_post_dlopen_seccomp() -> i32 {
     // 3: load syscall nr
     insns.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 });
 
-    // Placeholders for exact jump calculation:
-    // Layout after idx 3:
-    //   [4 .. 4 + N): check each nr in BLOCKED_MUTATING_NRS -> if eq jump to DENY
-    //   [4 + N]: if nr == SYS_open -> jt=0 (check args[1]), jf=2 (skip to openat check)
-    //   [5 + N]: load args[1] (offset 24)
-    //   [6 + N]: JSET WRITE_OPEN_FLAGS -> jt=4 (DENY), jf=5 (ALLOW)
-    //   [7 + N]: if nr == SYS_openat -> jt=0 (check args[2]), jf=3 (ALLOW)
-    //   [8 + N]: load args[2] (offset 32)
-    //   [9 + N]: JSET WRITE_OPEN_FLAGS -> jt=1 (DENY), jf=2 (ALLOW)
-    //   [10 + N]: ALLOW (fallthrough for openat check? Wait: let's place DENY at 10+N, ALLOW at 11+N!)
+    // Exact layout after idx 3:
+    //   idx 4: deny x32/high-bit syscall numbers -> DENY
+    //   idx 5..5+N: each nr in BLOCKED_MUTATING_NRS -> DENY
+    //   idx 5+N: if nr == SYS_open -> jt=0 (load args[1]), jf=2 (openat check)
+    //   idx 6+N: load args[1] (offset 24)
+    //   idx 7+N: JSET WRITE_OPEN_FLAGS -> jt=3 (DENY), jf=4 (ALLOW)
+    //   idx 8+N: if nr == SYS_openat -> jt=0 (load args[2]), jf=3 (ALLOW)
+    //   idx 9+N: load args[2] (offset 32)
+    //   idx 10+N: JSET WRITE_OPEN_FLAGS -> jt=0 (DENY), jf=1 (ALLOW)
+    //   idx 11+N: DENY (EPERM)
+    //   idx 12+N: ALLOW
     let n = BLOCKED_MUTATING_NRS.len();
     let deny_idx = 5 + n + 6; // 11 + n
     let allow_idx = deny_idx + 1; // 12 + n
@@ -1590,25 +1620,35 @@ unsafe fn install_so_worker_post_dlopen_seccomp() -> i32 {
         let jt = (deny_idx - (cur + 1)) as u8;
         insns.push(SockFilter { code: BPF_JMP_JEQ_K, jt, jf: 0, k: nr });
     }
-    // Check SYS_open (idx = 4 + n)
+    // Check SYS_open (idx = 5 + n)
     insns.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 2, k: libc::SYS_open as u32 });
-    // idx = 5 + n: load open flags (args[1], offset 24)
+    // idx = 6 + n: load open flags (args[1], offset 24)
     insns.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 24 });
-    // idx = 6 + n: if flags & WRITE_OPEN_FLAGS != 0 -> DENY (cur+1 = 7+n, deny = 10+n => jt = 3); else ALLOW (allow = 11+n => jf = 4)
+    // idx = 7 + n: if flags & WRITE_OPEN_FLAGS != 0 -> DENY (jt=3); else ALLOW (jf=4)
     insns.push(SockFilter { code: BPF_JMP_JSET_K, jt: 3, jf: 4, k: WRITE_OPEN_FLAGS });
-    // Check SYS_openat (idx = 7 + n)
+    // Check SYS_openat (idx = 8 + n)
     insns.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 3, k: libc::SYS_openat as u32 });
-    // idx = 8 + n: load openat flags (args[2], offset 32)
+    // idx = 9 + n: load openat flags (args[2], offset 32)
     insns.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 32 });
-    // idx = 9 + n: if flags & WRITE_OPEN_FLAGS != 0 -> DENY (cur+1 = 10+n => jt = 0); else ALLOW (jf = 1)
+    // idx = 10 + n: if flags & WRITE_OPEN_FLAGS != 0 -> DENY (jt=0); else ALLOW (jf=1)
     insns.push(SockFilter { code: BPF_JMP_JSET_K, jt: 0, jf: 1, k: WRITE_OPEN_FLAGS });
-    // idx = 10 + n (deny_idx)
+    // idx = 11 + n (deny_idx)
     debug_assert_eq!(insns.len(), deny_idx);
     insns.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
-    // idx = 11 + n (allow_idx)
+    // idx = 12 + n (allow_idx)
     debug_assert_eq!(insns.len(), allow_idx);
     insns.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
+    insns
+}
 
+/// Installs the pre-dlopen write/exec confinement program before loading any third-party
+/// shared object, so ELF constructors run already confined.
+unsafe fn install_so_worker_post_dlopen_seccomp() -> i32 {
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+    const PR_SET_SECCOMP: libc::c_int = 22;
+    const SECCOMP_MODE_FILTER: libc::c_int = 2;
+
+    let insns = build_so_worker_post_dlopen_seccomp_program();
     let prog = SockFprog {
         len: insns.len() as u16,
         filter: insns.as_ptr(),
@@ -2058,14 +2098,43 @@ mod tests {
         fs::write(
             &c_src,
             r#"
+#define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+struct wright_open_how {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+
+static int probe_openat2_allowed(void) {
+    struct wright_open_how how;
+    memset(&how, 0, sizeof(how));
+    int fd = (int)syscall(SYS_openat2, AT_FDCWD, "/dev/null", &how, sizeof(how));
+    if (fd < 0) {
+        printf("OPENAT2_BLOCKED errno=%d (%s)\n", errno, strerror(errno));
+        return 1;
+    }
+    close(fd);
+    printf("OPENAT2_ALLOWED\n");
+    return 0;
+}
 
 int main(void) {
+    // The network-only plugin profile must leave SYS_openat2 allowed for C2 path confinement.
+    if (probe_openat2_allowed() != 0) {
+        return 2;
+    }
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         printf("NET_BLOCKED socket errno=%d (%s)\n", errno, strerror(errno));
@@ -2127,6 +2196,11 @@ int main(void) {
         )
         .unwrap();
         assert!(rep.ok && rep.seccomp_enforced && rep.network_blocked, "{rep:?}");
+        assert!(
+            rep.stdout.contains("OPENAT2_ALLOWED"),
+            "strict plugin seccomp must allow SYS_openat2 (C2 path confinement): {}",
+            rep.stdout
+        );
         assert!(
             rep.stdout.contains("NET_BLOCKED") && rep.stdout.contains("Operation not permitted"),
             "stdout: {}",
@@ -2255,5 +2329,212 @@ int main(void) {
         );
         // Leaf parity with integrity.rs: x86_64 SysV `long double` is 16-byte Float(128), not f64.
         assert_eq!(parse_c_abi_type("long double"), SynthAbiType::Float(128));
+    }
+
+    #[derive(Clone, Copy)]
+    struct SeccompEvalInput {
+        arch: u32,
+        nr: u32,
+        args: [u64; 6],
+    }
+
+    fn eval_seccomp_program(prog: &[SockFilter], input: &SeccompEvalInput) -> u32 {
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        const BPF_JMP_JGE_K: u16 = 0x35;
+        const BPF_JMP_JSET_K: u16 = 0x45;
+        const BPF_RET_K: u16 = 0x06;
+        let mut a: u32 = 0;
+        let mut pc: usize = 0;
+        for _ in 0..1024 {
+            assert!(pc < prog.len(), "BPF pc out of bounds: {pc}");
+            let ins = prog[pc];
+            match ins.code {
+                BPF_LD_W_ABS => {
+                    a = match ins.k {
+                        0 => input.nr,
+                        4 => input.arch,
+                        off if off >= 16 && (off - 16) % 8 == 0 => {
+                            let idx = ((off - 16) / 8) as usize;
+                            assert!(idx < input.args.len(), "BPF arg load index out of range: {idx}");
+                            input.args[idx] as u32
+                        }
+                        other => panic!("unsupported BPF load offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    let cond = a == ins.k;
+                    pc += 1 + if cond { ins.jt as usize } else { ins.jf as usize };
+                }
+                BPF_JMP_JGE_K => {
+                    let cond = a >= ins.k;
+                    pc += 1 + if cond { ins.jt as usize } else { ins.jf as usize };
+                }
+                BPF_JMP_JSET_K => {
+                    let cond = (a & ins.k) != 0;
+                    pc += 1 + if cond { ins.jt as usize } else { ins.jf as usize };
+                }
+                BPF_RET_K => return ins.k,
+                other => panic!("unsupported BPF opcode {other:#x}"),
+            }
+        }
+        panic!("BPF program did not terminate");
+    }
+
+    #[test]
+    fn test_r10_seccomp_profiles_openat2_and_write_flag_masks() {
+        const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        const RET_ALLOW: u32 = 0x7FFF_0000;
+        const RET_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+
+        let make = |nr: i64, args: [u64; 6]| SeccompEvalInput {
+            arch: AUDIT_ARCH_X86_64,
+            nr: nr as u32,
+            args,
+        };
+
+        // 1. External plugin network profile: default allow, so SYS_openat2 for C2 path
+        // resolution must not be denied; network + io_uring are blocked.
+        let strict = build_strict_plugin_seccomp_program();
+        assert_eq!(
+            eval_seccomp_program(&strict, &make(libc::SYS_openat2, [0; 6])),
+            RET_ALLOW,
+            "SYS_openat2 must be allowed by strict plugin network profile"
+        );
+        assert_eq!(eval_seccomp_program(&strict, &make(libc::SYS_open, [0; 6])), RET_ALLOW);
+        assert_eq!(eval_seccomp_program(&strict, &make(libc::SYS_openat, [0; 6])), RET_ALLOW);
+        assert_eq!(eval_seccomp_program(&strict, &make(libc::SYS_read, [0; 6])), RET_ALLOW);
+        for &nr in &STRICT_PLUGIN_BLOCKED_NRS {
+            let input = SeccompEvalInput {
+                arch: AUDIT_ARCH_X86_64,
+                nr,
+                args: [0; 6],
+            };
+            assert_eq!(eval_seccomp_program(&strict, &input), RET_EPERM, "strict nr {nr}");
+        }
+        assert_eq!(
+            eval_seccomp_program(
+                &strict,
+                &make(((libc::SYS_openat2 as u32) | X32_SYSCALL_BIT) as i64, [0; 6])
+            ),
+            RET_EPERM
+        );
+        assert_eq!(
+            eval_seccomp_program(
+                &strict,
+                &SeccompEvalInput {
+                    arch: 0xdead_beef,
+                    nr: libc::SYS_openat2 as u32,
+                    args: [0; 6],
+                }
+            ),
+            RET_EPERM
+        );
+
+        // 2. Internal .so plugin post-dlopen profile: open/openat write-flag masks stay
+        // enforced and SYS_openat2 remains fail-closed (cBPF cannot inspect open_how).
+        let worker = build_so_worker_post_dlopen_seccomp_program();
+        assert_eq!(
+            eval_seccomp_program(&worker, &make(libc::SYS_openat2, [0; 6])),
+            RET_EPERM,
+            "SYS_openat2 must remain denied in write-confined .so worker"
+        );
+        for flag in [
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_CREAT,
+            libc::O_TRUNC,
+            libc::O_APPEND,
+        ] {
+            let open_write = SeccompEvalInput {
+                arch: AUDIT_ARCH_X86_64,
+                nr: libc::SYS_open as u32,
+                args: [0, flag as u64, 0, 0, 0, 0],
+            };
+            assert_eq!(
+                eval_seccomp_program(&worker, &open_write),
+                RET_EPERM,
+                "open write flag {flag:#x} must be denied"
+            );
+            let openat_write = SeccompEvalInput {
+                arch: AUDIT_ARCH_X86_64,
+                nr: libc::SYS_openat as u32,
+                args: [0, 0, flag as u64, 0, 0, 0],
+            };
+            assert_eq!(
+                eval_seccomp_program(&worker, &openat_write),
+                RET_EPERM,
+                "openat write flag {flag:#x} must be denied"
+            );
+        }
+        assert_eq!(
+            eval_seccomp_program(
+                &worker,
+                &make(libc::SYS_open, [0, libc::O_RDONLY as u64, 0, 0, 0, 0])
+            ),
+            RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_program(
+                &worker,
+                &make(
+                    libc::SYS_open,
+                    [0, (libc::O_RDONLY | libc::O_CLOEXEC) as u64, 0, 0, 0, 0]
+                )
+            ),
+            RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_program(
+                &worker,
+                &make(libc::SYS_openat, [0, 0, libc::O_RDONLY as u64, 0, 0, 0])
+            ),
+            RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_program(
+                &worker,
+                &make(
+                    libc::SYS_openat,
+                    [0, 0, (libc::O_RDONLY | libc::O_DIRECTORY) as u64, 0, 0, 0]
+                )
+            ),
+            RET_ALLOW
+        );
+        for nr in [
+            libc::SYS_execve,
+            libc::SYS_fork,
+            libc::SYS_unlinkat,
+            libc::SYS_io_uring_setup,
+            libc::SYS_renameat2,
+        ] {
+            assert_eq!(
+                eval_seccomp_program(&worker, &make(nr, [0; 6])),
+                RET_EPERM,
+                "worker nr {nr} must be denied"
+            );
+        }
+        assert_eq!(eval_seccomp_program(&worker, &make(libc::SYS_read, [0; 6])), RET_ALLOW);
+        assert_eq!(eval_seccomp_program(&worker, &make(libc::SYS_write, [0; 6])), RET_ALLOW);
+        assert_eq!(
+            eval_seccomp_program(
+                &worker,
+                &SeccompEvalInput {
+                    arch: 0,
+                    nr: libc::SYS_read as u32,
+                    args: [0; 6],
+                }
+            ),
+            RET_EPERM
+        );
+        assert_eq!(
+            eval_seccomp_program(
+                &worker,
+                &make(((libc::SYS_read as u32) | X32_SYSCALL_BIT) as i64, [0; 6])
+            ),
+            RET_EPERM
+        );
     }
 }

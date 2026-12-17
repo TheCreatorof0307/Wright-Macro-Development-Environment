@@ -4,18 +4,137 @@
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QFontMetricsF>
+#include <QHash>
+#include <QImage>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWheelEvent>
 
+#include <zlib.h>
+
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstring>
+#include <limits>
 
 namespace wright::term {
 
 namespace {
+
+constexpr std::size_t kMaxApcBytes = 24u * 1024u * 1024u;
+constexpr std::size_t kMaxDcsBytes = 4096u;
+constexpr int kMaxKittyImageDim = 8192;
+constexpr std::size_t kMaxKittyImageBytes = 16u * 1024u * 1024u;
+constexpr std::size_t kMaxKittyTotalBytes = 48u * 1024u * 1024u;
+constexpr std::size_t kMaxKittyImages = 64u;
+constexpr std::size_t kMaxKittyPlacements = 256u;
+constexpr int kMaxPlacementCells = 4096;
+constexpr qsizetype kMaxPasteSignalBytes = 256 * 1024;
+constexpr double kScrollAnimMs = 140.0;
+
+bool inCodePointRange(char32_t cp, uint32_t lo, uint32_t hi) noexcept {
+    return static_cast<uint32_t>(cp) >= lo && static_cast<uint32_t>(cp) <= hi;
+}
+
+bool isWideCodePoint(char32_t cp) noexcept {
+    if (cp < 0x1100) return false;
+    // East Asian Wide / Fullwidth (UAX #11 W/F ranges).
+    if (inCodePointRange(cp, 0x1100, 0x115F)) return true;
+    if (cp == 0x2329 || cp == 0x232A) return true;
+    if (inCodePointRange(cp, 0x2E80, 0x303E)) return true;
+    if (inCodePointRange(cp, 0x3041, 0x33FF)) return true;
+    if (inCodePointRange(cp, 0x3400, 0x4DBF)) return true;
+    if (inCodePointRange(cp, 0x4E00, 0x9FFF)) return true;
+    if (inCodePointRange(cp, 0xA000, 0xA4CF)) return true;
+    if (inCodePointRange(cp, 0xA960, 0xA97F)) return true;
+    if (inCodePointRange(cp, 0xAC00, 0xD7A3)) return true;
+    if (inCodePointRange(cp, 0xF900, 0xFAFF)) return true;
+    if (inCodePointRange(cp, 0xFE10, 0xFE19)) return true;
+    if (inCodePointRange(cp, 0xFE30, 0xFE6F)) return true;
+    if (inCodePointRange(cp, 0xFF00, 0xFF60)) return true;
+    if (inCodePointRange(cp, 0xFFE0, 0xFFE6)) return true;
+    if (inCodePointRange(cp, 0x20000, 0x3FFFD)) return true;
+    // Emoji / pictograph blocks.
+    if (inCodePointRange(cp, 0x1F000, 0x1FAFF)) return true;
+    // Emoji-presentation symbols outside the supplementary blocks.
+    if (inCodePointRange(cp, 0x231A, 0x231B) || inCodePointRange(cp, 0x23E9, 0x23EC) ||
+        cp == 0x23F0 || cp == 0x23F3 || inCodePointRange(cp, 0x25FD, 0x25FE) ||
+        inCodePointRange(cp, 0x2614, 0x2615) || inCodePointRange(cp, 0x2648, 0x2653) ||
+        cp == 0x267F || cp == 0x2693 || cp == 0x26A1 ||
+        inCodePointRange(cp, 0x26AA, 0x26AB) || inCodePointRange(cp, 0x26BD, 0x26BE) ||
+        inCodePointRange(cp, 0x26C4, 0x26C5) || cp == 0x26CE || cp == 0x26D4 ||
+        cp == 0x26EA || inCodePointRange(cp, 0x26F2, 0x26F3) || cp == 0x26F5 ||
+        cp == 0x26FA || cp == 0x26FD || cp == 0x2705 || inCodePointRange(cp, 0x270A, 0x270B) ||
+        cp == 0x2728 || cp == 0x274C || cp == 0x274E || inCodePointRange(cp, 0x2753, 0x2755) ||
+        cp == 0x2757 || inCodePointRange(cp, 0x2795, 0x2797) || cp == 0x27B0 ||
+        cp == 0x27BF || inCodePointRange(cp, 0x2B1B, 0x2B1C) || cp == 0x2B50 ||
+        cp == 0x2B55) {
+        return true;
+    }
+    return false;
+}
+
+int clusterWidthSpan(const char32_t* codepoints, std::size_t count) noexcept {
+    if (codepoints == nullptr || count == 0) return 0;
+    std::size_t first = 0;
+    while (first < count &&
+           (isGraphemeExtend(codepoints[first]) || codepoints[first] == 0x200D)) {
+        ++first;
+    }
+    if (first >= count) return 0;
+    const char32_t base = codepoints[first];
+    int width = codePointCellWidth(base);
+    if (width <= 0) width = 1;
+    bool hasVs16 = false;
+    bool hasZwj = false;
+    bool hasWideMember = (width == 2);
+    for (std::size_t i = first + 1; i < count; ++i) {
+        const char32_t cp = codepoints[i];
+        if (cp == 0xFE0F) hasVs16 = true;
+        if (cp == 0x200D) hasZwj = true;
+        if (isWideCodePoint(cp)) hasWideMember = true;
+    }
+    if (hasVs16 && width < 2) width = 2;
+    if (hasZwj && hasWideMember) width = 2;
+    if (width > 2) width = 2;
+    if (width < 0) width = 0;
+    return width;
+}
+
+QString gridCellGraphemeQString(const GridCell& cell) {
+    QString out;
+    if ((cell.flags & kCellFlagContinuation) != 0) {
+        out.append(QLatin1Char(' '));
+        return out;
+    }
+    if (cell.ch != 0) {
+        out.append(QString::fromUcs4(&cell.ch, 1));
+    }
+    const std::size_t extraCount = static_cast<std::size_t>(cell.clusterLen);
+    for (std::size_t i = 0; i < extraCount && i < cell.extra.size(); ++i) {
+        const char32_t cp = cell.extra[i];
+        if (cp != 0) {
+            out.append(QString::fromUcs4(&cp, 1));
+        }
+    }
+    return out;
+}
+
+int gridCellClusterWidth(const GridCell& cell) noexcept {
+    if ((cell.flags & kCellFlagContinuation) != 0) return 0;
+    char32_t cps[kMaxGraphemeCodepoints];
+    std::size_t count = 0;
+    if (cell.ch != 0) cps[count++] = cell.ch;
+    const std::size_t extraCount =
+        std::min<std::size_t>(static_cast<std::size_t>(cell.clusterLen), cell.extra.size());
+    for (std::size_t i = 0; i < extraCount && count < kMaxGraphemeCodepoints; ++i) {
+        cps[count++] = cell.extra[i];
+    }
+    return clusterWidthSpan(cps, count);
+}
 
 constexpr std::array<uint32_t, 16> kAnsi16Rgb = {
     0x111827, 0xEF4444, 0x22C55E, 0xF59E0B,
@@ -56,21 +175,84 @@ std::vector<int> splitCsiParams(const QString& raw, bool& outPrivate, char32_t& 
     return out;
 }
 
+bool pngDimensions(const QByteArray& data, int& outW, int& outH) {
+    if (data.size() < 24) return false;
+    static constexpr unsigned char kSig[8] = {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
+    };
+    for (int i = 0; i < 8; ++i) {
+        if (static_cast<unsigned char>(data.at(i)) != kSig[static_cast<std::size_t>(i)]) {
+            return false;
+        }
+    }
+    if (data.mid(12, 4) != QByteArrayLiteral("IHDR")) return false;
+    auto be32 = [&data](int off) -> quint32 {
+        return (static_cast<quint32>(static_cast<unsigned char>(data.at(off))) << 24)
+             | (static_cast<quint32>(static_cast<unsigned char>(data.at(off + 1))) << 16)
+             | (static_cast<quint32>(static_cast<unsigned char>(data.at(off + 2))) << 8)
+             | static_cast<quint32>(static_cast<unsigned char>(data.at(off + 3)));
+    };
+    const quint32 w = be32(16);
+    const quint32 h = be32(20);
+    if (w == 0u || h == 0u ||
+        w > static_cast<quint32>(kMaxKittyImageDim) ||
+        h > static_cast<quint32>(kMaxKittyImageDim)) {
+        return false;
+    }
+    outW = static_cast<int>(w);
+    outH = static_cast<int>(h);
+    return true;
+}
+
 }  // namespace
 
+int codePointCellWidth(char32_t cp) noexcept {
+    if (cp == 0 || cp < 0x20 || inCodePointRange(cp, 0x7F, 0x9F)) return 0;
+    if (cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0xFEFF) return 0;
+    if (inCodePointRange(cp, 0x200E, 0x200F) || inCodePointRange(cp, 0x202A, 0x202E) ||
+        inCodePointRange(cp, 0x2060, 0x2064) || inCodePointRange(cp, 0x2066, 0x206F)) {
+        return 0;
+    }
+    if (isVariationSelector(cp)) return 0;
+    if (isGraphemeExtend(cp)) return 0;
+    if (cp == 0x00AD) return 0;  // soft hyphen
+    if (inCodePointRange(cp, 0x1160, 0x11FF)) return 0;  // Hangul Jamo medial/final
+    return isWideCodePoint(cp) ? 2 : 1;
+}
+
+bool isVariationSelector(char32_t cp) noexcept {
+    return inCodePointRange(cp, 0xFE00, 0xFE0F) || inCodePointRange(cp, 0xE0100, 0xE01EF);
+}
+
+bool isRegionalIndicator(char32_t cp) noexcept {
+    return inCodePointRange(cp, 0x1F1E6, 0x1F1FF);
+}
+
+bool isGraphemeExtend(char32_t cp) noexcept {
+    if (cp == 0 || cp == 0x200D) return false;
+    if (cp == 0x200C) return true;  // ZWNJ extends the cluster
+    if (isVariationSelector(cp)) return true;
+    if (inCodePointRange(cp, 0x1F3FB, 0x1F3FF)) return true;  // emoji skin-tone modifiers
+    if (inCodePointRange(cp, 0xE0020, 0xE007F)) return true;  // emoji tag characters
+    if (inCodePointRange(cp, 0x0300, 0x036F)) return true;
+    if (inCodePointRange(cp, 0x1AB0, 0x1AFF)) return true;
+    if (inCodePointRange(cp, 0x1DC0, 0x1DFF)) return true;
+    if (inCodePointRange(cp, 0x20D0, 0x20FF)) return true;
+    if (inCodePointRange(cp, 0xFE20, 0xFE2F)) return true;
+    return QChar::isMark(cp);
+}
+
+int graphemeClusterCellWidth(const std::vector<char32_t>& codepoints) noexcept {
+    if (codepoints.empty()) return 0;
+    return clusterWidthSpan(codepoints.data(), codepoints.size());
+}
+
 WrightTerminalWidget::WrightTerminalWidget(QWidget* parent)
-    : QWidget(parent) {
+    : QWidget(parent),
+      framePacer_(this) {
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_OpaquePaintEvent);
     setMouseTracking(true);
-    paintTimer_.setSingleShot(true);
-    paintTimer_.setInterval(8);
-    connect(&paintTimer_, &QTimer::timeout, this, [this]() {
-        if (paintDirty_) {
-            paintDirty_ = false;
-            update();
-        }
-    });
 
     font_ = QFont(QStringLiteral("JetBrains Mono"), fontPt_);
     font_.setStyleHint(QFont::Monospace);
@@ -96,11 +278,11 @@ void WrightTerminalWidget::updateMetrics() {
     ascent_ = fm.ascent() + 1.0;
 }
 
-TermCell WrightTerminalWidget::blankCell() const {
-    TermCell c;
+GridCell WrightTerminalWidget::blankCell() const {
+    GridCell c;
     c.ch = U' ';
-    c.fg = curFg_;
-    c.bg = curBg_;
+    c.fg = curFg_.rgba();
+    c.bg = curBg_.rgba();
     c.attrs = AttrNone;
     return c;
 }
@@ -120,24 +302,34 @@ QColor WrightTerminalWidget::resolve256Color(int idx) const {
     return QColor(gray, gray, gray);
 }
 
+void WrightTerminalWidget::invalidateGraphemeState() {
+    lastGraphemeValid_ = false;
+    lastGraphemeRow_ = -1;
+    lastGraphemeCol_ = -1;
+    zwjPending_ = false;
+}
+
 void WrightTerminalWidget::resizeGrid(uint16_t newCols, uint16_t newRows) {
     if (newCols == cols_ && newRows == rows_) return;
-    newCols = std::max<uint16_t>(20, newCols);
-    newRows = std::max<uint16_t>(8, newRows);
+    newCols = static_cast<uint16_t>(
+        std::max(kTerminalMinCols, static_cast<int>(newCols)));
+    newRows = static_cast<uint16_t>(
+        std::max(kTerminalMinRows, static_cast<int>(newRows)));
 
-    auto rebuild = [&](std::vector<TermCell>& grid) {
-        std::vector<TermCell> next(static_cast<std::size_t>(newRows) * newCols);
+    auto rebuild = [&](std::vector<GridCell>& grid) {
+        std::vector<GridCell> next(static_cast<std::size_t>(newRows) * newCols);
+        const QRgb fg = defaultFg_.rgba();
+        const QRgb bg = defaultBg_.rgba();
         for (auto& c : next) {
-            c.fg = defaultFg_;
-            c.bg = defaultBg_;
+            c.fg = fg;
+            c.bg = bg;
         }
         const int copyR = std::min<int>(rows_, newRows);
         const int copyC = std::min<int>(cols_, newCols);
         for (int r = 0; r < copyR; ++r) {
-            for (int c = 0; c < copyC; ++c) {
-                next[static_cast<std::size_t>(r) * newCols + c] =
-                    grid[static_cast<std::size_t>(r) * cols_ + c];
-            }
+            std::memcpy(next.data() + static_cast<std::size_t>(r) * newCols,
+                        grid.data() + static_cast<std::size_t>(r) * cols_,
+                        static_cast<std::size_t>(copyC) * sizeof(GridCell));
         }
         grid = std::move(next);
     };
@@ -152,12 +344,46 @@ void WrightTerminalWidget::resizeGrid(uint16_t newCols, uint16_t newRows) {
     scrollBottom_ = static_cast<int>(rows_) - 1;
     wrapPending_ = false;
     hasSelection_ = false;
+    invalidateGraphemeState();
     emit gridResized(cols_, rows_);
 }
 
 void WrightTerminalWidget::feedRawBytes(const QByteArray& bytes) {
     if (bytes.isEmpty()) return;
-    for (unsigned char ub : bytes) {
+
+    QElapsedTimer parseTimer;
+    parseTimer.start();
+
+    const char* const data = bytes.constData();
+    const std::size_t n = static_cast<std::size_t>(bytes.size());
+    std::size_t i = 0;
+
+    while (i < n) {
+        if (utf8Need_ == 0 && parseState_ == ParseState::Normal) {
+            const unsigned char first = static_cast<unsigned char>(data[i]);
+            if (first >= 0x20u && first <= 0x7Eu) {
+                std::size_t j = i + 1;
+                while (j < n) {
+                    const unsigned char c = static_cast<unsigned char>(data[j]);
+                    if (c < 0x20u || c > 0x7Eu) break;
+                    ++j;
+                }
+                ingestPrintableAscii(data + i, j - i);
+                i = j;
+                continue;
+            }
+        }
+
+        const unsigned char ub = static_cast<unsigned char>(data[i]);
+        ++i;
+
+        if (utf8Need_ == 0 && ub == 0x9Cu &&
+            (parseState_ == ParseState::Apc || parseState_ == ParseState::ApcEsc ||
+             parseState_ == ParseState::Dcs || parseState_ == ParseState::DcsEsc)) {
+            processCodePoint(0x9C);
+            continue;
+        }
+
         if (utf8Need_ > 0) {
             if ((ub & 0xC0u) == 0x80u) {
                 utf8Code_ = (utf8Code_ << 6) | (ub & 0x3Fu);
@@ -193,16 +419,120 @@ void WrightTerminalWidget::feedRawBytes(const QByteArray& bytes) {
             processCodePoint(0xFFFD);
         }
     }
-    if (scrollOffset_ > 0 && !altScreen_) {
-        scrollOffset_ = std::min<int>(scrollOffset_, static_cast<int>(scrollback_.size()));
+
+    if (!altScreen_) {
+        const double maxOff = static_cast<double>(scrollback_.size());
+        scrollTarget_ = std::clamp(scrollTarget_, 0.0, maxOff);
+        scrollPos_ = std::clamp(scrollPos_, 0.0, maxOff);
+        scrollOffset_ = std::clamp(scrollOffset_, 0, static_cast<int>(scrollback_.size()));
     }
-    schedulePaint();
+
+    lastParseMs_ = static_cast<double>(parseTimer.nsecsElapsed()) / 1'000'000.0;
+    bytesIngested_ += static_cast<quint64>(bytes.size());
+    schedulePaint(false);
+
+    if (!pendingReply_.isEmpty()) {
+        QByteArray reply;
+        reply.swap(pendingReply_);
+        emit bytesInput(reply);
+    }
 }
 
-void WrightTerminalWidget::schedulePaint() {
-    paintDirty_ = true;
-    if (!paintTimer_.isActive()) {
-        paintTimer_.start();
+void WrightTerminalWidget::ingestPrintableAscii(const char* data, std::size_t len) {
+    if (len == 0) return;
+    if (curRow_ < 0 || curRow_ >= static_cast<int>(rows_) ||
+        curCol_ < 0 || curCol_ >= static_cast<int>(cols_)) {
+        for (std::size_t k = 0; k < len; ++k) {
+            putChar(static_cast<char32_t>(static_cast<unsigned char>(data[k])));
+        }
+        return;
+    }
+    zwjPending_ = false;
+    if (wrapPending_) {
+        curCol_ = 0;
+        lineFeed();
+    }
+
+    std::size_t k = 0;
+    auto& grid = activeGrid();
+    const QRgb fgRgb = curFg_.rgba();
+    const QRgb bgRgb = curBg_.rgba();
+    const uint8_t attrs = curAttrs_;
+    while (k < len) {
+        if (wrapPending_) {
+            curCol_ = 0;
+            lineFeed();
+        }
+        const int row = curRow_;
+        const int startCol = curCol_;
+        const int avail = static_cast<int>(cols_) - startCol;
+        if (row < 0 || row >= static_cast<int>(rows_) || startCol < 0 || avail <= 0) {
+            for (; k < len; ++k) {
+                putChar(static_cast<char32_t>(static_cast<unsigned char>(data[k])));
+            }
+            return;
+        }
+        const std::size_t chunk = std::min<std::size_t>(
+            len - k, static_cast<std::size_t>(avail));
+        GridCell* const rowCells =
+            grid.data() + static_cast<std::size_t>(row) * cols_;
+        for (std::size_t t = 0; t < chunk; ++t) {
+            const int col = startCol + static_cast<int>(t);
+            GridCell& cell = rowCells[static_cast<std::size_t>(col)];
+            if ((cell.flags & (kCellFlagWideLead | kCellFlagContinuation)) != 0) {
+                clearWidePairAt(row, col);
+            }
+            cell.ch = static_cast<char32_t>(static_cast<unsigned char>(data[k + t]));
+            cell.fg = fgRgb;
+            cell.bg = bgRgb;
+            cell.attrs = attrs;
+            cell.flags = 0;
+            cell.clusterLen = 0;
+        }
+        lastGraphemeRow_ = row;
+        lastGraphemeCol_ = startCol + static_cast<int>(chunk) - 1;
+        lastGraphemeValid_ = true;
+        zwjPending_ = false;
+        k += chunk;
+        const int endCol = startCol + static_cast<int>(chunk);
+        if (endCol >= static_cast<int>(cols_)) {
+            curCol_ = static_cast<int>(cols_) - 1;
+            wrapPending_ = true;
+        } else {
+            curCol_ = endCol;
+            wrapPending_ = false;
+        }
+    }
+}
+
+void WrightTerminalWidget::schedulePaint(bool urgent) {
+    paintNeeded_ = true;
+    requestFrame(urgent);
+}
+
+void WrightTerminalWidget::requestFrame(bool urgent) {
+    if (framePending_) {
+        if (!urgent) return;
+        framePacer_.cancel();
+    }
+    framePending_ = true;
+    framePacer_.schedule([this]() { onFrame(); }, urgent);
+}
+
+void WrightTerminalWidget::onFrame() {
+    framePending_ = false;
+    bool needPaint = paintNeeded_;
+    paintNeeded_ = false;
+    const int oldOffset = scrollOffset_;
+    const bool continueAnim = scrollAnimating_ ? advanceScrollAnimation() : false;
+    if (scrollOffset_ != oldOffset) {
+        needPaint = true;
+    }
+    if (needPaint) {
+        update();
+    }
+    if (continueAnim) {
+        requestFrame(false);
     }
 }
 
@@ -210,30 +540,36 @@ void WrightTerminalWidget::processCodePoint(char32_t cp) {
     switch (parseState_) {
         case ParseState::Normal:
             if (cp == 0x1B) {
+                invalidateGraphemeState();
                 parseState_ = ParseState::Esc;
                 return;
             }
             if (cp == U'\r') {
+                invalidateGraphemeState();
                 curCol_ = 0;
                 wrapPending_ = false;
                 return;
             }
             if (cp == U'\n' || cp == 0x0B || cp == 0x0C) {
+                invalidateGraphemeState();
                 lineFeed();
                 return;
             }
             if (cp == U'\b' || cp == 0x7F) {
+                invalidateGraphemeState();
                 if (curCol_ > 0) --curCol_;
                 wrapPending_ = false;
                 return;
             }
             if (cp == U'\t') {
+                invalidateGraphemeState();
                 int nextTab = ((curCol_ / 8) + 1) * 8;
                 curCol_ = std::min<int>(nextTab, static_cast<int>(cols_) - 1);
                 wrapPending_ = false;
                 return;
             }
             if (cp < 0x20) {
+                invalidateGraphemeState();
                 return;  // Ignore BEL/NUL/SO/SI control bytes cleanly
             }
             putChar(cp);
@@ -246,6 +582,14 @@ void WrightTerminalWidget::processCodePoint(char32_t cp) {
             } else if (cp == U']') {
                 oscBuf_.clear();
                 parseState_ = ParseState::Osc;
+            } else if (cp == U'_') {
+                apcBuf_.clear();
+                apcOverflow_ = false;
+                parseState_ = ParseState::Apc;
+            } else if (cp == U'P') {
+                dcsBuf_.clear();
+                dcsOverflow_ = false;
+                parseState_ = ParseState::Dcs;
             } else if (cp == U'(' || cp == U')' || cp == U'*' || cp == U'+') {
                 parseState_ = ParseState::Charset;
             } else if (cp == U'7') {
@@ -298,6 +642,12 @@ void WrightTerminalWidget::processCodePoint(char32_t cp) {
                 parseState_ = ParseState::Normal;
             } else if (cp == 0x1B) {
                 parseState_ = ParseState::OscEsc;
+            } else if (cp == 0x9C) {
+                if (oscBuf_.startsWith(QStringLiteral("0;")) || oscBuf_.startsWith(QStringLiteral("2;"))) {
+                    termTitle_ = oscBuf_.mid(2);
+                    emit titleChanged(termTitle_);
+                }
+                parseState_ = ParseState::Normal;
             } else if (oscBuf_.size() < 512) {
                 oscBuf_.append(QChar(static_cast<char16_t>(cp)));
             }
@@ -312,32 +662,325 @@ void WrightTerminalWidget::processCodePoint(char32_t cp) {
             }
             parseState_ = ParseState::Normal;
             return;
+
+        case ParseState::Apc:
+            if (cp == 0x1B) {
+                parseState_ = ParseState::ApcEsc;
+            } else if (cp == 0x9C) {
+                finishApc();
+                parseState_ = ParseState::Normal;
+            } else if (!apcOverflow_) {
+                if (cp <= 0x7F) {
+                    if (apcBuf_.size() >= static_cast<qsizetype>(kMaxApcBytes)) {
+                        apcBuf_.clear();
+                        apcOverflow_ = true;
+                    } else {
+                        apcBuf_.append(static_cast<char>(cp));
+                    }
+                } else {
+                    apcBuf_.clear();
+                    apcOverflow_ = true;
+                }
+            }
+            return;
+
+        case ParseState::ApcEsc:
+            if (cp == U'\\') {
+                finishApc();
+                parseState_ = ParseState::Normal;
+            } else if (cp == 0x1B) {
+                // Repeated ESC while waiting for ST stays in the APC terminator.
+            } else if (cp == 0x9C) {
+                finishApc();
+                parseState_ = ParseState::Normal;
+            } else {
+                apcBuf_.clear();
+                apcOverflow_ = false;
+                parseState_ = ParseState::Esc;
+                processCodePoint(cp);
+            }
+            return;
+
+        case ParseState::Dcs:
+            if (cp == 0x1B) {
+                parseState_ = ParseState::DcsEsc;
+            } else if (cp == 0x9C) {
+                finishDcs();
+                parseState_ = ParseState::Normal;
+            } else if (!dcsOverflow_) {
+                if (dcsBuf_.size() >= static_cast<qsizetype>(kMaxDcsBytes)) {
+                    dcsBuf_.clear();
+                    dcsOverflow_ = true;
+                } else if (cp <= 0x7F) {
+                    dcsBuf_.append(static_cast<char>(cp));
+                }
+            }
+            return;
+
+        case ParseState::DcsEsc:
+            if (cp == U'\\' || cp == 0x9C) {
+                finishDcs();
+                parseState_ = ParseState::Normal;
+            } else if (cp == 0x1B) {
+                // Repeated ESC while waiting for ST stays in the DCS terminator.
+            } else {
+                dcsBuf_.clear();
+                dcsOverflow_ = false;
+                parseState_ = ParseState::Esc;
+                processCodePoint(cp);
+            }
+            return;
     }
 }
 
 void WrightTerminalWidget::putChar(char32_t cp) {
+    const bool isZwj = (cp == 0x200D);
+    const bool isExtend = isGraphemeExtend(cp);
+    auto& grid = activeGrid();
+    if (lastGraphemeValid_ && lastGraphemeRow_ >= 0 && lastGraphemeRow_ < static_cast<int>(rows_) &&
+        lastGraphemeCol_ >= 0 && lastGraphemeCol_ < static_cast<int>(cols_)) {
+        GridCell& base = grid[static_cast<std::size_t>(lastGraphemeRow_) * cols_ +
+                              static_cast<std::size_t>(lastGraphemeCol_)];
+        const bool baseValid = (base.flags & kCellFlagContinuation) == 0;
+        const bool baseIsRegional = isRegionalIndicator(base.ch) && base.clusterLen == 0;
+        const bool attach = baseValid &&
+            (isExtend || isZwj || zwjPending_ || (isRegionalIndicator(cp) && baseIsRegional));
+        if (attach) {
+            bool appended = false;
+            const std::size_t clusterCount = static_cast<std::size_t>(base.clusterLen) + 1;
+            if (clusterCount < kMaxGraphemeCodepoints &&
+                static_cast<std::size_t>(base.clusterLen) < base.extra.size()) {
+                base.extra[static_cast<std::size_t>(base.clusterLen)] = cp;
+                ++base.clusterLen;
+                appended = true;
+            }
+            const int newWidth = gridCellClusterWidth(base);
+            if (newWidth == 2 && (base.flags & kCellFlagWideLead) == 0) {
+                if (!widenLastGraphemeCell(lastGraphemeRow_, lastGraphemeCol_)) {
+                    // Widening is impossible at this position (right edge or
+                    // detached cursor): roll back the appended code point so
+                    // cluster width and cell flags stay consistent.
+                    if (appended && base.clusterLen > 0) {
+                        --base.clusterLen;
+                        base.extra[static_cast<std::size_t>(base.clusterLen)] = 0;
+                    }
+                    appended = false;
+                }
+            }
+            if (isZwj) {
+                zwjPending_ = appended;
+            } else {
+                zwjPending_ = false;
+            }
+            return;
+        }
+    }
+    if (isExtend || isZwj) {
+        // Zero-width code point without a preceding base cell: discard cleanly.
+        zwjPending_ = false;
+        return;
+    }
+    zwjPending_ = false;
+    const int width = codePointCellWidth(cp);
+    if (width <= 0) {
+        return;
+    }
     if (wrapPending_) {
         curCol_ = 0;
         lineFeed();
     }
-    auto& grid = activeGrid();
-    const std::size_t idx = static_cast<std::size_t>(curRow_) * cols_ + static_cast<std::size_t>(curCol_);
-    if (idx < grid.size()) {
-        grid[idx].ch = cp;
-        grid[idx].fg = curFg_;
-        grid[idx].bg = curBg_;
-        grid[idx].attrs = curAttrs_;
+    if (width == 2 && curCol_ >= static_cast<int>(cols_) - 1) {
+        // A wide glyph needs two adjacent columns; wrap to the next line if
+        // only one column remains in the row.
+        if (curCol_ == static_cast<int>(cols_) - 1 && curRow_ >= 0 &&
+            curRow_ < static_cast<int>(rows_)) {
+            clearWidePairAt(curRow_, curCol_);
+            GridCell& tail = grid[static_cast<std::size_t>(curRow_) * cols_ +
+                                  static_cast<std::size_t>(curCol_)];
+            tail.ch = U' ';
+            tail.fg = curFg_.rgba();
+            tail.bg = curBg_.rgba();
+            tail.attrs = curAttrs_;
+            tail.flags = 0;
+            tail.clusterLen = 0;
+        }
+        curCol_ = 0;
+        lineFeed();
     }
-    if (curCol_ + 1 >= static_cast<int>(cols_)) {
+    curRow_ = std::clamp(curRow_, 0, static_cast<int>(rows_) - 1);
+    curCol_ = std::clamp(curCol_, 0, static_cast<int>(cols_) - 1);
+    const int row = curRow_;
+    const int col = curCol_;
+    const std::size_t idx = static_cast<std::size_t>(row) * cols_ + static_cast<std::size_t>(col);
+    if (idx >= grid.size()) {
+        return;
+    }
+    clearWidePairAt(row, col);
+    if (width == 2 && col + 1 < static_cast<int>(cols_)) {
+        clearWidePairAt(row, col + 1);
+    }
+    GridCell& cell = grid[idx];
+    cell.ch = cp;
+    cell.fg = curFg_.rgba();
+    cell.bg = curBg_.rgba();
+    cell.attrs = curAttrs_;
+    cell.clusterLen = 0;
+    cell.flags = (width == 2) ? kCellFlagWideLead : 0;
+    if (width == 2 && col + 1 < static_cast<int>(cols_)) {
+        GridCell& cont = grid[idx + 1];
+        cont.ch = U' ';
+        cont.fg = cell.fg;
+        cont.bg = cell.bg;
+        cont.attrs = cell.attrs;
+        cont.clusterLen = 0;
+        cont.flags = kCellFlagContinuation;
+    }
+    const int nextCol = col + width;
+    if (nextCol >= static_cast<int>(cols_)) {
+        curCol_ = static_cast<int>(cols_) - 1;
         wrapPending_ = true;
     } else {
-        ++curCol_;
+        curCol_ = nextCol;
         wrapPending_ = false;
     }
+    lastGraphemeRow_ = row;
+    lastGraphemeCol_ = col;
+    lastGraphemeValid_ = true;
+    zwjPending_ = false;
+}
+
+void WrightTerminalWidget::clearWidePairAt(int row, int col) {
+    if (row < 0 || row >= static_cast<int>(rows_) || col < 0 ||
+        col >= static_cast<int>(cols_)) {
+        return;
+    }
+    auto& grid = activeGrid();
+    const std::size_t idx =
+        static_cast<std::size_t>(row) * cols_ + static_cast<std::size_t>(col);
+    if (idx >= grid.size()) return;
+    GridCell& cell = grid[idx];
+    const bool isLead = (cell.flags & kCellFlagWideLead) != 0;
+    const bool isCont = (cell.flags & kCellFlagContinuation) != 0;
+    if (isLead) {
+        if (col + 1 < static_cast<int>(cols_)) {
+            GridCell& partner = grid[idx + 1];
+            if ((partner.flags & kCellFlagContinuation) != 0) {
+                partner.flags =
+                    static_cast<uint8_t>(partner.flags & ~kCellFlagContinuation);
+                partner.ch = U' ';
+                partner.clusterLen = 0;
+            }
+        }
+        cell.flags = static_cast<uint8_t>(cell.flags & ~kCellFlagWideLead);
+    }
+    if (isCont) {
+        cell.flags = static_cast<uint8_t>(cell.flags & ~kCellFlagContinuation);
+        cell.ch = U' ';
+        cell.clusterLen = 0;
+        if (col > 0) {
+            GridCell& partner = grid[idx - 1];
+            if ((partner.flags & kCellFlagWideLead) != 0) {
+                partner.flags =
+                    static_cast<uint8_t>(partner.flags & ~kCellFlagWideLead);
+                partner.ch = U' ';
+                partner.clusterLen = 0;
+            }
+        }
+    }
+}
+
+bool WrightTerminalWidget::widenLastGraphemeCell(int row, int col) {
+    auto& grid = activeGrid();
+    if (row < 0 || row >= static_cast<int>(rows_) || col < 0 ||
+        col >= static_cast<int>(cols_)) {
+        return false;
+    }
+    const std::size_t idx =
+        static_cast<std::size_t>(row) * cols_ + static_cast<std::size_t>(col);
+    if (idx >= grid.size()) return false;
+    GridCell& base = grid[idx];
+    if ((base.flags & kCellFlagContinuation) != 0) return false;
+    if ((base.flags & kCellFlagWideLead) != 0) return true;
+    if (!(lastGraphemeRow_ == row && lastGraphemeCol_ == col && curRow_ == row)) {
+        return false;
+    }
+
+    // Normal expansion: cursor is immediately after the base cell.
+    if (!wrapPending_ && curCol_ == col + 1 && col + 1 < static_cast<int>(cols_)) {
+        clearWidePairAt(row, col + 1);
+        GridCell& cont = grid[idx + 1];
+        base.flags |= kCellFlagWideLead;
+        cont.ch = U' ';
+        cont.fg = base.fg;
+        cont.bg = base.bg;
+        cont.attrs = base.attrs;
+        cont.clusterLen = 0;
+        cont.flags = kCellFlagContinuation;
+        const int nextCol = col + 2;
+        if (nextCol >= static_cast<int>(cols_)) {
+            curCol_ = static_cast<int>(cols_) - 1;
+            wrapPending_ = true;
+        } else {
+            curCol_ = nextCol;
+            wrapPending_ = false;
+        }
+        return true;
+    }
+
+    // Right-edge expansion: the base was written in the final column and the
+    // cursor is held at the wrap point. Move the complete cluster to the next
+    // line as a proper wide pair instead of leaving width/flag disagreement.
+    if (col == static_cast<int>(cols_) - 1 && wrapPending_ && curCol_ == col) {
+        GridCell moved = base;
+        moved.flags = 0;
+        GridCell& old = grid[idx];
+        old.ch = U' ';
+        old.fg = curFg_.rgba();
+        old.bg = curBg_.rgba();
+        old.attrs = curAttrs_;
+        old.clusterLen = 0;
+        old.flags = 0;
+
+        curCol_ = 0;
+        lineFeed();
+        const int newRow = std::clamp(curRow_, 0, static_cast<int>(rows_) - 1);
+        const int newCol = 0;
+        const std::size_t newIdx =
+            static_cast<std::size_t>(newRow) * cols_ + static_cast<std::size_t>(newCol);
+        if (newIdx + 1 >= grid.size()) return false;
+        clearWidePairAt(newRow, newCol);
+        clearWidePairAt(newRow, newCol + 1);
+        GridCell& lead = grid[newIdx];
+        lead = moved;
+        lead.flags = kCellFlagWideLead;
+        GridCell& cont = grid[newIdx + 1];
+        cont.ch = U' ';
+        cont.fg = lead.fg;
+        cont.bg = lead.bg;
+        cont.attrs = lead.attrs;
+        cont.clusterLen = 0;
+        cont.flags = kCellFlagContinuation;
+
+        curRow_ = newRow;
+        const int nextCol = newCol + 2;
+        if (nextCol >= static_cast<int>(cols_)) {
+            curCol_ = static_cast<int>(cols_) - 1;
+            wrapPending_ = true;
+        } else {
+            curCol_ = nextCol;
+            wrapPending_ = false;
+        }
+        lastGraphemeRow_ = newRow;
+        lastGraphemeCol_ = newCol;
+        lastGraphemeValid_ = true;
+        return true;
+    }
+    return false;
 }
 
 void WrightTerminalWidget::lineFeed() {
     wrapPending_ = false;
+    invalidateGraphemeState();
     if (curRow_ == scrollBottom_) {
         scrollUpRegion(scrollTop_, scrollBottom_, 1);
     } else if (curRow_ + 1 < static_cast<int>(rows_)) {
@@ -347,6 +990,7 @@ void WrightTerminalWidget::lineFeed() {
 
 void WrightTerminalWidget::reverseIndex() {
     wrapPending_ = false;
+    invalidateGraphemeState();
     if (curRow_ == scrollTop_) {
         scrollDownRegion(scrollTop_, scrollBottom_, 1);
     } else if (curRow_ > 0) {
@@ -355,6 +999,7 @@ void WrightTerminalWidget::reverseIndex() {
 }
 
 void WrightTerminalWidget::scrollUpRegion(int top, int bottom, int n) {
+    invalidateGraphemeState();
     top = std::clamp(top, 0, static_cast<int>(rows_) - 1);
     bottom = std::clamp(bottom, top, static_cast<int>(rows_) - 1);
     n = std::clamp(n, 1, bottom - top + 1);
@@ -362,46 +1007,58 @@ void WrightTerminalWidget::scrollUpRegion(int top, int bottom, int n) {
 
     if (!altScreen_ && top == 0) {
         for (int i = 0; i < n; ++i) {
-            std::vector<TermCell> line(cols_);
-            for (int c = 0; c < static_cast<int>(cols_); ++c) {
-                line[static_cast<std::size_t>(c)] =
-                    grid[static_cast<std::size_t>(i) * cols_ + static_cast<std::size_t>(c)];
-            }
+            std::vector<GridCell> line;
             if (scrollback_.size() >= kMaxScrollback) {
+                line = std::move(scrollback_.front());
                 scrollback_.pop_front();
+                if (line.size() != cols_) line.resize(cols_);
+            } else {
+                line.resize(cols_);
             }
+            std::memcpy(line.data(),
+                        grid.data() + static_cast<std::size_t>(i) * cols_,
+                        static_cast<std::size_t>(cols_) * sizeof(GridCell));
             scrollback_.push_back(std::move(line));
         }
     }
 
-    for (int r = top; r <= bottom - n; ++r) {
-        for (int c = 0; c < static_cast<int>(cols_); ++c) {
-            grid[static_cast<std::size_t>(r) * cols_ + static_cast<std::size_t>(c)] =
-                grid[static_cast<std::size_t>(r + n) * cols_ + static_cast<std::size_t>(c)];
-        }
+    const int rowsToMove = bottom - n - top + 1;
+    if (rowsToMove > 0) {
+        std::memmove(grid.data() + static_cast<std::size_t>(top) * cols_,
+                     grid.data() + static_cast<std::size_t>(top + n) * cols_,
+                     static_cast<std::size_t>(rowsToMove) * cols_ * sizeof(GridCell));
     }
-    clearCells(bottom - n + 1, 0, bottom, static_cast<int>(cols_) - 1);
+    GridCell blank;
+    blank.fg = defaultFg_.rgba();
+    blank.bg = curBg_.rgba();
+    std::fill_n(grid.data() + static_cast<std::size_t>(bottom - n + 1) * cols_,
+                static_cast<std::size_t>(n) * cols_, blank);
 }
 
 void WrightTerminalWidget::scrollDownRegion(int top, int bottom, int n) {
+    invalidateGraphemeState();
     top = std::clamp(top, 0, static_cast<int>(rows_) - 1);
     bottom = std::clamp(bottom, top, static_cast<int>(rows_) - 1);
     n = std::clamp(n, 1, bottom - top + 1);
     auto& grid = activeGrid();
-    for (int r = bottom; r >= top + n; --r) {
-        for (int c = 0; c < static_cast<int>(cols_); ++c) {
-            grid[static_cast<std::size_t>(r) * cols_ + static_cast<std::size_t>(c)] =
-                grid[static_cast<std::size_t>(r - n) * cols_ + static_cast<std::size_t>(c)];
-        }
+    const int rowsToMove = bottom - n - top + 1;
+    if (rowsToMove > 0) {
+        std::memmove(grid.data() + static_cast<std::size_t>(top + n) * cols_,
+                     grid.data() + static_cast<std::size_t>(top) * cols_,
+                     static_cast<std::size_t>(rowsToMove) * cols_ * sizeof(GridCell));
     }
-    clearCells(top, 0, top + n - 1, static_cast<int>(cols_) - 1);
+    GridCell blank;
+    blank.fg = defaultFg_.rgba();
+    blank.bg = curBg_.rgba();
+    std::fill_n(grid.data() + static_cast<std::size_t>(top) * cols_,
+                static_cast<std::size_t>(n) * cols_, blank);
 }
 
 void WrightTerminalWidget::clearCells(int r0, int c0, int r1, int c1) {
     auto& grid = activeGrid();
-    TermCell blank;
-    blank.fg = defaultFg_;
-    blank.bg = curBg_;
+    GridCell blank;
+    blank.fg = defaultFg_.rgba();
+    blank.bg = curBg_.rgba();
     r0 = std::clamp(r0, 0, static_cast<int>(rows_) - 1);
     r1 = std::clamp(r1, 0, static_cast<int>(rows_) - 1);
     c0 = std::clamp(c0, 0, static_cast<int>(cols_) - 1);
@@ -409,8 +1066,11 @@ void WrightTerminalWidget::clearCells(int r0, int c0, int r1, int c1) {
     for (int r = r0; r <= r1; ++r) {
         const int cs = (r == r0) ? c0 : 0;
         const int ce = (r == r1) ? c1 : static_cast<int>(cols_) - 1;
-        for (int c = cs; c <= ce; ++c) {
-            grid[static_cast<std::size_t>(r) * cols_ + static_cast<std::size_t>(c)] = blank;
+        if (cs == 0 && ce == static_cast<int>(cols_) - 1) {
+            std::fill_n(grid.data() + static_cast<std::size_t>(r) * cols_, cols_, blank);
+        } else {
+            std::fill_n(grid.data() + static_cast<std::size_t>(r) * cols_ + static_cast<std::size_t>(cs),
+                        ce - cs + 1, blank);
         }
     }
 }
@@ -418,7 +1078,12 @@ void WrightTerminalWidget::clearCells(int r0, int c0, int r1, int c1) {
 void WrightTerminalWidget::enterAltScreen(bool enter) {
     if (enter == altScreen_) return;
     altScreen_ = enter;
+    invalidateGraphemeState();
+    scrollAnimating_ = false;
+    scrollPos_ = 0.0;
+    scrollTarget_ = 0.0;
     scrollOffset_ = 0;
+    clearPlacements();
     hasSelection_ = false;
     wrapPending_ = false;
     if (enter) {
@@ -432,6 +1097,7 @@ void WrightTerminalWidget::enterAltScreen(bool enter) {
 }
 
 void WrightTerminalWidget::dispatchCsi(char32_t finalCh) {
+    invalidateGraphemeState();
     bool isPrivate = false;
     char32_t inter = 0;
     const std::vector<int> params = splitCsiParams(csiBuf_, isPrivate, inter);
@@ -552,9 +1218,9 @@ void WrightTerminalWidget::dispatchCsi(char32_t finalCh) {
         case U'K': {
             const int mode = params.empty() ? 0 : params[0];
             auto& grid = activeGrid();
-            TermCell blank;
-            blank.fg = defaultFg_;
-            blank.bg = curBg_;
+            GridCell blank;
+            blank.fg = defaultFg_.rgba();
+            blank.bg = curBg_.rgba();
             const int cs = std::clamp((mode == 1 || mode == 2) ? 0 : curCol_, 0, maxCol);
             const int ce = std::clamp((mode == 0 || mode == 2) ? maxCol : curCol_, 0, maxCol);
             const std::size_t rowOff = static_cast<std::size_t>(curRow_) * cols_;
@@ -632,6 +1298,34 @@ void WrightTerminalWidget::dispatchCsi(char32_t finalCh) {
         case U'm':
             applySgr(params);
             break;
+        case U'c': {
+            if (csiBuf_.startsWith(QLatin1Char('>'))) {
+                queueReply(QByteArrayLiteral("\x1b[>1;10;0c"));
+            } else if (params.empty() || (params.size() == 1 && params[0] == 0)) {
+                // Primary DA1: VT220-class with no sixel (param 4 omitted).
+                queueReply(QByteArrayLiteral("\x1b[?62;22c"));
+            }
+            break;
+        }
+        case U'q':
+            if (csiBuf_.startsWith(QLatin1Char('>'))) {
+                queueReply(QByteArrayLiteral("\x1bP>|wright-sde(4.1.0)\x1b\\"));
+            }
+            break;
+        case U'n': {
+            const int mode = params.empty() ? 0 : params[0];
+            if (mode == 6) {
+                QByteArray reply("\x1b[", 2);
+                reply.append(QByteArray::number(curRow_ + 1));
+                reply.append(';');
+                reply.append(QByteArray::number(curCol_ + 1));
+                reply.append('R');
+                queueReply(reply);
+            } else if (mode == 5) {
+                queueReply(QByteArrayLiteral("\x1b[0n"));
+            }
+            break;
+        }
         default:
             break;
     }
@@ -699,19 +1393,31 @@ void WrightTerminalWidget::applySgr(const std::vector<int>& params) {
 }
 
 void WrightTerminalWidget::clearScreenAndScrollback() {
+    framePacer_.cancel();
+    framePending_ = false;
+    paintNeeded_ = false;
+    scrollAnimating_ = false;
+    scrollPos_ = 0.0;
+    scrollTarget_ = 0.0;
+    scrollOffset_ = 0;
+    clearPlacements();
     scrollback_.clear();
     primaryGrid_.assign(static_cast<std::size_t>(rows_) * cols_, blankCell());
     altGrid_.assign(static_cast<std::size_t>(rows_) * cols_, blankCell());
     curRow_ = 0;
     curCol_ = 0;
-    scrollOffset_ = 0;
     wrapPending_ = false;
+    invalidateGraphemeState();
     hasSelection_ = false;
     selecting_ = false;
     update();
 }
 
 void WrightTerminalWidget::resetTerminal() {
+    framePacer_.cancel();
+    framePending_ = false;
+    paintNeeded_ = false;
+    cancelScrollAnimation();
     curFg_ = defaultFg_;
     curBg_ = defaultBg_;
     curAttrs_ = AttrNone;
@@ -733,11 +1439,581 @@ void WrightTerminalWidget::resetTerminal() {
     parseState_ = ParseState::Normal;
     csiBuf_.clear();
     oscBuf_.clear();
+    apcBuf_.clear();
+    dcsBuf_.clear();
+    apcOverflow_ = false;
+    dcsOverflow_ = false;
+    upload_ = KittyUpload{};
+    clearImages();
+    clearPlacements();
     utf8Code_ = 0;
     utf8Min_ = 0;
     utf8Need_ = 0;
+    invalidateGraphemeState();
     lastDoubleClickTimer_.invalidate();
     clearScreenAndScrollback();
+}
+
+void WrightTerminalWidget::queueReply(const QByteArray& bytes) {
+    if (!bytes.isEmpty()) {
+        pendingReply_.append(bytes);
+    }
+}
+
+void WrightTerminalWidget::queueKittyResponse(
+    qint64 imageId,
+    bool hasImageId,
+    const QByteArray& status) {
+    QByteArray reply;
+    reply.reserve(16 + static_cast<int>(status.size()));
+    reply.append("\x1b_G", 3);
+    if (hasImageId) {
+        reply.append("i=", 2);
+        reply.append(QByteArray::number(static_cast<qlonglong>(imageId)));
+    }
+    reply.append(';');
+    reply.append(status);
+    reply.append("\x1b\\", 2);
+    pendingReply_.append(reply);
+}
+
+void WrightTerminalWidget::finishApc() {
+    if (!apcOverflow_) {
+        handleKittyApc();
+    }
+    apcBuf_.clear();
+    apcOverflow_ = false;
+}
+
+void WrightTerminalWidget::finishDcs() {
+    dcsBuf_.clear();
+    dcsOverflow_ = false;
+}
+
+void WrightTerminalWidget::clearPlacements() {
+    placements_.clear();
+}
+
+void WrightTerminalWidget::clearImages() {
+    images_.clear();
+    imageBytesTotal_ = 0;
+}
+
+void WrightTerminalWidget::removePlacementsForImage(qint64 imageId) {
+    for (auto it = placements_.begin(); it != placements_.end();) {
+        if (it->second.imageId == imageId) {
+            it = placements_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void WrightTerminalWidget::evictImagesFor(std::size_t incomingBytes) {
+    while (!images_.empty() &&
+           (images_.size() >= kMaxKittyImages ||
+            imageBytesTotal_ + incomingBytes > kMaxKittyTotalBytes)) {
+        auto victim = images_.begin();
+        for (auto it = images_.begin(); it != images_.end(); ++it) {
+            if (it->second.lastUsed < victim->second.lastUsed) {
+                victim = it;
+            }
+        }
+        const qint64 victimId = victim->first;
+        imageBytesTotal_ -= static_cast<std::size_t>(victim->second.image.sizeInBytes());
+        images_.erase(victim);
+        removePlacementsForImage(victimId);
+    }
+}
+
+void WrightTerminalWidget::storeImage(qint64 imageId, QImage&& image) {
+    if (image.isNull()) return;
+    if (image.width() <= 0 || image.height() <= 0 ||
+        image.width() > kMaxKittyImageDim || image.height() > kMaxKittyImageDim) {
+        return;
+    }
+    const qsizetype rawBytes = image.sizeInBytes();
+    if (rawBytes <= 0 || static_cast<std::size_t>(rawBytes) > kMaxKittyImageBytes) {
+        return;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(rawBytes);
+    const auto existing = images_.find(imageId);
+    if (existing != images_.end()) {
+        imageBytesTotal_ -= static_cast<std::size_t>(existing->second.image.sizeInBytes());
+        images_.erase(existing);
+    }
+    evictImagesFor(bytes);
+    if (imageBytesTotal_ + bytes > kMaxKittyTotalBytes) {
+        return;
+    }
+    images_.emplace(imageId, StoredImage{std::move(image), ++lruClock_});
+    imageBytesTotal_ += bytes;
+}
+
+void WrightTerminalWidget::upsertPlacement(const ImagePlacement& placement) {
+    const auto key = std::make_pair(placement.imageId, placement.placementId);
+    const auto it = placements_.find(key);
+    if (it != placements_.end()) {
+        ImagePlacement next = placement;
+        next.seq = it->second.seq;
+        it->second = next;
+    } else {
+        if (placements_.size() >= kMaxKittyPlacements) {
+            // Deterministically evict the oldest placement (smallest seq) so
+            // the placement table stays bounded under placement floods.
+            auto victim = placements_.begin();
+            for (auto cur = placements_.begin(); cur != placements_.end(); ++cur) {
+                if (cur->second.seq < victim->second.seq) {
+                    victim = cur;
+                }
+            }
+            if (victim != placements_.end()) {
+                placements_.erase(victim);
+            }
+        }
+        ImagePlacement next = placement;
+        next.seq = ++placementSeq_;
+        placements_.emplace(key, next);
+    }
+    const auto imgIt = images_.find(placement.imageId);
+    if (imgIt != images_.end()) {
+        imgIt->second.lastUsed = ++lruClock_;
+    }
+}
+
+bool WrightTerminalWidget::appendUploadBase64(const QByteArray& chunk) {
+    if (!upload_.active || upload_.overflow) return false;
+    if (!chunk.isEmpty()) {
+        upload_.b64Carry.append(chunk);
+    }
+    const qsizetype usable = (upload_.b64Carry.size() / 4) * 4;
+    qsizetype pos = 0;
+    while (pos < usable) {
+        const qsizetype take = std::min<qsizetype>(4096, usable - pos);
+        const QByteArray block = upload_.b64Carry.mid(pos, take);
+        const QByteArray decoded = QByteArray::fromBase64(block);
+        if (upload_.raw.size() + decoded.size() >
+            static_cast<qsizetype>(upload_.payloadCap)) {
+            upload_.overflow = true;
+            upload_.raw.clear();
+            upload_.b64Carry.clear();
+            return false;
+        }
+        upload_.raw.append(decoded);
+        pos += take;
+    }
+    if (pos > 0) {
+        upload_.b64Carry.remove(0, pos);
+    }
+    return true;
+}
+
+void WrightTerminalWidget::finalizeUpload() {
+    KittyUpload up = std::move(upload_);
+    upload_ = KittyUpload{};
+    if (up.overflow) return;
+
+    if (!up.b64Carry.isEmpty()) {
+        QByteArray tail = up.b64Carry;
+        while ((tail.size() % 4) != 0) {
+            tail.append('=');
+        }
+        const QByteArray decoded = QByteArray::fromBase64(tail);
+        if (up.raw.size() + decoded.size() >
+            static_cast<qsizetype>(up.payloadCap)) {
+            return;
+        }
+        up.raw.append(decoded);
+    }
+    if (up.raw.isEmpty()) return;
+
+    QImage image;
+    if (up.format == 100) {
+        int pngW = 0;
+        int pngH = 0;
+        if (!pngDimensions(up.raw, pngW, pngH)) return;
+        const qint64 rgbaBytes =
+            static_cast<qint64>(pngW) * static_cast<qint64>(pngH) * 4;
+        if (rgbaBytes <= 0 || static_cast<std::size_t>(rgbaBytes) > kMaxKittyImageBytes) {
+            return;
+        }
+        const QImage decoded = QImage::fromData(up.raw, "PNG");
+        if (decoded.isNull()) return;
+        if (decoded.width() <= 0 || decoded.height() <= 0 ||
+            decoded.width() > kMaxKittyImageDim || decoded.height() > kMaxKittyImageDim) {
+            return;
+        }
+        QImage rgba = decoded.convertToFormat(QImage::Format_RGBA8888);
+        if (rgba.isNull() || rgba.sizeInBytes() <= 0 ||
+            static_cast<std::size_t>(rgba.sizeInBytes()) > kMaxKittyImageBytes) {
+            return;
+        }
+        image = std::move(rgba);
+    } else {
+        const int w = up.width;
+        const int h = up.height;
+        const int bpp = (up.format == 24) ? 3 : 4;
+        const qint64 expected64 = static_cast<qint64>(w) * static_cast<qint64>(h) * bpp;
+        if (expected64 <= 0 ||
+            static_cast<std::size_t>(expected64) > kMaxKittyImageBytes) {
+            return;
+        }
+        const std::size_t expected = static_cast<std::size_t>(expected64);
+        QByteArray raw;
+        if (up.compressed) {
+            raw.resize(static_cast<qsizetype>(expected));
+            uLongf destLen = static_cast<uLongf>(expected);
+            const int rc = ::uncompress(
+                reinterpret_cast<Bytef*>(raw.data()),
+                &destLen,
+                reinterpret_cast<const Bytef*>(up.raw.constData()),
+                static_cast<uLong>(up.raw.size()));
+            if (rc != Z_OK || destLen != static_cast<uLongf>(expected)) return;
+        } else {
+            if (up.raw.size() != static_cast<qsizetype>(expected)) return;
+            raw = std::move(up.raw);
+        }
+        const QImage::Format format =
+            (up.format == 24) ? QImage::Format_RGB888 : QImage::Format_RGBA8888;
+        QImage decoded(w, h, format);
+        if (decoded.isNull()) return;
+        if (decoded.sizeInBytes() <= 0 ||
+            static_cast<std::size_t>(decoded.sizeInBytes()) > kMaxKittyImageBytes) {
+            return;
+        }
+        const std::size_t srcStride =
+            static_cast<std::size_t>(w) * static_cast<std::size_t>(bpp);
+        for (int y = 0; y < h; ++y) {
+            std::memcpy(
+                decoded.scanLine(y),
+                raw.constData() + static_cast<std::size_t>(y) * srcStride,
+                srcStride);
+        }
+        image = std::move(decoded);
+    }
+
+    const int imgW = image.width();
+    const int imgH = image.height();
+    const int placementCols = (up.hasCols && up.cols > 0)
+        ? std::clamp(up.cols, 1, kMaxPlacementCells)
+        : std::clamp(
+              static_cast<int>(std::ceil(
+                  static_cast<double>(imgW) / std::max(1.0, cellW_))),
+              1, kMaxPlacementCells);
+    const int placementRows = (up.hasRows && up.rows > 0)
+        ? std::clamp(up.rows, 1, kMaxPlacementCells)
+        : std::clamp(
+              static_cast<int>(std::ceil(
+                  static_cast<double>(imgH) / std::max(1.0, cellH_))),
+              1, kMaxPlacementCells);
+
+    if (up.actionTransmitPlace) {
+        ImagePlacement pl;
+        pl.imageId = up.imageId;
+        pl.placementId = up.hasPlacementId ? up.placementId : 0;
+        pl.col = up.anchorCol;
+        pl.row = up.anchorRow;
+        pl.cols = placementCols;
+        pl.rows = placementRows;
+        pl.srcX = up.srcX;
+        pl.srcY = up.srcY;
+        pl.srcW = up.srcW > 0 ? up.srcW : imgW;
+        pl.srcH = up.srcH > 0 ? up.srcH : imgH;
+        pl.z = up.z;
+        storeImage(up.imageId, std::move(image));
+        upsertPlacement(pl);
+        if (up.cursorPolicy != 1) {
+            const int nextCol = up.anchorCol + placementCols;
+            if (nextCol >= static_cast<int>(cols_)) {
+                curCol_ = std::max(0, static_cast<int>(cols_) - 1);
+                wrapPending_ = true;
+            } else {
+                curCol_ = nextCol;
+                wrapPending_ = false;
+            }
+        }
+    } else {
+        storeImage(up.imageId, std::move(image));
+    }
+
+    if (up.quiet != 2) {
+        queueKittyResponse(up.imageId, up.hasImageId, QByteArrayLiteral("OK"));
+    }
+}
+
+void WrightTerminalWidget::handleKittyApc() {
+    if (apcBuf_.isEmpty() || apcBuf_.at(0) != 'G') return;
+    const qsizetype semi = apcBuf_.indexOf(';', 1);
+    const qsizetype ctrlBegin = 1;
+    const qsizetype ctrlEnd = (semi >= 0) ? semi : apcBuf_.size();
+    const QByteArray ctrl = apcBuf_.mid(ctrlBegin, ctrlEnd - ctrlBegin);
+
+    QHash<QChar, QByteArray> fields;
+    for (qsizetype p = 0; p < ctrl.size();) {
+        qsizetype comma = ctrl.indexOf(',', p);
+        if (comma < 0) comma = ctrl.size();
+        const qsizetype eq = ctrl.indexOf('=', p);
+        if (eq >= 0 && eq < comma) {
+            const QByteArray key = ctrl.mid(p, eq - p);
+            const QByteArray value = ctrl.mid(eq + 1, comma - eq - 1);
+            if (!key.isEmpty()) {
+                fields.insert(QLatin1Char(key.at(0)), value);
+            }
+        }
+        p = comma + 1;
+    }
+
+    const auto hasKey = [&fields](char key) {
+        return fields.contains(QLatin1Char(key));
+    };
+    const auto intVal = [&fields](char key, int def) -> int {
+        const auto it = fields.constFind(QLatin1Char(key));
+        if (it == fields.constEnd() || it.value().isEmpty()) return def;
+        bool ok = false;
+        const int value = it.value().toInt(&ok);
+        return ok ? value : def;
+    };
+    const auto longVal = [&fields](char key, qlonglong def) -> qlonglong {
+        const auto it = fields.constFind(QLatin1Char(key));
+        if (it == fields.constEnd() || it.value().isEmpty()) return def;
+        bool ok = false;
+        const qlonglong value = it.value().toLongLong(&ok);
+        return ok ? value : def;
+    };
+    const auto payloadView = [&]() -> QByteArray {
+        if (semi < 0 || semi + 1 >= apcBuf_.size()) return QByteArray();
+        return QByteArray::fromRawData(
+            apcBuf_.constData() + semi + 1, apcBuf_.size() - semi - 1);
+    };
+
+    const auto actionIt = fields.constFind(QLatin1Char('a'));
+    if (actionIt == fields.constEnd()) {
+        if (!upload_.active) return;
+        if (intVal('q', -1) == 2) upload_.quiet = 2;
+        (void)appendUploadBase64(payloadView());
+        if (intVal('m', 0) == 0) {
+            finalizeUpload();
+        }
+        return;
+    }
+
+    const QByteArray actionValue = actionIt.value();
+    const char action = actionValue.isEmpty() ? '\0' : actionValue.at(0);
+    const int quiet = intVal('q', 0);
+
+    if (action == 'q') {
+        const bool hasI = hasKey('i');
+        const qint64 imageId = static_cast<qint64>(longVal('i', 0));
+        queueKittyResponse(imageId, hasI, QByteArrayLiteral("OK"));
+        return;
+    }
+
+    if (action == 't' || action == 'T') {
+        upload_ = KittyUpload{};
+        const auto tIt = fields.constFind(QLatin1Char('t'));
+        if (tIt != fields.constEnd() && !tIt.value().isEmpty() &&
+            tIt.value().at(0) != 'd') {
+            return;
+        }
+        const int format = intVal('f', 32);
+        if (format != 24 && format != 32 && format != 100) return;
+        const int width = intVal('s', 0);
+        const int height = intVal('v', 0);
+        if (width <= 0 || height <= 0 ||
+            width > kMaxKittyImageDim || height > kMaxKittyImageDim) {
+            return;
+        }
+        const int bpp = (format == 24) ? 3 : 4;
+        const qint64 rawSize =
+            static_cast<qint64>(width) * static_cast<qint64>(height) * bpp;
+        if (rawSize <= 0 ||
+            static_cast<std::size_t>(rawSize) > kMaxKittyImageBytes) {
+            return;
+        }
+        const auto oIt = fields.constFind(QLatin1Char('o'));
+        const bool compressed =
+            (oIt != fields.constEnd() && oIt.value().startsWith('z'));
+        if (compressed && format == 100) return;
+
+        KittyUpload up;
+        up.active = true;
+        up.hasImageId = hasKey('i');
+        up.imageId = static_cast<qint64>(longVal('i', 0));
+        up.format = format;
+        up.width = width;
+        up.height = height;
+        up.compressed = compressed;
+        up.actionTransmitPlace = (action == 'T');
+        up.anchorRow = curRow_;
+        up.anchorCol = curCol_;
+        up.hasCols = hasKey('c');
+        up.cols = intVal('c', 0);
+        up.hasRows = hasKey('r');
+        up.rows = intVal('r', 0);
+        up.srcX = std::max(0, intVal('x', 0));
+        up.srcY = std::max(0, intVal('y', 0));
+        up.srcW = std::max(0, intVal('w', 0));
+        up.srcH = std::max(0, intVal('h', 0));
+        up.hasPlacementId = hasKey('p');
+        up.placementId = static_cast<qint64>(longVal('p', 0));
+        up.z = longVal('z', 0);
+        up.cursorPolicy = intVal('C', 0);
+        up.quiet = quiet;
+        if (format == 100) {
+            up.payloadCap = kMaxKittyImageBytes;
+        } else if (compressed) {
+            up.payloadCap = kMaxKittyImageBytes + 64u * 1024u;
+        } else {
+            up.payloadCap = static_cast<std::size_t>(rawSize);
+        }
+        upload_ = std::move(up);
+        (void)appendUploadBase64(payloadView());
+        if (intVal('m', 0) == 0) {
+            finalizeUpload();
+        }
+        return;
+    }
+
+    if (action == 'p') {
+        const bool hasI = hasKey('i');
+        const qint64 imageId = static_cast<qint64>(longVal('i', 0));
+        if (!hasKey('c') || !hasKey('r')) return;
+        const int c = intVal('c', 0);
+        const int r = intVal('r', 0);
+        if (c <= 0 || r <= 0) return;
+
+        ImagePlacement pl;
+        pl.imageId = imageId;
+        pl.placementId = static_cast<qint64>(longVal('p', 0));
+        pl.col = curCol_;
+        pl.row = curRow_;
+        pl.cols = std::clamp(c, 1, kMaxPlacementCells);
+        pl.rows = std::clamp(r, 1, kMaxPlacementCells);
+        pl.srcX = std::max(0, intVal('x', 0));
+        pl.srcY = std::max(0, intVal('y', 0));
+        const bool hasW = hasKey('w');
+        const bool hasH = hasKey('h');
+        if (hasW) {
+            const int sw = intVal('w', 0);
+            if (sw > 0) pl.srcW = sw;
+        }
+        if (hasH) {
+            const int sh = intVal('h', 0);
+            if (sh > 0) pl.srcH = sh;
+        }
+        if (!hasW || !hasH) {
+            const auto imgIt = images_.find(imageId);
+            if (imgIt != images_.end()) {
+                if (!hasW) pl.srcW = imgIt->second.image.width();
+                if (!hasH) pl.srcH = imgIt->second.image.height();
+            }
+        }
+        pl.z = longVal('z', 0);
+        upsertPlacement(pl);
+        if (quiet != 2) {
+            queueKittyResponse(imageId, hasI, QByteArrayLiteral("OK"));
+        }
+        return;
+    }
+
+    if (action == 'd') {
+        const auto dIt = fields.constFind(QLatin1Char('d'));
+        const QByteArray dValue =
+            (dIt == fields.constEnd()) ? QByteArray() : dIt.value();
+        const char mode = dValue.isEmpty() ? '\0' : dValue.at(0);
+        const bool hasI = hasKey('i');
+        const qint64 imageId = static_cast<qint64>(longVal('i', 0));
+        const bool hasP = hasKey('p');
+        const qint64 placementId = static_cast<qint64>(longVal('p', 0));
+        bool valid = true;
+        if (mode == 'i') {
+            if (hasP) {
+                placements_.erase(std::make_pair(imageId, placementId));
+            } else {
+                removePlacementsForImage(imageId);
+            }
+        } else if (mode == 'I') {
+            const auto imgIt = images_.find(imageId);
+            if (imgIt != images_.end()) {
+                imageBytesTotal_ -= static_cast<std::size_t>(imgIt->second.image.sizeInBytes());
+                images_.erase(imgIt);
+            }
+            removePlacementsForImage(imageId);
+        } else if (mode == 'p' || mode == 'P') {
+            if (hasP) {
+                for (auto it = placements_.begin(); it != placements_.end();) {
+                    if (it->second.placementId == placementId &&
+                        (!hasI || it->second.imageId == imageId)) {
+                        it = placements_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        } else if (mode == 'a') {
+            clearPlacements();
+        } else if (mode == 'A') {
+            clearImages();
+            clearPlacements();
+        } else {
+            valid = false;
+        }
+        if (valid && quiet != 2) {
+            queueKittyResponse(imageId, hasI, QByteArrayLiteral("OK"));
+        }
+        return;
+    }
+}
+
+void WrightTerminalWidget::cancelScrollAnimation() {
+    scrollAnimating_ = false;
+    scrollPos_ = scrollTarget_;
+}
+
+bool WrightTerminalWidget::advanceScrollAnimation() {
+    if (!scrollAnimating_) return false;
+    const double elapsedMs =
+        static_cast<double>(scrollAnimClock_.nsecsElapsed()) / 1'000'000.0;
+    const double p = std::clamp(elapsedMs / kScrollAnimMs, 0.0, 1.0);
+    const double eased = 1.0 - std::pow(1.0 - p, 3.0);
+    scrollPos_ = scrollAnimStart_ + (scrollTarget_ - scrollAnimStart_) * eased;
+    const int maxOff = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
+    scrollOffset_ = std::clamp(static_cast<int>(std::llround(scrollPos_)), 0, maxOff);
+    if (p >= 1.0) {
+        scrollPos_ = scrollTarget_;
+        scrollAnimating_ = false;
+        return false;
+    }
+    return true;
+}
+
+void WrightTerminalWidget::scrollByLines(double lines) {
+    if (altScreen_ || lines == 0.0) return;
+    const double maxOff = static_cast<double>(scrollback_.size());
+    const double oldTarget = scrollTarget_;
+    const double nextTarget = std::clamp(oldTarget + lines, 0.0, maxOff);
+    if (std::abs(nextTarget - oldTarget) < 1e-9) return;
+    scrollTarget_ = nextTarget;
+    if (!scrollAnimating_) {
+        scrollPos_ = oldTarget;
+        if (std::llround(nextTarget) == scrollOffset_) {
+            scrollPos_ = nextTarget;
+            return;
+        }
+    }
+    scrollAnimStart_ = scrollPos_;
+    scrollAnimClock_.restart();
+    scrollAnimating_ = true;
+    requestFrame(false);
+}
+
+void WrightTerminalWidget::scrollToImmediate(int offset) {
+    scrollAnimating_ = false;
+    const int maxOff = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
+    scrollOffset_ = std::clamp(offset, 0, maxOff);
+    scrollPos_ = static_cast<double>(scrollOffset_);
+    scrollTarget_ = scrollPos_;
+    schedulePaint(true);
 }
 
 void WrightTerminalWidget::selectAll() {
@@ -758,8 +2034,12 @@ void WrightTerminalWidget::adjustFontSize(int deltaPt) {
     fontPt_ = nextPt;
     font_.setPointSize(fontPt_);
     updateMetrics();
-    const uint16_t nc = static_cast<uint16_t>(std::max(20, static_cast<int>((width() - 12.0) / cellW_)));
-    const uint16_t nr = static_cast<uint16_t>(std::max(8, static_cast<int>((height() - 8.0) / cellH_)));
+    const uint16_t nc = static_cast<uint16_t>(std::max(
+        kTerminalMinCols,
+        static_cast<int>((width() - 2.0 * kTerminalMarginX) / cellW_)));
+    const uint16_t nr = static_cast<uint16_t>(std::max(
+        kTerminalMinRows,
+        static_cast<int>((height() - 2.0 * kTerminalMarginY) / cellH_)));
     resizeGrid(nc, nr);
     update();
 }
@@ -773,7 +2053,26 @@ TermCell WrightTerminalWidget::cellAt(int row, int col) const {
         return TermCell{};
     }
     const auto& grid = activeGrid();
-    return grid[static_cast<std::size_t>(row) * cols_ + static_cast<std::size_t>(col)];
+    const GridCell& src =
+        grid[static_cast<std::size_t>(row) * cols_ + static_cast<std::size_t>(col)];
+    TermCell out;
+    out.ch = src.ch;
+    out.fg = QColor::fromRgba(src.fg);
+    out.bg = QColor::fromRgba(src.bg);
+    out.attrs = src.attrs;
+    out.continuation = (src.flags & kCellFlagContinuation) != 0;
+    out.width = out.continuation ? 1 : ((src.flags & kCellFlagWideLead) != 0 ? 2 : 1);
+    out.grapheme = gridCellGraphemeQString(src);
+    return out;
+}
+
+QString WrightTerminalWidget::cellGraphemeText(int row, int col) const {
+    if (row < 0 || row >= static_cast<int>(rows_) || col < 0 || col >= static_cast<int>(cols_)) {
+        return {};
+    }
+    const auto& grid = activeGrid();
+    return gridCellGraphemeQString(
+        grid[static_cast<std::size_t>(row) * cols_ + static_cast<std::size_t>(col)]);
 }
 
 QString WrightTerminalWidget::plainScreenText() const {
@@ -782,8 +2081,12 @@ QString WrightTerminalWidget::plainScreenText() const {
     for (int r = 0; r < static_cast<int>(rows_); ++r) {
         QString line;
         for (int c = 0; c < static_cast<int>(cols_); ++c) {
-            const char32_t ch = grid[static_cast<std::size_t>(r) * cols_ + static_cast<std::size_t>(c)].ch;
-            line.append(QString::fromUcs4(&ch, 1));
+            const GridCell& cell =
+                grid[static_cast<std::size_t>(r) * cols_ + static_cast<std::size_t>(c)];
+            if ((cell.flags & kCellFlagContinuation) != 0) {
+                continue;
+            }
+            line.append(gridCellGraphemeQString(cell));
         }
         while (line.endsWith(QLatin1Char(' '))) line.chop(1);
         out.append(line);
@@ -813,16 +2116,24 @@ char32_t WrightTerminalWidget::absCellChar(int absRow, int col) const {
 }
 
 std::pair<int, int> WrightTerminalWidget::pointToAbsCell(const QPoint& pos) const {
-    const int c = std::clamp(static_cast<int>((pos.x() - 6.0) / cellW_), 0, static_cast<int>(cols_) - 1);
-    const int visR = std::clamp(static_cast<int>((pos.y() - 4.0) / cellH_), 0, static_cast<int>(rows_) - 1);
+    const int c = std::clamp(
+        static_cast<int>((pos.x() - kTerminalMarginX) / cellW_), 0,
+        static_cast<int>(cols_) - 1);
+    const int visR = std::clamp(
+        static_cast<int>((pos.y() - kTerminalMarginY) / cellH_), 0,
+        static_cast<int>(rows_) - 1);
     const int totalHist = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
     const int absRow = std::max(0, totalHist - scrollOffset_ + visR);
     return {absRow, c};
 }
 
 std::pair<int, int> WrightTerminalWidget::pointToVisibleCell1Based(const QPoint& pos) const {
-    const int col1 = std::clamp(static_cast<int>((pos.x() - 6.0) / cellW_) + 1, 1, static_cast<int>(cols_));
-    const int row1 = std::clamp(static_cast<int>((pos.y() - 4.0) / cellH_) + 1, 1, static_cast<int>(rows_));
+    const int col1 = std::clamp(
+        static_cast<int>((pos.x() - kTerminalMarginX) / cellW_) + 1, 1,
+        static_cast<int>(cols_));
+    const int row1 = std::clamp(
+        static_cast<int>((pos.y() - kTerminalMarginY) / cellH_) + 1, 1,
+        static_cast<int>(rows_));
     return {col1, row1};
 }
 
@@ -840,14 +2151,36 @@ QString WrightTerminalWidget::selectedText() const {
     auto a = selAnchor_;
     auto b = selEnd_;
     if (a > b) std::swap(a, b);
+    const int totalHist = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
     QString text;
     for (int r = a.first; r <= b.first; ++r) {
         const int cs = (r == a.first) ? a.second : 0;
         const int ce = (r == b.first) ? b.second : static_cast<int>(cols_) - 1;
         QString line;
         for (int c = cs; c <= ce; ++c) {
-            const char32_t ch = absCellChar(r, c);
-            line.append(QString::fromUcs4(&ch, 1));
+            if (r < totalHist) {
+                const auto& histRow = scrollback_[static_cast<std::size_t>(r)];
+                if (c < static_cast<int>(histRow.size())) {
+                    const GridCell& cell = histRow[static_cast<std::size_t>(c)];
+                    if ((cell.flags & kCellFlagContinuation) == 0) {
+                        line.append(gridCellGraphemeQString(cell));
+                    }
+                    continue;
+                }
+                line.append(QLatin1Char(' '));
+            } else {
+                const int gr = r - totalHist;
+                const auto& grid = activeGrid();
+                if (gr >= 0 && gr < static_cast<int>(rows_)) {
+                    const GridCell& cell =
+                        grid[static_cast<std::size_t>(gr) * cols_ + static_cast<std::size_t>(c)];
+                    if ((cell.flags & kCellFlagContinuation) == 0) {
+                        line.append(gridCellGraphemeQString(cell));
+                    }
+                } else {
+                    line.append(QLatin1Char(' '));
+                }
+            }
         }
         while (line.endsWith(QLatin1Char(' '))) line.chop(1);
         text.append(line);
@@ -881,13 +2214,7 @@ void WrightTerminalWidget::copySelection() {
 
 void WrightTerminalWidget::pasteClipboard() {
     if (QClipboard* cb = QApplication::clipboard()) {
-        const QByteArray payload = cb->text(QClipboard::Clipboard).toUtf8();
-        if (payload.isEmpty()) return;
-        if (bracketedPaste_) {
-            emit bytesInput("\x1b[200~" + payload + "\x1b[201~");
-        } else {
-            emit bytesInput(payload);
-        }
+        emitPasteText(cb->text(QClipboard::Clipboard));
     }
 }
 
@@ -900,13 +2227,47 @@ void WrightTerminalWidget::pasteSelectionOrClipboard() {
         if (text.isEmpty()) {
             text = cb->text(QClipboard::Clipboard);
         }
-        const QByteArray payload = text.toUtf8();
-        if (payload.isEmpty()) return;
-        if (bracketedPaste_) {
-            emit bytesInput("\x1b[200~" + payload + "\x1b[201~");
-        } else {
-            emit bytesInput(payload);
+        emitPasteText(text);
+    }
+}
+
+void WrightTerminalWidget::emitPasteText(const QString& text) {
+    if (text.isEmpty()) return;
+    const QByteArray prefix = bracketedPaste_ ? QByteArrayLiteral("\x1b[200~") : QByteArray();
+    const QByteArray suffix = bracketedPaste_ ? QByteArrayLiteral("\x1b[201~") : QByteArray();
+    const qsizetype budget = kMaxPasteSignalBytes - prefix.size() - suffix.size();
+    if (budget <= 0) {
+        emit pasteTruncated(static_cast<int>(std::min<qsizetype>(text.size(), std::numeric_limits<int>::max())), 0);
+        return;
+    }
+    // UTF-8 never encodes fewer bytes than the number of UTF-16 code units, so
+    // slicing at most `budget` QChars bounds the conversion allocation.
+    const qsizetype maxChars = std::min<qsizetype>(text.size(), budget);
+    bool truncated = (maxChars < text.size());
+    QByteArray payload;
+    if (maxChars > 0) {
+        payload = text.left(maxChars).toUtf8();
+        if (payload.size() > budget) {
+            qsizetype cut = budget;
+            while (cut > 0 && cut < payload.size() &&
+                   (static_cast<unsigned char>(payload.at(cut)) & 0xC0u) == 0x80u) {
+                --cut;
+            }
+            payload.truncate(cut);
+            truncated = true;
         }
+    }
+    QByteArray out;
+    out.reserve(prefix.size() + payload.size() + suffix.size());
+    out.append(prefix);
+    out.append(payload);
+    out.append(suffix);
+    if (out.isEmpty()) return;
+    emit bytesInput(out);
+    if (truncated) {
+        emit pasteTruncated(
+            static_cast<int>(std::min<qsizetype>(text.size(), std::numeric_limits<int>::max())),
+            static_cast<int>(out.size()));
     }
 }
 
@@ -946,6 +2307,7 @@ void WrightTerminalWidget::sendMouseSequence(
 }
 
 void WrightTerminalWidget::paintEvent(QPaintEvent* event) {
+    ++paintFrames_;
     QPainter p(this);
     const QRect damage = event->rect();
     p.fillRect(damage, defaultBg_);
@@ -956,18 +2318,54 @@ void WrightTerminalWidget::paintEvent(QPaintEvent* event) {
 
     // Damage ranges in visible-row / column space, so partial repaints only
     // visit the cells Qt actually asked for.
-    const int visRow0 = std::clamp(static_cast<int>(std::floor((damage.top() - 4.0) / cellH_)),
+    const int visRow0 = std::clamp(static_cast<int>(std::floor((damage.top() - kTerminalMarginY) / cellH_)),
                                    0, static_cast<int>(rows_) - 1);
-    const int visRow1 = std::clamp(static_cast<int>(std::floor((damage.bottom() - 4.0) / cellH_)),
+    const int visRow1 = std::clamp(static_cast<int>(std::floor((damage.bottom() - kTerminalMarginY) / cellH_)),
                                    0, static_cast<int>(rows_) - 1);
-    const int col0 = std::clamp(static_cast<int>(std::floor((damage.left() - 6.0) / cellW_)),
+    const int col0 = std::clamp(static_cast<int>(std::floor((damage.left() - kTerminalMarginX) / cellW_)),
                                 0, static_cast<int>(cols_) - 1);
-    const int col1 = std::clamp(static_cast<int>(std::floor((damage.right() - 6.0) / cellW_)),
+    const int col1 = std::clamp(static_cast<int>(std::floor((damage.right() - kTerminalMarginX) / cellW_)),
                                 0, static_cast<int>(cols_) - 1);
+
+    const auto loadCell = [&](int absR, int c) -> GridCell {
+        GridCell cell;
+        if (absR < totalHist) {
+            const auto& hrow = scrollback_[static_cast<std::size_t>(absR)];
+            if (c < static_cast<int>(hrow.size())) {
+                cell = hrow[static_cast<std::size_t>(c)];
+            }
+        } else {
+            const int gr = absR - totalHist;
+            if (gr >= 0 && gr < static_cast<int>(rows_)) {
+                cell = grid[static_cast<std::size_t>(gr) * cols_ + static_cast<std::size_t>(c)];
+            }
+        }
+        return cell;
+    };
+    const auto resolveStyle = [&](const GridCell& cell, int absR, int c,
+                                  QColor& fg, QColor& bg, int& variant) {
+        fg = QColor::fromRgba(cell.fg);
+        bg = QColor::fromRgba(cell.bg);
+        if ((cell.attrs & AttrInverse) != 0) {
+            std::swap(fg, bg);
+        }
+        if ((cell.attrs & AttrDim) != 0) {
+            fg = fg.darker(135);
+        }
+        if (isCellSelected(absR, c)) {
+            bg = QColor(0x1E, 0x3A, 0x5F);
+            fg = QColor(0xF8, 0xFA, 0xFC);
+        }
+        variant = ((cell.attrs & AttrBold) != 0 ? 1 : 0)
+                | ((cell.attrs & AttrItalic) != 0 ? 2 : 0)
+                | ((cell.attrs & AttrUnderline) != 0 ? 4 : 0);
+    };
 
     // Run-length painting: maximal sequences of equal (fg,bg,variant) style
     // become one fillRect + one shaped drawText instead of one shaped call
-    // per glyph. drawText count drops from O(cells) to O(runs).
+    // per glyph. drawText count drops from O(cells) to O(runs). Wide glyphs and
+    // cells carrying grapheme clusters break the run and paint at their exact
+    // grid anchor so combining marks / emoji cannot shift neighbour columns.
     QString runText;
     runText.reserve(static_cast<int>(cols_));
     QColor runFg;
@@ -979,8 +2377,8 @@ void WrightTerminalWidget::paintEvent(QPaintEvent* event) {
         if (runVariant < 0 || endColExclusive <= runStartCol) {
             return;
         }
-        const double y = 4.0 + visR * cellH_;
-        const double x0 = 6.0 + runStartCol * cellW_;
+        const double y = kTerminalMarginY + visR * cellH_;
+        const double x0 = kTerminalMarginX + runStartCol * cellW_;
         if (runBg != defaultBg_) {
             p.fillRect(QRectF(x0, y, (endColExclusive - runStartCol) * cellW_ + 0.5, cellH_), runBg);
         }
@@ -997,33 +2395,62 @@ void WrightTerminalWidget::paintEvent(QPaintEvent* event) {
         const int absR = startAbs + visR;
         runVariant = -1;
         runText.clear();
-        for (int c = col0; c <= col1; ++c) {
-            TermCell cell;
-            if (absR < totalHist) {
-                const auto& hrow = scrollback_[static_cast<std::size_t>(absR)];
-                if (c < static_cast<int>(hrow.size())) cell = hrow[static_cast<std::size_t>(c)];
-            } else {
-                const int gr = absR - totalHist;
-                if (gr >= 0 && gr < static_cast<int>(rows_)) {
-                    cell = grid[static_cast<std::size_t>(gr) * cols_ + static_cast<std::size_t>(c)];
-                }
-            }
+        int c = col0;
+        while (c <= col1) {
+            const GridCell cell = loadCell(absR, c);
+            QColor fg;
+            QColor bg;
+            int variant = 0;
+            resolveStyle(cell, absR, c, fg, bg, variant);
+            const bool continuation = (cell.flags & kCellFlagContinuation) != 0;
+            const bool wideLead = (cell.flags & kCellFlagWideLead) != 0;
+            const bool hasCluster = cell.clusterLen > 0;
 
-            QColor fg = cell.fg;
-            QColor bg = cell.bg;
-            if ((cell.attrs & AttrInverse) != 0) {
-                std::swap(fg, bg);
+            if (continuation) {
+                // Standalone continuation (e.g. damage starting mid-wide glyph):
+                // paint background only; the lead cell paints the glyph.
+                flushRun(visR, c);
+                runVariant = -1;
+                const double y = kTerminalMarginY + visR * cellH_;
+                const double x = kTerminalMarginX + c * cellW_;
+                if (bg != defaultBg_) {
+                    p.fillRect(QRectF(x, y, cellW_ + 0.5, cellH_), bg);
+                }
+                ++c;
+                continue;
             }
-            if ((cell.attrs & AttrDim) != 0) {
-                fg = fg.darker(135);
+            if (wideLead || hasCluster) {
+                flushRun(visR, c);
+                runVariant = -1;
+                const int span = wideLead ? 2 : 1;
+                const int endCol = c + span;
+                const bool spanSelected = isCellSelected(absR, c) ||
+                    (span > 1 && endCol <= static_cast<int>(cols_) && isCellSelected(absR, c + 1));
+                if (spanSelected && bg != QColor(0x1E, 0x3A, 0x5F)) {
+                    bg = QColor(0x1E, 0x3A, 0x5F);
+                    fg = QColor(0xF8, 0xFA, 0xFC);
+                }
+                const double y = kTerminalMarginY + visR * cellH_;
+                const double x = kTerminalMarginX + c * cellW_;
+                if (bg != defaultBg_) {
+                    p.fillRect(QRectF(x, y, static_cast<double>(span) * cellW_ + 0.5, cellH_), bg);
+                }
+                const QString text = gridCellGraphemeQString(cell);
+                if (!text.isEmpty() && cell.ch != U' ') {
+                    p.setFont(fontVariants_[static_cast<std::size_t>(variant)]);
+                    p.setPen(fg);
+                    if (span > 1) {
+                        p.save();
+                        p.setClipRect(QRectF(x, y, static_cast<double>(span) * cellW_ + 0.5, cellH_));
+                        p.drawText(QPointF(x, y + ascent_), text);
+                        p.restore();
+                    } else {
+                        p.drawText(QPointF(x, y + ascent_), text);
+                    }
+                }
+                c += span;
+                continue;
             }
-            if (isCellSelected(absR, c)) {
-                bg = QColor(0x1E, 0x3A, 0x5F);
-                fg = QColor(0xF8, 0xFA, 0xFC);
-            }
-            const int variant = ((cell.attrs & AttrBold) != 0 ? 1 : 0)
-                              | ((cell.attrs & AttrItalic) != 0 ? 2 : 0)
-                              | ((cell.attrs & AttrUnderline) != 0 ? 4 : 0);
 
             if (variant != runVariant || fg != runFg || bg != runBg) {
                 flushRun(visR, c);
@@ -1042,19 +2469,74 @@ void WrightTerminalWidget::paintEvent(QPaintEvent* event) {
             if (cell.ch != U' ') {
                 runHasText = true;
             }
+            ++c;
         }
         flushRun(visR, col1 + 1);
     }
 
+    // Kitty graphics placements render after cell text so opaque images cover
+    // the cells beneath them. Placements are anchored to live screen rows and
+    // hidden while the viewport is scrolled into scrollback history.
+    if (scrollOffset_ == 0 && !placements_.empty()) {
+        const QRect widgetRect = rect();
+        const QRect clip = damage.intersected(widgetRect);
+        if (!clip.isEmpty()) {
+            std::vector<const ImagePlacement*> ordered;
+            ordered.reserve(placements_.size());
+            for (const auto& entry : placements_) {
+                ordered.push_back(&entry.second);
+            }
+            std::sort(
+                ordered.begin(), ordered.end(),
+                [](const ImagePlacement* a, const ImagePlacement* b) {
+                    if (a->z != b->z) return a->z < b->z;
+                    return a->seq < b->seq;
+                });
+            p.save();
+            p.setClipRect(clip);
+            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            for (const ImagePlacement* pl : ordered) {
+                const auto imgIt = images_.find(pl->imageId);
+                if (imgIt == images_.end()) continue;
+                const QImage& img = imgIt->second.image;
+                if (img.isNull()) continue;
+                const int iw = img.width();
+                const int ih = img.height();
+                if (iw <= 0 || ih <= 0) continue;
+                if (pl->srcX >= iw || pl->srcY >= ih) continue;
+                const int sx = std::clamp(pl->srcX, 0, iw - 1);
+                const int sy = std::clamp(pl->srcY, 0, ih - 1);
+                int sw = (pl->srcW > 0) ? pl->srcW : (iw - sx);
+                int sh = (pl->srcH > 0) ? pl->srcH : (ih - sy);
+                sw = std::clamp(sw, 1, iw - sx);
+                sh = std::clamp(sh, 1, ih - sy);
+                const double dx =
+                    kTerminalMarginX + static_cast<double>(pl->col) * cellW_;
+                const double dy =
+                    kTerminalMarginY +
+                    static_cast<double>(pl->row - scrollOffset_) * cellH_;
+                const QRectF dest(
+                    dx, dy,
+                    static_cast<double>(pl->cols) * cellW_,
+                    static_cast<double>(pl->rows) * cellH_);
+                if (!dest.intersects(QRectF(clip))) continue;
+                p.drawImage(dest, img, QRectF(
+                    static_cast<double>(sx), static_cast<double>(sy),
+                    static_cast<double>(sw), static_cast<double>(sh)));
+            }
+            p.restore();
+        }
+    }
+
     if (cursorVisible_ && scrollOffset_ == 0) {
-        const double cx = 6.0 + curCol_ * cellW_;
-        const double cy = 4.0 + curRow_ * cellH_;
+        const double cx = kTerminalMarginX + curCol_ * cellW_;
+        const double cy = kTerminalMarginY + curRow_ * cellH_;
         const QRectF cr(cx, cy, cellW_, cellH_);
         if (cr.intersects(damage)) {
             if (hasFocus()) {
-                p.fillRect(cr, QColor(0x38, 0xBD, 0xF8, 160));
+                p.fillRect(cr, QColor(0xB9, 0xBC, 0xFF, 70));
             } else {
-                p.setPen(QColor(0x38, 0xBD, 0xF8, 180));
+                p.setPen(QColor(0xB9, 0xBC, 0xFF, 200));
                 p.drawRect(cr);
             }
         }
@@ -1064,6 +2546,7 @@ void WrightTerminalWidget::paintEvent(QPaintEvent* event) {
 void WrightTerminalWidget::keyPressEvent(QKeyEvent* event) {
     const auto mods = event->modifiers();
     const int key = event->key();
+    const bool metaEscape = (mods & (Qt::AltModifier | Qt::MetaModifier)) != Qt::NoModifier;
 
     if ((mods & Qt::ControlModifier) && (mods & Qt::ShiftModifier)) {
         if (key == Qt::Key_C) {
@@ -1076,17 +2559,21 @@ void WrightTerminalWidget::keyPressEvent(QKeyEvent* event) {
         }
     }
     if ((mods & Qt::ShiftModifier) && key == Qt::Key_PageUp) {
-        scrollOffset_ = std::min<int>(static_cast<int>(scrollback_.size()), scrollOffset_ + 5);
-        update();
+        scrollToImmediate(scrollOffset_ + 5);
         return;
     }
     if ((mods & Qt::ShiftModifier) && key == Qt::Key_PageDown) {
-        scrollOffset_ = std::max(0, scrollOffset_ - 5);
-        update();
+        scrollToImmediate(scrollOffset_ - 5);
         return;
     }
 
-    scrollOffset_ = 0;
+    if (scrollOffset_ != 0 || scrollAnimating_ || scrollPos_ != 0.0 || scrollTarget_ != 0.0) {
+        cancelScrollAnimation();
+        scrollPos_ = 0.0;
+        scrollTarget_ = 0.0;
+        scrollOffset_ = 0;
+        schedulePaint(true);
+    }
     QByteArray out;
     switch (key) {
         case Qt::Key_Return:
@@ -1135,13 +2622,37 @@ void WrightTerminalWidget::keyPressEvent(QKeyEvent* event) {
                     copySelection();
                     return;
                 }
-                const char ctrlByte = static_cast<char>(key - Qt::Key_A + 1);
-                out.append(ctrlByte);
+                out.append(static_cast<char>(key - Qt::Key_A + 1));
+            } else if ((mods & Qt::ControlModifier) && key == Qt::Key_Space) {
+                // NUL is the conventional Ctrl+Space binding readline uses for mark.
+                out.append('\0');
+            } else if ((mods & Qt::ControlModifier) && key == Qt::Key_At) {
+                out.append('\0');
+            } else if (metaEscape && key >= Qt::Key_A && key <= Qt::Key_Z) {
+                // Meta/Alt letters must reach TUIs even when Qt provides no text
+                // for the chord (e.g. Meta+B is ESC b in emacs/readline programs).
+                const char lower = static_cast<char>('a' + (key - Qt::Key_A));
+                out.append((mods & Qt::ShiftModifier) ? static_cast<char>(lower - 32) : lower);
             } else if (!event->text().isEmpty()) {
-                out = event->text().toUtf8();
+                // Ignore Qt's generic alt mnemonic control text; non-printable
+                // Meta combos are handled by the letter/special-key branches.
+                const QChar ch = event->text().at(0);
+                if (!metaEscape || ch.unicode() >= 0x20) {
+                    out = event->text().toUtf8();
+                }
             }
             break;
         }
+    }
+
+    // xterm convention for metaSendsEscape: one ESC prefixes the key's normal
+    // byte sequence, for special keys as well as printable and Ctrl chords.
+    if (metaEscape && !out.isEmpty()) {
+        out.prepend('\x1b');
+    }
+
+    if (paintNeeded_ && framePending_) {
+        schedulePaint(true);
     }
 
     if (!out.isEmpty()) {
@@ -1343,49 +2854,54 @@ void WrightTerminalWidget::contextMenuEvent(QContextMenuEvent* event) {
 }
 
 void WrightTerminalWidget::wheelEvent(QWheelEvent* event) {
-    const int delta = event->angleDelta().y();
-    if (delta == 0) {
+    const int angle = event->angleDelta().y();
+    const int pixels = event->pixelDelta().y();
+    if (angle == 0 && pixels == 0) {
         event->ignore();
         return;
     }
+    const int dir = (angle != 0) ? angle : pixels;
     const auto mods = event->modifiers();
     if (mods & Qt::ControlModifier) {
-        adjustFontSize(delta > 0 ? 1 : -1);
+        adjustFontSize(dir > 0 ? 1 : -1);
         event->accept();
         return;
     }
     if (isPtyMouseActive() && !(mods & Qt::ShiftModifier)) {
         const auto [col1, row1] = pointToVisibleCell1Based(event->position().toPoint());
-        sendMouseSequence(delta > 0 ? 64 : 65, col1, row1, mods, false);
+        sendMouseSequence(dir > 0 ? 64 : 65, col1, row1, mods, false);
         event->accept();
         return;
     }
     if (altScreen_) {
         // Alternate-scroll mode: translate wheel notches to Up/Down cursor keys for pagers (less/man/etc.)
-        const QByteArray step = (delta > 0)
+        const QByteArray step = (dir > 0)
                                     ? (appCursorKeys_ ? QByteArray("\x1bOA", 3) : QByteArray("\x1b[A", 3))
                                     : (appCursorKeys_ ? QByteArray("\x1bOB", 3) : QByteArray("\x1b[B", 3));
         emit bytesInput(step + step + step);
         event->accept();
         return;
     }
-    if (delta > 0) {
-        scrollOffset_ = std::min<int>(static_cast<int>(scrollback_.size()), scrollOffset_ + 3);
+    double lines = 0.0;
+    if (pixels != 0) {
+        lines = static_cast<double>(pixels) / std::max(1.0, cellH_);
     } else {
-        scrollOffset_ = std::max(0, scrollOffset_ - 3);
+        lines = (static_cast<double>(angle) / 120.0) * 3.0;
     }
-    update();
+    scrollByLines(lines);
     event->accept();
 }
 
 void WrightTerminalWidget::resizeEvent(QResizeEvent* event) {
-    paintTimer_.stop();
-    paintDirty_ = false;
     QWidget::resizeEvent(event);
-    const uint16_t nc = static_cast<uint16_t>(std::max(20, static_cast<int>((width() - 12.0) / cellW_)));
-    const uint16_t nr = static_cast<uint16_t>(std::max(4, static_cast<int>((height() - 8.0) / cellH_)));
+    const uint16_t nc = static_cast<uint16_t>(std::max(
+        kTerminalMinCols,
+        static_cast<int>((width() - 2.0 * kTerminalMarginX) / cellW_)));
+    const uint16_t nr = static_cast<uint16_t>(std::max(
+        kTerminalMinRows,
+        static_cast<int>((height() - 2.0 * kTerminalMarginY) / cellH_)));
     resizeGrid(nc, nr);
-    update();
+    schedulePaint(true);
 }
 
 }  // namespace wright::term

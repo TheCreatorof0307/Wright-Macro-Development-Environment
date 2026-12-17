@@ -245,6 +245,13 @@ impl sealed::Snapshot for History {
     }
 }
 
+/// Explicitly provision the sealed modality-history store in `<ws_root>/.wright`.
+/// Runtime reads and writes fail closed until this is invoked during workspace
+/// initialization or explicit recovery.
+pub fn initialize_modality_store(ws_root: &Path) -> Result<(), ModalityError> {
+    sealed::provision::<History>(ws_root).map_err(ModalityError::from)
+}
+
 #[derive(Default)]
 pub struct ModalityManager;
 
@@ -558,6 +565,7 @@ mod tests {
         let base = [collision, compensated_sum()];
         let manager = ModalityManager::new();
         let root = scratch();
+        initialize_modality_store(&root)?;
         manager.switch_modality(&root, FinancialQuant, "principal-1", "review ledger", 3)?;
         let effective = manager.effective_premise_rules(&root, &base)?;
         assert_eq!(&effective[..base.len()], &base);
@@ -583,10 +591,13 @@ mod tests {
     #[test]
     fn switch_lineage_survives_reopen() -> TestResult {
         let root = scratch();
+        initialize_modality_store(&root)?;
         let manager = ModalityManager::new();
+        let anchor_path = root.join(".wright/modality.anchor");
+        let anchor_before = fs::read(&anchor_path)?;
         assert_eq!(manager.active_profile(&root)?.modality, SystemsFirmware);
         assert!(manager.history(&root)?.is_empty());
-        assert!(!root.join(".wright").exists());
+        assert_eq!(fs::read(&anchor_path)?, anchor_before);
         let mut previous = SystemsFirmware;
         let mut expected = Vec::new();
         for (i, next) in [
@@ -635,6 +646,7 @@ mod tests {
             "DELETE FROM modality_switches WHERE seq=2",
         ] {
             let root = scratch();
+            initialize_modality_store(&root)?;
             // "a" + "bc" and "ab" + "c" collide without length framing.
             manager.switch_modality(&root, GovScif, "a", "bc", 5)?;
             manager.switch_modality(&root, FinancialQuant, "principal-3", "review", 5)?;
@@ -675,10 +687,11 @@ mod tests {
         let manager = ModalityManager::new();
         let root = scratch();
         let other = scratch();
+        initialize_modality_store(&root)?;
+        initialize_modality_store(&other)?;
         manager.switch_modality(&root, GovScif, "principal-1", "isolate", 1)?;
         let dir = root.join(".wright");
         let copy = other.join(".wright");
-        fs::create_dir(&copy)?;
         for file in ["modality.db", "modality.anchor", "modality.lock"] {
             fs::copy(dir.join(file), copy.join(file))?;
         }
@@ -722,6 +735,9 @@ mod tests {
     fn invalid_audit_fields_leave_no_history() -> TestResult {
         let manager = ModalityManager::new();
         let root = scratch();
+        initialize_modality_store(&root)?;
+        let anchor_path = root.join(".wright/modality.anchor");
+        let anchor_before = fs::read(&anchor_path)?;
         let long = "x".repeat(1025);
         for (actor, reason, count) in [
             ("", "test", 1),
@@ -740,18 +756,22 @@ mod tests {
             );
         }
         assert!(manager.history(&root)?.is_empty());
-        assert!(!root.join(".wright").exists());
+        assert_eq!(fs::read(&anchor_path)?, anchor_before);
         Ok(())
     }
 
     #[test]
     fn simultaneous_switches_serialize() -> TestResult {
         let root = scratch();
+        initialize_modality_store(&root)?;
+        let state_dir = crate::vcs::ensure_test_machine_anchor_key();
         let start = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             for target in [FinancialQuant, DataScience] {
-                let (root, start) = (&root, &start);
+                let (root, start, state_dir) = (&root, &start, &state_dir);
                 scope.spawn(move || {
+                    let _state_guard =
+                        crate::vcs::inherit_test_state_data_dir(state_dir.as_path());
                     start.wait();
                     ModalityManager::new()
                         .switch_modality(root, target, "principal", "concurrent", 2)

@@ -464,6 +464,13 @@ impl Context<'_> {
     }
 }
 
+/// Explicitly provision the sealed policy-matrix journal store in `<workspace>/.wright`.
+/// Runtime reads and writes reject an uninitialized or missing store.
+pub fn initialize_policy_matrix_store(ws_root: &Path) -> Result<(), PolicyMatrixError> {
+    crate::maia_ir::sealed::provision_journal_named(ws_root, <Rules as Stream>::NAME)
+        .map_err(PolicyMatrixError::from)
+}
+
 #[derive(Default)]
 pub struct PolicyMatrixManager;
 impl PolicyMatrixManager {
@@ -652,6 +659,7 @@ mod tests {
     #[test]
     fn hard_constraints_dominate_workspace_rules() -> Test {
         let root = scratch();
+        initialize_policy_matrix_store(&root).expect("provision policy matrix store");
         let b = RbacBroker::new();
         let op = b.open_session("op", "HumanOperator", 3, "test", false)?;
         for kind in [FilePath, RpcMethod, ToolCommand] {
@@ -731,6 +739,7 @@ mod tests {
     #[test]
     fn tightening_is_order_independent_and_session_bound() -> Test {
         let root = scratch();
+        initialize_policy_matrix_store(&root).expect("provision policy matrix store");
         let b = RbacBroker::new();
         let set = |key: &str, decision, token: Option<&str>| {
             PolicyMatrixManager.set_override_with_session(
@@ -781,6 +790,7 @@ mod tests {
         let op = b.open_session("op", "HumanOperator", 3, "test", false)?;
         for fault in ["tamper", "db", "anchor"] {
             let root = scratch();
+            initialize_policy_matrix_store(&root).expect("provision policy matrix store");
             PolicyMatrixManager.set_override_with_session(
                 &root,
                 "a",

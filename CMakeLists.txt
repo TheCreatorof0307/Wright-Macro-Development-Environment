@@ -20,6 +20,8 @@ set(WRIGHT_HARDENING_FLAGS
 find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Widgets Network Sql)
 find_package(Qt6 6.12 QUIET COMPONENTS Svg)
 find_package(Qt6 6.12 QUIET COMPONENTS Pdf)
+find_package(Qt6 6.12 QUIET COMPONENTS Multimedia MultimediaWidgets)
+find_package(ZLIB REQUIRED)
 find_path(BLAKE3_INCLUDE_DIR NAMES blake3.h REQUIRED)
 find_library(BLAKE3_LIBRARY NAMES blake3 REQUIRED)
 set(CMAKE_AUTOMOC ON)
@@ -61,6 +63,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_surfaces.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_fluid.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_fluid.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_graph.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_graph.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_rde_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_rde_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_mde_panel.cpp"
@@ -69,6 +77,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_artifacts_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_policy_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_policy_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_compliance_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_compliance_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_tools_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_tools_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_oss_panel.cpp"
@@ -99,6 +109,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cicd_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_agent_chat_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_agent_chat_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_opencode_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_opencode_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_creative_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_creative_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cad_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cad_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_metrics.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings.hpp"
@@ -107,10 +123,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_window.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/fonts.qrc"
     )
+    # Backdrop textures embedded into wright-ui via target-form resources (no
+    # global AUTORCC change; fonts.qrc stays handled by the existing path).
+    # BASE strips the assets/ prefix so runtime paths are :/backdrops/<file>.
+    qt_add_resources(wright-ui wright_backdrops
+        PREFIX "/"
+        BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets"
+        FILES
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/backdrops/cobalt-drift.jpg"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/backdrops/midnight-marble.jpg"
+    )
     target_compile_options(wright-ui PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
     target_compile_definitions(wright-ui PRIVATE
         WRIGHT_HAS_QT_SVG=$<BOOL:${Qt6Svg_FOUND}>
         WRIGHT_HAS_QT_PDF=$<BOOL:${Qt6Pdf_FOUND}>
+        WRIGHT_HAS_QT_MULTIMEDIA=$<BOOL:${Qt6Multimedia_FOUND}>
         WRIGHT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     target_link_libraries(wright-ui PRIVATE
@@ -118,6 +145,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         Qt6::Widgets
         Qt6::Gui
         Qt6::Sql
+        ZLIB::ZLIB
     )
     if(Qt6Svg_FOUND)
         target_link_libraries(wright-ui PRIVATE Qt6::Svg)
@@ -131,7 +159,71 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
     else()
         message(STATUS "Wright SDE: WRIGHT_HAS_QT_PDF=0 (pdftoppm/structural fallback)")
     endif()
+    if(Qt6Multimedia_FOUND AND Qt6MultimediaWidgets_FOUND)
+        target_link_libraries(wright-ui PRIVATE Qt6::Multimedia Qt6::MultimediaWidgets)
+        message(STATUS "Wright SDE: WRIGHT_HAS_QT_MULTIMEDIA=1 (Qt6 Multimedia preview enabled)")
+    else()
+        message(STATUS "Wright SDE: WRIGHT_HAS_QT_MULTIMEDIA=0 (static preview fallback)")
+    endif()
     if(WRIGHT_ENABLE_AGENTS)
         target_link_libraries(wright-ui PRIVATE ${CMAKE_DL_LIBS})
     endif()
+
+    add_executable(wright-terminal-test
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_terminal.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_fluid.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_fluid.hpp"
+    )
+    target_include_directories(wright-terminal-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ui/src")
+    target_compile_options(wright-terminal-test PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
+    target_link_libraries(wright-terminal-test PRIVATE Qt6::Widgets Qt6::Gui Qt6::Core ZLIB::ZLIB)
+
+    add_executable(wright-swarm-test
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_graph.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_graph.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_swarm_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_fluid.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_fluid.hpp"
+    )
+    target_include_directories(wright-swarm-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ui/src")
+    target_compile_options(wright-swarm-test PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
+    target_link_libraries(wright-swarm-test PRIVATE wright_ipc Qt6::Widgets Qt6::Gui Qt6::Core)
+
+    add_executable(wright-dock-test
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_dock_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_docking.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_docking.hpp"
+    )
+    target_include_directories(wright-dock-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ui/src")
+    target_compile_options(wright-dock-test PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
+    target_link_libraries(wright-dock-test PRIVATE Qt6::Widgets Qt6::Gui Qt6::Core)
+
+    add_executable(wright-opencode-test
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_opencode_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_opencode_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_opencode_panel.hpp"
+    )
+    target_include_directories(wright-opencode-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ui/src")
+    target_compile_options(wright-opencode-test PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
+    target_link_libraries(wright-opencode-test PRIVATE Qt6::Widgets Qt6::Gui Qt6::Core)
+
+    add_executable(wright-resource-governor-test
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_resource_governor_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_resource_governor.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_resource_governor.hpp"
+    )
+    target_include_directories(wright-resource-governor-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ui/src")
+    target_compile_options(wright-resource-governor-test PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
+
+    add_executable(wright-test-time-scaling-test
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_test_time_scaling_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_test_time_scaling.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_test_time_scaling.hpp"
+    )
+    target_include_directories(wright-test-time-scaling-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ui/src")
+    target_compile_options(wright-test-time-scaling-test PRIVATE -Wall -Wextra -Werror ${WRIGHT_HARDENING_FLAGS})
 endif()

@@ -163,7 +163,7 @@ QString buildSentinelQss() {
     namespace th = wright::theme;
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightAuditSentinelWidget {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QLineEdit#SentinelPathInput {
     background: @BG_GUTTER@;

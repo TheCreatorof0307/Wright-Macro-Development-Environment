@@ -32,6 +32,12 @@ const QUORUM_ANCHOR_MAC_DOMAIN: &[u8] = b"wright-quorum-state-anchor-v1";
 static QUORUM_SEQ: AtomicU64 = AtomicU64::new(1);
 static QUORUM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    static TEST_QUORUM_STATE_HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn random_proposal_suffix() -> String {
     let mut b = [0u8; 4];
     if let Ok(mut f) = fs::File::open("/dev/urandom") {
@@ -362,12 +368,21 @@ fn open_quorum_db(canon_root: &Path) -> Result<Connection, QuorumError> {
     Ok(conn)
 }
 
-fn quorum_anchor_file_path(canon_root: &Path) -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
+fn quorum_anchor_state_home() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn quorum_anchor_file_path(canon_root: &Path) -> PathBuf {
+    #[cfg(test)]
+    let base = TEST_QUORUM_STATE_HOME_OVERRIDE
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(quorum_anchor_state_home);
+    #[cfg(not(test))]
+    let base = quorum_anchor_state_home();
     let root_id = blake3_hex(canon_root.to_string_lossy().as_bytes());
     base.join("wright")
         .join("quorum-anchors")
@@ -1625,7 +1640,9 @@ mod wave_b_tests {
     use crate::vcs::VcsEngine;
 
     struct QuorumSandbox {
+        base: PathBuf,
         root: PathBuf,
+        previous_state_home: Option<PathBuf>,
     }
 
     impl QuorumSandbox {
@@ -1634,13 +1651,23 @@ mod wave_b_tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root = PathBuf::from(format!(
+            let base = PathBuf::from(format!(
                 "/tmp/wright-waveb-qrm-{tag}-{}-{nanos}",
                 std::process::id()
             ));
+            let root = base.join("workspace");
+            let state_home = base.join("state");
             fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(&state_home).unwrap();
             let canon = fs::canonicalize(&root).unwrap();
-            Self { root: canon }
+            let state_home = fs::canonicalize(&state_home).unwrap();
+            let previous_state_home = TEST_QUORUM_STATE_HOME_OVERRIDE
+                .with(|slot| slot.borrow_mut().replace(state_home));
+            Self {
+                base,
+                root: canon,
+                previous_state_home,
+            }
         }
     }
 
@@ -1648,17 +1675,21 @@ mod wave_b_tests {
         fn drop(&mut self) {
             let anchor = quorum_anchor_file_path(&self.root);
             let _ = fs::remove_file(anchor);
-            let _ = fs::remove_dir_all(&self.root);
+            TEST_QUORUM_STATE_HOME_OVERRIDE.with(|slot| {
+                *slot.borrow_mut() = self.previous_state_home.clone();
+            });
+            let _ = fs::remove_dir_all(&self.base);
         }
     }
 
     fn make_quorum_stack(sb: &QuorumSandbox) -> (Arc<RbacBroker>, Arc<SwarmVcsManager>, Arc<QuorumManager>, Arc<WrightBus>, Arc<JobSupervisor>) {
+        crate::vcs::ensure_test_machine_anchor_key();
         let bus = Arc::new(WrightBus::new());
         let leases = crate::resource_lease::ResourceLeaseManager::new(Arc::clone(&bus));
         let rules = default_premise_rules();
-        let rbac = Arc::new(RbacBroker::new());
-        rbac.attach_principals_db(&sb.root.join(".wright/principals.db"))
-            .unwrap();
+        let rbac = Arc::new(RbacBroker::try_new().expect("provisioned RBAC broker"));
+        rbac.attach_principals_db_for_provisioning(&sb.root.join(".wright/principals.db"))
+            .expect("explicit principals db provisioning");
         let sup = Arc::new(JobSupervisor::new(sb.root.join(".wright/sup.db"), [0u8; 32]).unwrap());
         let cicd = Arc::new(CiCdManager::new(Arc::clone(&sup), rules.clone()));
         let swarm_vcs = SwarmVcsManager::new(Arc::clone(&bus), leases, rules);
@@ -1673,6 +1704,7 @@ mod wave_b_tests {
 
     #[test]
     fn test_wave_b_h2_quorum_external_anchor_tamper_missing_and_active_commit_guard() {
+        crate::vcs::ensure_test_machine_anchor_key();
         let sb = QuorumSandbox::new("h2");
         fs::write(sb.root.join("src/lib.rs"), "pub fn f(x: f128) -> f128 { x + 1.0 }\n").unwrap();
         let mut vcs = VcsEngine::new();

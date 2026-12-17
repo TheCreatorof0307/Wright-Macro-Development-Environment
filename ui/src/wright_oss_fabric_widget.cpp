@@ -195,7 +195,7 @@ QString buildFabricQss() {
     namespace th = wright::theme;
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightOssFabricWidget {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QLineEdit#FabricQueryEdit {
     background: @BG_RAIL@;

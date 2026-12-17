@@ -755,7 +755,9 @@ mod tests {
     #[test]
     fn pq_tls_carries_signed_delta_into_mesh_inbox() {
         use crate::maia_ir::sealed::scratch;
-        use crate::sync_mesh::{SyncMeshManager, SyncPeerRecord, SyncState};
+        use crate::sync_mesh::{
+            SyncMeshManager, SyncPeerRecord, SyncState, initialize_sync_mesh_store,
+        };
         use crate::vcs::blake3_hex;
 
         let channel_key = [0x5Au8; 32];
@@ -767,6 +769,9 @@ mod tests {
         let root_a = scratch();
         let root_b = scratch();
         let root_c = scratch();
+        initialize_sync_mesh_store(&root_a).expect("provision sender sync_mesh store");
+        initialize_sync_mesh_store(&root_b).expect("provision receiver sync_mesh store");
+        initialize_sync_mesh_store(&root_c).expect("provision wrong-key sync_mesh store");
         let sender = SyncMeshManager::new()
             .with_channel_key(channel_key)
             .expect("sender channel key");

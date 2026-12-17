@@ -7,7 +7,15 @@
 #include <QVariant>
 #include <QVector>
 
+#include <cstdint>
+
 namespace wright::settings {
+
+/// Single deterministic configuration directory resolver (shared contract with
+/// DockWorkspaceHost): explicit --config override > $XDG_CONFIG_HOME > $HOME/.config.
+/// Returns an empty string when no safe absolute base exists (never "/").
+[[nodiscard]] QString appConfigDir();
+void setConfigDirOverride(const QString& dir);
 
 enum class Kind { Bool, Int, Choice, String };
 
@@ -30,7 +38,7 @@ struct Definition {
     int tier{0};
 };
 
-/// Schema-driven settings store persisted to ~/.config/wright-sde/settings.json.
+/// Schema-driven settings store persisted to <appConfigDir>/settings.json.
 /// Consumers read values and subscribe to changed() for live application.
 class Store final : public QObject {
     Q_OBJECT
@@ -69,6 +77,7 @@ private:
     QString auditPath_;
     QString auditLastHash_;
     uint64_t auditSeq_{0};
+    int schemaVersion_{2};
 };
 
 }  // namespace wright::settings

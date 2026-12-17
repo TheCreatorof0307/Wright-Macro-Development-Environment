@@ -758,7 +758,10 @@ mod tests {
     #[test]
     fn test_h10_confused_deputy_denied_and_victim_session_slot_survive() {
         let reg = SurfaceRegistry::new();
+        crate::vcs::ensure_test_machine_anchor_key();
         let rbac = RbacBroker::new();
+        assert_eq!(rbac.init_error(), None);
+        assert_eq!(rbac.audit_persistence_error(), None);
         let sup = JobSupervisor::new(
             std::env::temp_dir().join(format!("wright-h10-surfaces-{}.db", std::process::id())),
             [9u8; 32],
@@ -881,7 +884,10 @@ mod tests {
     #[test]
     fn test_h10_tier3_commit_may_teardown_foreign_surface() {
         let reg = SurfaceRegistry::new();
+        crate::vcs::ensure_test_machine_anchor_key();
         let rbac = RbacBroker::new();
+        assert_eq!(rbac.init_error(), None);
+        assert_eq!(rbac.audit_persistence_error(), None);
         let sup = JobSupervisor::new(
             std::env::temp_dir().join(format!("wright-h10-admin-{}.db", std::process::id())),
             [7u8; 32],

@@ -130,7 +130,7 @@ QString buildHudQss() {
     namespace th = wright::theme;
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightOssCommandHud {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QLabel#HudTitle {
     color: #F1F5F9;

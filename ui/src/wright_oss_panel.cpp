@@ -9,6 +9,7 @@
 #include "wright_oss_telemetry_charts.hpp"
 #include "wright_saasdex_workspace_widget.hpp"
 #include "wright_sovereign_workflow_widget.hpp"
+#include "wright_theme.hpp"
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -28,7 +29,10 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLayout>
+#include <QLayoutItem>
 #include <QLineEdit>
+#include <QList>
 #include <QMenu>
 #include <QMessageBox>
 #include <QModelIndex>
@@ -36,8 +40,10 @@
 #include <QPoint>
 #include <QProcess>
 #include <QPushButton>
+#include <QRect>
 #include <QSizePolicy>
 #include <QSplitter>
+#include <QStyle>
 #include <QStringList>
 #include <QTabWidget>
 #include <QTableWidget>
@@ -88,46 +94,281 @@ QTableWidgetItem* makeColoredCell(const QString& text, const QColor& color, cons
     return item;
 }
 
-const char* kTableStyle =
-    "QTableWidget { background: #0A0E14; alternate-background-color: #0F141C; color: #E2E8F0; "
-    "gridline-color: #1E293B; border: 1px solid #2A3446; font-family: monospace; font-size: 11px; } "
-    "QHeaderView::section { background: #141923; color: #94A3B8; border: 0px; "
-    "border-bottom: 1px solid #2A3446; padding: 4px 6px; font-weight: 600; }";
+/// Tokenized, translucent Atelier surfaces shared across the OSS panel.
+/// Metrics-derived point sizes keep type legible at 14pt without fixed px.
+QString tableStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QTableWidget { background: transparent; "
+               "alternate-background-color: rgba(255, 255, 255, 0.018); color: #ECEEF7; "
+               "gridline-color: rgba(255, 255, 255, 0.055); "
+               "border: 1px solid rgba(222, 230, 255, 0.09); border-radius: 8px; "
+               "font-family: 'IBM Plex Sans', 'Inter', 'Noto Sans', sans-serif; "
+               "font-size: %1pt; } "
+               "QTableWidget::item { padding: 4px 6px; border-radius: 4px; } "
+               "QTableWidget::item:hover { background: rgba(255, 255, 255, 0.075); } "
+               "QTableWidget::item:selected { background: rgba(185, 188, 255, 0.22); color: #FFFFFF; } "
+               "QHeaderView::section { "
+               "background: qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+               "stop:0 rgba(30, 36, 58, 0.52), stop:1 rgba(16, 20, 34, 0.42)); "
+               "color: #BCC4D8; border: 0px; "
+               "border-bottom: 1px solid rgba(255, 255, 255, 0.09); border-left: 1px solid rgba(255, 255, 255, 0.035); "
+               "padding: 4px 6px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %2pt; font-weight: 600; }")
+        .arg(m.smallFontPt())
+        .arg(m.tinyFontPt());
+}
 
-const char* kConsoleStyle =
-    "QPlainTextEdit { background: #05070B; color: #A7F3D0; border: 1px solid #283548; "
-    "font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 6px; }";
+QString consoleStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QPlainTextEdit { background: rgba(7, 10, 18, 0.92); color: #A7F3D0; "
+               "border: 1px solid rgba(222, 230, 255, 0.10); "
+               "border-top-color: rgba(255, 255, 255, 0.06); border-radius: 8px; "
+               "font-family: 'IBM Plex Mono', 'JetBrains Mono', monospace; "
+               "font-size: %1pt; padding: 6px; "
+               "selection-background-color: rgba(185, 188, 255, 0.30); selection-color: #FFFFFF; } "
+               "QPlainTextEdit:focus { border-color: rgba(202, 206, 255, 0.64); }")
+        .arg(m.smallFontPt());
+}
 
-const char* kErrorBannerStyle =
-    "QLabel { background: #2A1215; color: #F87171; border: 1px solid #7F1D1D; "
-    "border-radius: 4px; padding: 5px 8px; font-family: monospace; font-size: 11px; "
-    "font-weight: 700; }";
+QString errorBannerStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QLabel { background: rgba(127, 29, 29, 0.22); color: #F87171; "
+               "border: 1px solid rgba(248, 113, 113, 0.42); border-radius: 6px; "
+               "padding: 4px 8px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; font-weight: 600; }")
+        .arg(m.smallFontPt());
+}
 
-const char* kBannerStyle =
-    "QLabel { background: #0F1D2E; color: #38BDF8; border: 1px solid #0284C7; "
-    "border-radius: 4px; padding: 4px 8px; font-family: monospace; font-size: 11px; "
-    "font-weight: 600; }";
+QString bannerStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QLabel { background: rgba(185, 188, 255, 0.10); color: #D8DAFF; "
+               "border: 1px solid rgba(185, 188, 255, 0.32); "
+               "border-top-color: rgba(222, 226, 255, 0.46); border-radius: 6px; "
+               "padding: 4px 8px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; font-weight: 600; }")
+        .arg(m.smallFontPt());
+}
 
-const char* kTabStyle =
-    "QTabWidget::pane { border: 1px solid #2A3446; background: #0A0E14; } "
-    "QTabBar::tab { background: #11161F; color: #94A3B8; padding: 5px 10px; "
-    "border: 1px solid #2A3446; border-bottom: 0px; margin-right: 2px; "
-    "font-family: monospace; font-size: 11px; } "
-    "QTabBar::tab:selected { background: #0F1D2E; color: #38BDF8; border-color: #0284C7; }";
+QString sentinelOkStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QLabel { background: rgba(16, 42, 34, 0.55); color: #34D399; "
+               "border: 1px solid rgba(5, 150, 105, 0.55); border-radius: 6px; "
+               "padding: 4px 8px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; font-weight: 600; }")
+        .arg(m.smallFontPt());
+}
 
-const char* kFilterStyle =
-    "QLineEdit { background: #05070B; color: #E2E8F0; border: 1px solid #283548; "
-    "border-radius: 3px; padding: 4px 6px; font-family: monospace; font-size: 11px; }";
+QString sentinelGuardStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QLabel { background: rgba(58, 42, 16, 0.55); color: #FBBF24; "
+               "border: 1px solid rgba(217, 119, 6, 0.55); border-radius: 6px; "
+               "padding: 4px 8px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; font-weight: 600; }")
+        .arg(m.smallFontPt());
+}
 
-const char* kDialogStyle =
-    "QDialog { background: #0A0E14; } "
-    "QLabel { color: #94A3B8; font-family: monospace; font-size: 11px; } "
-    "QLineEdit, QComboBox { background: #05070B; color: #E2E8F0; border: 1px solid #283548; "
-    "border-radius: 3px; padding: 4px 6px; font-family: monospace; font-size: 11px; } "
-    "QLineEdit:read-only { color: #64748B; background: #0F141C; } "
-    "QPushButton { background: #141923; color: #E2E8F0; border: 1px solid #2A3446; "
-    "border-radius: 3px; padding: 4px 10px; font-family: monospace; font-size: 11px; } "
-    "QPushButton:hover { border-color: #0284C7; color: #38BDF8; }";
+QString tabStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QTabWidget::pane { border: 1px solid rgba(222, 230, 255, 0.09); "
+               "border-radius: 8px; background: rgba(12, 16, 26, 0.20); } "
+               "QTabBar::tab { background: rgba(255, 255, 255, 0.03); color: #AEB7CD; "
+               "padding: 5px 10px; border: 1px solid rgba(255, 255, 255, 0.07); "
+               "border-bottom: 0px; border-top-left-radius: 6px; border-top-right-radius: 6px; "
+               "margin-right: 2px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; } "
+               "QTabBar::tab:hover { color: #ECEDF6; background: rgba(255, 255, 255, 0.065); } "
+               "QTabBar::tab:selected { background: rgba(185, 188, 255, 0.12); color: #F7F6FC; "
+               "border-color: rgba(185, 188, 255, 0.40); border-bottom: 2px solid #B9BCFF; }")
+        .arg(m.smallFontPt());
+}
+
+QString filterStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QLineEdit { background: rgba(7, 10, 18, 0.78); color: #EEF0F7; "
+               "border: 1px solid rgba(255, 255, 255, 0.10); "
+               "border-top-color: rgba(255, 255, 255, 0.06); "
+               "border-bottom-color: rgba(255, 255, 255, 0.13); border-radius: 6px; "
+               "padding: 4px 8px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; selection-background-color: rgba(185, 188, 255, 0.30); "
+               "selection-color: #FFFFFF; } "
+               "QLineEdit:focus { border-color: rgba(185, 188, 255, 0.76); }")
+        .arg(m.smallFontPt());
+}
+
+QString dialogStyle() {
+    const auto& m = wright::theme::metrics();
+    const int pt = m.smallFontPt();
+    return QStringLiteral(
+               "QDialog { background: rgba(12, 15, 24, 0.96); } "
+               "QLabel { color: #C8CEE0; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; } "
+               "QLineEdit, QComboBox { background: rgba(7, 10, 18, 0.82); color: #EEF0F7; "
+               "border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 6px; "
+               "padding: 4px 8px; font-family: 'IBM Plex Sans', sans-serif; font-size: %1pt; } "
+               "QLineEdit:read-only { color: #9AA5BC; background: rgba(255, 255, 255, 0.03); } "
+               "QPushButton { background: rgba(255, 255, 255, 0.05); color: #E8EAF4; "
+               "border: 1px solid rgba(255, 255, 255, 0.10); "
+               "border-top-color: rgba(255, 255, 255, 0.16); border-radius: 6px; "
+               "padding: 4px 10px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; font-weight: 500; } "
+               "QPushButton:hover { border-color: rgba(185, 188, 255, 0.40); "
+               "background: rgba(255, 255, 255, 0.09); color: #FFFFFF; }")
+        .arg(pt)
+        .arg(pt)
+        .arg(pt)
+        .arg(pt);
+}
+
+QString metaLabelStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QLabel { color: #C8CEE0; background: transparent; "
+               "font-family: 'IBM Plex Sans', sans-serif; font-size: %1pt; }")
+        .arg(m.smallFontPt());
+}
+
+QString operatorChipStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QLabel { background: rgba(185, 188, 255, 0.10); color: #D8DAFF; "
+               "border: 1px solid rgba(185, 188, 255, 0.28); border-radius: 6px; "
+               "padding: 3px 8px; font-family: 'IBM Plex Mono', 'JetBrains Mono', monospace; "
+               "font-size: %1pt; }")
+        .arg(m.smallFontPt());
+}
+
+QString positiveActionStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QPushButton { background: rgba(52, 211, 153, 0.12); color: #6EE7B7; "
+               "border: 1px solid rgba(52, 211, 153, 0.42); border-radius: 6px; "
+               "padding: 3px 9px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; font-weight: 600; } "
+               "QPushButton:hover { background: rgba(52, 211, 153, 0.20); "
+               "border-color: rgba(110, 231, 183, 0.62); color: #ECFDF5; } "
+               "QPushButton:disabled { background: rgba(255, 255, 255, 0.015); "
+               "border-color: rgba(255, 255, 255, 0.045); color: #6B748C; }")
+        .arg(m.smallFontPt());
+}
+
+QString dangerActionStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QPushButton { background: rgba(239, 68, 68, 0.16); color: #FCA5A5; "
+               "border: 1px solid rgba(248, 113, 113, 0.48); border-radius: 6px; "
+               "padding: 3px 9px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; font-weight: 700; } "
+               "QPushButton:hover { background: rgba(239, 68, 68, 0.24); "
+               "border-color: rgba(248, 113, 113, 0.70); color: #FEE2E2; }")
+        .arg(m.smallFontPt());
+}
+
+QString accentActionStyle() {
+    const auto& m = wright::theme::metrics();
+    return QStringLiteral(
+               "QPushButton { background: rgba(185, 188, 255, 0.16); color: #ECECFF; "
+               "border: 1px solid rgba(185, 188, 255, 0.44); "
+               "border-top-color: rgba(228, 231, 255, 0.58); border-radius: 6px; "
+               "padding: 3px 10px; font-family: 'IBM Plex Sans', sans-serif; "
+               "font-size: %1pt; font-weight: 600; } "
+               "QPushButton:hover { background: rgba(185, 188, 255, 0.24); "
+               "border-color: rgba(214, 216, 255, 0.68); color: #FFFFFF; }")
+        .arg(m.smallFontPt());
+}
+
+/// Responsive flow layout so action toolbars wrap instead of clipping in narrow
+/// inspector docks or at 1366x704. Every button stays visible and accessible.
+class FlowLayout final : public QLayout {
+public:
+    explicit FlowLayout(QWidget* parent, int margin = 0, int hSpacing = -1, int vSpacing = -1)
+        : QLayout(parent), m_hSpace(hSpacing), m_vSpace(vSpacing) {
+        setContentsMargins(margin, margin, margin, margin);
+    }
+    ~FlowLayout() override {
+        while (QLayoutItem* item = takeAt(0)) delete item;
+    }
+
+    void addItem(QLayoutItem* item) override { itemList.append(item); }
+    [[nodiscard]] int count() const override { return itemList.count(); }
+    QLayoutItem* itemAt(int index) const override { return itemList.value(index); }
+    QLayoutItem* takeAt(int index) override {
+        return index >= 0 && index < itemList.size() ? itemList.takeAt(index) : nullptr;
+    }
+    [[nodiscard]] Qt::Orientations expandingDirections() const override {
+        return Qt::Orientations();
+    }
+    [[nodiscard]] bool hasHeightForWidth() const override { return true; }
+    [[nodiscard]] int heightForWidth(int width) const override {
+        return doLayout(QRect(0, 0, width, 0), true);
+    }
+    void setGeometry(const QRect& rect) override {
+        QLayout::setGeometry(rect);
+        doLayout(rect, false);
+    }
+    [[nodiscard]] QSize sizeHint() const override { return minimumSize(); }
+    [[nodiscard]] QSize minimumSize() const override {
+        QSize size;
+        for (const QLayoutItem* item : itemList) {
+            size = size.expandedTo(item->minimumSize());
+        }
+        const QMargins margins = contentsMargins();
+        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom());
+        return size;
+    }
+
+private:
+    int smartSpacing(QStyle::PixelMetric pm) const {
+        QObject* parent = this->parent();
+        if (!parent) return -1;
+        if (parent->isWidgetType()) {
+            auto* pw = static_cast<QWidget*>(parent);
+            return pw->style()->pixelMetric(pm, nullptr, pw);
+        }
+        return static_cast<QLayout*>(parent)->spacing();
+    }
+
+    int doLayout(const QRect& rect, bool testOnly) const {
+        const QMargins margins = contentsMargins();
+        const QRect effectiveRect = rect.adjusted(
+            margins.left(), margins.top(), -margins.right(), -margins.bottom());
+        int x = effectiveRect.x();
+        int y = effectiveRect.y();
+        int lineHeight = 0;
+        const int spaceX = m_hSpace >= 0 ? m_hSpace
+                                         : smartSpacing(QStyle::PM_LayoutHorizontalSpacing);
+        const int spaceY = m_vSpace >= 0 ? m_vSpace
+                                         : smartSpacing(QStyle::PM_LayoutVerticalSpacing);
+        for (QLayoutItem* item : itemList) {
+            QWidget* wid = item->widget();
+            if (wid != nullptr && wid->isHidden()) continue;
+            const QSize hint = item->sizeHint();
+            const int itemWidth = qMin(hint.width(), effectiveRect.width());
+            if (x + itemWidth > effectiveRect.right() + 1 && lineHeight > 0) {
+                x = effectiveRect.x();
+                y += lineHeight + spaceY;
+                lineHeight = 0;
+            }
+            if (!testOnly) {
+                item->setGeometry(QRect(QPoint(x, y), QSize(itemWidth, hint.height())));
+            }
+            x += itemWidth + spaceX;
+            lineHeight = qMax(lineHeight, hint.height());
+        }
+        return y + lineHeight - rect.y() + margins.bottom();
+    }
+
+    QList<QLayoutItem*> itemList;
+    int m_hSpace;
+    int m_vSpace;
+};
 
 struct TargetDraft {
     QString targetId;
@@ -146,7 +387,7 @@ bool runAtelierTargetDialog(QWidget* parent, const QString& title, TargetDraft& 
     dialog.setWindowTitle(title);
     dialog.setModal(true);
     dialog.setMinimumWidth(560);
-    dialog.setStyleSheet(QString::fromLatin1(kDialogStyle));
+    dialog.setStyleSheet(dialogStyle());
 
     auto* layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(12, 12, 12, 12);
@@ -222,51 +463,58 @@ void WrightOssPanel::buildUi() {
     banner_ = new QLabel(this);
     banner_->setTextFormat(Qt::PlainText);
     banner_->setWordWrap(true);
-    banner_->setStyleSheet(QString::fromLatin1(kBannerStyle));
+    banner_->setStyleSheet(bannerStyle());
     errorBanner_ = new QLabel(this);
     errorBanner_->setTextFormat(Qt::PlainText);
     errorBanner_->setWordWrap(true);
     errorBanner_->setVisible(false);
-    errorBanner_->setStyleSheet(QString::fromLatin1(kErrorBannerStyle));
+    errorBanner_->setStyleSheet(errorBannerStyle());
     headerRow->addWidget(banner_, 3);
     headerRow->addWidget(errorBanner_, 2);
     root->addLayout(headerRow);
 
-    auto* fleetToolbar = new QHBoxLayout();
-    auto* refreshBtn = new QPushButton(QStringLiteral("Refresh"), this);
-    auto* registerBtn = new QPushButton(QStringLiteral("+ Quick QEMU"), this);
-    auto* newTargetBtn = new QPushButton(QStringLiteral("+ New Target (T3)"), this);
-    auto* editTargetBtn = new QPushButton(QStringLiteral("Edit Target (T3)"), this);
-    auto* deleteTargetBtn = new QPushButton(QStringLiteral("Delete Target (T3)"), this);
+    const auto& m = wright::theme::metrics();
+    const auto makeToolbarHost = [this, &m]() {
+        auto* host = new QWidget(this);
+        auto* flow = new FlowLayout(host, 0, m.spaceSm, m.spaceSm);
+        host->setLayout(flow);
+        QSizePolicy policy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        policy.setHeightForWidth(true);
+        host->setSizePolicy(policy);
+        return host;
+    };
+
+    auto* fleetToolbarHost = makeToolbarHost();
+    auto* fleetToolbar = fleetToolbarHost->layout();
+    auto* refreshBtn = new QPushButton(QStringLiteral("Refresh"), fleetToolbarHost);
+    auto* registerBtn = new QPushButton(QStringLiteral("+ Quick QEMU"), fleetToolbarHost);
+    auto* newTargetBtn = new QPushButton(QStringLiteral("+ New Target (T3)"), fleetToolbarHost);
+    auto* editTargetBtn = new QPushButton(QStringLiteral("Edit Target (T3)"), fleetToolbarHost);
+    auto* deleteTargetBtn = new QPushButton(QStringLiteral("Delete Target (T3)"), fleetToolbarHost);
     fleetToolbar->addWidget(refreshBtn);
     fleetToolbar->addWidget(registerBtn);
     fleetToolbar->addWidget(newTargetBtn);
     fleetToolbar->addWidget(editTargetBtn);
     fleetToolbar->addWidget(deleteTargetBtn);
-    fleetToolbar->addStretch(1);
-    root->addLayout(fleetToolbar);
+    root->addWidget(fleetToolbarHost);
 
-    auto* drillToolbar = new QHBoxLayout();
-    deployBtn_ = new QPushButton(QStringLiteral("Deploy Signed WROS (T3)"), this);
-    adaptFwBtn_ = new QPushButton(QStringLiteral("Adapt & Deploy FW (AKP)"), this);
-    adaptFwBtn_->setStyleSheet(QStringLiteral(
-        "QPushButton { background: #133128; color: #34D399; border: 1px solid #059669; "
-        "border-radius: 3px; padding: 3px 8px; font-family: monospace; font-size: 11px; font-weight: 600; }"));
-    rollbackDrillBtn_ = new QPushButton(QStringLiteral("Fault + A/B Rollback (T3)"), this);
-    tamperDrillBtn_ = new QPushButton(QStringLiteral("Tamper Reject (T3)"), this);
-    auto* probeBtn = new QPushButton(QStringLiteral("Sentinel & Bridge Sweep"), this);
-    auto* bootLiveBtn = new QPushButton(QStringLiteral("Boot Live 1024x768 OS VM"), this);
-    bootLiveBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: #10253E; color: #38BDF8; border: 1px solid #0284C7; "
-        "border-radius: 3px; padding: 3px 9px; font-family: monospace; font-size: 11px; font-weight: 700; }"));
+    auto* drillToolbarHost = makeToolbarHost();
+    auto* drillToolbar = drillToolbarHost->layout();
+    deployBtn_ = new QPushButton(QStringLiteral("Deploy Signed WROS (T3)"), drillToolbarHost);
+    adaptFwBtn_ = new QPushButton(QStringLiteral("Adapt & Deploy FW (AKP)"), drillToolbarHost);
+    adaptFwBtn_->setStyleSheet(positiveActionStyle());
+    rollbackDrillBtn_ = new QPushButton(QStringLiteral("Fault + A/B Rollback (T3)"), drillToolbarHost);
+    tamperDrillBtn_ = new QPushButton(QStringLiteral("Tamper Reject (T3)"), drillToolbarHost);
+    auto* probeBtn = new QPushButton(QStringLiteral("Sentinel & Bridge Sweep"), drillToolbarHost);
+    auto* bootLiveBtn = new QPushButton(QStringLiteral("Boot Live 1024x768 OS VM"), drillToolbarHost);
+    bootLiveBtn->setStyleSheet(accentActionStyle());
     drillToolbar->addWidget(deployBtn_);
     drillToolbar->addWidget(adaptFwBtn_);
     drillToolbar->addWidget(rollbackDrillBtn_);
     drillToolbar->addWidget(tamperDrillBtn_);
     drillToolbar->addWidget(probeBtn);
     drillToolbar->addWidget(bootLiveBtn);
-    drillToolbar->addStretch(1);
-    root->addLayout(drillToolbar);
+    root->addWidget(drillToolbarHost);
 
     connect(refreshBtn, &QPushButton::clicked, this, &WrightOssPanel::refresh);
     connect(registerBtn, &QPushButton::clicked, this, &WrightOssPanel::registerDefaultQemuTarget);
@@ -290,7 +538,9 @@ void WrightOssPanel::buildUi() {
 
     tabs_ = new QTabWidget(this);
     tabs_->setDocumentMode(true);
-    tabs_->setStyleSheet(QString::fromLatin1(kTabStyle));
+    tabs_->setUsesScrollButtons(true);
+    tabs_->setElideMode(Qt::ElideNone);
+    tabs_->setStyleSheet(tabStyle());
     applyCompactPolicy(tabs_);
 
     // Frontier v5.0 Live Sparkline Telemetry Strip (zero QTimer; updates on explicit refreshes)
@@ -309,17 +559,13 @@ void WrightOssPanel::buildUi() {
     nlsInputEdit_->setPlaceholderText(QStringLiteral(
         "Natural Language Synthesis: e.g. 'evolve workspace for firmware audit and rebalance resources then run sentinel sweep'"));
     nlsInputEdit_->setClearButtonEnabled(true);
-    nlsInputEdit_->setStyleSheet(QString::fromLatin1(kFilterStyle));
+    nlsInputEdit_->setStyleSheet(filterStyle());
     auto* nlsCompileBtn = new QPushButton(QStringLiteral("Synthesize"), nlsPage);
     auto* nlsExecBtn = new QPushButton(QStringLiteral("Execute NLS"), nlsPage);
-    nlsExecBtn->setStyleSheet(QStringLiteral(
-        "QPushButton { background: #133128; color: #34D399; border: 1px solid #059669; "
-        "border-radius: 3px; padding: 3px 9px; font-family: monospace; font-size: 11px; font-weight: 600; }"));
+    nlsExecBtn->setStyleSheet(positiveActionStyle());
     nlsExecT3Btn_ = new QPushButton(QStringLiteral("Confirm T3"), nlsPage);
     nlsExecT3Btn_->setVisible(false);
-    nlsExecT3Btn_->setStyleSheet(QStringLiteral(
-        "QPushButton { background: #3B1116; color: #F87171; border: 1px solid #DC2626; "
-        "border-radius: 3px; padding: 3px 9px; font-family: monospace; font-size: 11px; font-weight: 700; }"));
+    nlsExecT3Btn_->setStyleSheet(dangerActionStyle());
     nlsBar->addWidget(nlsInputEdit_, 1);
     nlsBar->addWidget(nlsCompileBtn);
     nlsBar->addWidget(nlsExecBtn);
@@ -331,7 +577,7 @@ void WrightOssPanel::buildUi() {
         nlsPage);
     nlsPlanMetaLabel_->setTextFormat(Qt::PlainText);
     nlsPlanMetaLabel_->setWordWrap(true);
-    nlsPlanMetaLabel_->setStyleSheet(QStringLiteral("QLabel { color: #94A3B8; font-family: monospace; font-size: 11px; }"));
+    nlsPlanMetaLabel_->setStyleSheet(metaLabelStyle());
     nlsLay->addWidget(nlsPlanMetaLabel_);
 
     nlsStepsTable_ = new QTableWidget(0, 6, nlsPage);
@@ -344,7 +590,7 @@ void WrightOssPanel::buildUi() {
     nlsStepsTable_->verticalHeader()->setVisible(false);
     nlsStepsTable_->verticalHeader()->setDefaultSectionSize(22);
     nlsStepsTable_->horizontalHeader()->setStretchLastSection(true);
-    nlsStepsTable_->setStyleSheet(QString::fromLatin1(kTableStyle));
+    nlsStepsTable_->setStyleSheet(tableStyle());
     applyCompactPolicy(nlsStepsTable_);
     nlsLay->addWidget(nlsStepsTable_, 1);
 
@@ -352,9 +598,7 @@ void WrightOssPanel::buildUi() {
     operatorModelLabel_ = new QLabel(
         QStringLiteral("Operator Model: learning locally (SystemsKernel | 0 obs | 0 evolutions)"), nlsPage);
     operatorModelLabel_->setTextFormat(Qt::PlainText);
-    operatorModelLabel_->setStyleSheet(QStringLiteral(
-        "QLabel { background: #0E1726; color: #7DD3FC; border: 1px solid #1E3A5F; "
-        "border-radius: 3px; padding: 3px 8px; font-family: monospace; font-size: 11px; }"));
+    operatorModelLabel_->setStyleSheet(operatorChipStyle());
     evolveContextCombo_ = new QComboBox(nlsPage);
     evolveContextCombo_->addItems({QStringLiteral("Auto"), QStringLiteral("SystemsKernel"),
                                    QStringLiteral("FirmwareAndOss"), QStringLiteral("SecurityAndAudit"),
@@ -385,12 +629,12 @@ void WrightOssPanel::buildUi() {
 
     auto* filterRow = new QHBoxLayout();
     auto* filterLabel = new QLabel(QStringLiteral("Filter:"), targetsPage);
-    filterLabel->setStyleSheet(QStringLiteral("QLabel { color: #94A3B8; font-family: monospace; font-size: 11px; }"));
+    filterLabel->setStyleSheet(metaLabelStyle());
     filterEdit_ = new QLineEdit(targetsPage);
     filterEdit_->setPlaceholderText(
         QStringLiteral("Filter fleet targets by ID, kind, status, PQ alg, or kernel ELF path..."));
     filterEdit_->setClearButtonEnabled(true);
-    filterEdit_->setStyleSheet(QString::fromLatin1(kFilterStyle));
+    filterEdit_->setStyleSheet(filterStyle());
     filterRow->addWidget(filterLabel);
     filterRow->addWidget(filterEdit_, 1);
     targetsLayout->addLayout(filterRow);
@@ -406,7 +650,7 @@ void WrightOssPanel::buildUi() {
     targetsTable_->setAlternatingRowColors(true);
     targetsTable_->verticalHeader()->setVisible(false);
     targetsTable_->horizontalHeader()->setStretchLastSection(true);
-    targetsTable_->setStyleSheet(QString::fromLatin1(kTableStyle));
+    targetsTable_->setStyleSheet(tableStyle());
     applyCompactPolicy(targetsTable_);
     targetsLayout->addWidget(targetsTable_, 1);
     tabs_->addTab(targetsPage, QStringLiteral("Adaptive Firmware && Fleet"));
@@ -423,9 +667,7 @@ void WrightOssPanel::buildUi() {
         sentinelPage);
     sentinelBanner_->setTextFormat(Qt::PlainText);
     sentinelBanner_->setWordWrap(true);
-    sentinelBanner_->setStyleSheet(QStringLiteral(
-        "QLabel { background: #102A22; color: #34D399; border: 1px solid #059669; "
-        "border-radius: 3px; padding: 4px 8px; font-family: monospace; font-size: 11px; font-weight: 600; }"));
+    sentinelBanner_->setStyleSheet(sentinelOkStyle());
     auto* rebalanceBtn = new QPushButton(QStringLiteral("Rebalance Resources (AKP)"), sentinelPage);
     auto* sweepBtn = new QPushButton(QStringLiteral("Sentinel Sweep"), sentinelPage);
     auto* ecoBtn = new QPushButton(QStringLiteral("Probe Live Ecosystem"), sentinelPage);
@@ -450,7 +692,7 @@ void WrightOssPanel::buildUi() {
     sentinelAlertsTable_->setAlternatingRowColors(true);
     sentinelAlertsTable_->verticalHeader()->setVisible(false);
     sentinelAlertsTable_->horizontalHeader()->setStretchLastSection(true);
-    sentinelAlertsTable_->setStyleSheet(QString::fromLatin1(kTableStyle));
+    sentinelAlertsTable_->setStyleSheet(tableStyle());
     applyCompactPolicy(sentinelAlertsTable_);
 
     substratesTable_ = new QTableWidget(0, 5, sentSplit);
@@ -462,7 +704,7 @@ void WrightOssPanel::buildUi() {
     substratesTable_->setAlternatingRowColors(true);
     substratesTable_->verticalHeader()->setVisible(false);
     substratesTable_->horizontalHeader()->setStretchLastSection(true);
-    substratesTable_->setStyleSheet(QString::fromLatin1(kTableStyle));
+    substratesTable_->setStyleSheet(tableStyle());
     applyCompactPolicy(substratesTable_);
 
     sentSplit->addWidget(sentinelAlertsTable_);
@@ -484,7 +726,7 @@ void WrightOssPanel::buildUi() {
     telemetryConsole_->setPlaceholderText(
         QStringLiteral("COM1 OSS_TELEMETRY console: deploy a signed WROS to a QEMU target to capture boot telemetry, "
                        "the PQ receipt fingerprint, and the WROS BLAKE3."));
-    telemetryConsole_->setStyleSheet(QString::fromLatin1(kConsoleStyle));
+    telemetryConsole_->setStyleSheet(consoleStyle());
     applyCompactPolicy(telemetryConsole_);
 
     kinematicLedgerTable_ = new QTableWidget(0, 6, auditSplit);
@@ -496,7 +738,7 @@ void WrightOssPanel::buildUi() {
     kinematicLedgerTable_->setAlternatingRowColors(true);
     kinematicLedgerTable_->verticalHeader()->setVisible(false);
     kinematicLedgerTable_->horizontalHeader()->setStretchLastSection(true);
-    kinematicLedgerTable_->setStyleSheet(QString::fromLatin1(kTableStyle));
+    kinematicLedgerTable_->setStyleSheet(tableStyle());
     applyCompactPolicy(kinematicLedgerTable_);
 
     auditSplit->addWidget(telemetryConsole_);
@@ -855,7 +1097,7 @@ void WrightOssPanel::refreshInternal(bool preserveError) {
         lastSentinelPosture_ = QStringLiteral("SENTINEL_UNAVAILABLE");
         if (sentinelBanner_) {
             sentinelBanner_->setText(QStringLiteral("Sentinel: UNAVAILABLE (kernel client offline)"));
-            sentinelBanner_->setStyleSheet(QString::fromLatin1(kErrorBannerStyle));
+            sentinelBanner_->setStyleSheet(errorBannerStyle());
         }
         deployBtn_->setEnabled(false);
         if (adaptFwBtn_) adaptFwBtn_->setEnabled(false);
@@ -890,7 +1132,7 @@ void WrightOssPanel::renderTargets(
         lastSentinelPosture_ = QStringLiteral("SENTINEL_UNAVAILABLE");
         if (sentinelBanner_) {
             sentinelBanner_->setText(QStringLiteral("Sentinel: UNAVAILABLE (target registry error)"));
-            sentinelBanner_->setStyleSheet(QString::fromLatin1(kErrorBannerStyle));
+            sentinelBanner_->setStyleSheet(errorBannerStyle());
         }
         deployBtn_->setEnabled(false);
         if (adaptFwBtn_) adaptFwBtn_->setEnabled(false);
@@ -1299,7 +1541,7 @@ void WrightOssPanel::compileNlsInput() {
             nlsStepsTable_->setItem(r, 2, makeCell(s.primitiveId));
             nlsStepsTable_->setItem(r, 3, makeColoredCell(
                 QStringLiteral("T%1").arg(s.requiredTier),
-                s.requiredTier >= 3 ? QColor(QStringLiteral("#F87171")) : QColor(QStringLiteral("#38BDF8"))));
+                s.requiredTier >= 3 ? QColor(QStringLiteral("#F87171")) : QColor(QStringLiteral("#B9BCFF"))));
             nlsStepsTable_->setItem(r, 4, makeColoredCell(
                 s.requiredTier >= 3 ? QStringLiteral("NEEDS_T3") : QStringLiteral("READY"),
                 s.requiredTier >= 3 ? QColor(QStringLiteral("#FBBF24")) : QColor(QStringLiteral("#34D399"))));
@@ -1513,7 +1755,7 @@ void WrightOssPanel::runSentinelSweep() {
         lastSentinelPosture_ = QStringLiteral("SENTINEL_UNAVAILABLE");
         if (sentinelBanner_) {
             sentinelBanner_->setText(QStringLiteral("Sentinel: SNAPSHOT ERROR (%1)").arg(res.error));
-            sentinelBanner_->setStyleSheet(QString::fromLatin1(kErrorBannerStyle));
+            sentinelBanner_->setStyleSheet(errorBannerStyle());
         }
         if (sentinelAlertsTable_) sentinelAlertsTable_->setRowCount(0);
         setErrorBanner(QStringLiteral("SENTINEL SNAPSHOT ERROR: %1").arg(res.error));
@@ -1534,9 +1776,8 @@ void WrightOssPanel::runSentinelSweep() {
                              res.posture == QStringLiteral("SOVEREIGNTY_HALT");
         const bool isGuard = res.posture == QStringLiteral("ADAPTIVE_GUARD");
         sentinelBanner_->setStyleSheet(
-            isAlert ? QString::fromLatin1(kErrorBannerStyle)
-                    : (isGuard ? QStringLiteral("QLabel { background: #3A2A10; color: #FBBF24; border: 1px solid #D97706; border-radius: 3px; padding: 4px 8px; font-family: monospace; font-size: 11px; font-weight: 600; }")
-                               : QStringLiteral("QLabel { background: #102A22; color: #34D399; border: 1px solid #059669; border-radius: 3px; padding: 4px 8px; font-family: monospace; font-size: 11px; font-weight: 600; }")));
+            isAlert ? errorBannerStyle()
+                    : (isGuard ? sentinelGuardStyle() : sentinelOkStyle()));
     }
     if (sentinelAlertsTable_) {
         const int rows = static_cast<int>(res.alerts.size()) + static_cast<int>(res.activeMitigations.size());

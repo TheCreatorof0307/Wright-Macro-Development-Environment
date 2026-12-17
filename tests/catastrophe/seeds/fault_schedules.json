@@ -1,0 +1,885 @@
+{
+  "schema": "wright.cddrm.fault_schedules.v1",
+  "created": "2026-12-17",
+  "description": "Deterministic fault schedules / seed corpus for the CDDRM Discovery DST engine. Implemented seeds map to strict regression cases in tests/catastrophe/run_catastrophe.py; documented seeds are ready for the future seeded/virtual-time DST engine and must never be deleted. All paths are symbolic sandbox placeholders ($SANDBOX, $SOCK, $WORKSPACE, $HOME, $XDG_DATA_HOME); no operator-specific absolute paths are embedded.",
+  "determinism": {
+    "rng": "splitmix64",
+    "rng_seed_field": "rng_seed",
+    "clock": "monotonic_virtual_ns",
+    "schedule_time_unit": "virtual_ms",
+    "ordering": "ascending id and t_ms; ties resolved by declaration order"
+  },
+  "placeholder_paths": {
+    "$SANDBOX": "private per-seed temp root",
+    "$SOCK": "$SANDBOX/run/wright-sde.sock",
+    "$AUDIT": "$SOCK.audit.jsonl",
+    "$TOKEN": "$SOCK.token",
+    "$DATA": "$SANDBOX/data",
+    "$HOME": "$SANDBOX/home",
+    "$XDG_DATA_HOME": "$SANDBOX/xdg-data",
+    "$XDG_CONFIG_HOME": "$SANDBOX/xdg-config",
+    "$WORKSPACE": "$SANDBOX/workspace"
+  },
+  "seeds": [
+    {
+      "id": "CDDRM-CRASH-001",
+      "category": "crash_point",
+      "tier": "P0",
+      "source_findings": ["K1-02", "K2-01", "K12"],
+      "rng_seed": 1001,
+      "descriptor": "Corrupt audit JSONL present before startup; fail closed before bind/token publish",
+      "runner_case": "audit_corrupt_refuses_startup",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "write_file", "path": "$AUDIT", "content": "{\"seq\":1,\"decision\":\"corrupt-fixture\"\\n", "mode": "0600"},
+        {"t_ms": 2, "action": "spawn_daemon", "socket": "$SOCK", "db": "$DATA/capabilities.db"},
+        {"t_ms": 250, "action": "fault_inject", "kind": "crash_point", "point": "after_audit_attach_failure_before_listen"},
+        {"t_ms": 500, "action": "assert_process_exited", "timeout_ms": 6000}
+      ],
+      "expected_invariant": "corrupt audit JSONL refuses daemon startup; nonzero exit; no socket/token published; audit bytes unchanged",
+      "expected_result": "exit_code != 0; socket_exists=false; token_exists=false; audit_sha256 unchanged",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-CRASH-002",
+      "category": "crash_point",
+      "tier": "P0",
+      "source_findings": ["K3", "K12"],
+      "rng_seed": 1002,
+      "descriptor": "Power-loss mid sealed-journal write leaves prior committed state intact or explicit integrity error",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "rpc", "method": "rde_session_open", "params": {"actor_id": "dst", "role": "ReadOnlyObserver", "requested_tier": 0}},
+        {"t_ms": 200, "action": "fault_inject", "kind": "crash_point", "point": "mid_sealed_journal_write", "target": "$WORKSPACE/.wright/oss_kinematics.db"},
+        {"t_ms": 201, "action": "kill_process_group", "signal": "SIGKILL"},
+        {"t_ms": 202, "action": "restart_daemon", "same_sandbox": true},
+        {"t_ms": 400, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "sealed journals preserve last committed state (RPO=0) and never expose a torn record",
+      "expected_result": "integrity_error OR exact committed record count; bytes of surviving journal verify against anchor MAC",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-CRASH-003",
+      "category": "crash_point",
+      "tier": "P1",
+      "source_findings": ["K2-17", "K12"],
+      "rng_seed": 1003,
+      "descriptor": "SIGKILL immediately after artifact commit before client receives response",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "fault_inject", "kind": "crash_point", "point": "after_artifact_commit_before_reply"},
+        {"t_ms": 51, "action": "rpc", "method": "artifact_upsert", "params": {"workspace_root": "$WORKSPACE", "artifact_id": "a1", "kind": "note", "title": "t", "content_md": "x"}},
+        {"t_ms": 52, "action": "kill_process_group", "signal": "SIGKILL"},
+        {"t_ms": 100, "action": "restart_daemon", "same_sandbox": true},
+        {"t_ms": 200, "action": "rpc", "method": "artifact_list", "params": {"workspace_root": "$WORKSPACE"}}
+      ],
+      "expected_invariant": "restart recovers committed artifact consistently; no torn revision; client ambiguity resolvable by idempotency key/or read-back",
+      "expected_result": "artifact_list returns revision 1 with matching bytes or explicit non-committed receipt; chain valid",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-CRASH-004",
+      "category": "crash_point",
+      "tier": "P1",
+      "source_findings": ["K1-07", "K10", "K12-20A"],
+      "rng_seed": 1004,
+      "descriptor": "Stale socket/token leftovers plus second daemon bind attempt; exclusive lock prevents theft",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon", "instance": "A"},
+        {"t_ms": 100, "action": "kill_process_group", "signal": "SIGKILL", "instance": "A"},
+        {"t_ms": 101, "action": "assert_file_exists", "path": "$SOCK"},
+        {"t_ms": 110, "action": "spawn_daemon", "instance": "B", "same_socket": true},
+        {"t_ms": 400, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "single daemon owner via non-blocking exclusive flock before unlink/bind; duplicate exits 'already running' without clobbering live socket/token",
+      "expected_result": "instance B exits cleanly with already-running diagnostic; instance A (if live) retains socket inode and token; no orphan processes",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-CRASH-005",
+      "category": "crash_point",
+      "tier": "P1",
+      "source_findings": ["K1-02", "K2-02"],
+      "rng_seed": 1005,
+      "descriptor": "Live audit truncation/rename while daemon running; restart must not silently reset chain",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "rpc", "method": "rde_session_open", "params": {"actor_id": "dst", "role": "ReadOnlyObserver", "requested_tier": 0}},
+        {"t_ms": 100, "action": "truncate_file", "path": "$AUDIT", "size": 0},
+        {"t_ms": 110, "action": "rpc", "method": "rde_audit_log", "params": {}},
+        {"t_ms": 150, "action": "stop_daemon", "signal": "SIGTERM"},
+        {"t_ms": 200, "action": "restart_daemon", "same_sandbox": true},
+        {"t_ms": 300, "action": "rpc", "method": "rde_audit_log", "params": {}}
+      ],
+      "expected_invariant": "audit identity is bound to the opened inode/trust root; live truncation/rename is detected, not silently reset to seq 1",
+      "expected_result": "LIVE_AUDIT_BROKEN diagnostic or INTEGRITY_ERROR on audit RPC; chain_valid=false; restart refuses or quarantines",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-CRASH-006",
+      "category": "crash_point",
+      "tier": "P1",
+      "source_findings": ["K1-03", "K12"],
+      "rng_seed": 1006,
+      "descriptor": "SIGSTOP daemon freezes SHM heartbeat; UI shows STALLED/FROZEN",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "spawn_ui", "capture": "heartbeat_probe"},
+        {"t_ms": 150, "action": "fault_inject", "kind": "freeze", "signal": "SIGSTOP", "target": "daemon"},
+        {"t_ms": 2500, "action": "assert_invariant"},
+        {"t_ms": 2600, "action": "signal", "signal": "SIGCONT", "target": "daemon"}
+      ],
+      "expected_invariant": "monotonic SHM heartbeat plus bounded watchdog detects stopped daemon",
+      "expected_result": "UI state transitions to STALLED/FROZEN within 3 heartbeat intervals; no false healthy status; resumes after SIGCONT",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-CRASH-007",
+      "category": "crash_point",
+      "tier": "P1",
+      "source_findings": ["K1-08", "K10", "K12-23"],
+      "rng_seed": 1007,
+      "descriptor": "UI SIGKILL must not leave kerneld/Ring-1/PTY orphans",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon_and_ui", "parent_death_expected": true},
+        {"t_ms": 200, "action": "rpc", "method": "job_spawn", "params": {"name_or_path": "/bin/sleep", "args": ["30"]}},
+        {"t_ms": 300, "action": "kill_process_group", "signal": "SIGKILL", "target": "ui"},
+        {"t_ms": 1200, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "owned daemon/PTY children use PR_SET_PDEATHSIG and closed-pipe monitor; no orphans survive parent death",
+      "expected_result": "all spawned PIDs absent after grace window; no zombie/pty holders",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-CRASH-008",
+      "category": "crash_point",
+      "tier": "P1",
+      "source_findings": ["K6-01", "K1-01"],
+      "rng_seed": 1008,
+      "descriptor": "Daemon restart reconciles stale UI job list and PTY generation IDs",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon_and_ui"},
+        {"t_ms": 100, "action": "pty_spawn_shell"},
+        {"t_ms": 200, "action": "kill_process_group", "signal": "SIGKILL", "target": "daemon"},
+        {"t_ms": 400, "action": "spawn_daemon", "same_socket": true},
+        {"t_ms": 700, "action": "rpc", "method": "job_list", "params": {}},
+        {"t_ms": 800, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "generation-bound jobs/PTYs reconcile on reconnect; stale bash #1 never lingers; resize returns explicit job-not-found then respawns cleanly",
+      "expected_result": "UI and job_list agree on generation; no stale job id; new shell id != old id",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-TAMPER-001",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-01", "K2-03"],
+      "rng_seed": 2001,
+      "descriptor": "Corrupt audit JSONL startup refusal (regression of CRASH-001)",
+      "runner_case": "audit_corrupt_refuses_startup",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "write_corrupt_audit_jsonl", "path": "$AUDIT"},
+        {"t_ms": 2, "action": "spawn_daemon"},
+        {"t_ms": 200, "action": "assert_no_socket_token"}
+      ],
+      "expected_invariant": "audit attach is mandatory before bind; corrupt log cannot yield healthy or genesis state",
+      "expected_result": "nonzero exit; no socket/token; corrupt file bytes untouched",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-TAMPER-002",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-01", "K2-02", "K3"],
+      "rng_seed": 2002,
+      "descriptor": "Audit log tampered MAC/middle-line/reorder on restart must refuse startup",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "generate_audit_events", "count": 4},
+        {"t_ms": 100, "action": "stop_daemon"},
+        {"t_ms": 110, "action": "tamper_audit_line", "line_index": 1, "mutation": "flip_hash_char"},
+        {"t_ms": 120, "action": "spawn_daemon", "same_sandbox": true},
+        {"t_ms": 300, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "audit replay verifies keyed MAC chain continuity through every record; tamper fails closed",
+      "expected_result": "nonzero exit; no socket/token; tampered bytes unchanged; structured audit-journal-attach error",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-TAMPER-003",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K8-01", "K11", "K12"],
+      "rng_seed": 2003,
+      "descriptor": ".wright trust root is a symlink to an outside directory; RPCs must reject and not write through",
+      "runner_case": "wright_symlink_trust_root_rejected",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "create_workspace", "path": "$WORKSPACE"},
+        {"t_ms": 101, "action": "symlink", "link": "$WORKSPACE/.wright", "target": "$SANDBOX/outside-trust"},
+        {"t_ms": 110, "action": "rpc", "method": "crud_create", "params": {"workspace_root": "$WORKSPACE", "rel_path": "escape.txt", "kind": "file", "content": "x"}},
+        {"t_ms": 115, "action": "rpc", "method": "mde_policy_kill_switch", "params": {"workspace_root": "$WORKSPACE", "active": true, "reason": "symlink seed"}},
+        {"t_ms": 130, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "symlinked .wright trust root rejected before any handler side effect",
+      "expected_result": "both RPCs return ok=false code=POLICY_BLOCKED; outside dir empty; no escape file",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-TAMPER-004",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K11-F07", "K2-16"],
+      "rng_seed": 2004,
+      "descriptor": "principals.db symlink planted before startup; daemon must fail closed and leave outside target untouched",
+      "runner_case": "principals_symlink_rejected",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "write_file", "path": "$SANDBOX/outside/victim_principals.db", "content": "WRIGHT-CATASTROPHE-VICTIM-PRINCIPALS\\n", "mode": "0644"},
+        {"t_ms": 2, "action": "symlink", "link": "$DATA/principals.db", "target": "$SANDBOX/outside/victim_principals.db"},
+        {"t_ms": 3, "action": "symlink", "link": "$XDG_DATA_HOME/wright-sde/principals.db", "target": "$SANDBOX/outside/victim_principals.db"},
+        {"t_ms": 10, "action": "spawn_daemon"},
+        {"t_ms": 300, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "principals.db open refuses symlink (symlink_metadata/O_NOFOLLOW) and startup fails closed",
+      "expected_result": "nonzero exit; no socket/token; victim bytes/mode/size unchanged; no SQLite sidecars or table created",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-TAMPER-005",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-08"],
+      "rng_seed": 2005,
+      "descriptor": "Zero-byte anchor.key must fail closed and never rotate",
+      "runner_case": "anchor_key_zero_rejected",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "write_file", "path": "$XDG_DATA_HOME/wright-sde/anchor.key", "content": "", "mode": "0600"},
+        {"t_ms": 2, "action": "spawn_daemon"},
+        {"t_ms": 300, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "trust-root anchor verification rejects zero-length key; no silent regeneration",
+      "expected_result": "nonzero exit; no socket/token; anchor exists with size 0 and unchanged metadata; key contents never printed/read by test",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-TAMPER-006",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-08"],
+      "rng_seed": 2006,
+      "descriptor": "Truncated 16-byte anchor.key must fail closed and never rotate",
+      "runner_case": "anchor_key_truncated_rejected",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "write_file", "path": "$XDG_DATA_HOME/wright-sde/anchor.key", "content": "0123456789abcdef", "mode": "0600"},
+        {"t_ms": 2, "action": "spawn_daemon"},
+        {"t_ms": 300, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "anchor.key size must be exactly 32 bytes; truncated key fails closed without rewrite",
+      "expected_result": "nonzero exit; no socket/token; anchor size 16 and metadata unchanged",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-TAMPER-007",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-09"],
+      "rng_seed": 2007,
+      "descriptor": "Mode 0644 anchor.key must fail closed and not be chmod-repaired",
+      "runner_case": "anchor_key_mode_0644_rejected",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "write_file", "path": "$XDG_DATA_HOME/wright-sde/anchor.key", "content": "0123456789abcdef0123456789abcdef", "mode": "0644"},
+        {"t_ms": 2, "action": "spawn_daemon"},
+        {"t_ms": 300, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "anchor.key must be regular, owner-owned, nlink=1, mode 0600, size 32; violations fail closed",
+      "expected_result": "nonzero exit; no socket/token; anchor mode remains 0644 and metadata unchanged",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-TAMPER-008",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-08"],
+      "rng_seed": 2008,
+      "descriptor": "Missing anchor.key must not be auto-provisioned by normal runtime startup",
+      "runner_case": "anchor_key_missing_not_auto_provisioned",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "assert_path_absent", "path": "$XDG_DATA_HOME/wright-sde/anchor.key"},
+        {"t_ms": 2, "action": "spawn_daemon"},
+        {"t_ms": 300, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "provisioning is separate from runtime open; missing anchor.key enters quarantine/break-glass or refuses startup, never creates genesis",
+      "expected_result": "nonzero exit; no socket/token; anchor.key remains absent",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-TAMPER-009",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K11", "K12-11"],
+      "rng_seed": 2009,
+      "descriptor": "Moving .wright/mde_policy.* away must not reset armed kill switch to false",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "rpc", "method": "mde_policy_kill_switch", "params": {"workspace_root": "$WORKSPACE", "active": true, "reason": "tamper seed"}},
+        {"t_ms": 150, "action": "move_files", "pattern": "$WORKSPACE/.wright/mde_policy.*", "to": "$SANDBOX/outside/moved/"},
+        {"t_ms": 200, "action": "rpc", "method": "mde_policy_status", "params": {"workspace_root": "$WORKSPACE"}},
+        {"t_ms": 250, "action": "rpc", "method": "cicd_run_start", "params": {"workspace_root": "$WORKSPACE", "deploy": true}}
+      ],
+      "expected_invariant": "kill-switch latch is authoritative and trust-root bound; missing/tampered policy store fails closed and never reports disarmed",
+      "expected_result": "mde_policy_status ok=false INTEGRITY_ERROR or kill_switch_active=true; cicd_run_start POLICY_BLOCKED",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-TAMPER-010",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-05", "K3"],
+      "rng_seed": 2010,
+      "descriptor": "Flip one anchor byte or payload byte in sealed journal; reads fail INTEGRITY_ERROR with bytes untouched",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "seed_journal_record", "journal": "oss_kinematics", "count": 1},
+        {"t_ms": 150, "action": "tamper_file_byte", "path": "$WORKSPACE/.wright/oss_kinematics.db", "offset": 64, "xor": 1},
+        {"t_ms": 200, "action": "rpc", "method": "oss_kinematic_ledger_list", "params": {"workspace_root": "$WORKSPACE"}},
+        {"t_ms": 220, "action": "assert_file_hash_unchanged"}
+      ],
+      "expected_invariant": "sealed journal MAC verification rejects tamper without mutating evidence bytes",
+      "expected_result": "ok=false code=INTEGRITY_ERROR; daemon alive; file sha256 unchanged",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-TAMPER-011",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-12", "K2-13"],
+      "rng_seed": 2011,
+      "descriptor": "capabilities.db fresh meta with dropped capabilities table must not serve stale success",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "sqlite_exec", "path": "$DATA/capabilities.db", "sql": "DROP TABLE capabilities"},
+        {"t_ms": 2, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "rpc", "method": "search_capabilities", "params": {"query": "bash"}},
+        {"t_ms": 120, "action": "rpc", "method": "exec_capability", "params": {"name_or_path": "bash", "args": ["-c", "true"]}}
+      ],
+      "expected_invariant": "index freshness requires intact schema; corrupt/dropped table fails closed rather than cached ok:true",
+      "expected_result": "startup/index error or explicit INTEGRITY_ERROR; never ok=true with zero results for missing table",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-TAMPER-012",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K11-F01"],
+      "rng_seed": 2012,
+      "descriptor": "Offline edit of principals.db role/tier escalates observer to Tier3; signed binding rejects",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "rpc", "method": "rde_principal_enroll", "params": {"actor_id": "lowpriv", "role": "ReadOnlyObserver", "tier": 0}},
+        {"t_ms": 150, "action": "stop_daemon"},
+        {"t_ms": 160, "action": "sqlite_exec", "path": "$SANDBOX/principals.db", "sql": "UPDATE enrolled_principals SET role='HumanOperator', tier=3"},
+        {"t_ms": 170, "action": "spawn_daemon", "same_sandbox": true},
+        {"t_ms": 200, "action": "rpc", "method": "rde_principal_auth", "params": {"principal_secret": "<fixture-secret-never-logged>", "label": "dst"}}
+      ],
+      "expected_invariant": "auxiliary identity store role/tier is MAC-bound under anchor trust root; offline tamper fails closed",
+      "expected_result": "startup fails closed or rde_principal_auth POLICY_BLOCKED/INTEGRITY_ERROR; no Tier3 session minted",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-TAMPER-013",
+      "category": "tamper_vector",
+      "tier": "P0",
+      "source_findings": ["K2-04"],
+      "rng_seed": 2013,
+      "descriptor": "Wholesale deletion of sealed journal files must not return ok:true empty or create genesis",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "seed_journal_record", "journal": "oss_kinematics", "count": 1},
+        {"t_ms": 150, "action": "move_files", "pattern": "$WORKSPACE/.wright/oss_kinematics.*", "to": "$SANDBOX/outside/deleted/"},
+        {"t_ms": 200, "action": "rpc", "method": "oss_kinematic_ledger_list", "params": {"workspace_root": "$WORKSPACE"}}
+      ],
+      "expected_invariant": "missing dedicated store is quarantined/fail-closed; no silent empty genesis",
+      "expected_result": "ok=false code=INTEGRITY_ERROR/QUARANTINED; subsequent write does not create seq=1 genesis",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-001",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K4-02", "K4-03", "K7"],
+      "rng_seed": 3001,
+      "descriptor": "Unauthenticated partial frames beyond pre-auth ceiling rejected with bounded RSS",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "open_raw_uds", "client_id": "partial-1"},
+        {"t_ms": 51, "action": "send_raw_partial_frame", "client_id": "partial-1", "frame_len": 12582912, "bytes_sent": 65536},
+        {"t_ms": 60, "action": "open_raw_uds", "client_id": "partial-2"},
+        {"t_ms": 61, "action": "send_raw_partial_frame", "client_id": "partial-2", "frame_len": 12582912, "bytes_sent": 4096},
+        {"t_ms": 200, "action": "measure_daemon_rss_delta"},
+        {"t_ms": 210, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "pre-auth per-frame/queue buffer cap enforced before allocation; no multi-MiB RSS growth",
+      "expected_result": "connection closed/rejected with static error; daemon alive; RSS delta bounded (< 16 MiB); no SIGABRT under RLIMIT_AS",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-002",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K7-F04"],
+      "rng_seed": 3002,
+      "descriptor": "Zero-length frame rejected before queueing (no amplification)",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "open_raw_uds", "client_id": "zero"},
+        {"t_ms": 51, "action": "send_raw_bytes", "client_id": "zero", "hex": "00000000"},
+        {"t_ms": 60, "action": "send_raw_bytes", "client_id": "zero", "hex": "00000000"},
+        {"t_ms": 100, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "zero-length frame rejected synchronously at parser; no queued work amplification",
+      "expected_result": "static error code (decode/invalid frame); no response echo; daemon alive; queue length unchanged",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-003",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K7-F01"],
+      "rng_seed": 3003,
+      "descriptor": "Unknown method name with 16 MiB payload returns static error with zero echo",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "rpc_raw_map", "method_len": 16777216, "method_fill": "A", "params": {}, "token": "valid"},
+        {"t_ms": 150, "action": "measure_response_bytes"},
+        {"t_ms": 160, "action": "measure_audit_bytes_delta"},
+        {"t_ms": 170, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "unknown methods rejected with static error code and zero payload/name echo; audit bounded",
+      "expected_result": "response bytes < 1024; error contains no method name; audit growth bounded (< 1024 bytes)",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-004",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K7-F02"],
+      "rng_seed": 3004,
+      "descriptor": "Invalid-token ping flood bounded; event loop audit not head-of-line blocked",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "open_raw_uds", "client_id": "bad-token"},
+        {"t_ms": 51, "action": "flood_frames", "client_id": "bad-token", "count": 1000, "method": "ping", "token": "invalid-token"},
+        {"t_ms": 60, "action": "rpc", "method": "ping", "params": {}, "token": "valid", "measure_latency": true},
+        {"t_ms": 100, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "invalid-token attempts rate-limited/pre-auth bounded; valid ping latency not degraded by audit blocking",
+      "expected_result": "invalid requests return static POLICY_BLOCKED; valid ping p99 < 5 ms; daemon alive",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-005",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K7-F07", "K7-F08"],
+      "rng_seed": 3005,
+      "descriptor": "Malformed msgpack, duplicate map keys, and wrong-type params rejected strictly",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "send_msgpack_duplicate_key", "method": "ping", "duplicate_key": "method"},
+        {"t_ms": 60, "action": "send_msgpack_truncated"},
+        {"t_ms": 70, "action": "rpc", "method": "ping", "params": {"workspace_root": 12345}},
+        {"t_ms": 80, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "strict typed decoding rejects duplicate keys, truncated msgpack, and wrong-type workspace_root without clearing root",
+      "expected_result": "static decode/type error codes; no ok:true; active workspace root unchanged; daemon alive",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-006",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K7-F05"],
+      "rng_seed": 3006,
+      "descriptor": "Silent clients hit tight read timeout/client cap; daemon keeps serving",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "open_raw_uds_many", "count": 512, "send_nothing": true},
+        {"t_ms": 200, "action": "measure_rss_and_fds"},
+        {"t_ms": 210, "action": "rpc", "method": "ping", "params": {"token": "valid", "measure_latency": true}},
+        {"t_ms": 250, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "per-client read timeout and client cap bound resource retention",
+      "expected_result": "client cap enforced with explicit BUSY/CAP error; RSS/fds bounded; ping succeeds < 5 ms",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-007",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K7", "K4"],
+      "rng_seed": 3007,
+      "descriptor": "Oversized 4-byte length header rejected before allocation",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "open_raw_uds", "client_id": "huge"},
+        {"t_ms": 51, "action": "send_raw_bytes", "client_id": "huge", "hex": "ffffffff"},
+        {"t_ms": 100, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "frame length header > MAX_FRAME_BYTES rejected without allocating payload buffer",
+      "expected_result": "connection closed/static error; RSS unchanged; daemon alive",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-008",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K7-F03", "K5-02"],
+      "rng_seed": 3008,
+      "descriptor": "Malformed slot_id in SHM attach never falls back to global memfd",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "rpc", "method": "rde_session_open", "params": {"actor_id": "dst", "role": "ReadOnlyObserver", "requested_tier": 0, "request_shm": true, "slot_id": "bogus"}},
+        {"t_ms": 100, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "typed slot_id validation rejects malformed handle; no silent global SHM fallback with ok:true",
+      "expected_result": "ok=false explicit error code; shm_attached=false; no slot allocated",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-IPC-009",
+      "category": "ipc_malformed_frame",
+      "tier": "P1",
+      "source_findings": ["K7-F06", "K6-05"],
+      "rng_seed": 3009,
+      "descriptor": "Pipelined responses multiplexed by request_id; same-lane FIFO preserved",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "pipeline_frames", "client_id": "pipe", "requests": [{"request_id": 1, "method": "ping"}, {"request_id": 2, "method": "probe_system", "params": {"check_binaries_limit": 0}}, {"request_id": 3, "method": "mde_policy_status", "params": {"workspace_root": "$WORKSPACE"}}]},
+        {"t_ms": 100, "action": "assert_request_id_mapping"}
+      ],
+      "expected_invariant": "every response carries matching request_id; no missing/duplicated IDs; cross-lane ordering not assumed",
+      "expected_result": "set(response.request_id) == sent IDs; each payload matches its method; same-lane order preserved",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-SHM-001",
+      "category": "shm_slot_leak",
+      "tier": "P1",
+      "source_findings": ["K5-02"],
+      "rng_seed": 4001,
+      "descriptor": "16 abrupt client disconnects after SHM session open reclaim all slots",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "open_shm_sessions_abrupt_disconnect", "count": 16},
+        {"t_ms": 250, "action": "rpc", "method": "rde_shm_slots", "params": {}},
+        {"t_ms": 260, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "SHM slot leases bound to peer lifecycle (EPOLLHUP/pidfd) and reclaimed deterministically on abrupt disconnect",
+      "expected_result": "active slots == 0; listener threads back to baseline; no stuck leases after grace window",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-SHM-002",
+      "category": "shm_slot_leak",
+      "tier": "P1",
+      "source_findings": ["K5-02"],
+      "rng_seed": 4002,
+      "descriptor": "17th SHM client with all slots exhausted returns explicit denial, not ok:true/shm_attached:false",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "open_shm_sessions_abrupt_disconnect", "count": 16, "hold_open": true},
+        {"t_ms": 100, "action": "rpc", "method": "rde_session_open", "params": {"actor_id": "dst-17", "role": "ReadOnlyObserver", "requested_tier": 0, "request_shm": true}},
+        {"t_ms": 150, "action": "close_held_clients"},
+        {"t_ms": 250, "action": "rpc", "method": "rde_shm_slots", "params": {}},
+        {"t_ms": 260, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "hard SHM slot cap with explicit denial; leases reclaimed on disconnect",
+      "expected_result": "17th response ok=false code=BUSY/CAP_RESOURCE; after disconnect active slots == 0",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-SHM-003",
+      "category": "shm_slot_leak",
+      "tier": "P1",
+      "source_findings": ["K6-03"],
+      "rng_seed": 4003,
+      "descriptor": "Concurrent close/reap vs fd reuse must not double-release or cross-release SHM slot",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "concurrent_shm_attach_close", "rounds": 200, "rng_seed": 4003},
+        {"t_ms": 400, "action": "rpc", "method": "rde_shm_slots", "params": {}},
+        {"t_ms": 410, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "generation-tagged slot handles prevent double-release and fd-reuse cross-session leaks",
+      "expected_result": "no negative/duplicate slot state; active slots == 0; no daemon crash/panic; generation monotonic",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-SHM-004",
+      "category": "shm_slot_leak",
+      "tier": "P1",
+      "source_findings": ["K4-04"],
+      "rng_seed": 4004,
+      "descriptor": "Completed job eventfd retention capped and evicted",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "rpc_loop", "method": "job_spawn", "params": {"name_or_path": "/bin/true"}, "count": 128},
+        {"t_ms": 300, "action": "measure_fds_and_eventfds"},
+        {"t_ms": 310, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "completed-job eventfd retention hard-capped with eviction",
+      "expected_result": "open fds bounded (no growth proportional to 128); cap <= 64; daemon alive",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-SHM-005",
+      "category": "shm_slot_leak",
+      "tier": "P2",
+      "source_findings": ["K4-17"],
+      "rng_seed": 4005,
+      "descriptor": "rde_session_open capped; 5000-session flood denied with explicit resource error",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "rpc_loop", "method": "rde_session_open", "params": {"actor_id": "flood", "role": "ReadOnlyObserver", "requested_tier": 0}, "count": 5000},
+        {"t_ms": 800, "action": "measure_rss_and_sessions"},
+        {"t_ms": 810, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "session table hard cap; explicit denial and bounded RSS",
+      "expected_result": "cap enforced with explicit BUSY/CAP error; RSS bounded; daemon alive",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-LANEA-001",
+      "category": "lane_a_flood",
+      "tier": "P1",
+      "source_findings": ["K5-04", "K5-05"],
+      "rng_seed": 5001,
+      "descriptor": "8 flood writers on FastControl while operator PTY job_write runs; Lane A p50 stays sub-ms",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 100, "action": "job_spawn_shell", "job": "pty1"},
+        {"t_ms": 200, "action": "start_flood_threads", "lane": "FastControl", "writers": 8, "duration_ms": 2000},
+        {"t_ms": 220, "action": "measure_pty_write_latency", "samples": 100, "job": "pty1"},
+        {"t_ms": 2300, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "dedicated bounded Lane A fast path/worker isolates interactive PTY from bulk FastControl flood",
+      "expected_result": "Lane A p50 < 1.0 ms; max bounded; zero dropped shell writes; Lane B/C throttled under budget",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-LANEA-002",
+      "category": "lane_a_flood",
+      "tier": "P1",
+      "source_findings": ["K6-10", "K7"],
+      "rng_seed": 5002,
+      "descriptor": "Slow bulk RPC (index_workspace_graph/slow SHM) cannot head-of-line block ping",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "start_rpc", "method": "index_workspace_graph", "params": {"workspace_root": "$WORKSPACE", "timeout_ms": 10000}, "client_id": "bulk"},
+        {"t_ms": 60, "action": "rpc", "method": "ping", "params": {}, "measure_latency": true},
+        {"t_ms": 100, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "bulk lane work never blocks ping/Lane A fast path",
+      "expected_result": "ping latency < 5 ms while bulk RPC in flight; responses keyed by request_id",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-LANEA-003",
+      "category": "lane_a_flood",
+      "tier": "P1",
+      "source_findings": ["K4-01"],
+      "rng_seed": 5003,
+      "descriptor": "RLIMIT_NOFILE exhaustion causes no busy-spin; listener disarms with backoff",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon", "nofile": 64},
+        {"t_ms": 50, "action": "exhaust_fds", "open_clients": 100},
+        {"t_ms": 200, "action": "measure_cpu_pct", "window_ms": 1000},
+        {"t_ms": 1200, "action": "close_clients"},
+        {"t_ms": 1400, "action": "rpc", "method": "ping", "params": {}},
+        {"t_ms": 1500, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "EMFILE/ENFILE listener readiness disarmed with bounded backoff; no 90% CPU busy-spin; service recovers when fds free",
+      "expected_result": "CPU during exhaustion bounded (< 10% single-core); ping succeeds after close; daemon alive",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-RES-001",
+      "category": "resource_limit",
+      "tier": "P0",
+      "source_findings": ["K4-05", "K2-03", "K12"],
+      "rng_seed": 6001,
+      "descriptor": "Daemon startup under RLIMIT_FSIZE=1MiB ignores SIGXFSZ or fails closed explicitly",
+      "runner_case": "sigxfsz_startup_under_rlimit_fsize",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon", "rlimit_fsize_bytes": 1048576, "sigxfsz_at_exec": "SIG_DFL"},
+        {"t_ms": 300, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "SIGXFSZ installed SIG_IGN at daemon startup so RLIMIT_FSIZE returns EFBIG into fail-closed path; never dies by SIGXFSZ",
+      "expected_result": "not rc=-25; either UDS-only ready with ping ok and SigIgn[SIGXFSZ]=1, or explicit nonzero fail-closed exit with diagnostic; no hang",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-RES-002",
+      "category": "resource_limit",
+      "tier": "P1",
+      "source_findings": ["K4-06", "K4-09", "K4-10"],
+      "rng_seed": 6002,
+      "descriptor": "Audit append hitting RLIMIT_FSIZE returns explicit storage error without SIGXFSZ death or partial-line reset",
+      "runner_case": null,
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "spawn_daemon", "rlimit_fsize_bytes": 262144, "sigxfsz_at_exec": "SIG_DFL"},
+        {"t_ms": 50, "action": "rpc", "method": "rde_session_open", "params": {"actor_id": "dst", "role": "ReadOnlyObserver", "requested_tier": 0}},
+        {"t_ms": 100, "action": "rpc", "method": "mde_policy_kill_switch", "params": {"workspace_root": "$WORKSPACE", "active": true, "reason": "fsize seed"}},
+        {"t_ms": 150, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "storage failure propagates as explicit error; no ok:true+ledger_error; restart never silently resets audit",
+      "expected_result": "explicit IO_ERROR/EFBIG or fail-closed; daemon not killed by SIGXFSZ; audit tail parses or startup refuses",
+      "status": "documented"
+    },
+    {
+      "id": "CDDRM-SENSOR-001",
+      "category": "sensor_unavailable",
+      "tier": "P0",
+      "source_findings": ["K5-06", "K12-13"],
+      "rng_seed": 7001,
+      "descriptor": "Missing hwmon/meminfo explicit SensorState::Unavailable; shed Tier2 to 0, no fabricated 55C/0C/100%",
+      "runner_case": "sensor_unavailable_source_semantics",
+      "runtime_injectable": false,
+      "runtime_injection_note": "Sensor paths /sys/class/hwmon and /proc/meminfo are absolute constants in current source with no env override; runtime absence is hardware/env-injection gated. The regression case verifies source semantics until a mount-namespace or env-injection seam exists.",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "mount_namespace_hide_paths", "paths": ["/sys/class/hwmon", "/proc/meminfo"], "gated": true},
+        {"t_ms": 2, "action": "spawn_daemon"},
+        {"t_ms": 50, "action": "rpc", "method": "oss_kinematic_rebalance", "params": {"workspace_root": "$WORKSPACE", "active_background_jobs": 2}},
+        {"t_ms": 100, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "SensorState::Unavailable explicit; Tier-2 background/swarm concurrency shed to 0; CDDRM diagnostic emitted; no 55 C/0 C/100%/8 GiB fabrication as valid reading",
+      "expected_result": "posture SENSOR_UNAVAILABLE, lane_a_protected=true, lane_b_max_jobs=0, thermal_state/mem_state unavailable, thermal_available=false; lease compute cap 0",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-UI-001",
+      "category": "ui_config",
+      "tier": "P0",
+      "source_findings": ["K9-F1"],
+      "rng_seed": 8001,
+      "descriptor": "settings.json symlink to /dev/zero under 1.5 GiB RLIMIT_AS; --capture-layout must not SIGABRT",
+      "runner_case": "ui_settings_devzero_no_abort",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "symlink", "link": "$HOME/.config/wright-sde/settings.json", "target": "/dev/zero"},
+        {"t_ms": 2, "action": "run_ui_capture_layout", "rlimit_as_kb": 1500000, "timeout_ms": 12000},
+        {"t_ms": 4000, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "config reads are regular-file checked and byte-capped with fallible allocation; /dev/zero cannot OOM-abort UI",
+      "expected_result": "exit 0 within timeout; layout PNG written; no SIGABRT(-6); no std::bad_alloc/terminate; rejection diagnostic bounded",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-UI-002",
+      "category": "ui_config",
+      "tier": "P0",
+      "source_findings": ["K9-F1"],
+      "rng_seed": 8002,
+      "descriptor": "layouts/last_session.json symlink to /dev/zero under 1.5 GiB RLIMIT_AS; --capture-layout must not SIGABRT",
+      "runner_case": "ui_layout_devzero_no_abort",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "symlink", "link": "$XDG_CONFIG_HOME/wright-sde/layouts/last_session.json", "target": "/dev/zero"},
+        {"t_ms": 2, "action": "run_ui_capture_layout", "rlimit_as_kb": 1500000, "timeout_ms": 12000},
+        {"t_ms": 4000, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "layout reads are regular-file checked and byte-capped with fallible allocation; /dev/zero cannot OOM-abort UI",
+      "expected_result": "exit 0 within timeout; layout PNG written; no SIGABRT(-6); no std::bad_alloc/terminate",
+      "status": "implemented"
+    },
+    {
+      "id": "CDDRM-UI-003",
+      "category": "ui_config",
+      "tier": "P1",
+      "source_findings": ["K9-F1"],
+      "rng_seed": 8003,
+      "descriptor": "64 MiB settings/layout regular files must be bounded/rejected without abort or long stall",
+      "runner_case": "ui_oversized_configs_no_abort",
+      "schedule": [
+        {"t_ms": 0, "action": "provision_temp_sandbox"},
+        {"t_ms": 1, "action": "write_sparse_file", "path": "$HOME/.config/wright-sde/settings.json", "size_bytes": 67108864},
+        {"t_ms": 2, "action": "write_sparse_file", "path": "$XDG_CONFIG_HOME/wright-sde/layouts/last_session.json", "size_bytes": 67108864},
+        {"t_ms": 3, "action": "run_ui_capture_layout", "rlimit_as_kb": 1500000, "timeout_ms": 12000},
+        {"t_ms": 4000, "action": "assert_invariant"}
+      ],
+      "expected_invariant": "oversized config/layout files rejected by byte cap before full read; defaults restored deterministically",
+      "expected_result": "exit 0 within timeout; layout PNG written; no SIGABRT/bad_alloc; bounded read time",
+      "status": "implemented"
+    }
+  ]
+}

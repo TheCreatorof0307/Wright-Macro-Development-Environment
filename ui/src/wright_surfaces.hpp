@@ -410,7 +410,7 @@ private:
 };
 
 // ============================================================================
-// 7. Mesh3DSurface — Pure C++20 QPainter 3D CAD Viewport (.obj / .stl)
+// 7. Mesh3DSurface — Pure C++20 QPainter 3D CAD Viewport (.obj / .stl / .ply / .off)
 // ============================================================================
 
 struct MeshTriangle {
@@ -434,6 +434,10 @@ public:
 
     void setOrbit(double yawDeg, double pitchDeg);
     void setWireframeEnabled(bool enabled);
+    void setOrthographicEnabled(bool enabled);
+    [[nodiscard]] bool orthographicEnabled() const;
+    void setGridEnabled(bool enabled);
+    [[nodiscard]] bool gridEnabled() const;
     [[nodiscard]] int vertexCount() const { return vertexCount_; }
     [[nodiscard]] int faceCount() const { return faceCount_; }
     [[nodiscard]] QVector3D bboxSize() const { return bboxSize_; }
@@ -444,12 +448,22 @@ public:
     [[nodiscard]] QImage grabRenderedViewport() const;
 
 private:
+    void updateReadout();
+
     MeshViewportWidget* viewport_{nullptr};
     QPushButton* wireBtn_{nullptr};
+    QPushButton* orthoBtn_{nullptr};
+    QPushButton* gridBtn_{nullptr};
+    QPushButton* fitBtn_{nullptr};
     QLabel* readoutLabel_{nullptr};
     int vertexCount_{0};
     int faceCount_{0};
     QVector3D bboxSize_{0, 0, 0};
+    QVector3D centroid_{0, 0, 0};
+    double surfaceArea_{0.0};
+    double volumeMm3_{0.0};
+    int uniqueEdges_{0};
+    bool watertight_{false};
 };
 
 // ============================================================================

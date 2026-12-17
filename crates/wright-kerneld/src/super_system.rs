@@ -545,6 +545,13 @@ impl Snapshot for HandoffStore {
     }
 }
 
+/// Explicitly provision the sealed super-system handoff store in `<ws_root>/.wright`.
+/// Runtime reads and writes fail closed until this is invoked during workspace
+/// initialization or explicit recovery.
+pub fn initialize_super_system_store(ws_root: &Path) -> Result<(), SuperSystemError> {
+    sealed::provision::<HandoffStore>(ws_root).map_err(SuperSystemError::from)
+}
+
 #[derive(Default)]
 pub struct SuperSystemBridge {
     mu: Mutex<()>,
@@ -825,6 +832,7 @@ mod tests {
     #[test]
     fn test_m27_super_system_handoff_seal_verify_toctou_gates_and_fail_closed_anchor() {
         let ws = sealed::scratch();
+        initialize_super_system_store(&ws).expect("provision super-system store");
         fs::write(ws.join("firmware.bin"), b"\x7fELF-wright-firmware-v3").unwrap();
         fs::write(ws.join("wing_spar.stl"), b"solid spar\nendsolid spar\n").unwrap();
 
@@ -891,6 +899,7 @@ mod tests {
     #[test]
     fn test_m27_super_system_blocks_delimiter_injection_and_symlinks() {
         let ws = sealed::scratch();
+        initialize_super_system_store(&ws).expect("provision super-system store");
         let bridge = SuperSystemBridge::new();
 
         // Delimiter '|' and newline '\n' in rel_path MUST be rejected with POLICY_BLOCKED.
@@ -928,6 +937,8 @@ mod tests {
     fn test_m27_super_system_rejects_cross_workspace_transplant_and_deleted_anchor() {
         let ws_a = sealed::scratch();
         let ws_b = sealed::scratch();
+        initialize_super_system_store(&ws_a).expect("provision source super-system store");
+        initialize_super_system_store(&ws_b).expect("provision destination super-system store");
         fs::write(ws_a.join("firmware.bin"), b"alpha").unwrap();
         fs::write(ws_b.join("firmware.bin"), b"alpha").unwrap();
 

@@ -87,7 +87,7 @@ QString buildMaiaQss() {
     namespace th = wright::theme;
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightMaiaLiveWidget {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QLabel#MaiaFieldLabel {
     color: @TEXT_MUTED@;

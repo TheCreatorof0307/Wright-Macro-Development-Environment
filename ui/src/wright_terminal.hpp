@@ -1,16 +1,25 @@
 #pragma once
 
+#include "wright_fluid.hpp"
+
+#include <QByteArray>
 #include <QColor>
 #include <QElapsedTimer>
 #include <QFont>
+#include <QImage>
 #include <QPoint>
 #include <QString>
-#include <QTimer>
 #include <QWidget>
+#include <qrgb.h>
 
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace wright::term {
@@ -24,12 +33,58 @@ enum TermAttr : uint8_t {
     AttrInverse = 1 << 4,
 };
 
+/// Maximum number of Unicode scalar values retained in one grapheme cluster
+/// (base + combining marks / variation selectors / ZWJ emoji sequence members).
+/// Longer clusters are truncated deterministically at the cell boundary.
+constexpr std::size_t kMaxGraphemeCodepoints = 8;
+
+constexpr uint8_t kCellFlagWideLead = 1u << 0;
+constexpr uint8_t kCellFlagContinuation = 1u << 1;
+
+/// Shared grid geometry constants for resize clamping, layout hints, pointer
+/// mapping, and paint margins (6 px left/right, 4 px top/bottom).
+constexpr int kTerminalMinCols = 20;
+constexpr int kTerminalMinRows = 8;
+constexpr double kTerminalMarginX = 6.0;
+constexpr double kTerminalMarginY = 4.0;
+
+/// Deterministic wcwidth-like cell width for a single Unicode scalar value:
+/// 0 for combining/format/variation-selector/ZWJ code points, 2 for East Asian
+/// Wide/Fullwidth and emoji pictographs, 1 otherwise.
+[[nodiscard]] int codePointCellWidth(char32_t cp) noexcept;
+/// True for grapheme-extending code points (combining marks, variation
+/// selectors, emoji skin-tone modifiers, tag characters, ZWNJ).
+[[nodiscard]] bool isGraphemeExtend(char32_t cp) noexcept;
+[[nodiscard]] bool isVariationSelector(char32_t cp) noexcept;
+[[nodiscard]] bool isRegionalIndicator(char32_t cp) noexcept;
+/// Cell width of one UAX #29-style grapheme cluster (base + zero-width
+/// extenders/ZWJ sequence). Empty clusters have width 0.
+[[nodiscard]] int graphemeClusterCellWidth(const std::vector<char32_t>& codepoints) noexcept;
+
 struct TermCell {
     char32_t ch{U' '};
     QColor fg{0xE2, 0xE8, 0xF0};
     QColor bg{0x07, 0x0B, 0x12};
     uint8_t attrs{AttrNone};
+    uint8_t width{1};
+    bool continuation{false};
+    QString grapheme;
 };
+
+/// Internal compact grid cell: QRgb instead of 16-byte QColor so full-screen
+/// scrolls move trivially copyable cells instead of 40-byte QColors. A cell
+/// stores its base scalar in `ch`, up to `kMaxGraphemeCodepoints - 1` cluster
+/// extenders in `extra`, and a width/continuation flag used by the grid.
+struct GridCell {
+    char32_t ch{U' '};
+    QRgb fg{0xFFE2E8F0u};
+    QRgb bg{0xFF070B12u};
+    uint8_t attrs{AttrNone};
+    uint8_t flags{0};
+    uint8_t clusterLen{0};
+    std::array<char32_t, kMaxGraphemeCodepoints - 1> extra{};
+};
+static_assert(std::is_trivially_copyable_v<GridCell>);
 
 /// Native C++20 QPainter VT100 / xterm-256color / 24-bit TrueColor character-cell
 /// terminal emulator with alternate-screen support (`?1049h`/`?1049l`), 2000-line
@@ -61,17 +116,30 @@ public:
     [[nodiscard]] const QString& terminalTitle() const { return termTitle_; }
     [[nodiscard]] QString plainScreenText() const;
     [[nodiscard]] TermCell cellAt(int row, int col) const;
+    /// Full grapheme cluster rendered in a cell (base + combining marks /
+    /// variation selectors / ZWJ emoji members). Continuation cells return " ".
+    [[nodiscard]] QString cellGraphemeText(int row, int col) const;
+    [[nodiscard]] quint64 bytesIngested() const { return bytesIngested_; }
+    [[nodiscard]] quint64 paintFrames() const { return paintFrames_; }
+    [[nodiscard]] double lastParseMs() const { return lastParseMs_; }
+    [[nodiscard]] int imageCount() const { return static_cast<int>(images_.size()); }
+    [[nodiscard]] int placementCount() const { return static_cast<int>(placements_.size()); }
+    [[nodiscard]] int scrollOffset() const { return scrollOffset_; }
     [[nodiscard]] QSize sizeHint() const override {
         // Natural size from the live grid and font-derived cell metrics,
         // so the hint is correct at every DPI and font size.
-        return QSize(static_cast<int>(cols_ * cellW_) + 8,
-                     static_cast<int>(rows_ * cellH_) + 8);
+        return QSize(
+            static_cast<int>(std::ceil(cols_ * cellW_ + 2.0 * kTerminalMarginX)),
+            static_cast<int>(std::ceil(rows_ * cellH_ + 2.0 * kTerminalMarginY)));
     }
 
 signals:
     void bytesInput(const QByteArray& bytes);
     void gridResized(uint16_t cols, uint16_t rows);
     void titleChanged(const QString& title);
+    /// Emitted after a clipboard paste was deterministically truncated to the
+    /// 256 KiB signal budget (matching PtyWritePump::kMaxPendingBytes).
+    void pasteTruncated(int originalChars, int emittedBytes);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -93,17 +161,85 @@ private:
         Csi,
         Osc,
         OscEsc,
+        Apc,
+        ApcEsc,
+        Dcs,
+        DcsEsc,
+    };
+
+    struct StoredImage {
+        QImage image;
+        quint64 lastUsed{0};
+    };
+
+    struct ImagePlacement {
+        qint64 imageId{0};
+        qint64 placementId{0};
+        int col{0};
+        int row{0};
+        int cols{1};
+        int rows{1};
+        int srcX{0};
+        int srcY{0};
+        int srcW{0};
+        int srcH{0};
+        qlonglong z{0};
+        quint64 seq{0};
+    };
+
+    struct KittyUpload {
+        bool active{false};
+        bool overflow{false};
+        bool hasImageId{false};
+        bool compressed{false};
+        bool actionTransmitPlace{false};
+        bool hasCols{false};
+        bool hasRows{false};
+        bool hasPlacementId{false};
+        qint64 imageId{0};
+        int format{24};
+        int width{0};
+        int height{0};
+        int anchorRow{0};
+        int anchorCol{0};
+        int cols{0};
+        int rows{0};
+        int srcX{0};
+        int srcY{0};
+        int srcW{0};
+        int srcH{0};
+        qint64 placementId{0};
+        qlonglong z{0};
+        int cursorPolicy{0};
+        int quiet{0};
+        std::size_t payloadCap{0};
+        QByteArray raw;
+        QByteArray b64Carry;
     };
 
     void updateMetrics();
-    /// Coalesce PTY chunk paints: parsing stays immediate (programs in the
-    /// PTY are never throttled), but repaint requests within one frame
-    /// collapse into a single paint (~8 ms trailing edge, timer only runs
-    /// while dirty - never periodic).
-    void schedulePaint();
+    /// Coalesce PTY chunk paints through the shared frame pacer: parsing stays
+    /// immediate, streaming output schedules non-urgent frames, and interaction
+    /// schedules urgent frames. The pacer is strictly single-shot.
+    void schedulePaint(bool urgent = false);
+    void requestFrame(bool urgent = false);
+    void onFrame();
+    void cancelScrollAnimation();
+    bool advanceScrollAnimation();
+    void scrollByLines(double lines);
+    void scrollToImmediate(int offset);
     void resizeGrid(uint16_t newCols, uint16_t newRows);
     void processCodePoint(char32_t cp);
     void putChar(char32_t cp);
+    void invalidateGraphemeState();
+    /// Clears wide-glyph pairing flags and cleans any orphaned half of an
+    /// overlapping wide pair before a cell is overwritten or widened.
+    void clearWidePairAt(int row, int col);
+    /// Returns true when the cluster was widened in place or wrapped to the
+    /// next line; false when the right edge cannot accommodate width 2.
+    bool widenLastGraphemeCell(int row, int col);
+    void emitPasteText(const QString& text);
+    void ingestPrintableAscii(const char* data, std::size_t len);
     void lineFeed();
     void reverseIndex();
     void scrollUpRegion(int top, int bottom, int n);
@@ -113,13 +249,27 @@ private:
     void applySgr(const std::vector<int>& params);
     void enterAltScreen(bool enter);
 
-    [[nodiscard]] std::vector<TermCell>& activeGrid() {
+    void finishApc();
+    void finishDcs();
+    void handleKittyApc();
+    bool appendUploadBase64(const QByteArray& chunk);
+    void finalizeUpload();
+    void storeImage(qint64 imageId, QImage&& image);
+    void evictImagesFor(std::size_t incomingBytes);
+    void removePlacementsForImage(qint64 imageId);
+    void clearPlacements();
+    void clearImages();
+    void upsertPlacement(const ImagePlacement& placement);
+    void queueReply(const QByteArray& bytes);
+    void queueKittyResponse(qint64 imageId, bool hasImageId, const QByteArray& status);
+
+    [[nodiscard]] std::vector<GridCell>& activeGrid() {
         return altScreen_ ? altGrid_ : primaryGrid_;
     }
-    [[nodiscard]] const std::vector<TermCell>& activeGrid() const {
+    [[nodiscard]] const std::vector<GridCell>& activeGrid() const {
         return altScreen_ ? altGrid_ : primaryGrid_;
     }
-    [[nodiscard]] TermCell blankCell() const;
+    [[nodiscard]] GridCell blankCell() const;
     [[nodiscard]] QColor resolve256Color(int idx) const;
     [[nodiscard]] char32_t absCellChar(int absRow, int col) const;
     [[nodiscard]] std::pair<int, int> pointToAbsCell(const QPoint& pos) const;
@@ -138,14 +288,23 @@ private:
     uint16_t cols_{100};
     uint16_t rows_{24};
 
-    std::vector<TermCell> primaryGrid_;
-    std::vector<TermCell> altGrid_;
-    std::deque<std::vector<TermCell>> scrollback_;
+    std::vector<GridCell> primaryGrid_;
+    std::vector<GridCell> altGrid_;
+    std::deque<std::vector<GridCell>> scrollback_;
     static constexpr std::size_t kMaxScrollback = 2000;
     int scrollOffset_{0};
+    double scrollPos_{0.0};
+    double scrollTarget_{0.0};
+    double scrollAnimStart_{0.0};
+    bool scrollAnimating_{false};
+    QElapsedTimer scrollAnimClock_;
 
     int curRow_{0};
     int curCol_{0};
+    int lastGraphemeRow_{-1};
+    int lastGraphemeCol_{-1};
+    bool lastGraphemeValid_{false};
+    bool zwjPending_{false};
     int savedRow_{0};
     int savedCol_{0};
     int scrollTop_{0};
@@ -163,8 +322,8 @@ private:
     int lastPtyMouseCol_{0};
     int lastPtyMouseRow_{0};
 
-    QColor defaultFg_{0xE2, 0xE8, 0xF0};
-    QColor defaultBg_{0x07, 0x0B, 0x12};
+    QColor defaultFg_{0xE8, 0xEA, 0xF3};
+    QColor defaultBg_{0x0B, 0x0F, 0x1A};
     QColor curFg_{0xE2, 0xE8, 0xF0};
     QColor curBg_{0x07, 0x0B, 0x12};
     uint8_t curAttrs_{AttrNone};
@@ -173,6 +332,18 @@ private:
     QString csiBuf_;
     QString oscBuf_;
     QString termTitle_;
+    QByteArray apcBuf_;
+    QByteArray dcsBuf_;
+    bool apcOverflow_{false};
+    bool dcsOverflow_{false};
+    QByteArray pendingReply_;
+
+    std::map<qint64, StoredImage> images_;
+    std::map<std::pair<qint64, qint64>, ImagePlacement> placements_;
+    std::size_t imageBytesTotal_{0};
+    quint64 lruClock_{0};
+    quint64 placementSeq_{0};
+    KittyUpload upload_;
 
     // Incremental UTF-8 accumulator across chunk boundaries
     uint32_t utf8Code_{0};
@@ -185,8 +356,13 @@ private:
     std::pair<int, int> selEnd_{0, 0};
     QElapsedTimer lastDoubleClickTimer_;
     QPoint lastDoubleClickPos_;
-    QTimer paintTimer_;
-    bool paintDirty_{false};
+
+    bool framePending_{false};
+    bool paintNeeded_{false};
+    wright::fluid::FramePacer framePacer_;
+    quint64 bytesIngested_{0};
+    quint64 paintFrames_{0};
+    double lastParseMs_{0.0};
 };
 
 }  // namespace wright::term

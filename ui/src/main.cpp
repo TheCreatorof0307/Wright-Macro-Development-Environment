@@ -1,5 +1,8 @@
 #include "wright_window.hpp"
+#include "wright_chords.hpp"
+#include "wright_fluid.hpp"
 #include "wright_icons.hpp"
+#include "wright_swarm_panel.hpp"
 #include "wright_settings.hpp"
 #include "wright_settings_panel.hpp"
 #include "wright_theme.hpp"
@@ -11,6 +14,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDir>
+#include <QEvent>
 #include <QFontDatabase>
 #include <QElapsedTimer>
 #include <QFile>
@@ -20,8 +24,10 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImage>
+#include <QImageReader>
 #include <QInputDialog>
 #include <QKeySequence>
+#include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -33,6 +39,7 @@
 #include <QPixmapCache>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QStyleFactory>
@@ -41,9 +48,13 @@
 #include <QTimer>
 #include <QDialog>
 #include <QVBoxLayout>
+#include <QWheelEvent>
+#include <QWindow>
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
+#include <memory>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -61,6 +72,41 @@
 
 namespace wright::ui {
 namespace {
+
+class LazyPanelHost final : public QWidget {
+public:
+    explicit LazyPanelHost(std::function<QWidget*()> build, QWidget* parent = nullptr)
+        : QWidget(parent), build_(std::move(build)) {
+        layout_ = new QVBoxLayout(this);
+        layout_->setContentsMargins(0, 0, 0, 0);
+        layout_->setSpacing(0);
+    }
+    QWidget* ensureBuilt() {
+        if (!built_) {
+            built_ = true;
+            QWidget* w = build_ ? build_() : nullptr;
+            if (w) {
+                if (w->parentWidget() != this) w->setParent(this);
+                layout_->addWidget(w);
+                w->show();
+                builtWidget_ = w;
+            }
+        }
+        return builtWidget_;
+    }
+
+protected:
+    void showEvent(QShowEvent* event) override {
+        ensureBuilt();
+        QWidget::showEvent(event);
+    }
+
+private:
+    std::function<QWidget*()> build_;
+    QVBoxLayout* layout_{nullptr};
+    bool built_{false};
+    QWidget* builtWidget_{nullptr};
+};
 
 QString formatHumanBytes(uint64_t bytes) {
     if (bytes < 1024) {
@@ -109,75 +155,63 @@ QString inferLanguageLabel(const QString& path) {
     return ext.isEmpty() ? QStringLiteral("Text") : ext.toUpper();
 }
 
-/// Painted liquid backdrop for the atelier glass chrome: a dark obsidian
-/// field with soft teal/violet/brass glows and flowing ribbons. It is drawn
-/// by the main window behind every translucent surface, so the glass layers
-/// composite over something with depth instead of flat black. Cached by the
-/// caller per window size; regeneration happens only on resize.
-QPixmap makeAtelierBackdrop(const QSize& logicalSize, int intensityPct = 100) {
+/// Selectable image backdrop for the atelier glass chrome. Chooses a bundled
+/// high-resolution resource by the `appearance.backdropTheme` setting, decodes
+/// it directly at the minimum cover resolution for the half-resolution output
+/// cache, then center-crops with smooth scaling (never stretched). The image
+/// is drawn unmodified: no gradient or scrim over it. Falls back to a dark fill
+/// only if the resource fails to decode.
+QPixmap makeAtelierBackdrop(const QSize& logicalSize, int intensityPct = 100, qreal renderScale = 1.0) {
+    Q_UNUSED(intensityPct);
     const int w = std::max(1, logicalSize.width());
     const int h = std::max(1, logicalSize.height());
-    QPixmap pixmap(w, h);
-    pixmap.fill(QColor(4, 6, 10));
+    const qreal scale = std::clamp(renderScale, 0.25, 2.0);
+    const int pw = std::max(1, static_cast<int>(std::lround(w * scale)));
+    const int ph = std::max(1, static_cast<int>(std::lround(h * scale)));
 
+    const QString theme =
+        wright::settings::Store::instance().stringValue(QStringLiteral("appearance.backdropTheme"));
+    QString resourcePath = QStringLiteral(":/backdrops/cobalt-drift.jpg");
+    if (theme == QLatin1String("Midnight Marble")) {
+        resourcePath = QStringLiteral(":/backdrops/midnight-marble.jpg");
+    }
+
+    QImageReader reader(resourcePath);
+    reader.setAutoTransform(true);
+    const QSize sourceSize = reader.size();
+    if (sourceSize.isValid() && sourceSize.width() > 0 && sourceSize.height() > 0) {
+        const qreal sourceAspect =
+            static_cast<qreal>(sourceSize.width()) / static_cast<qreal>(sourceSize.height());
+        const qreal targetAspect = static_cast<qreal>(pw) / static_cast<qreal>(ph);
+        if (sourceAspect > targetAspect) {
+            reader.setScaledSize(QSize(
+                std::max(pw, static_cast<int>(std::lround(ph * sourceAspect))), ph));
+        } else {
+            reader.setScaledSize(QSize(
+                pw, std::max(ph, static_cast<int>(std::lround(pw / sourceAspect)))));
+        }
+    }
+    const QImage image = reader.read();
+    QPixmap pixmap(pw, ph);
+    if (image.isNull()) {
+        pixmap.fill(QColor(5, 9, 14));
+        return pixmap;
+    }
+    pixmap.fill(Qt::transparent);
     QPainter painter(&pixmap);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-
-    QLinearGradient base(0, 0, 0, h);
-    base.setColorAt(0.0, QColor(6, 9, 15));
-    base.setColorAt(0.5, QColor(8, 12, 19));
-    base.setColorAt(1.0, QColor(3, 4, 8));
-    painter.fillRect(0, 0, w, h, base);
-
-    // Glass strength 60% is the tuned default look; map it to full intensity.
-    const int effPct = std::min(200, intensityPct * 5 / 3);
-    const auto glow = [&painter, w, h, effPct](qreal fx, qreal fy, qreal fr, const QColor& color) {
-        const QPointF center(fx * w, fy * h);
-        const qreal radius = fr * std::max(w, h);
-        QColor scaled = color;
-        scaled.setAlpha(std::min(255, color.alpha() * effPct / 100));
-        QRadialGradient grad(center, radius);
-        grad.setColorAt(0.0, scaled);
-        QColor transparent = color;
-        transparent.setAlpha(0);
-        grad.setColorAt(1.0, transparent);
-        painter.fillRect(0, 0, w, h, grad);
-    };
-    glow(0.82, 0.08, 0.55, QColor(45, 212, 191, 120));   // teal, top right
-    glow(0.10, 0.92, 0.52, QColor(167, 139, 250, 110));  // violet, bottom left
-    glow(0.46, 0.52, 0.40, QColor(201, 162, 39, 60));    // brass, center
-    glow(0.24, 0.14, 0.30, QColor(56, 189, 248, 75));    // cyan, top left
-
-    // Flowing dispersion ribbons with a thin specular streak.
-    const auto ribbon = [&painter, w, h, effPct](qreal y0, qreal bend, int alpha) {
-        const int scaledAlpha = std::min(255, alpha * effPct / 100);
-        QPainterPath path;
-        path.moveTo(-0.05 * w, y0 * h);
-        path.cubicTo(0.30 * w, (y0 - bend) * h, 0.55 * w, (y0 + bend) * h, 1.05 * w, (y0 - bend * 0.6) * h);
-        QLinearGradient grad(0, 0, w, 0);
-        grad.setColorAt(0.0, QColor(56, 189, 248, scaledAlpha));
-        grad.setColorAt(0.5, QColor(167, 139, 250, scaledAlpha));
-        grad.setColorAt(1.0, QColor(201, 162, 39, scaledAlpha));
-        const qreal width = std::max(10.0, 0.045 * h);
-        QPen pen(QBrush(grad), 0);
-        pen.setWidthF(width);
-        pen.setCapStyle(Qt::RoundCap);
-        painter.setPen(pen);
-        painter.setBrush(Qt::NoBrush);
-        painter.drawPath(path);
-
-        QPen streak(QColor(255, 255, 255, std::min(255, std::max(0, 34 * effPct / 100))));
-        streak.setWidthF(std::max(1.5, width * 0.16));
-        streak.setCapStyle(Qt::RoundCap);
-        painter.setPen(streak);
-        QPainterPath highlight = path;
-        highlight.translate(0, -width * 0.28);
-        painter.drawPath(highlight);
-    };
-    ribbon(0.20, 0.10, 205);
-    ribbon(0.46, 0.13, 170);
-    ribbon(0.74, 0.09, 190);
-
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    const qreal targetAspect = static_cast<qreal>(pw) / static_cast<qreal>(ph);
+    const qreal imageAspect =
+        static_cast<qreal>(image.width()) / static_cast<qreal>(image.height());
+    QRectF sourceRect(0.0, 0.0, image.width(), image.height());
+    if (imageAspect > targetAspect) {
+        const qreal cropWidth = image.height() * targetAspect;
+        sourceRect = QRectF((image.width() - cropWidth) * 0.5, 0.0, cropWidth, image.height());
+    } else if (imageAspect < targetAspect) {
+        const qreal cropHeight = image.width() / targetAspect;
+        sourceRect = QRectF(0.0, (image.height() - cropHeight) * 0.5, image.width(), cropHeight);
+    }
+    painter.drawImage(QRectF(0.0, 0.0, pw, ph), image, sourceRect);
     painter.end();
     return pixmap;
 }
@@ -192,21 +226,32 @@ public:
         setObjectName(QStringLiteral("AtelierBackdrop"));
         setAutoFillBackground(false);
         setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_OpaquePaintEvent, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        connect(&wright::settings::Store::instance(), &wright::settings::Store::changed, this,
+                [this](const QString& key, const QVariant&) {
+                    if (key == QLatin1String("appearance.backdropTheme") ||
+                        key == QLatin1String("appearance.atelierGlass") ||
+                        key == QLatin1String("appearance.glassOpacityPct")) {
+                        update();
+                    }
+                });
     }
 
 protected:
     void paintEvent(QPaintEvent* event) override {
+        QPainter painter(this);
+        const QRect dirty = event->rect();
+        painter.fillRect(dirty, QColor(5, 7, 10));
         if (!wright::settings::Store::instance().boolValue(
                 QStringLiteral("appearance.atelierGlass"))) {
             return;
         }
         ensureCache();
-        QPainter painter(this);
-        painter.setClipRect(event->rect());
+        painter.setClipRect(dirty);
         if (!cache_.isNull()) {
-            painter.drawPixmap(0, 0, cache_);
-        } else {
-            painter.fillRect(event->rect(), QColor(5, 7, 10));
+            painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            painter.drawPixmap(rect(), cache_);
         }
     }
 
@@ -216,21 +261,26 @@ private:
         const qreal dpr = devicePixelRatioF();
         const int intensity =
             wright::settings::Store::instance().intValue(QStringLiteral("appearance.glassOpacityPct"));
+        const QString theme =
+            wright::settings::Store::instance().stringValue(QStringLiteral("appearance.backdropTheme"));
         if (!cache_.isNull() && cacheSize_ == logical && qAbs(cacheDpr_ - dpr) < 0.01 &&
-            cacheIntensity_ == intensity) {
+            cacheIntensity_ == intensity && cacheTheme_ == theme) {
             return;
         }
-        cache_ = makeAtelierBackdrop(logical, intensity);
-        cache_.setDevicePixelRatio(dpr);
+        // Native-resolution cache: decode/draw at the window's physical pixel
+        // resolution so the full-resolution source textures stay crisp.
+        cache_ = makeAtelierBackdrop(logical, intensity, std::clamp(dpr, 1.0, 2.0));
         cacheSize_ = logical;
         cacheDpr_ = dpr;
         cacheIntensity_ = intensity;
+        cacheTheme_ = theme;
     }
 
     QPixmap cache_;
     QSize cacheSize_;
     qreal cacheDpr_{0.0};
     int cacheIntensity_{-1};
+    QString cacheTheme_;
 };
 
 /// Central root that keeps the backdrop covering the window behind the
@@ -249,6 +299,52 @@ protected:
 
 private:
     AtelierBackdropWidget* backdrop_{nullptr};
+};
+
+/// Installs the same image host behind every top-level QDialog and floating
+/// dock window. The backdrop is a lowered child, so dialogs, settings,
+/// inspectors and credential forms all share the main window's selected image
+/// without affecting input or layout. Their content panes remain responsible
+/// for transparent styling.
+class AtelierDialogBackdropFilter final : public QObject {
+public:
+    explicit AtelierDialogBackdropFilter(QObject* parent = nullptr) : QObject(parent) {}
+
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        QWidget* host = nullptr;
+        if (auto* dialog = qobject_cast<QDialog*>(watched)) {
+            host = dialog;
+        } else if (auto* frame = qobject_cast<QFrame*>(watched);
+                   frame && frame->objectName() == QLatin1String("FloatingDockWindow")) {
+            host = frame;
+        }
+        if (!host) {
+            return false;
+        }
+        if (event->type() == QEvent::Polish || event->type() == QEvent::Show) {
+            ensureBackdrop(host);
+        }
+        if (event->type() == QEvent::Resize) {
+            if (auto* backdrop = host->findChild<QWidget*>(
+                    QStringLiteral("AtelierBackdrop"), Qt::FindDirectChildrenOnly)) {
+                backdrop->setGeometry(host->rect());
+                backdrop->lower();
+            }
+        }
+        return false;
+    }
+
+private:
+    static void ensureBackdrop(QWidget* host) {
+        if (host->property("wrightAtelierBackdropHosted").toBool()) {
+            return;
+        }
+        host->setProperty("wrightAtelierBackdropHosted", true);
+        auto* backdrop = new AtelierBackdropWidget(host);
+        backdrop->setGeometry(host->rect());
+        backdrop->lower();
+        backdrop->show();
+    }
 };
 
 }  // namespace
@@ -285,23 +381,23 @@ void WrightSyntaxHighlighter::rebuildRules() {
     };
 
     addRule(QStringLiteral(R"(\b(fn|pub|struct|enum|impl|trait|use|mod|let|mut|const|static|return|if|else|for|while|loop|match|break|continue|class|def|import|from|func|package|namespace|template|typename|using|auto|constexpr|nodiscard|final|override|virtual|inline)\b)"),
-            QColor(0x38, 0xbd, 0xf8), true);
+            QColor(0xc1, 0xc4, 0xff), false);
     addRule(QStringLiteral(R"(\b(f128|f64|f32|i8|i16|i32|i64|i128|u8|u16|u32|u64|u128|usize|isize|bool|double|float|void|uint8_t|uint16_t|uint32_t|uint64_t|int64_t|size_t|__float128|Decimal|QString)\b)"),
-            QColor(0xf5, 0x9e, 0x0b), true);
+            QColor(0xe5, 0xc2, 0x8b), false);
     addRule(QStringLiteral(R"(\b(unsafe|extern|asm|volatile|reinterpret_cast)\b)"),
-            QColor(0xa7, 0x8b, 0xfa), true);
+            QColor(0xd5, 0xb1, 0xe6), false);
     addRule(QStringLiteral(R"(^\s*#\s*[a-zA-Z_][a-zA-Z0-9_]*)"),
-            QColor(0x94, 0xa3, 0xb8));
+            QColor(0xa8, 0xb2, 0xcc));
     addRule(QStringLiteral(R"(\b0x[0-9a-fA-F_]+\b|\b[0-9]+(\.[0-9]+)?\b)"),
-            QColor(0xfb, 0xbf, 0x24));
+            QColor(0xe7, 0xb1, 0x9b));
     addRule(QStringLiteral(R"("([^"\\]|\\.)*")"),
-            QColor(0x22, 0xc5, 0x5e));
+            QColor(0xa9, 0xd8, 0xbb));
     addRule(QStringLiteral(R"(//[^\n]*)"),
-            QColor(0x64, 0x74, 0x8b), false, true);
+            QColor(0x94, 0x9f, 0xba), false, true);
     addRule(QStringLiteral(R"(#[^\n]*)"),
-            QColor(0x64, 0x74, 0x8b), false, true);
+            QColor(0x94, 0x9f, 0xba), false, true);
     addRule(QStringLiteral(R"(/\*[^*]*\*+(?:[^/*][^*]*\*+)*/)"),
-            QColor(0x64, 0x74, 0x8b), false, true);
+            QColor(0x94, 0x9f, 0xba), false, true);
     rehighlight();
 }
 
@@ -320,6 +416,177 @@ void WrightSyntaxHighlighter::highlightBlock(const QString& text) {
 // ============================================================================
 // LineNumberArea & MmapCodeView
 // ============================================================================
+
+namespace {
+
+constexpr char kSmoothScrollDriverName[] = "_wrightSmoothScrollDriver";
+
+/// Owns the frame-paced ease-out wheel scroll state for one MmapCodeView.
+/// Kept as a child QObject so MmapCodeView's header stays untouched while the
+/// pacer still lives as a direct child of the editor widget.
+class SmoothScrollDriver final : public QObject {
+public:
+    explicit SmoothScrollDriver(MmapCodeView* editor)
+        : QObject(editor), editor_(editor) {
+        setObjectName(QString::fromLatin1(kSmoothScrollDriverName));
+        pacer_ = new wright::fluid::FramePacer(editor);
+        connect(pacer_, &QObject::destroyed, this, [this]() { pacer_ = nullptr; });
+        if (QScrollBar* vbar = editor_->verticalScrollBar()) {
+            connect(vbar, &QScrollBar::sliderPressed, this, [this]() { cancelToLive(); });
+            connect(vbar, &QScrollBar::valueChanged, this, [this](int value) {
+                if (applying_) {
+                    return;
+                }
+                resetTo(static_cast<qreal>(value));
+            });
+            connect(vbar, &QScrollBar::rangeChanged, this, [this](int minValue, int maxValue) {
+                handleRangeChanged(minValue, maxValue);
+            });
+        }
+    }
+
+    ~SmoothScrollDriver() override {
+        if (pacer_ != nullptr) {
+            pacer_->cancel();
+        }
+    }
+
+    bool queueScroll(qreal scrollDelta) {
+        QScrollBar* vbar = editor_->verticalScrollBar();
+        if (vbar == nullptr) {
+            resetTo(scrollCurrent_);
+            return false;
+        }
+        const qreal lo = static_cast<qreal>(vbar->minimum());
+        const qreal hi = static_cast<qreal>(vbar->maximum());
+        if (hi <= lo) {
+            resetTo(static_cast<qreal>(vbar->value()));
+            return false;
+        }
+        if (!scrollAnimating_) {
+            scrollCurrent_ = static_cast<qreal>(vbar->value());
+            scrollTarget_ = scrollCurrent_;
+            scrollAnimating_ = true;
+        }
+        scrollTarget_ = std::clamp(scrollTarget_ + scrollDelta, lo, hi);
+        if (qAbs(scrollTarget_ - scrollCurrent_) < 0.5 &&
+            qAbs(scrollTarget_ - static_cast<qreal>(vbar->value())) < 0.5) {
+            resetTo(static_cast<qreal>(vbar->value()));
+            return false;
+        }
+        if (pacer_ != nullptr && !pacer_->isPending()) {
+            scheduleStep();
+        }
+        return true;
+    }
+
+    void cancelToLive() {
+        QScrollBar* vbar = editor_->verticalScrollBar();
+        resetTo(vbar != nullptr ? static_cast<qreal>(vbar->value()) : scrollCurrent_);
+    }
+
+private:
+    void resetTo(qreal liveValue) {
+        scrollAnimating_ = false;
+        if (pacer_ != nullptr) {
+            pacer_->cancel();
+        }
+        scrollCurrent_ = liveValue;
+        scrollTarget_ = liveValue;
+    }
+
+    void handleRangeChanged(int minValue, int maxValue) {
+        const qreal lo = static_cast<qreal>(minValue);
+        const qreal hi = static_cast<qreal>(maxValue);
+        scrollTarget_ = std::clamp(scrollTarget_, lo, hi);
+        scrollCurrent_ = std::clamp(scrollCurrent_, lo, hi);
+        if (!scrollAnimating_ || applying_) {
+            return;
+        }
+        QScrollBar* vbar = editor_->verticalScrollBar();
+        if (vbar == nullptr) {
+            resetTo(lo);
+            return;
+        }
+        const qreal live = static_cast<qreal>(vbar->value());
+        if (qAbs(live - scrollCurrent_) >= 0.5) {
+            resetTo(live);
+        }
+    }
+
+    void scheduleStep() {
+        if (pacer_ == nullptr || !scrollAnimating_) {
+            return;
+        }
+        pacer_->schedule([this]() { step(); }, false);
+    }
+
+    void step() {
+        if (!scrollAnimating_) {
+            return;
+        }
+        QScrollBar* vbar = editor_->verticalScrollBar();
+        if (vbar == nullptr) {
+            resetTo(scrollCurrent_);
+            return;
+        }
+        const qreal lo = static_cast<qreal>(vbar->minimum());
+        const qreal hi = static_cast<qreal>(vbar->maximum());
+        scrollTarget_ = std::clamp(scrollTarget_, lo, hi);
+        scrollCurrent_ = std::clamp(scrollCurrent_, lo, hi);
+        const qreal remaining = scrollTarget_ - scrollCurrent_;
+        if (qAbs(remaining) < 0.5) {
+            const int snapped = qRound(scrollTarget_);
+            scrollCurrent_ = static_cast<qreal>(snapped);
+            scrollTarget_ = scrollCurrent_;
+            applying_ = true;
+            if (vbar->value() != snapped) {
+                vbar->setValue(snapped);
+            }
+            applying_ = false;
+            scrollAnimating_ = false;
+            if (pacer_ != nullptr) {
+                pacer_->cancel();
+            }
+            return;
+        }
+        qreal stepPixels = remaining * 0.35;
+        if (remaining >= 1.0 && stepPixels < 1.0) {
+            stepPixels = 1.0;
+        } else if (remaining <= -1.0 && stepPixels > -1.0) {
+            stepPixels = -1.0;
+        }
+        scrollCurrent_ += stepPixels;
+        if ((remaining > 0.0 && scrollCurrent_ > scrollTarget_) ||
+            (remaining < 0.0 && scrollCurrent_ < scrollTarget_)) {
+            scrollCurrent_ = scrollTarget_;
+        }
+        const int nextValue = qRound(scrollCurrent_);
+        applying_ = true;
+        if (vbar->value() != nextValue) {
+            vbar->setValue(nextValue);
+        }
+        applying_ = false;
+        if (pacer_ != nullptr) {
+            pacer_->schedule([this]() { step(); }, false);
+        }
+    }
+
+    MmapCodeView* editor_{nullptr};
+    wright::fluid::FramePacer* pacer_{nullptr};
+    qreal scrollTarget_{0.0};
+    qreal scrollCurrent_{0.0};
+    bool scrollAnimating_{false};
+    bool applying_{false};
+};
+
+SmoothScrollDriver* smoothScrollDriver(MmapCodeView* editor) {
+    QObject* child = editor->findChild<QObject*>(
+        QString::fromLatin1(kSmoothScrollDriverName), Qt::FindDirectChildrenOnly);
+    return static_cast<SmoothScrollDriver*>(child);
+}
+
+}  // namespace
 
 LineNumberArea::LineNumberArea(MmapCodeView* editor)
     : QWidget(editor), editor_(editor) {}
@@ -462,7 +729,8 @@ MmapCodeView::MmapCodeView(QWidget* parent)
     applyEditorSettings();
     setFrameShape(QFrame::NoFrame);
     setStyleSheet(QStringLiteral(
-        "QPlainTextEdit { background: #0A0E14; color: #E2E8F0; border: none; selection-background-color: #1D4ED8; }"));
+        "QPlainTextEdit { background: #0D111D; color: #E9EAF2; border: none; "
+        "selection-background-color: rgba(185, 188, 255, 0.30); selection-color: #FFFFFF; }"));
 
     // Strictly single-shot keystroke debounce: zero timers active at rest (0.0% idle CPU).
     diagDebounceTimer_->setSingleShot(true);
@@ -477,6 +745,8 @@ MmapCodeView::MmapCodeView(QWidget* parent)
     connect(this, &QPlainTextEdit::updateRequest, this, &MmapCodeView::updateLineNumberArea);
     connect(this, &QPlainTextEdit::cursorPositionChanged, this, &MmapCodeView::onCursorMoved);
     connect(this, &QPlainTextEdit::textChanged, this, &MmapCodeView::onTextModified);
+
+    (void)new SmoothScrollDriver(this);
 
     updateLineNumberAreaWidth(0);
     rebuildExtraSelections();
@@ -497,12 +767,6 @@ void MmapCodeView::applyEditorSettings() {
     setFont(theme::monoFont(fontPt_));
     const int tabWidth = std::max(1, store.intValue(QStringLiteral("editor.tabWidthSpaces")));
     setTabStopDistance(fontMetrics().horizontalAdvance(QLatin1Char(' ')) * tabWidth);
-    const int pct = std::max(100, store.intValue(QStringLiteral("editor.lineHeightPct")));
-    QTextBlockFormat fmt;
-    fmt.setLineHeight(pct / 100.0, QTextBlockFormat::ProportionalHeight);
-    QTextCursor cursor(document());
-    cursor.select(QTextCursor::Document);
-    cursor.setBlockFormat(fmt);
     updateLineNumberAreaWidth(0);
 }
 
@@ -522,8 +786,8 @@ int MmapCodeView::lineNumberAreaWidth() const {
 
 void MmapCodeView::lineNumberAreaPaintEvent(QPaintEvent* event) {
     QPainter painter(lineNumberArea_);
-    painter.fillRect(event->rect(), QColor(0x0c, 0x10, 0x18));
-    painter.setPen(QColor(0x1b, 0x24, 0x34));
+    painter.fillRect(event->rect(), QColor(0x0D, 0x11, 0x1D));
+    painter.setPen(QColor(0x20, 0x26, 0x38));
     painter.drawLine(lineNumberArea_->width() - 1, event->rect().top(),
                      lineNumberArea_->width() - 1, event->rect().bottom());
 
@@ -563,7 +827,7 @@ void MmapCodeView::lineNumberAreaPaintEvent(QPaintEvent* event) {
                 painter.restore();
             }
 
-            painter.setPen(blockNumber == curBlock ? QColor(0x38, 0xbd, 0xf8) : QColor(0x47, 0x55, 0x69));
+            painter.setPen(blockNumber == curBlock ? QColor(0xc6, 0xc8, 0xff) : QColor(0x7d, 0x89, 0xa4));
             painter.drawText(14, top, std::max(10, numRightEdge - 14), fontMetrics().height(),
                              Qt::AlignRight, number);
 
@@ -755,7 +1019,7 @@ void MmapCodeView::rebuildExtraSelections() {
             for (std::size_t i = 0; i < limit; ++i) {
                 const auto& sp = lastModuleSig_[i];
                 QTextEdit::ExtraSelection sel;
-                sel.format.setBackground(QColor(0x16, 0x22, 0x35, 85));
+                sel.format.setBackground(QColor(0xB9, 0xBC, 0xFF, 24));
                 QTextCursor c = textCursor();
                 c.setPosition(byteToCharPos(sp.startByte));
                 c.setPosition(byteToCharPos(sp.endByte), QTextCursor::KeepAnchor);
@@ -768,7 +1032,7 @@ void MmapCodeView::rebuildExtraSelections() {
             for (std::size_t i = 0; i < limit; ++i) {
                 const auto& sp = lastLocalBody_[i];
                 QTextEdit::ExtraSelection sel;
-                sel.format.setBackground(QColor(0x38, 0xbd, 0xf8, 28));
+                sel.format.setBackground(QColor(0xB9, 0xBC, 0xFF, 34));
                 QTextCursor c = textCursor();
                 c.setPosition(byteToCharPos(sp.startByte));
                 c.setPosition(byteToCharPos(sp.endByte), QTextCursor::KeepAnchor);
@@ -811,7 +1075,7 @@ void MmapCodeView::rebuildExtraSelections() {
     }
 
     QTextEdit::ExtraSelection curLine;
-    curLine.format.setBackground(QColor(0x11, 0x17, 0x22));
+    curLine.format.setBackground(QColor(255, 255, 255, 11));
     curLine.format.setProperty(QTextFormat::FullWidthSelection, true);
     curLine.cursor = textCursor();
     curLine.cursor.clearSelection();
@@ -821,7 +1085,7 @@ void MmapCodeView::rebuildExtraSelections() {
         const QTextBlock dbBlk = document()->findBlockByNumber(static_cast<int>(debugActiveLine_ - 1));
         if (dbBlk.isValid()) {
             QTextEdit::ExtraSelection dbgSel;
-            dbgSel.format.setBackground(QColor(0x1E, 0x3A, 0x2F));
+            dbgSel.format.setBackground(QColor(0x7D, 0xAE, 0x98, 30));
             dbgSel.format.setProperty(QTextFormat::FullWidthSelection, true);
             dbgSel.cursor = QTextCursor(dbBlk);
             extra.append(dbgSel);
@@ -831,7 +1095,7 @@ void MmapCodeView::rebuildExtraSelections() {
     for (const QTextCursor& ec : extraCursors_) {
         if (ec.hasSelection()) {
             QTextEdit::ExtraSelection ms;
-            ms.format.setBackground(QColor(0x1D, 0x4E, 0xD8, 130));
+            ms.format.setBackground(QColor(0xB9, 0xBC, 0xFF, 80));
             ms.format.setForeground(QBrush(QColor(0xF8, 0xFA, 0xFC)));
             ms.cursor = ec;
             extra.append(ms);
@@ -1020,7 +1284,52 @@ void MmapCodeView::wheelEvent(QWheelEvent* event) {
         event->accept();
         return;
     }
-    QPlainTextEdit::wheelEvent(event);
+
+    QScrollBar* vbar = verticalScrollBar();
+    if (vbar == nullptr || vbar->isSliderDown()) {
+        if (SmoothScrollDriver* driver = smoothScrollDriver(this)) {
+            driver->cancelToLive();
+        }
+        QPlainTextEdit::wheelEvent(event);
+        return;
+    }
+
+    const QPoint angle = event->angleDelta();
+    const QPoint pixel = event->pixelDelta();
+    const int dx = pixel.isNull() ? angle.x() : pixel.x();
+    const int dy = pixel.isNull() ? angle.y() : pixel.y();
+    if (dx == 0 && dy == 0) {
+        if (SmoothScrollDriver* driver = smoothScrollDriver(this)) {
+            driver->cancelToLive();
+        }
+        QPlainTextEdit::wheelEvent(event);
+        return;
+    }
+    if (qAbs(dx) > qAbs(dy)) {
+        if (SmoothScrollDriver* driver = smoothScrollDriver(this)) {
+            driver->cancelToLive();
+        }
+        QPlainTextEdit::wheelEvent(event);
+        return;
+    }
+
+    qreal rawDelta = 0.0;
+    if (!pixel.isNull()) {
+        rawDelta = static_cast<qreal>(pixel.y());
+    } else {
+        rawDelta = static_cast<qreal>(angle.y()) / 120.0 *
+                   static_cast<qreal>(QApplication::wheelScrollLines()) *
+                   static_cast<qreal>(fontMetrics().lineSpacing());
+    }
+
+    SmoothScrollDriver* driver = smoothScrollDriver(this);
+    if (driver == nullptr) {
+        QPlainTextEdit::wheelEvent(event);
+        return;
+    }
+    // Wheel up (positive delta) scrolls toward the top of the document.
+    (void)driver->queueScroll(-rawDelta);
+    event->accept();
 }
 
 void MmapCodeView::contextMenuEvent(QContextMenuEvent* event) {
@@ -1449,34 +1758,34 @@ void BreadcrumbBar::setFileInfo(
     const QString shaShort = sha256.isEmpty() ? QStringLiteral("-") : sha256.left(12);
     if (isBinaryOrMedia) {
         metaLabel_->setText(
-            QStringLiteral("%1 · sha256:%2 · %3")
+            QStringLiteral("%1 · sha256 %2 · %3")
                 .arg(formatHumanBytes(byteLen), shaShort, langLabel));
         metaLabel_->setVisible(width() >= 460 && !metaLabel_->text().isEmpty());
-        premisePill_->setText(QStringLiteral("Read-Only Inspector"));
+        premisePill_->setText(QStringLiteral("Read-only inspector"));
         premisePill_->setStyleSheet(QStringLiteral(
-            "background: #1B1633; color: #C4B5FD; border: 1px solid #6D28D9; border-radius: 9px; padding: 1px 8px; font-size: 10px; font-weight: 600;"));
+            "background: rgba(120, 106, 214, 0.16); color: #C9C6FF; border: 1px solid rgba(167, 139, 250, 0.30); border-radius: 9px; padding: 2px 9px; font-size: 9pt; font-weight: 600;"));
         return;
     }
 
     metaLabel_->setText(
-        QStringLiteral("%1 · %2 Ln · sha256:%3 · %4")
+        QStringLiteral("%1 · %2 lines · sha256 %3 · %4")
             .arg(formatHumanBytes(byteLen))
             .arg(lineCount)
             .arg(shaShort, langLabel));
     metaLabel_->setVisible(width() >= 460 && !metaLabel_->text().isEmpty());
 
     if (blocked) {
-        premisePill_->setText(QStringLiteral("✕ Premise Blocked"));
+        premisePill_->setText(QStringLiteral("Premise blocked"));
         premisePill_->setStyleSheet(QStringLiteral(
-            "background: #2C0B10; color: #FCA5A5; border: 1px solid #EF4444; border-radius: 9px; padding: 1px 8px; font-size: 10px; font-weight: 600;"));
+            "background: rgba(127, 29, 29, 0.35); color: #F8C4C8; border: 1px solid rgba(248, 113, 113, 0.38); border-radius: 9px; padding: 2px 9px; font-size: 9pt; font-weight: 600;"));
     } else if (dirty) {
-        premisePill_->setText(QStringLiteral("● Modified"));
+        premisePill_->setText(QStringLiteral("Modified"));
         premisePill_->setStyleSheet(QStringLiteral(
-            "background: #2B1F0A; color: #FCD34D; border: 1px solid #F59E0B; border-radius: 9px; padding: 1px 8px; font-size: 10px; font-weight: 600;"));
+            "background: rgba(120, 88, 24, 0.28); color: #F2D49B; border: 1px solid rgba(245, 158, 11, 0.30); border-radius: 9px; padding: 2px 9px; font-size: 9pt; font-weight: 600;"));
     } else {
-        premisePill_->setText(QStringLiteral("✓ Premise Verified"));
+        premisePill_->setText(QStringLiteral("Premise verified"));
         premisePill_->setStyleSheet(QStringLiteral(
-            "background: #0A1B16; color: #4ADE80; border: 1px solid #166534; border-radius: 9px; padding: 1px 8px; font-size: 10px; font-weight: 600;"));
+            "background: rgba(22, 78, 52, 0.28); color: #B5DEC8; border: 1px solid rgba(74, 222, 128, 0.24); border-radius: 9px; padding: 2px 9px; font-size: 9pt; font-weight: 600;"));
     }
 }
 
@@ -1568,109 +1877,73 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     scrollArea->setWidget(page);
 
     auto* outer = new QVBoxLayout(page);
-    outer->setContentsMargins(16, 10, 16, 10);
+    outer->setContentsMargins(theme::scaled(24), theme::scaled(10), theme::scaled(24), theme::scaled(10));
     outer->addStretch(1);
 
     auto* centerBox = new QWidget(page);
-    centerBox->setMaximumWidth(theme::scaled(720));
+    centerBox->setMaximumWidth(theme::scaled(820));
     centerBox->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto* v = new QVBoxLayout(centerBox);
     v->setContentsMargins(0, 0, 0, 0);
-    v->setSpacing(10);
+    v->setSpacing(theme::scaled(10));
 
     auto* hdrRow = new QHBoxLayout();
-    hdrRow->setSpacing(12);
+    hdrRow->setSpacing(theme::scaled(14));
     brandIconLabel_ = new QLabel(centerBox);
-    brandIconLabel_->setPixmap(icons::loadBrandPixmap(theme::scaled(42)));
-    brandIconLabel_->setFixedSize(theme::scaled(42), theme::scaled(42));
+    brandIconLabel_->setPixmap(icons::loadBrandPixmap(theme::scaled(32)));
+    brandIconLabel_->setFixedSize(theme::scaled(32), theme::scaled(32));
 
     auto* titleCol = new QVBoxLayout();
-    titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT MDE  v4.0.0"), centerBox);
+    titleCol->setSpacing(4);
+    auto* kicker = new QLabel(QStringLiteral("WRIGHT  /  DEVELOPMENT WORKSPACE"), centerBox);
+    kicker->setTextFormat(Qt::PlainText);
+    kicker->setStyleSheet(QStringLiteral(
+        "color: #D4DAEC; background: transparent; font-family: 'IBM Plex Mono', monospace; "
+        "font-size: %1pt; letter-spacing: 1px;").arg(theme::metrics().tinyFontPt()));
+    auto* titleLbl = new QLabel(QStringLiteral("Make the next change count."), centerBox);
     titleLbl->setObjectName(QStringLiteral("WelcomeTitle"));
     titleLbl->setTextFormat(Qt::PlainText);
-    titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: %1pt; font-weight: 700; letter-spacing: 0.8px; background: transparent;").arg(theme::metrics().fontPt() + 5));
-    auto* subLbl = new QLabel(QStringLiteral("Sovereign Air-Gapped Systems Development Environment"), centerBox);
+    titleLbl->setWordWrap(true);
+    titleLbl->setStyleSheet(QStringLiteral(
+        "color: #F2ECDF; background: transparent; font-family: 'Newsreader', 'Noto Serif', serif; "
+        "font-size: %1pt; font-weight: 500;").arg(theme::metrics().fontPt() + 10));
+    auto* subLbl = new QLabel(
+        QStringLiteral("A calm, precise place to read code, shape ideas, and verify each step. Choose a project or open a file to begin."),
+        centerBox);
     subLbl->setObjectName(QStringLiteral("WelcomeSubtitle"));
     subLbl->setTextFormat(Qt::PlainText);
     subLbl->setWordWrap(true);
-    subLbl->setStyleSheet(QStringLiteral("color: #94A3B8; font-size: %1pt; background: transparent;").arg(theme::metrics().smallFontPt()));
+    subLbl->setMaximumWidth(theme::scaled(650));
+    subLbl->setStyleSheet(QStringLiteral(
+        "color: #E2E5F3; background: transparent; font-family: 'Newsreader', 'Noto Serif', serif; "
+        "font-style: italic; font-size: %1pt;").arg(theme::metrics().smallFontPt() + 1));
+    titleCol->addWidget(kicker);
     titleCol->addWidget(titleLbl);
     titleCol->addWidget(subLbl);
 
-    hdrRow->addWidget(brandIconLabel_);
+    hdrRow->addWidget(brandIconLabel_, 0, Qt::AlignTop);
     hdrRow->addLayout(titleCol, 1);
     v->addLayout(hdrRow);
 
-    cardGrid_ = new QGridLayout();
-    cardGrid_->setHorizontalSpacing(10);
-    cardGrid_->setVerticalSpacing(8);
-
-    auto makeCard = [centerBox](const QString& title, const QString& initialVal, QLabel*& outVal, icons::IconId ico, const QColor& tint) {
-        auto* card = new QFrame(centerBox);
-        card->setObjectName(QStringLiteral("TelemetryCard"));
-        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-        auto* cl = new QVBoxLayout(card);
-        cl->setContentsMargins(12, 8, 12, 10);
-        cl->setSpacing(4);
-
-        auto* top = new QHBoxLayout();
-        top->setSpacing(6);
-        auto* iconLbl = new QLabel(card);
-        iconLbl->setPixmap(icons::renderVectorPixmap(ico, 14, tint));
-        iconLbl->setStyleSheet(QStringLiteral("background: transparent;"));
-        auto* tLbl = new QLabel(title, card);
-        tLbl->setTextFormat(Qt::PlainText);
-        tLbl->setStyleSheet(QStringLiteral("color: #64748B; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; background: transparent;"));
-        top->addWidget(iconLbl);
-        top->addWidget(tLbl);
-        top->addStretch(1);
-
-        outVal = new QLabel(initialVal, card);
-        outVal->setTextFormat(Qt::PlainText);
-        outVal->setWordWrap(true);
-        outVal->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
-        outVal->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-        outVal->setStyleSheet(QStringLiteral("color: #E2E8F0; font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; background: transparent; padding: 2px 0px;"));
-
-        cl->addLayout(top);
-        cl->addWidget(outVal);
-        return card;
-    };
-
-    cards_ = {
-        makeCard(QStringLiteral("KERNEL TRANSPORT"), QStringLiteral("Connecting..."), transportVal_, icons::IconId::ReconnectBolt, QColor(0x22, 0xc5, 0x5e)),
-        makeCard(QStringLiteral("CAPABILITY INDEX"), QStringLiteral("Loading PATH tools..."), toolsVal_, icons::IconId::SearchMagnifier, QColor(0x38, 0xbd, 0xf8)),
-        makeCard(QStringLiteral("SEMANTIC ENGINE"), QStringLiteral("No Workspace Bound"), semanticVal_, icons::IconId::SemanticGraph, QColor(0xa7, 0x8b, 0xfa)),
-        makeCard(QStringLiteral("INTEGRITY / SECURITY"), QStringLiteral("Air-Gapped · Agents OFF · RS(4,2) Ready"), securityVal_, icons::IconId::ShieldStage, QColor(0x22, 0xc5, 0x5e)),
-    };
-    cardGrid_->addWidget(cards_[0], 0, 0);
-    cardGrid_->addWidget(cards_[1], 0, 1);
-    cardGrid_->addWidget(cards_[2], 1, 0);
-    cardGrid_->addWidget(cards_[3], 1, 1);
-    cardGrid_->setColumnStretch(0, 1);
-    cardGrid_->setColumnStretch(1, 1);
-    v->addLayout(cardGrid_);
-
-    actGrid_ = new QGridLayout();
-    actGrid_->setHorizontalSpacing(8);
-    actGrid_->setVerticalSpacing(8);
-
-    auto makeActionBtn = [centerBox](const QString& label, icons::IconId ico) {
+    auto makeActionBtn = [centerBox](const QString& label, const QString& tip, icons::IconId ico, bool primary = false) {
         auto* btn = new QPushButton(label, centerBox);
         btn->setObjectName(QStringLiteral("WelcomeActionBtn"));
-        btn->setIcon(icons::makeIcon(ico, 15, QColor(0x38, 0xbd, 0xf8)));
+        btn->setProperty("primary", primary);
+        btn->setToolTip(tip);
+        btn->setAccessibleName(label);
+        btn->setIcon(icons::makeIcon(ico, 15, primary ? QColor(0xc8, 0xcb, 0xff) : QColor(0xa5, 0xad, 0xc6)));
         btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        btn->setStyleSheet(QStringLiteral("padding: 8px 12px;"));
         return btn;
     };
 
     // NOTE: Strictly zero bare '&' in button labels so Qt never injects '_Tool' mnemonics!
-    auto* openWsBtn = makeActionBtn(QStringLiteral("Open Workspace Folder    Ctrl+Shift+O"), icons::IconId::Folder);
-    auto* openFileBtn = makeActionBtn(QStringLiteral("Open Source File    Ctrl+O"), icons::IconId::FileCode);
-    auto* paletteBtn = makeActionBtn(QStringLiteral("Command / Tool Palette    Ctrl+K"), icons::IconId::SearchMagnifier);
-    auto* probeBtn = makeActionBtn(QStringLiteral("Run System Integrity Probe"), icons::IconId::ProbePulse);
-
+    auto* openWsBtn = makeActionBtn(QStringLiteral("Open project"), QStringLiteral("Open a workspace folder (Ctrl+Shift+O)"), icons::IconId::Folder, true);
+    auto* openFileBtn = makeActionBtn(QStringLiteral("Open file"), QStringLiteral("Open a source file (Ctrl+O)"), icons::IconId::FileCode);
+    auto* paletteBtn = makeActionBtn(QStringLiteral("Search commands"), QStringLiteral("Search files, tools and commands (Ctrl+K)"), icons::IconId::SearchMagnifier);
+    auto* probeBtn = makeActionBtn(QStringLiteral("Run integrity check"), QStringLiteral("Probe runtime integrity"), icons::IconId::ProbePulse);
+    actGrid_ = new QGridLayout();
+    actGrid_->setHorizontalSpacing(theme::scaled(8));
+    actGrid_->setVerticalSpacing(theme::scaled(8));
     actionButtons_ = {openWsBtn, openFileBtn, paletteBtn, probeBtn};
     actGrid_->addWidget(openWsBtn, 0, 0);
     actGrid_->addWidget(openFileBtn, 0, 1);
@@ -1680,19 +1953,86 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
     actGrid_->setColumnStretch(1, 1);
     v->addLayout(actGrid_);
 
+    auto* sectionLbl = new QLabel(QStringLiteral("Workspace signals"), centerBox);
+    sectionLbl->setTextFormat(Qt::PlainText);
+    sectionLbl->setStyleSheet(QStringLiteral(
+        "color: #D4DAEC; background: transparent; font-family: 'IBM Plex Mono', monospace; "
+        "font-size: %1pt; padding-top: 4px;").arg(theme::metrics().tinyFontPt()));
+    v->addWidget(sectionLbl);
+
+    cardGrid_ = new QGridLayout();
+    cardGrid_->setHorizontalSpacing(theme::scaled(10));
+    cardGrid_->setVerticalSpacing(theme::scaled(2));
+
+    auto makeCard = [centerBox](const QString& title, const QString& initialVal, QLabel*& outVal, icons::IconId ico, const QColor& tint) {
+        auto* card = new QFrame(centerBox);
+        card->setObjectName(QStringLiteral("TelemetryCard"));
+        card->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+        auto* cl = new QVBoxLayout(card);
+        cl->setContentsMargins(theme::scaled(13), theme::scaled(8), theme::scaled(13), theme::scaled(9));
+        cl->setSpacing(theme::scaled(4));
+
+        auto* top = new QHBoxLayout();
+        top->setSpacing(theme::scaled(7));
+        auto* iconLbl = new QLabel(card);
+        iconLbl->setPixmap(icons::renderVectorPixmap(ico, 13, tint));
+        iconLbl->setStyleSheet(QStringLiteral("background: transparent;"));
+        auto* tLbl = new QLabel(title, card);
+        tLbl->setTextFormat(Qt::PlainText);
+        tLbl->setStyleSheet(QStringLiteral(
+            "color: #D2D8E9; font-family: 'IBM Plex Sans', sans-serif; font-size: %1pt; "
+            "font-weight: 500; background: transparent;").arg(theme::metrics().tinyFontPt()));
+        top->addWidget(iconLbl);
+        top->addWidget(tLbl);
+        top->addStretch(1);
+
+        outVal = new QLabel(initialVal, card);
+        outVal->setTextFormat(Qt::PlainText);
+        outVal->setWordWrap(true);
+        outVal->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
+        outVal->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        outVal->setStyleSheet(QStringLiteral(
+            "color: #E7E9F3; font-family: 'IBM Plex Sans', sans-serif; font-size: %1pt; "
+            "font-weight: 400; background: transparent; padding: 1px 0px;").arg(theme::metrics().fontPt()));
+
+        cl->addLayout(top);
+        cl->addWidget(outVal);
+        return card;
+    };
+
+    cards_ = {
+        makeCard(QStringLiteral("Connection"), QStringLiteral("Connecting…"), transportVal_, icons::IconId::ReconnectBolt, QColor(0xa7, 0xe5, 0xc2)),
+        makeCard(QStringLiteral("Tool index"), QStringLiteral("Loading PATH tools…"), toolsVal_, icons::IconId::SearchMagnifier, QColor(0xc1, 0xc4, 0xff)),
+        makeCard(QStringLiteral("Code intelligence"), QStringLiteral("No workspace open"), semanticVal_, icons::IconId::SemanticGraph, QColor(0xc1, 0xc4, 0xff)),
+        makeCard(QStringLiteral("Integrity & access"), QStringLiteral("Offline · Agents OFF · RS(4,2) Ready"), securityVal_, icons::IconId::ShieldStage, QColor(0xe5, 0xc2, 0x8b)),
+    };
+    cardGrid_->addWidget(cards_[0], 0, 0);
+    cardGrid_->addWidget(cards_[1], 0, 1);
+    cardGrid_->addWidget(cards_[2], 1, 0);
+    cardGrid_->addWidget(cards_[3], 1, 1);
+    cardGrid_->setColumnStretch(0, 1);
+    cardGrid_->setColumnStretch(1, 1);
+    v->addLayout(cardGrid_);
+
     auto* foot = new QLabel(
-        QStringLiteral("Ctrl+K Palette  ·  Ctrl+S Double-Lock Save  ·  Drag any tab onto the 5-zone compass to split or float windows"),
+        QStringLiteral("Ctrl+K  Commands    ·    Ctrl+,  Settings    ·    Drag a tab to split or float"),
         centerBox);
     foot->setTextFormat(Qt::PlainText);
-    foot->setAlignment(Qt::AlignCenter);
+    foot->setAlignment(Qt::AlignLeft);
     foot->setWordWrap(true);
     foot->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    foot->setStyleSheet(QStringLiteral("color: #64748B; font-size: 11px; padding-top: 2px; background: transparent;"));
+    foot->setStyleSheet(QStringLiteral(
+        "color: #C8CFE2; background: transparent; font-family: 'IBM Plex Mono', monospace; "
+        "font-size: %1pt; padding-top: 2px;").arg(theme::metrics().tinyFontPt()));
     v->addWidget(foot);
 
     auto* hCenter = new QHBoxLayout();
+    hCenter->setSpacing(0);
     hCenter->addStretch(1);
-    hCenter->addWidget(centerBox, 1);
+    // Dominant stretch lets centerBox take all available width up to its
+    // maximum; once capped, the two side stretches split the remainder so the
+    // editorial column stays centered instead of collapsing to 1/3 width.
+    hCenter->addWidget(centerBox, 1000);
     hCenter->addStretch(1);
     outer->addLayout(hCenter);
     outer->addStretch(1);
@@ -1748,16 +2088,24 @@ void WelcomeSurface::updateTelemetry(
     uint64_t indexedFiles,
     uint64_t indexedSymbols,
     uint64_t ffiEdges,
-    bool agentsEnabled) {
+    bool agentsEnabled,
+    bool connecting) {
     if (!connected) {
-        transportVal_->setText(QStringLiteral("OFFLINE · Click Reconnect"));
-        transportVal_->setToolTip(QString());
-        toolsVal_->setText(QStringLiteral("Unavailable until connected"));
-        toolsVal_->setToolTip(QString());
+        if (connecting) {
+            transportVal_->setText(QStringLiteral("Starting wright-kerneld…"));
+            transportVal_->setToolTip(QStringLiteral("Auto-spawning wright-kerneld and completing startup checks"));
+            toolsVal_->setText(QStringLiteral("Indexing PATH capabilities…"));
+            toolsVal_->setToolTip(QString());
+        } else {
+            transportVal_->setText(QStringLiteral("OFFLINE · Click Reconnect"));
+            transportVal_->setToolTip(QString());
+            toolsVal_->setText(QStringLiteral("Unavailable until connected"));
+            toolsVal_->setToolTip(QString());
+        }
     } else {
         const QString pidStr = pid > 0 ? QStringLiteral(" · pid %1").arg(pid) : QString();
         transportVal_->setText(
-            QStringLiteral("● %1 v%2 · %3 µs p50%4")
+            QStringLiteral("%1 · v%2 · %3 µs p50%4")
                 .arg(transport, kernelVersion)
                 .arg(transportRttUs)
                 .arg(pidStr));
@@ -1766,7 +2114,8 @@ void WelcomeSurface::updateTelemetry(
                 .arg(transport)
                 .arg(transportRttUs)
                 .arg(transportLastRttUs));
-        toolsVal_->setText(QStringLiteral("%1 unique PATH capabilities").arg(toolsCount));
+        toolsVal_->setText(QStringLiteral("%1 unique PATH capabilities")
+                               .arg(QLocale(QLocale::English).toString(static_cast<qlonglong>(toolsCount))));
         toolsVal_->setToolTip(
             QStringLiteral("Canonical $PATH dirs: %1 · Duplicate symlink/repeated dirs skipped: %2")
                 .arg(canonicalPathDirs)
@@ -1774,14 +2123,15 @@ void WelcomeSurface::updateTelemetry(
     }
 
     if (workspaceRoot.isEmpty()) {
-        semanticVal_->setText(QStringLiteral("No Workspace Bound (open a project folder)"));
+        semanticVal_->setText(QStringLiteral("No workspace open"));
     } else {
+        const QLocale en(QLocale::English);
         semanticVal_->setText(
-            QStringLiteral("%1 · %2f · %3 syms · %4 FFI")
-                .arg(QFileInfo(workspaceRoot).fileName())
-                .arg(indexedFiles)
-                .arg(indexedSymbols)
-                .arg(ffiEdges));
+            QStringLiteral("%1 · %2 files · %3 symbols · %4 FFI")
+                .arg(QFileInfo(workspaceRoot).fileName(),
+                     en.toString(static_cast<qlonglong>(indexedFiles)),
+                     en.toString(static_cast<qlonglong>(indexedSymbols)),
+                     en.toString(static_cast<qlonglong>(ffiEdges))));
     }
 
     securityVal_->setText(
@@ -1805,60 +2155,110 @@ void WelcomeSurface::updateTelemetry(
 ActivityRail::ActivityRail(QWidget* parent)
     : QFrame(parent) {
     setObjectName(QStringLiteral("ActivityRail"));
-    setFixedWidth(theme::scaled(44));
+    setFixedWidth(std::clamp(theme::scaled(148), 118, 190));
+    // Vertical sizeHint is intentionally ignored: the rail hosts its buttons
+    // in a scroll area below so 14/22/24pt fonts cannot force the window taller
+    // than the 1366x704 reference laptop geometry.
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Ignored);
 
-    auto* col = new QVBoxLayout(this);
-    col->setContentsMargins(0, 6, 0, 6);
-    col->setSpacing(4);
+    auto* railScroll = new QScrollArea(this);
+    railScroll->setObjectName(QStringLiteral("ActivityRailScroll"));
+    railScroll->setFrameShape(QFrame::NoFrame);
+    railScroll->setWidgetResizable(true);
+    railScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    railScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    railScroll->setAutoFillBackground(false);
+    railScroll->viewport()->setAutoFillBackground(false);
+    railScroll->setStyleSheet(QStringLiteral("QScrollArea { background: transparent; border: none; }"));
+    auto* railContent = new QWidget(railScroll);
+    railContent->setObjectName(QStringLiteral("ActivityRailContent"));
+    railContent->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    railContent->setAutoFillBackground(false);
 
-    auto makeRailBtn = [this](icons::IconId ico, const QString& tip, bool checkable) {
-        auto* btn = new QPushButton(this);
+    auto* col = new QVBoxLayout(railContent);
+    col->setContentsMargins(0, 3, 0, 3);
+    col->setSpacing(1);
+    auto* outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->setSpacing(0);
+    outer->addWidget(railScroll);
+    railScroll->setWidget(railContent);
+
+    auto makeSection = [railContent](const QString& title) {
+        auto* label = new QLabel(title, railContent);
+        label->setObjectName(QStringLiteral("RailSectionLabel"));
+        label->setTextFormat(Qt::PlainText);
+        label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        return label;
+    };
+    auto makeRailBtn = [railContent](icons::IconId ico, const QString& label, const QString& tip, bool checkable) {
+        auto* btn = new QPushButton(railContent);
         btn->setObjectName(QStringLiteral("RailBtn"));
-        btn->setIcon(icons::makeIcon(ico, theme::scaled(18), QColor(0x94, 0xa3, 0xb8)));
-        btn->setIconSize(QSize(theme::scaled(18), theme::scaled(18)));
-        btn->setFixedSize(theme::scaled(44), theme::scaled(38));
+        btn->setText(label);
+        btn->setIcon(icons::makeIcon(ico, theme::scaled(16), QColor(0xa8, 0xb0, 0xc8)));
+        btn->setIconSize(QSize(theme::scaled(16), theme::scaled(16)));
+        btn->setFixedHeight(std::clamp(theme::metrics().base + 8, 26, 44));
+        btn->setMinimumWidth(0);
+        btn->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         btn->setCheckable(checkable);
         btn->setToolTip(tip);
+        btn->setAccessibleName(label);
+        btn->setAccessibleDescription(tip);
         return btn;
     };
 
-    explorerBtn_ = makeRailBtn(icons::IconId::Explorer, QStringLiteral("Workspace Explorer (Ctrl+1)"), true);
-    astBtn_ = makeRailBtn(icons::IconId::AstNodes, QStringLiteral("AST Proximity Symbols (Ctrl+2)"), true);
-    searchBtn_ = makeRailBtn(icons::IconId::SearchMagnifier, QStringLiteral("Workspace Search & Replace (Ctrl+Shift+F)"), true);
-    gitBtn_ = makeRailBtn(icons::IconId::VcsBranch, QStringLiteral("Git Workbench & Hunk Diff"), true);
-    debugBtn_ = makeRailBtn(icons::IconId::ProbePulse, QStringLiteral("Native GDB/MI3 Debugger"), true);
-    cicdBtn_ = makeRailBtn(icons::IconId::Check, QStringLiteral("Air-Gapped CI/CD Engine (Ctrl+Shift+B)"), true);
-    artifactsBtn_ = makeRailBtn(icons::IconId::DocumentMd, QStringLiteral("Sealed Artifact Plane (ML-DSA-65 CRUD & Walkthroughs)"), true);
-    policyBtn_ = makeRailBtn(icons::IconId::ShieldStage, QStringLiteral("Effective Policy-as-Data & Overrides CRUD"), true);
-    toolsBtn_ = makeRailBtn(icons::IconId::BinaryHex, QStringLiteral("Browsable Capability & Tool Inventory"), true);
-    ossBtn_ = makeRailBtn(icons::IconId::MeshCube3d, QStringLiteral("Operational Super System v5.0 Mission Deck (QEMU + A/B OTA CRUD)"), true);
+    explorerBtn_ = makeRailBtn(icons::IconId::Explorer, QStringLiteral("Explorer"), QStringLiteral("Workspace Explorer (Ctrl+1)"), true);
+    astBtn_ = makeRailBtn(icons::IconId::AstNodes, QStringLiteral("AST Symbols"), QStringLiteral("AST Proximity Symbols (Ctrl+2)"), true);
+    searchBtn_ = makeRailBtn(icons::IconId::SearchMagnifier, QStringLiteral("Search"), QStringLiteral("Workspace Search & Replace (Ctrl+Shift+F)"), true);
+    gitBtn_ = makeRailBtn(icons::IconId::VcsBranch, QStringLiteral("Git"), QStringLiteral("Git Workbench & Hunk Diff"), true);
+    debugBtn_ = makeRailBtn(icons::IconId::DebugBug, QStringLiteral("Debug"), QStringLiteral("Native GDB/MI3 Debugger"), true);
+
+    cicdBtn_ = makeRailBtn(icons::IconId::CiCdRun, QStringLiteral("CI/CD"), QStringLiteral("Air-Gapped CI/CD Engine (Ctrl+Shift+B)"), true);
+    artifactsBtn_ = makeRailBtn(icons::IconId::ArtifactsArchive, QStringLiteral("Artifacts"), QStringLiteral("Sealed Artifact Plane (ML-DSA-65 CRUD & Walkthroughs)"), true);
+    policyBtn_ = makeRailBtn(icons::IconId::ShieldStage, QStringLiteral("Policy"), QStringLiteral("Effective Policy-as-Data & Overrides CRUD"), true);
+    toolsBtn_ = makeRailBtn(icons::IconId::ToolsSliders, QStringLiteral("Tools"), QStringLiteral("Browsable Capability & Tool Inventory"), true);
+    ossBtn_ = makeRailBtn(icons::IconId::OssDeck, QStringLiteral("OSS"), QStringLiteral("Operational Super System v5.0 Mission Deck (QEMU + A/B OTA CRUD)"), true);
     explorerBtn_->setChecked(true);
 
-    bottomToggleBtn_ = makeRailBtn(icons::IconId::ToggleBottom, QStringLiteral("Focus Terminal Panel (Ctrl+`)"), true);
-    bottomToggleBtn_->setChecked(true);
-    rightToggleBtn_ = makeRailBtn(icons::IconId::ToggleRight, QStringLiteral("Focus Graph / Inspector Panel (Ctrl+B)"), true);
-    rightToggleBtn_->setChecked(true);
-    probeBtn_ = makeRailBtn(icons::IconId::ShieldStage, QStringLiteral("Run System Integrity Probe"), false);
+    agentsBtn_ = makeRailBtn(icons::IconId::CommentDiscussion, QStringLiteral("Agents"), QStringLiteral("Open Agent Chat in its own window"), false);
+    openCodeBtn_ = makeRailBtn(icons::IconId::SynthesisSpark, QStringLiteral("OpenCode"), QStringLiteral("Open the local OpenCode ACP agent in its own window"), false);
+    creativeBtn_ = makeRailBtn(icons::IconId::ImageMedia, QStringLiteral("Creative"), QStringLiteral("Open Creative Studio (video · audio · image)"), false);
+    cadBtn_ = makeRailBtn(icons::IconId::MeshCube3d, QStringLiteral("CAD 3D"), QStringLiteral("Open the full 3D CAD workspace"), false);
+    swarmBtn_ = makeRailBtn(icons::IconId::SwarmDeck, QStringLiteral("Swarm"), QStringLiteral("Open the Frontier Swarm deck in its own window"), false);
+    complianceBtn_ = makeRailBtn(icons::IconId::Lock, QStringLiteral("Compliance"), QStringLiteral("Open Compliance controls and evidence in its own window"), false);
+    settingsBtn_ = makeRailBtn(icons::IconId::SettingsGear, QStringLiteral("Settings"), QStringLiteral("Open Settings (Ctrl+,)"), false);
 
+    bottomToggleBtn_ = makeRailBtn(icons::IconId::ToggleBottom, QStringLiteral("Terminal"), QStringLiteral("Focus Terminal Panel (Ctrl+`)"), true);
+    bottomToggleBtn_->setChecked(true);
+    rightToggleBtn_ = makeRailBtn(icons::IconId::ToggleRight, QStringLiteral("Inspector"), QStringLiteral("Focus Graph / Inspector Panel (Ctrl+B)"), true);
+    rightToggleBtn_->setChecked(true);
+    probeBtn_ = makeRailBtn(icons::IconId::SystemProbe, QStringLiteral("System Probe"), QStringLiteral("Run System Integrity Probe"), false);
+
+    col->addWidget(makeSection(QStringLiteral("WORKSPACE")));
     col->addWidget(explorerBtn_);
     col->addWidget(astBtn_);
     col->addWidget(searchBtn_);
     col->addWidget(gitBtn_);
     col->addWidget(debugBtn_);
+    col->addWidget(makeSection(QStringLiteral("DELIVERY")));
     col->addWidget(cicdBtn_);
-    auto* railSep = new QFrame(this);
-    railSep->setFrameShape(QFrame::HLine);
-    railSep->setFixedHeight(1);
-    railSep->setStyleSheet(QStringLiteral("background: #1E293B; margin: 4px 6px;"));
-    col->addWidget(railSep);
     col->addWidget(artifactsBtn_);
     col->addWidget(policyBtn_);
     col->addWidget(toolsBtn_);
     col->addWidget(ossBtn_);
-    col->addStretch(1);
+    col->addWidget(makeSection(QStringLiteral("WINDOWS")));
+    col->addWidget(openCodeBtn_);
+    col->addWidget(creativeBtn_);
+    col->addWidget(cadBtn_);
+    col->addWidget(agentsBtn_);
+    col->addWidget(swarmBtn_);
+    col->addWidget(complianceBtn_);
+    col->addWidget(settingsBtn_);
+    col->addWidget(makeSection(QStringLiteral("VIEW")));
     col->addWidget(bottomToggleBtn_);
     col->addWidget(rightToggleBtn_);
     col->addWidget(probeBtn_);
+    col->addStretch(1);
 
     connect(explorerBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(0); });
     connect(astBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(1); });
@@ -1870,6 +2270,13 @@ ActivityRail::ActivityRail(QWidget* parent)
     connect(policyBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(7); });
     connect(toolsBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(8); });
     connect(ossBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(9); });
+    connect(agentsBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("agents")); });
+    connect(openCodeBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("opencode")); });
+    connect(creativeBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("creative")); });
+    connect(cadBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("cad")); });
+    connect(swarmBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("swarm")); });
+    connect(complianceBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("compliance")); });
+    connect(settingsBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("settings")); });
     connect(bottomToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleBottomRequested);
     connect(rightToggleBtn_, &QPushButton::clicked, this, &ActivityRail::toggleRightRequested);
     connect(probeBtn_, &QPushButton::clicked, this, &ActivityRail::systemProbeRequested);
@@ -1887,36 +2294,26 @@ void ActivityRail::setActiveLeftIndex(int idx) {
     if (policyBtn_) policyBtn_->setChecked(idx == 7);
     if (toolsBtn_) toolsBtn_->setChecked(idx == 8);
     if (ossBtn_) ossBtn_->setChecked(idx == 9);
-    explorerBtn_->setIcon(icons::makeIcon(
-        icons::IconId::Explorer, 18, (leftVisible_ && idx == 0) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
-    astBtn_->setIcon(icons::makeIcon(
-        icons::IconId::AstNodes, 18, (leftVisible_ && idx == 1) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
-    searchBtn_->setIcon(icons::makeIcon(
-        icons::IconId::SearchMagnifier, 18, (idx == 2) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
-    gitBtn_->setIcon(icons::makeIcon(
-        icons::IconId::VcsBranch, 18, (idx == 3) ? QColor(0x22, 0xc5, 0x5e) : QColor(0x94, 0xa3, 0xb8)));
-    debugBtn_->setIcon(icons::makeIcon(
-        icons::IconId::ProbePulse, 18, (idx == 4) ? QColor(0xf5, 0x9e, 0x0b) : QColor(0x94, 0xa3, 0xb8)));
-    if (cicdBtn_) {
-        cicdBtn_->setIcon(icons::makeIcon(
-            icons::IconId::Check, 18, (idx == 5) ? QColor(0x4a, 0xde, 0x80) : QColor(0x94, 0xa3, 0xb8)));
-    }
-    if (artifactsBtn_) {
-        artifactsBtn_->setIcon(icons::makeIcon(
-            icons::IconId::DocumentMd, 18, (idx == 6) ? QColor(0xa7, 0x8b, 0xfa) : QColor(0x94, 0xa3, 0xb8)));
-    }
-    if (policyBtn_) {
-        policyBtn_->setIcon(icons::makeIcon(
-            icons::IconId::ShieldStage, 18, (idx == 7) ? QColor(0x34, 0xd3, 0x99) : QColor(0x94, 0xa3, 0xb8)));
-    }
-    if (toolsBtn_) {
-        toolsBtn_->setIcon(icons::makeIcon(
-            icons::IconId::BinaryHex, 18, (idx == 8) ? QColor(0x38, 0xbd, 0xf8) : QColor(0x94, 0xa3, 0xb8)));
-    }
-    if (ossBtn_) {
-        ossBtn_->setIcon(icons::makeIcon(
-            icons::IconId::MeshCube3d, 18, (idx == 9) ? QColor(0xf5, 0x9e, 0x0b) : QColor(0x94, 0xa3, 0xb8)));
-    }
+    // One interaction accent across navigation. Icon shapes carry the tool's
+    // identity; hue never means a different thing for each icon.
+    const QColor accent(0xc1, 0xc4, 0xff);
+    const QColor idle(0xa8, 0xb0, 0xc8);
+    const int iconPx = theme::scaled(16);
+    const auto paint = [&accent, &idle, iconPx](QPushButton* btn, icons::IconId icon, bool active) {
+        if (!btn) return;
+        btn->setIconSize(QSize(iconPx, iconPx));
+        btn->setIcon(icons::makeIcon(icon, iconPx, active ? accent : idle));
+    };
+    paint(explorerBtn_, icons::IconId::Explorer, leftVisible_ && idx == 0);
+    paint(astBtn_, icons::IconId::AstNodes, leftVisible_ && idx == 1);
+    paint(searchBtn_, icons::IconId::SearchMagnifier, idx == 2);
+    paint(gitBtn_, icons::IconId::VcsBranch, idx == 3);
+    paint(debugBtn_, icons::IconId::DebugBug, idx == 4);
+    paint(cicdBtn_, icons::IconId::CiCdRun, idx == 5);
+    paint(artifactsBtn_, icons::IconId::ArtifactsArchive, idx == 6);
+    paint(policyBtn_, icons::IconId::ShieldStage, idx == 7);
+    paint(toolsBtn_, icons::IconId::ToolsSliders, idx == 8);
+    paint(ossBtn_, icons::IconId::OssDeck, idx == 9);
 }
 
 void ActivityRail::setLeftVisible(bool visible) {
@@ -1925,15 +2322,19 @@ void ActivityRail::setLeftVisible(bool visible) {
 }
 
 void ActivityRail::setRightVisible(bool visible) {
+    const int iconPx = theme::scaled(16);
     rightToggleBtn_->setChecked(visible);
+    rightToggleBtn_->setIconSize(QSize(iconPx, iconPx));
     rightToggleBtn_->setIcon(icons::makeIcon(
-        icons::IconId::ToggleRight, 18, visible ? QColor(0x38, 0xbd, 0xf8) : QColor(0x64, 0x74, 0x8b)));
+        icons::IconId::ToggleRight, iconPx, visible ? QColor(0xc1, 0xc4, 0xff) : QColor(0x87, 0x92, 0xae)));
 }
 
 void ActivityRail::setBottomVisible(bool visible) {
+    const int iconPx = theme::scaled(16);
     bottomToggleBtn_->setChecked(visible);
+    bottomToggleBtn_->setIconSize(QSize(iconPx, iconPx));
     bottomToggleBtn_->setIcon(icons::makeIcon(
-        icons::IconId::ToggleBottom, 18, visible ? QColor(0x38, 0xbd, 0xf8) : QColor(0x64, 0x74, 0x8b)));
+        icons::IconId::ToggleBottom, iconPx, visible ? QColor(0xc1, 0xc4, 0xff) : QColor(0x87, 0x92, 0xae)));
 }
 
 CommandHeader::CommandHeader(QWidget* parent)
@@ -1942,107 +2343,286 @@ CommandHeader::CommandHeader(QWidget* parent)
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
 
     auto* row = new QHBoxLayout(this);
-    row->setContentsMargins(10, 4, 10, 4);
-    row->setSpacing(6);
+    const int headerMarginX = std::clamp(theme::scaled(10), 8, 14);
+    const int headerMarginY = std::clamp(theme::scaled(3), 2, 6);
+    row->setContentsMargins(headerMarginX, headerMarginY, headerMarginX, headerMarginY);
+    row->setSpacing(std::clamp(theme::scaled(6), 4, 8));
+
+    auto* appMenuBtn = new QPushButton(this);
+    appMenuBtn->setObjectName(QStringLiteral("HeaderMoreBtn"));
+    appMenuBtn->setIcon(icons::makeIcon(icons::IconId::MenuHamburger, theme::scaled(15), QColor(0xC9, 0xCF, 0xDF)));
+    appMenuBtn->setIconSize(QSize(theme::scaled(15), theme::scaled(15)));
+    appMenuBtn->setAccessibleName(QStringLiteral("Application menu"));
+    appMenuBtn->setToolTip(QStringLiteral("Application menu — File, Edit, View, Kernel, Verification, Debug"));
+    appMenuBtn->setFixedSize(theme::metrics().controlHeight, theme::metrics().controlHeight);
+    appMenuBtn->setFocusPolicy(Qt::NoFocus);
+    connect(appMenuBtn, &QPushButton::clicked, this, [this, appMenuBtn]() {
+        QMenuBar* bar = window() ? window()->findChild<QMenuBar*>() : nullptr;
+        if (!bar) {
+            return;
+        }
+        QMenu menu(this);
+        for (QAction* top : bar->actions()) {
+            if (top->isSeparator()) {
+                menu.addSeparator();
+                continue;
+            }
+            QMenu* topMenu = top->menu();
+            if (!topMenu) {
+                if (top->isVisible() && top->isEnabled()) {
+                    menu.addAction(top);
+                }
+                continue;
+            }
+            QMenu* sub = menu.addMenu(top->text());
+            for (QAction* action : topMenu->actions()) {
+                if (action->isSeparator()) {
+                    sub->addSeparator();
+                } else if (action->isVisible()) {
+                    sub->addAction(action);
+                }
+            }
+        }
+        menu.exec(appMenuBtn->mapToGlobal(QPoint(0, appMenuBtn->height() + 2)));
+    });
 
     auto* brandMark = new QLabel(this);
     brandMark->setPixmap(icons::loadBrandPixmap(theme::scaled(22)));
     brandMark->setFixedSize(theme::scaled(22), theme::scaled(22));
     brandMark->setStyleSheet(QStringLiteral("background: transparent;"));
 
-    auto* brandTitle = new QLabel(QStringLiteral("WRIGHT MDE"), this);
+    auto* brandTitle = new QLabel(QStringLiteral("Wright"), this);
     brandTitle->setTextFormat(Qt::PlainText);
     brandTitle->setObjectName(QStringLiteral("BrandTitle"));
+    brandTitle->setToolTip(QStringLiteral("Wright MDE v4.0.0"));
+    // Explicit minimumWidth overrides the text-width minimumSizeHint without
+    // discarding the preferred sizeHint, so the header keeps its normal
+    // appearance and can still shrink at 22/24pt instead of widening the window.
+    brandTitle->setMinimumWidth(1);
 
-    workspaceBtn_ = new QPushButton(QStringLiteral("Open Folder..."), this);
+    auto* brandBadge = new QLabel(QStringLiteral("MDE"), this);
+    brandBadge->setTextFormat(Qt::PlainText);
+    brandBadge->setObjectName(QStringLiteral("BrandBadge"));
+    brandBadge->setMinimumWidth(1);
+
+    auto* brandDivider = new QFrame(this);
+    brandDivider->setObjectName(QStringLiteral("HeaderDivider"));
+    brandDivider->setFixedSize(1, theme::scaled(19));
+
+    workspaceBtn_ = new QPushButton(QStringLiteral("Open folder"), this);
     workspaceBtn_->setObjectName(QStringLiteral("WorkspacePill"));
-    workspaceBtn_->setIcon(icons::makeIcon(icons::IconId::Folder, 14, QColor(0x38, 0xbd, 0xf8)));
-    workspaceBtn_->setToolTip(QStringLiteral("Switch Workspace Folder (Ctrl+Shift+O)"));
+    workspaceBtn_->setIcon(icons::makeIcon(icons::IconId::Folder, theme::scaled(15), QColor(0xc1, 0xc4, 0xff)));
+    workspaceBtn_->setIconSize(QSize(theme::scaled(15), theme::scaled(15)));
+    workspaceBtn_->setFixedHeight(theme::metrics().controlHeight + 2);
+    workspaceBtn_->setMinimumWidth(1);
+    workspaceBtn_->setToolTip(QStringLiteral("Switch workspace folder (Ctrl+Shift+O)"));
 
     paletteBtn_ = new QPushButton(
-        QStringLiteral("  Search files, PATH tools, commands...   Ctrl+K"),
+        QStringLiteral("Search files, tools, and commands…"),
         this);
     paletteBtn_->setObjectName(QStringLiteral("CommandPaletteTrigger"));
-    paletteBtn_->setIcon(icons::makeIcon(icons::IconId::SearchMagnifier, 14, QColor(0x64, 0x74, 0x8b)));
-    paletteBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    paletteBtn_->setMinimumWidth(140);
-    paletteBtn_->setMaximumWidth(520);
+    paletteBtn_->setToolTip(QStringLiteral("Command palette (Ctrl+K)"));
+    paletteBtn_->setIcon(icons::makeIcon(icons::IconId::SearchMagnifier, theme::scaled(14), QColor(0x9da6be)));
+    paletteBtn_->setIconSize(QSize(theme::scaled(14), theme::scaled(14)));
+    paletteBtn_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    paletteBtn_->setFixedHeight(theme::metrics().controlHeight + 4);
+    paletteBtn_->setMinimumWidth(std::clamp(theme::scaled(160), 120, 300));
+    paletteBtn_->setMaximumWidth(std::clamp(theme::scaled(520), 320, 640));
 
-    saveBtn_ = new QPushButton(QStringLiteral("Save Verified"), this);
+    saveBtn_ = new QPushButton(QStringLiteral("Save"), this);
     saveBtn_->setObjectName(QStringLiteral("HeaderPrimaryBtn"));
-    saveBtn_->setIcon(icons::makeIcon(icons::IconId::SaveLock, 13, QColor(0xf8, 0xfa, 0xfc)));
+    saveBtn_->setToolTip(QStringLiteral("Save with verified premise gate (Ctrl+S)"));
+    saveBtn_->setIcon(icons::makeIcon(icons::IconId::SaveLock, theme::scaled(14), QColor(0xe2, 0xe1, 0xff)));
+    saveBtn_->setIconSize(QSize(theme::scaled(14), theme::scaled(14)));
+    saveBtn_->setFixedHeight(theme::metrics().controlHeight + 2);
     saveBtn_->setEnabled(false);
+    saveBtn_->setVisible(false);
 
-    indexBtn_ = new QPushButton(QStringLiteral("Index"), this);
+    // Keep these actions addressable, but house them in the header overflow
+    // menu so unrelated controls never compete with file and navigation tools.
+    indexBtn_ = new QPushButton(QStringLiteral("Index workspace"), this);
     indexBtn_->setObjectName(QStringLiteral("HeaderActionBtn"));
-    indexBtn_->setIcon(icons::makeIcon(icons::IconId::Refresh, 13));
-
-    layoutBtn_ = new QPushButton(QStringLiteral("Layout ▾"), this);
+    indexBtn_->setVisible(false);
+    layoutBtn_ = new QPushButton(QStringLiteral("Layout presets"), this);
     layoutBtn_->setObjectName(QStringLiteral("HeaderActionBtn"));
-    layoutBtn_->setIcon(icons::makeIcon(icons::IconId::LayoutPreset, 13));
-    layoutBtn_->setToolTip(QStringLiteral("BSP Spatial Layout Presets"));
+    layoutBtn_->setVisible(false);
+
+    auto* moreBtn = new QPushButton(this);
+    moreBtn->setObjectName(QStringLiteral("HeaderMoreBtn"));
+    moreBtn->setIcon(icons::makeIcon(icons::IconId::MoreMenu, theme::scaled(15), QColor(0xC9, 0xCF, 0xDF)));
+    moreBtn->setIconSize(QSize(theme::scaled(15), theme::scaled(15)));
+    moreBtn->setAccessibleName(QStringLiteral("More workspace actions"));
+    moreBtn->setToolTip(QStringLiteral("Workspace actions and layout presets"));
+    moreBtn->setFixedSize(theme::metrics().controlHeight, theme::metrics().controlHeight);
+    moreBtn->setFocusPolicy(Qt::NoFocus);
 
     reconnectBtn_ = new QPushButton(QStringLiteral("Reconnect"), this);
     reconnectBtn_->setObjectName(QStringLiteral("HeaderActionBtn"));
-    reconnectBtn_->setIcon(icons::makeIcon(icons::IconId::ReconnectBolt, 13, QColor(0xf5, 0x9e, 0x0b)));
     reconnectBtn_->setVisible(false);
 
-    transportPill_ = new QPushButton(QStringLiteral("○ OFFLINE"), this);
+    transportPill_ = new QPushButton(QStringLiteral("Offline"), this);
     transportPill_->setObjectName(QStringLiteral("TransportPill"));
-    transportPill_->setToolTip(QStringLiteral("Kernel IPC Transport RTT (click to reconnect)"));
+    transportPill_->setFixedHeight(theme::metrics().controlHeight + 2);
+    transportPill_->setMinimumWidth(1);
+    transportPill_->setToolTip(QStringLiteral("Kernel IPC transport RTT (click to reconnect)"));
 
+    auto* windowDivider = new QFrame(this);
+    windowDivider->setObjectName(QStringLiteral("HeaderDivider"));
+    windowDivider->setFixedSize(1, theme::scaled(18));
+
+    const auto makeWindowControl = [this](const QString& objectName,
+                                          icons::IconId iconId,
+                                          const QString& label) {
+        auto* btn = new QPushButton(this);
+        btn->setObjectName(objectName);
+        btn->setIcon(icons::makeIcon(iconId, theme::scaled(13), QColor(0xC9, 0xCF, 0xDF)));
+        btn->setIconSize(QSize(theme::scaled(13), theme::scaled(13)));
+        btn->setFixedSize(std::max(theme::scaled(26), theme::metrics().controlHeight + 2),
+                          std::max(theme::scaled(24), theme::metrics().controlHeight));
+        btn->setToolTip(label);
+        btn->setAccessibleName(label);
+        btn->setFocusPolicy(Qt::NoFocus);
+        btn->setCursor(Qt::PointingHandCursor);
+        return btn;
+    };
+    windowMinBtn_ = makeWindowControl(QStringLiteral("WindowControlBtn"),
+                                      icons::IconId::WindowMinimize,
+                                      QStringLiteral("Minimize window"));
+    windowMaxBtn_ = makeWindowControl(QStringLiteral("WindowControlBtn"),
+                                      icons::IconId::WindowMaximize,
+                                      QStringLiteral("Maximize window"));
+    windowCloseBtn_ = makeWindowControl(QStringLiteral("WindowCloseBtn"),
+                                        icons::IconId::CloseX,
+                                        QStringLiteral("Close window"));
+
+    row->addWidget(appMenuBtn);
     row->addWidget(brandMark);
     row->addWidget(brandTitle);
+    row->addWidget(brandBadge);
+    row->addWidget(brandDivider);
     row->addWidget(workspaceBtn_);
     row->addStretch(1);
     row->addWidget(paletteBtn_, 2);
     row->addStretch(1);
     row->addWidget(saveBtn_);
-    row->addWidget(indexBtn_);
-    row->addWidget(layoutBtn_);
+    row->addWidget(moreBtn);
     row->addWidget(reconnectBtn_);
     row->addWidget(transportPill_);
+    row->addSpacing(theme::scaled(2));
+    row->addWidget(windowDivider);
+    row->addWidget(windowMinBtn_);
+    row->addWidget(windowMaxBtn_);
+    row->addWidget(windowCloseBtn_);
 
+    connect(windowMinBtn_, &QPushButton::clicked, this, [this]() {
+        if (QWidget* host = window()) {
+            host->showMinimized();
+        }
+    });
+    connect(windowMaxBtn_, &QPushButton::clicked, this, [this]() {
+        if (QWidget* host = window()) {
+            if (host->isMaximized()) {
+                host->showNormal();
+            } else {
+                host->showMaximized();
+            }
+        }
+    });
+    connect(windowCloseBtn_, &QPushButton::clicked, this, [this]() {
+        if (QWidget* host = window()) {
+            host->close();
+        }
+    });
     connect(workspaceBtn_, &QPushButton::clicked, this, &CommandHeader::openFolderRequested);
     connect(paletteBtn_, &QPushButton::clicked, this, &CommandHeader::commandPaletteRequested);
     connect(saveBtn_, &QPushButton::clicked, this, &CommandHeader::saveRequested);
-    connect(indexBtn_, &QPushButton::clicked, this, &CommandHeader::indexWorkspaceRequested);
     connect(reconnectBtn_, &QPushButton::clicked, this, &CommandHeader::reconnectRequested);
     connect(transportPill_, &QPushButton::clicked, this, &CommandHeader::reconnectRequested);
-    connect(layoutBtn_, &QPushButton::clicked, this, [this]() {
+    connect(moreBtn, &QPushButton::clicked, this, [this, moreBtn]() {
         QMenu menu(this);
-        menu.addAction(QStringLiteral("Evolve Desktop (Operator Model)"), this, [this]() { emit layoutPresetRequested(QStringLiteral("oss_evolve")); });
-        menu.addAction(QStringLiteral("Revert Desktop Evolution"), this, [this]() { emit layoutPresetRequested(QStringLiteral("oss_revert")); });
+        QAction* indexAct = menu.addAction(QStringLiteral("Index workspace"));
+        indexAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+I")));
+        connect(indexAct, &QAction::triggered, this, &CommandHeader::indexWorkspaceRequested);
         menu.addSeparator();
-        menu.addAction(QStringLiteral("Systems Default"), this, [this]() { emit layoutPresetRequested(QStringLiteral("systems_default")); });
-        menu.addAction(QStringLiteral("Multi-Editor Split"), this, [this]() { emit layoutPresetRequested(QStringLiteral("multi_editor_split")); });
-        menu.addAction(QStringLiteral("Verification / Audit"), this, [this]() { emit layoutPresetRequested(QStringLiteral("verification_audit")); });
-        menu.addAction(QStringLiteral("Zen Focus"), this, [this]() { emit layoutPresetRequested(QStringLiteral("zen_focus")); });
+        QMenu* layoutSub = menu.addMenu(QStringLiteral("Layout"));
+        layoutSub->addAction(QStringLiteral("Default"), this, [this]() { emit layoutPresetRequested(QStringLiteral("systems_default")); });
+        layoutSub->addAction(QStringLiteral("Multi-editor split"), this, [this]() { emit layoutPresetRequested(QStringLiteral("multi_editor_split")); });
+        layoutSub->addAction(QStringLiteral("Verification & audit"), this, [this]() { emit layoutPresetRequested(QStringLiteral("verification_audit")); });
+        layoutSub->addAction(QStringLiteral("Zen focus"), this, [this]() { emit layoutPresetRequested(QStringLiteral("zen_focus")); });
+        layoutSub->addSeparator();
+        layoutSub->addAction(QStringLiteral("Evolve desktop"), this, [this]() { emit layoutPresetRequested(QStringLiteral("oss_evolve")); });
+        layoutSub->addAction(QStringLiteral("Revert desktop evolution"), this, [this]() { emit layoutPresetRequested(QStringLiteral("oss_revert")); });
+        layoutSub->addSeparator();
+        layoutSub->addAction(QStringLiteral("Reset layout"), this, [this]() { emit layoutPresetRequested(QStringLiteral("systems_default")); });
         menu.addSeparator();
-        menu.addAction(QStringLiteral("Reset Default Layout"), this, [this]() { emit layoutPresetRequested(QStringLiteral("systems_default")); });
-        menu.exec(layoutBtn_->mapToGlobal(QPoint(0, layoutBtn_->height())));
+        connect(menu.addAction(QStringLiteral("Reconnect kernel")), &QAction::triggered, this, &CommandHeader::reconnectRequested);
+        menu.exec(moreBtn->mapToGlobal(QPoint(0, moreBtn->height() + 2)));
     });
+}
+
+void CommandHeader::setMaximizedState(bool maximized) {
+    if (windowMaxBtn_ == nullptr || windowMaximized_ == maximized) {
+        return;
+    }
+    windowMaximized_ = maximized;
+    windowMaxBtn_->setIcon(icons::makeIcon(
+        maximized ? icons::IconId::WindowRestore : icons::IconId::WindowMaximize,
+        theme::scaled(13), QColor(0xC9, 0xCF, 0xDF)));
+    const QString label = maximized ? QStringLiteral("Restore window")
+                                    : QStringLiteral("Maximize window");
+    windowMaxBtn_->setToolTip(label);
+    windowMaxBtn_->setAccessibleName(label);
+}
+
+void CommandHeader::mousePressEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        if (QWidget* host = window()) {
+            if (QWindow* handle = host->windowHandle()) {
+                if (handle->startSystemMove()) {
+                    event->accept();
+                    return;
+                }
+            }
+        }
+    }
+    QFrame::mousePressEvent(event);
+}
+
+void CommandHeader::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        if (QWidget* host = window()) {
+            if (host->isMaximized()) {
+                host->showNormal();
+            } else {
+                host->showMaximized();
+            }
+        }
+        event->accept();
+        return;
+    }
+    QFrame::mouseDoubleClickEvent(event);
 }
 
 void CommandHeader::setWorkspaceRoot(const QString& root) {
     if (root.isEmpty()) {
-        workspaceBtn_->setText(QStringLiteral("Open Folder..."));
+        workspaceBtn_->setText(QStringLiteral("Open folder"));
         workspaceBtn_->setToolTip(QStringLiteral("Select a project directory (Ctrl+Shift+O)"));
     } else {
-        workspaceBtn_->setText(QFileInfo(root).fileName() + QStringLiteral(" ▾"));
+        workspaceBtn_->setText(QFileInfo(root).fileName());
         workspaceBtn_->setToolTip(root);
     }
 }
 
 void CommandHeader::setSaveState(bool hasFile, bool dirty) {
+    saveBtn_->setVisible(hasFile);
     saveBtn_->setEnabled(hasFile && dirty);
-    saveBtn_->setText(dirty ? QStringLiteral("Save Verified *") : QStringLiteral("Save Verified"));
+    saveBtn_->setText(QStringLiteral("Save"));
 }
 
 void CommandHeader::setToolsCount(uint64_t uniqueTools) {
     if (uniqueTools > 0) {
-        paletteBtn_->setText(
-            QStringLiteral("  Search files, %1 tools, commands...   Ctrl+K").arg(uniqueTools));
+        paletteBtn_->setToolTip(
+            QStringLiteral("Command palette — %1 tools indexed (Ctrl+K)").arg(uniqueTools));
     }
 }
 
@@ -2055,17 +2635,27 @@ void CommandHeader::setConnectionState(
     uint64_t p50KernelUs,
     std::size_t sampleCount,
     const QString& lastOpName,
-    uint64_t lastOpDurationUs) {
-    reconnectBtn_->setVisible(!connected);
+    uint64_t lastOpDurationUs,
+    bool connecting) {
+    reconnectBtn_->setVisible(!connected && !connecting);
     if (!connected) {
-        transportPill_->setText(QStringLiteral("○ OFFLINE"));
-        transportPill_->setToolTip(QStringLiteral("Disconnected from wright-kerneld (click to reconnect)"));
-        transportPill_->setStyleSheet(QStringLiteral(
-            "background: #2C0B10; color: #FCA5A5; border: 1px solid #EF4444; border-radius: 11px; padding: 3px 10px; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;"));
+        if (connecting) {
+            transportPill_->setText(QStringLiteral("Starting…"));
+            transportPill_->setToolTip(QStringLiteral("Starting wright-kerneld and waiting for the SHM control channel"));
+            transportPill_->setStyleSheet(QStringLiteral(
+                "background: rgba(76, 63, 42, 0.30); color: #E5C28B; border: 1px solid rgba(218, 189, 138, 0.22); "
+                "border-radius: 10px; padding: 3px 10px; font-family: 'IBM Plex Sans', sans-serif; font-size: 9pt; font-weight: 600;"));
+        } else {
+            transportPill_->setText(QStringLiteral("Offline"));
+            transportPill_->setToolTip(QStringLiteral("Disconnected from wright-kerneld (click to reconnect)"));
+            transportPill_->setStyleSheet(QStringLiteral(
+                "background: rgba(94, 43, 54, 0.40); color: #F0B2B8; border: 1px solid rgba(212, 132, 143, 0.34); "
+                "border-radius: 10px; padding: 3px 10px; font-family: 'IBM Plex Sans', sans-serif; font-size: 9pt; font-weight: 600;"));
+        }
         return;
     }
     const bool isShm = (transport == QStringLiteral("SHM"));
-    transportPill_->setText(QStringLiteral("● %1 %2 µs").arg(transport).arg(p50RttUs));
+    transportPill_->setText(QStringLiteral("%1 · %2 µs").arg(transport).arg(p50RttUs));
     QString tip = QStringLiteral("wright-kerneld v%1 via %2 (Last: %3 µs · p50: %4 µs · Kernel: %5 µs · Samples: %6)")
                       .arg(version, transport)
                       .arg(lastRttUs)
@@ -2078,8 +2668,8 @@ void CommandHeader::setConnectionState(
     transportPill_->setToolTip(tip);
     transportPill_->setStyleSheet(
         isShm
-            ? QStringLiteral("background: #0A1B16; color: #4ADE80; border: 1px solid #166534; border-radius: 11px; padding: 3px 10px; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;")
-            : QStringLiteral("background: #2B1F0A; color: #FCD34D; border: 1px solid #D97706; border-radius: 11px; padding: 3px 10px; font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600;"));
+            ? QStringLiteral("background: rgba(46, 72, 65, 0.30); color: #B5DEC8; border: 1px solid rgba(139, 191, 165, 0.22); border-radius: 10px; padding: 3px 10px; font-family: 'IBM Plex Sans', sans-serif; font-size: 9pt; font-weight: 600;")
+            : QStringLiteral("background: rgba(76, 63, 42, 0.30); color: #E5C28B; border: 1px solid rgba(218, 189, 138, 0.22); border-radius: 10px; padding: 3px 10px; font-family: 'IBM Plex Sans', sans-serif; font-size: 9pt; font-weight: 600;"));
 }
 
 // ============================================================================
@@ -2409,6 +2999,7 @@ WrightMainWindow::WrightMainWindow(
     static std::atomic<uint64_t> sWindowSeq{1};
     windowId_ = QStringLiteral("win_%1").arg(sWindowSeq.fetch_add(1, std::memory_order_relaxed));
     setWindowTitle(QStringLiteral("Wright MDE v4.0.0"));
+    setWindowFlag(Qt::FramelessWindowHint, true);
     qApp->installEventFilter(this);
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
@@ -2461,6 +3052,15 @@ WrightMainWindow::WrightMainWindow(
     workRow->addWidget(activityRail_);
 
     dockHost_ = new dock::DockWorkspaceHost(rootHost);
+    // Geometry guard: large fonts (14/22/24pt) must not force the 1366x704
+    // reference window to grow off-screen. Dock groups still keep bounded
+    // non-zero minimums and every panel scrolls internally; the host itself
+    // yields to the available central rect instead of propagating layout
+    // minimumSizeHints up to the top-level window.
+    dockHost_->setMinimumSize(0, 0);
+    dockHost_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    commandHeader_->setMinimumWidth(0);
+    commandHeader_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     workRow->addWidget(dockHost_, 1);
     rootLayout->addLayout(workRow, 1);
     setCentralWidget(rootHost);
@@ -2518,6 +3118,13 @@ WrightMainWindow::WrightMainWindow(
         if (ptyCtrl_) ptyCtrl_->appendKernelEvent(QStringLiteral("Attached %1 to context").arg(tag), false);
         statusBar()->showMessage(QStringLiteral("Attached %1").arg(tag), 4000);
     });
+
+    // Heavy inspector panels are built lazily on first visibility/use via
+    // LazyPanelHost: users still get the full panel, but startup and
+    // multi-window flows don't pay for hidden widget trees per window.
+    complianceHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureCompliancePanel(); }, this);
+    swarmHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureSwarmPanel(); }, this);
+    agentChatHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureAgentChatPanel(); }, this);
     ossPanel_ = new wright::oss::WrightOssPanel(&client_, this);
     connect(ossPanel_, &wright::oss::WrightOssPanel::statusMessage, this, [this](const QString& msg, bool err) {
         if (err) showBanner(msg, true);
@@ -2527,14 +3134,6 @@ WrightMainWindow::WrightMainWindow(
             &WrightMainWindow::applyOssLayoutMorph);
     connect(ossPanel_, &wright::oss::WrightOssPanel::nlsUiActionRequested, this,
             &WrightMainWindow::handleOssNlsUiAction);
-
-    agentChatPanel_ = new wright::agents::WrightAgentChatPanel(this);
-    agentChatPanel_->attachKernel(&client_);
-    connect(agentChatPanel_, &wright::agents::WrightAgentChatPanel::statusMessage, this,
-            [this](const QString& msg, bool err) {
-                if (err) showBanner(msg, true);
-                statusBar()->showMessage(msg, 5000);
-            });
 
     // Restore the operator's last dock layout; test windows always start from
     // the default and never persist.
@@ -2575,7 +3174,8 @@ WrightMainWindow::WrightMainWindow(
     }
 
     // Status Bar (Responsive height — Decoupled SHM RTT vs Op Duration)
-    statusBar()->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    statusBar()->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    statusBar()->setMinimumWidth(0);
     statusBar()->setContentsMargins(4, 1, 4, 1);
     statusIdentitySeg_ = new QLabel(this);
     statusIdentitySeg_->setTextFormat(Qt::PlainText);
@@ -2822,19 +3422,21 @@ WrightMainWindow::WrightMainWindow(
     }
 
     auto* settingsAct = viewMenu->addAction(QStringLiteral("Settings..."));
+    settingsAct->setObjectName(QStringLiteral("viewSettingsAct"));
     settingsAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
-    connect(settingsAct, &QAction::triggered, this, [this]() {
-        auto* dialog = new QDialog(this);
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
-        dialog->setWindowTitle(QStringLiteral("Wright MDE - Settings"));
-        dialog->resize(780, 560);
-        auto* layout = new QVBoxLayout(dialog);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->addWidget(new wright::settings::SettingsPanel(dialog));
-        dialog->show();
-        dialog->raise();
-        dialog->activateWindow();
-    });
+    connect(settingsAct, &QAction::triggered, this, &WrightMainWindow::showSettingsDialog);
+    auto* openCodeAct = viewMenu->addAction(QStringLiteral("OpenCode Agent (ACP)..."));
+    openCodeAct->setObjectName(QStringLiteral("viewOpenCodeAct"));
+    openCodeAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+O")));
+    connect(openCodeAct, &QAction::triggered, this, &WrightMainWindow::showOpenCodeWindow);
+    auto* creativeAct = viewMenu->addAction(QStringLiteral("Creative Studio (Video · Audio · Image)..."));
+    creativeAct->setObjectName(QStringLiteral("viewCreativeStudioAct"));
+    creativeAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+V")));
+    connect(creativeAct, &QAction::triggered, this, &WrightMainWindow::showCreativeWindow);
+    auto* cadAct = viewMenu->addAction(QStringLiteral("3D CAD Studio..."));
+    cadAct->setObjectName(QStringLiteral("viewCadStudioAct"));
+    cadAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+C")));
+    connect(cadAct, &QAction::triggered, this, &WrightMainWindow::showCadWindow);
     // Live application of settings that affect the whole shell.
     connect(&wright::settings::Store::instance(), &wright::settings::Store::changed, this,
             [this](const QString& key, const QVariant& value) {
@@ -2856,13 +3458,18 @@ WrightMainWindow::WrightMainWindow(
                         value.toInt()));
                     applyApplicationStyleSheet();
                     update();
+                } else if (key == QLatin1String("appearance.backdropTheme")) {
+                    if (auto* backdrop = findChild<QWidget*>(
+                            QStringLiteral("AtelierBackdrop"), Qt::FindChildrenRecursively)) {
+                        backdrop->update();
+                    }
+                    update();
                 } else if (key == QLatin1String("editor.atelierCommentFont")) {
                     for (auto* view : findChildren<MmapCodeView*>(QString(), Qt::FindChildrenRecursively)) {
                         view->refreshSyntaxHighlighting();
                     }
                 } else if (key == QLatin1String("editor.fontPt") ||
-                           key == QLatin1String("editor.tabWidthSpaces") ||
-                           key == QLatin1String("editor.lineHeightPct")) {
+                           key == QLatin1String("editor.tabWidthSpaces")) {
                     for (auto* view : findChildren<MmapCodeView*>(QString(), Qt::FindChildrenRecursively)) {
                         view->applyEditorSettings();
                     }
@@ -2902,6 +3509,15 @@ WrightMainWindow::WrightMainWindow(
     focusCicdAct_ = viewMenu->addAction(QStringLiteral("Sovereign CI/CD Engine (M22)"));
     focusCicdAct_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+B")));
     connect(focusCicdAct_, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("panel.cicd")); });
+    auto* focusSwarmAct = viewMenu->addAction(QStringLiteral("Frontier Swarm Deck"));
+    focusSwarmAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+D")));
+    focusSwarmAct->setStatusTip(QStringLiteral("Focus the Frontier Mega-Swarm Deck"));
+    focusSwarmAct->setToolTip(QStringLiteral("Frontier Mega-Swarm Deck — live DAG topology, containment, quorum & frontier posture"));
+    connect(focusSwarmAct, &QAction::triggered, this, [this]() {
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.swarm"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.swarm"));
+        if (activityRail_) activityRail_->setRightVisible(true);
+    });
     auto* showExplorerAct = viewMenu->addAction(QStringLiteral("Focus Explorer"));
     showExplorerAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+1")));
     connect(showExplorerAct, &QAction::triggered, this, [this]() { dispatchPaletteAction(QStringLiteral("toggle_explorer")); });
@@ -3015,9 +3631,13 @@ WrightMainWindow::WrightMainWindow(
     connect(activityRail_, &ActivityRail::toggleRightRequested, this, [this]() { dispatchPaletteAction(QStringLiteral("toggle_right")); });
     connect(activityRail_, &ActivityRail::toggleBottomRequested, this, [this]() { dispatchPaletteAction(QStringLiteral("toggle_bottom")); });
     connect(activityRail_, &ActivityRail::systemProbeRequested, this, [this]() { dispatchPaletteAction(QStringLiteral("probe_system")); });
+    connect(activityRail_, &ActivityRail::utilityWindowRequested, this, &WrightMainWindow::openUtilityWindow);
 
-    connect(dockHost_, &dock::DockWorkspaceHost::activePanelChanged, this, [this](dock::DockTabGroup*, const QString&) {
+    connect(dockHost_, &dock::DockWorkspaceHost::activePanelChanged, this, [this](dock::DockTabGroup*, const QString& pid) {
         syncUiToActivePanel();
+        if (pid == QStringLiteral("panel.terminal") && ptyCtrl_ && ptyCtrl_->terminalGrid()) {
+            ptyCtrl_->terminalGrid()->setFocus(Qt::OtherFocusReason);
+        }
         if (!navInProgress_) {
             if (auto* cv = codeView(); cv && !cv->currentPath().isEmpty()) {
                 recordNavigationPoint(
@@ -3407,6 +4027,59 @@ WrightMainWindow::WrightMainWindow(
     refreshWelcomeDashboard();
 }
 
+wright::daily::WrightCompliancePanel* WrightMainWindow::ensureCompliancePanel() {
+    if (!compliancePanel_) {
+        compliancePanel_ = new wright::daily::WrightCompliancePanel(
+            &client_, complianceHost_ ? complianceHost_ : this);
+        if (!workspaceRoot_.isEmpty()) compliancePanel_->setWorkspaceRoot(workspaceRoot_);
+        connect(compliancePanel_, &wright::daily::WrightCompliancePanel::statusMessage, this,
+                [this](const QString& msg, bool err) {
+                    if (err) showBanner(msg, true);
+                    statusBar()->showMessage(msg, 5000);
+                });
+    }
+    return compliancePanel_;
+}
+
+wright::swarm::WrightSwarmPanel* WrightMainWindow::ensureSwarmPanel() {
+    if (!swarmPanel_) {
+        swarmPanel_ = new wright::swarm::WrightSwarmPanel(
+            &client_, swarmHost_ ? swarmHost_ : this);
+        if (!workspaceRoot_.isEmpty()) swarmPanel_->setWorkspaceRoot(workspaceRoot_);
+        connect(swarmPanel_, &wright::swarm::WrightSwarmPanel::statusMessage, this,
+                [this](const QString& msg, bool err) {
+                    if (err) showBanner(msg, true);
+                    statusBar()->showMessage(msg, 5000);
+                });
+        connect(swarmPanel_, &wright::swarm::WrightSwarmPanel::openQuorumRequested, this,
+                [this](const QString& proposalId) {
+                    if (!rdeSessionsPanel_) return;
+                    if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.rde"))) g->setVisible(true);
+                    if (activityRail_) activityRail_->setRightVisible(true);
+                    (void)dockHost_->focusPanel(QStringLiteral("panel.rde"));
+                    rdeSessionsPanel_->selectQuorumSwarmTab();
+                    if (!proposalId.isEmpty()) {
+                        (void)rdeSessionsPanel_->selectQuorumProposal(proposalId);
+                    }
+                });
+    }
+    return swarmPanel_;
+}
+
+wright::agents::WrightAgentChatPanel* WrightMainWindow::ensureAgentChatPanel() {
+    if (!agentChatPanel_) {
+        agentChatPanel_ = new wright::agents::WrightAgentChatPanel(
+            agentChatHost_ ? agentChatHost_ : this);
+        agentChatPanel_->attachKernel(&client_);
+        connect(agentChatPanel_, &wright::agents::WrightAgentChatPanel::statusMessage, this,
+                [this](const QString& msg, bool err) {
+                    if (err) showBanner(msg, true);
+                    statusBar()->showMessage(msg, 5000);
+                });
+    }
+    return agentChatPanel_;
+}
+
 void WrightMainWindow::resetStallWatchdog() {
     maxMainThreadStallMs_ = 0;
     stallCount_ = 0;
@@ -3421,8 +4094,9 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
     // through to the terminal widget. Reserved chords stay with Wright.
     if (event && event->type() == QEvent::ShortcutOverride) {
         auto* keyEvent = static_cast<QKeyEvent*>(event);
-        const Qt::KeyboardModifiers mods = keyEvent->modifiers();
-        if ((mods & (Qt::ControlModifier | Qt::MetaModifier)) != Qt::NoModifier &&
+        const Qt::KeyboardModifiers mods = keyEvent->modifiers() &
+            (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier | Qt::ShiftModifier);
+        if ((mods & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier)) != Qt::NoModifier &&
             wright::settings::Store::instance().boolValue(
                 QStringLiteral("shortcuts.terminalPassThrough"))) {
             bool terminalFocused = false;
@@ -3430,19 +4104,21 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
                 terminalFocused = qobject_cast<wright::term::WrightTerminalWidget*>(w) != nullptr;
             }
             if (terminalFocused) {
-                const QString chord =
-                    QKeySequence(keyEvent->key() | int(mods)).toString();
-                const QStringList reserved = wright::settings::Store::instance()
-                                                 .stringValue(QStringLiteral("shortcuts.reservedChords"))
-                                                 .split(QLatin1Char(','), Qt::SkipEmptyParts);
+                const QKeySequence pressed(keyEvent->key() | int(mods));
+                const QString chord = pressed.toString(QKeySequence::PortableText);
+                const QStringList reserved = wright::ui::parseReservedChords(
+                    wright::settings::Store::instance().stringValue(
+                        QStringLiteral("shortcuts.reservedChords")));
                 bool isReserved = false;
                 for (const QString& token : reserved) {
-                    if (QKeySequence(token.trimmed()).toString() == chord) {
+                    if (wright::ui::chordCanonical(token) == chord) {
                         isReserved = true;
                         break;
                     }
                 }
                 if (!isReserved) {
+                    // Let the terminal receive the key. This prevents QAction or
+                    // QShortcut matching from stealing Ctrl+B / Meta chords.
                     event->accept();
                     return true;
                 }
@@ -3451,6 +4127,26 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
     }
     if (event && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)) {
         auto* me = static_cast<QMouseEvent*>(event);
+        if (event->type() == QEvent::MouseButtonPress && me->button() == Qt::LeftButton &&
+            (windowFlags() & Qt::FramelessWindowHint) != 0 && !isMaximized() && !isFullScreen()) {
+            auto* target = qobject_cast<QWidget*>(watched);
+            if (target != nullptr && target->window() == this) {
+                const QPoint local = mapFromGlobal(me->globalPosition().toPoint());
+                constexpr int kResizeBorder = 6;
+                Qt::Edges edges;
+                if (local.x() <= kResizeBorder) edges |= Qt::LeftEdge;
+                if (local.x() >= width() - kResizeBorder) edges |= Qt::RightEdge;
+                if (local.y() <= kResizeBorder) edges |= Qt::TopEdge;
+                if (local.y() >= height() - kResizeBorder) edges |= Qt::BottomEdge;
+                if (edges.testFlag(Qt::LeftEdge) || edges.testFlag(Qt::RightEdge) ||
+                    edges.testFlag(Qt::TopEdge) || edges.testFlag(Qt::BottomEdge)) {
+                    if (QWindow* handle = windowHandle(); handle && handle->startSystemResize(edges)) {
+                        me->accept();
+                        return true;
+                    }
+                }
+            }
+        }
         if (me->button() == Qt::BackButton || me->button() == Qt::ForwardButton) {
             auto* w = qobject_cast<QWidget*>(watched);
             if (w && w->window() == this) {
@@ -3467,6 +4163,13 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
         }
     }
     return QMainWindow::eventFilter(watched, event);
+}
+
+void WrightMainWindow::changeEvent(QEvent* event) {
+    QMainWindow::changeEvent(event);
+    if (event != nullptr && event->type() == QEvent::WindowStateChange && commandHeader_ != nullptr) {
+        commandHeader_->setMaximizedState(isMaximized() || isFullScreen());
+    }
 }
 
 void WrightMainWindow::closeEvent(QCloseEvent* event) {
@@ -3594,6 +4297,19 @@ void WrightMainWindow::buildDefaultBspLayout() {
     dockHost_->addPanelToGroup(
         rightGrp,
         dock::DockPanel{
+            QStringLiteral("panel.swarm"),
+            QStringLiteral("Swarm"),
+            icons::makeIcon(icons::IconId::SwarmDeck, 13, QColor(0xc1, 0xc4, 0xff)),
+            {},
+            false,
+            dock::DockRole::Inspector,
+            QStringLiteral("Frontier Mega-Swarm Deck — live DAG topology, containment, quorum & frontier posture"),
+            swarmHost_,
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        rightGrp,
+        dock::DockPanel{
             QStringLiteral("panel.vcs"),
             QStringLiteral("VCS"),
             icons::makeIcon(icons::IconId::VcsBranch, 13, QColor(0x22, 0xc5, 0x5e)),
@@ -3676,7 +4392,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         dock::DockPanel{
             QStringLiteral("panel.debug"),
             QStringLiteral("Debug"),
-            icons::makeIcon(icons::IconId::ProbePulse, 13, QColor(0xf5, 0x9e, 0x0b)),
+            icons::makeIcon(icons::IconId::DebugBug, 13, QColor(0xf5, 0x9e, 0x0b)),
             {},
             false,
             dock::DockRole::Inspector,
@@ -3703,7 +4419,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         dock::DockPanel{
             QStringLiteral("panel.cicd"),
             QStringLiteral("CI/CD"),
-            icons::makeIcon(icons::IconId::Check, 13, QColor(0x4a, 0xde, 0x80)),
+            icons::makeIcon(icons::IconId::CiCdRun, 13, QColor(0x4a, 0xde, 0x80)),
             {},
             false,
             dock::DockRole::Inspector,
@@ -3758,7 +4474,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         dock::DockPanel{
             QStringLiteral("panel.artifacts"),
             QStringLiteral("Artifacts"),
-            icons::makeIcon(icons::IconId::DocumentMd, 13, QColor(0xa7, 0x8b, 0xfa)),
+            icons::makeIcon(icons::IconId::ArtifactsArchive, 13, QColor(0xa7, 0x8b, 0xfa)),
             {},
             false,
             dock::DockRole::Tool,
@@ -3782,9 +4498,22 @@ void WrightMainWindow::buildDefaultBspLayout() {
     dockHost_->addPanelToGroup(
         bottomGrp,
         dock::DockPanel{
+            QStringLiteral("panel.compliance"),
+            QStringLiteral("Compliance"),
+            icons::makeIcon(icons::IconId::ShieldStage, 13, QColor(0xf5, 0x9e, 0x0b)),
+            {},
+            false,
+            dock::DockRole::Tool,
+            QStringLiteral("SOC 2 / SOX Technical-Readiness Observations & Sealed Evidence Packs"),
+            complianceHost_,
+        },
+        false);
+    dockHost_->addPanelToGroup(
+        bottomGrp,
+        dock::DockPanel{
             QStringLiteral("panel.tools"),
             QStringLiteral("Tools"),
-            icons::makeIcon(icons::IconId::BinaryHex, 13, QColor(0x38, 0xbd, 0xf8)),
+            icons::makeIcon(icons::IconId::ToolsSliders, 13, QColor(0x38, 0xbd, 0xf8)),
             {},
             false,
             dock::DockRole::Tool,
@@ -3797,7 +4526,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
         dock::DockPanel{
             QStringLiteral("panel.oss"),
             QStringLiteral("OSS"),
-            icons::makeIcon(icons::IconId::MeshCube3d, 13, QColor(0xf5, 0x9e, 0x0b)),
+            icons::makeIcon(icons::IconId::OssDeck, 13, QColor(0xf5, 0x9e, 0x0b)),
             {},
             false,
             dock::DockRole::Tool,
@@ -3815,7 +4544,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Tool,
             QStringLiteral("Agent-agnostic chat: bring your own provider credentials (encrypted vault)"),
-            agentChatPanel_,
+            agentChatHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -3835,7 +4564,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
     if (auto* bottomSp = qobject_cast<QSplitter*>(bottomGrp->parentWidget())) {
         bottomSp->setStretchFactor(0, 68);
         bottomSp->setStretchFactor(1, 32);
-        bottomSp->setSizes({540, 260});
+        bottomSp->setSizes({560, 160});
     }
     if (auto* rightSp = qobject_cast<QSplitter*>(rightGrp->parentWidget())) {
         rightSp->setStretchFactor(0, 71);
@@ -4350,6 +5079,14 @@ QString WrightMainWindow::openSurfaceAtomic(
         if (policyPanel_) policyPanel_->refresh();
         return QStringLiteral("panel.policy");
     }
+    if (kind == QStringLiteral("CompliancePanel")) {
+        (void)ensureCompliancePanel();
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.compliance"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.compliance"));
+        if (activityRail_) activityRail_->setBottomVisible(true);
+        if (compliancePanel_) compliancePanel_->refresh();
+        return QStringLiteral("panel.compliance");
+    }
     if (kind == QStringLiteral("ToolsPanel")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.tools"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.tools"));
@@ -4777,15 +5514,10 @@ void WrightMainWindow::sweepStaleDaemonArtifacts() {
         shmPath.replace(QStringLiteral("//"), QStringLiteral("/"));
         QFile::remove(shmPath);
     }
-    if (daemonSpawnByUi_ && !socketPath_.isEmpty()) {
-        if (QFileInfo::exists(socketPath_)) {
-            QFile::remove(socketPath_);
-        }
-        const QString tokPath = socketPath_ + QStringLiteral(".token");
-        if (QFileInfo::exists(tokPath)) {
-            QFile::remove(tokPath);
-        }
-    }
+    // Never unlink socketPath_ or its .token here: they may belong to an
+    // external daemon or an older generation still serving them. kerneld
+    // itself removes a verified stale socket before bind and atomically
+    // rewrites the token.
 }
 
 void WrightMainWindow::stopOwnedDaemon() {
@@ -4823,6 +5555,13 @@ void WrightMainWindow::scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitSt
     client_.cancelAllAsyncRpc();
     client_.disconnectFromKernel();
     client_.setSessionToken(QString());
+    detachBusWake();
+    // The old daemon generation owned every job/PTY/wake-fd. Reset the
+    // terminal controller now (while disconnected so no stale job_cancel RPC
+    // is attempted) so isShellActive() no longer gates the next shell spawn.
+    if (ptyCtrl_) {
+        ptyCtrl_->forceKillAndDetach();
+    }
     sweepStaleDaemonArtifacts();
 
     if (daemonRestartAttempts_ >= 3) {
@@ -4831,7 +5570,7 @@ void WrightMainWindow::scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitSt
             QStringLiteral("wright-kerneld exited cleanly/aborted (%1, status=%2) after 3 recovery attempts. Check stderr: %3")
                 .arg(exitCode)
                 .arg(static_cast<int>(exitStatus))
-                .arg(daemonStderrTail_.right(160)),
+                .arg(daemonStderrTail_.right(400)),
             true);
         updateStatusBar(0, 0);
         return;
@@ -4847,7 +5586,7 @@ void WrightMainWindow::scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitSt
             .arg(delayMs),
         true);
     if (statusTransportSeg_) {
-        statusTransportSeg_->setText(QStringLiteral("○ RECONNECTING (%1/3)").arg(daemonRestartAttempts_));
+        statusTransportSeg_->setText(QStringLiteral("Reconnecting… (%1/3)").arg(daemonRestartAttempts_));
     }
     if (ptyCtrl_) {
         ptyCtrl_->appendKernelEvent(
@@ -4859,7 +5598,57 @@ void WrightMainWindow::scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitSt
     }
 
     QPointer<WrightMainWindow> self(this);
-    QTimer::singleShot(delayMs, this, [self]() {
+    auto scheduleRetry = std::make_shared<std::function<void()>>();
+    const std::weak_ptr<std::function<void()>> retryWeak = scheduleRetry;
+    *scheduleRetry = [self, retryWeak]() {
+        if (!self || self->stoppingOwnedDaemon_) return;
+        if (self->daemonRestartAttempts_ >= 3) {
+            self->daemonReconnecting_ = false;
+            self->showBanner(
+                QStringLiteral("RECONNECT FAILED: wright-kerneld did not recover after 3 attempts. Check stderr: %1")
+                    .arg(self->daemonStderrTail_.right(400)),
+                true);
+            self->updateStatusBar(0, 0);
+            return;
+        }
+        auto retry = retryWeak.lock();
+        if (!retry) return;
+        const int retryDelayMs = 250 << self->daemonRestartAttempts_; // 500ms, 1000ms
+        ++self->daemonRestartAttempts_;
+        self->daemonReconnecting_ = true;
+        self->showBanner(
+            QStringLiteral("RECONNECTING: retrying wright-kerneld (attempt %1/3 in %2 ms)...")
+                .arg(self->daemonRestartAttempts_)
+                .arg(retryDelayMs),
+            true);
+        if (self->statusTransportSeg_) {
+            self->statusTransportSeg_->setText(
+                QStringLiteral("Reconnecting… (%1/3)").arg(self->daemonRestartAttempts_));
+        }
+        if (self->ptyCtrl_) {
+            self->ptyCtrl_->appendKernelEvent(
+                QStringLiteral("Recovery attempt failed; scheduling retry #%1 in %2 ms")
+                    .arg(self->daemonRestartAttempts_)
+                    .arg(retryDelayMs),
+                true);
+        }
+        QTimer::singleShot(retryDelayMs, self, [self, retry]() {
+            if (!self || self->stoppingOwnedDaemon_) return;
+            const bool ok = self->ensureKernelConnected(true);
+            if (ok) {
+                self->daemonReconnecting_ = false;
+                self->daemonRestartAttempts_ = 0;
+                self->showBanner(
+                    QStringLiteral("Kernel recovered and reconnected cleanly (pid=%1).").arg(self->ownedDaemonPid()),
+                    false);
+                return;
+            }
+            if (!self || self->stoppingOwnedDaemon_) return;
+            (*retry)();
+        });
+    };
+
+    QTimer::singleShot(delayMs, this, [self, scheduleRetry]() {
         if (!self || self->stoppingOwnedDaemon_) return;
         const bool ok = self->ensureKernelConnected(true);
         if (ok) {
@@ -4868,7 +5657,10 @@ void WrightMainWindow::scheduleDaemonAutoRecovery(int exitCode, QProcess::ExitSt
             self->showBanner(
                 QStringLiteral("Kernel recovered and reconnected cleanly (pid=%1).").arg(self->ownedDaemonPid()),
                 false);
+            return;
         }
+        if (!self || self->stoppingOwnedDaemon_) return;
+        (*scheduleRetry)();
     });
 }
 
@@ -4902,9 +5694,11 @@ void WrightMainWindow::hideBanner() {
 
 void WrightMainWindow::refreshWelcomeDashboard() {
     const QString transport = client_.transportLabel();
+    const bool connected = client_.isConnected();
+    const bool connecting = kernelConnecting_ && !connected;
     const bool agentsEnabled = (WRIGHT_ENABLE_AGENTS != 0);
     welcomeSurface_->updateTelemetry(
-        client_.isConnected(),
+        connected,
         transport,
         kernelVersion_,
         ownedDaemonPid(),
@@ -4917,10 +5711,11 @@ void WrightMainWindow::refreshWelcomeDashboard() {
         graphFiles_,
         graphSymbols_,
         graphFfi_,
-        agentsEnabled);
+        agentsEnabled,
+        connecting);
     commandHeader_->setToolsCount(indexedTools_);
     commandHeader_->setConnectionState(
-        client_.isConnected(),
+        connected,
         transport,
         kernelVersion_,
         transportRttUs_,
@@ -4928,7 +5723,8 @@ void WrightMainWindow::refreshWelcomeDashboard() {
         transportKernelUs_,
         client_.pingSampleCount(),
         lastOpName_,
-        lastOpDurationUs_);
+        lastOpDurationUs_,
+        connecting);
 }
 
 void WrightMainWindow::attachBusWake() {
@@ -5001,6 +5797,9 @@ void WrightMainWindow::onBusWakeActivated() {
                     }
                 }
             }
+            if (swarmPanel_) {
+                swarmPanel_->handleBusPoll(poll);
+            }
             if (mdePanel_ && mdePanel_->isVisible()) {
                 mdePanel_->refresh();
             }
@@ -5016,60 +5815,114 @@ void WrightMainWindow::onBusWakeActivated() {
 }
 
 bool WrightMainWindow::connectKernel() {
-    if (!client_.connectToKernel(socketPath_, 400)) {
-        updateStatusBar(0, 0);
-        refreshWelcomeDashboard();
+    // Reload the daemon's current bootstrap token on every connect: a restarted
+    // wright-kerneld rotates its token, and carrying the previous token makes
+    // the ping handshake fail even though the socket is healthy.
+    client_.setSessionToken(QString());
+    // Give the kernel handshake enough time for one sealed-memfd SHM
+    // negotiation (a 400 ms cap could expire under load and silently pin the
+    // UI to UDS with cold-start wait attributed to the first ping).
+    if (!client_.connectToKernel(socketPath_, 1500)) {
+        kernelConnectError_ = client_.lastError().isEmpty()
+                                  ? QStringLiteral("connect failed")
+                                  : client_.lastError();
+        client_.disconnectFromKernel();
         return false;
     }
     const auto p = client_.ping();
-    if (p.ok) {
-        indexedTools_ = p.indexedTools;
-        canonicalPathDirs_ = p.canonicalPathDirs;
-        duplicatePathDirsSkipped_ = p.duplicatePathDirsSkipped;
-        kernelVersion_ = p.version;
-        if (client_.isShmAttached()) {
-            // Bounded 3-sample warmup on attach (strictly on-demand, 0 polling) so cold jitter does not dominate p50.
-            for (int i = 0; i < 3; ++i) {
-                (void)client_.ping();
-            }
-        }
-        setWindowTitle(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
-        transportKernelUs_ = client_.pingP50KernelUs();
-        transportRttUs_ = client_.pingP50RttUs();
-        attachBusWake();
-        refreshLspStatus();
-        updateStatusBar(transportKernelUs_, transportRttUs_);
-        ptyCtrl_->appendKernelEvent(
-            QStringLiteral("Connected to wright-kerneld v%1 (%2, %3 unique tools / %4 dup PATH dirs skipped, p50 RTT=%5 µs)")
-                .arg(kernelVersion_, client_.transportLabel())
-                .arg(indexedTools_)
-                .arg(duplicatePathDirsSkipped_)
-                .arg(transportRttUs_));
-        if (!workspaceRoot_.isEmpty()) {
-            setWorkspaceRoot(workspaceRoot_);
-        }
-        refreshWelcomeDashboard();
+    if (!p.ok || p.status != QStringLiteral("ok") || p.version.isEmpty()) {
+        kernelConnectError_ = !p.error.isEmpty()
+                                  ? p.error
+                                  : (client_.lastError().isEmpty()
+                                         ? QStringLiteral("ping handshake failed")
+                                         : client_.lastError());
+        client_.disconnectFromKernel();
+        client_.setSessionToken(QString());
+        return false;
     }
-    return p.ok;
+    indexedTools_ = p.indexedTools;
+    canonicalPathDirs_ = p.canonicalPathDirs;
+    duplicatePathDirsSkipped_ = p.duplicatePathDirsSkipped;
+    kernelVersion_ = p.version;
+    kernelConnecting_ = false;
+    kernelConnectError_.clear();
+    if (client_.isShmAttached()) {
+        // Bounded warmup on attach (strictly on-demand, 0 polling): fill the
+        // full 16-sample ping window so the reported steady-state p50 is not
+        // decided by 4 cold attach samples under host CPU contention.
+        client_.clearPingHistory();
+        for (int i = 0; i < 16; ++i) {
+            (void)client_.ping();
+        }
+    }
+    setWindowTitle(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
+    transportKernelUs_ = client_.pingP50KernelUs();
+    transportRttUs_ = client_.pingP50RttUs();
+    attachBusWake();
+    refreshLspStatus();
+    updateStatusBar(transportKernelUs_, transportRttUs_);
+    ptyCtrl_->appendKernelEvent(
+        QStringLiteral("Connected to wright-kerneld v%1 (%2, %3 unique tools / %4 dup PATH dirs skipped, p50 RTT=%5 µs)")
+            .arg(kernelVersion_, client_.transportLabel())
+            .arg(indexedTools_)
+            .arg(duplicatePathDirsSkipped_)
+            .arg(transportRttUs_));
+    // Reconcile any terminal job state with the newly connected daemon
+    // generation through TerminalDiagnosticsController's guarded reconcile path
+    // (triggered by the connect event above). That path compares both the job
+    // id and the recorded PID before resetting state, so it cannot cancel a
+    // different job that reused the same id; no unguarded probe runs here.
+    if (!workspaceRoot_.isEmpty()) {
+        setWorkspaceRoot(workspaceRoot_);
+    }
+    if (ptyCtrl_ && !ptyCtrl_->isShellActive() && client_.isConnected()) {
+        // Always bring up an interactive shell on kernel connect, even
+        // when launched without a workspace folder (desktop launcher cwd
+        // == $HOME): a terminal panel must never sit as a blank black pane.
+        // Deferred past the initial layout settle so the PTY starts at the
+        // final viewport size instead of firing SIGWINCH mid startup output.
+        ptyCtrl_->scheduleInteractiveShellStart();
+    }
+    refreshWelcomeDashboard();
+    // Every successful connect (cold start, auto-spawn loop, auto-recovery
+    // retry, or manual user reconnect) ends any recovery chain.
+    daemonReconnecting_ = false;
+    daemonRestartAttempts_ = 0;
+    return true;
 }
 
 bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
     if (connectKernel()) {
+        kernelConnecting_ = false;
         hideBanner();
         return true;
     }
     if (!allowAutoSpawn) {
-        showBanner(QStringLiteral("Kernel disconnected (%1). Click Reconnect.").arg(client_.lastError()), true);
+        kernelConnecting_ = false;
+        updateStatusBar(0, 0);
+        refreshWelcomeDashboard();
+        const QString why = kernelConnectError_.isEmpty()
+                                ? client_.lastError()
+                                : kernelConnectError_;
+        showBanner(QStringLiteral("Kernel disconnected (%1). Click Reconnect.").arg(why), true);
         return false;
     }
 
     const QString binPath = findKernelBinaryPath();
     if (binPath.isEmpty()) {
+        kernelConnecting_ = false;
+        updateStatusBar(0, 0);
+        refreshWelcomeDashboard();
         showBanner(QStringLiteral("wright-kerneld binary not found; start daemon manually."), true);
         return false;
     }
 
     stopOwnedDaemon();
+    kernelConnecting_ = true;
+    kernelConnectError_.clear();
+    updateStatusBar(0, 0);
+    refreshWelcomeDashboard();
+    showBanner(QStringLiteral("Starting wright-kerneld (cold-start PATH indexing and audit-journal replay)…"), false);
     stoppingOwnedDaemon_ = false;
     daemonSpawnByUi_ = true;
     daemonStdoutTail_.clear();
@@ -5120,13 +5973,19 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
 
     ownedDaemon_->start();
     if (!ownedDaemon_->waitForStarted(2000)) {
+        kernelConnecting_ = false;
+        updateStatusBar(0, 0);
+        refreshWelcomeDashboard();
         showBanner(QStringLiteral("Failed to spawn wright-kerneld: ") + ownedDaemon_->errorString(), true);
         stopOwnedDaemon();
         return false;
     }
 
     // Cold start includes capability indexing (measured ~8s for 8,348 tools
-    // on the reference machine), so the wait is generous but still bounded.
+    // on the reference machine) and audit-journal replay (196K+ records can
+    // take several seconds before the daemon enters its accept/poll loop), so
+    // every connect attempt is treated as provisional until ping succeeds and
+    // the loop keeps UI events pumping while retrying.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(30000);
     const QString tokenPath = socketPath_ + QStringLiteral(".token");
     while (std::chrono::steady_clock::now() < deadline) {
@@ -5145,14 +6004,24 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
                 hideBanner();
                 return true;
             }
+            // connectKernel already aborted any desynchronized attempt and
+            // cleared the session token; pace retries so the daemon can finish
+            // startup and release a transient SHM lease cleanly.
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
         }
         if (!ownedDaemon_ || ownedDaemon_->state() == QProcess::NotRunning) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    kernelConnecting_ = false;
+    updateStatusBar(0, 0);
+    refreshWelcomeDashboard();
     showBanner(
-        QStringLiteral("Timed out connecting to auto-started wright-kerneld.%1")
+        QStringLiteral("Timed out connecting to auto-started wright-kerneld.%1%2")
+            .arg(kernelConnectError_.isEmpty() ? QString()
+                                               : QStringLiteral(" Last error: ") + kernelConnectError_)
             .arg(daemonStderrTail_.trimmed().isEmpty()
                      ? QString()
                      : QStringLiteral(" Daemon stderr: ") + daemonStderrTail_.right(400)),
@@ -5240,13 +6109,30 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     if (toolsPanel_) {
         toolsPanel_->setWorkspaceRoot(workspaceRoot_);
     }
+    if (openCodePanel_) {
+        openCodePanel_->setWorkspaceRoot(workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_);
+    }
+    if (creativePanel_) {
+        creativePanel_->setWorkspaceRoot(workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_);
+    }
+    if (cadPanel_) {
+        cadPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
+    if (compliancePanel_) {
+        compliancePanel_->setWorkspaceRoot(workspaceRoot_);
+    }
     if (ossPanel_) {
         ossPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
+    if (swarmPanel_) {
+        swarmPanel_->setWorkspaceRoot(workspaceRoot_);
     }
     lastPublishedFocusRel_.clear();
     if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
         (void)client_.setWorkspaceRootOnKernel(workspaceRoot_);
-        (void)ptyCtrl_->startInteractiveShell(false);
+        if (ptyCtrl_ && !ptyCtrl_->isShellActive()) {
+            ptyCtrl_->scheduleInteractiveShellStart();
+        }
     }
     refreshWelcomeDashboard();
 }
@@ -6127,7 +7013,7 @@ void WrightMainWindow::refreshLspStatus() {
     }
     const auto st = client_.lspStatus();
     if (!st.ok) {
-        lspStatusSummary_ = QStringLiteral("Tier A Native");
+        lspStatusSummary_ = QStringLiteral("Tier A native");
         return;
     }
     QStringList installedNames;
@@ -6137,8 +7023,8 @@ void WrightMainWindow::refreshLspStatus() {
         }
     }
     lspStatusSummary_ = installedNames.isEmpty()
-                            ? QStringLiteral("Tier A Native")
-                            : QStringLiteral("Tier A + %1").arg(installedNames.join(QLatin1Char(',')));
+                            ? QStringLiteral("Tier A native")
+                            : QStringLiteral("Tier A · %1").arg(installedNames.join(QStringLiteral(", ")));
 }
 
 ipc::ProximityResult WrightMainWindow::refreshProximity(const QString& path, uint32_t byteOffset) {
@@ -6162,59 +7048,81 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     transportRttUs_ = transportRttUs;
     const QString transport = client_.transportLabel();
     const bool connected = client_.isConnected();
+    const bool connecting = kernelConnecting_ && !connected;
+    const bool haveKernelVersion = connected && !kernelVersion_.isEmpty() &&
+                                   kernelVersion_ != QStringLiteral("unknown");
     const QString agentState = WRIGHT_ENABLE_AGENTS
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
+    const QString identityText = haveKernelVersion
+                                     ? QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_)
+                                     : QStringLiteral("Wright MDE v4.0.0");
+    statusIdentitySeg_->setText(identityText);
+    // Keep the identity/version readout at its natural width so the version
+    // string is never truncated when the window is narrow or the offline
+    // transport segment is long.
+    statusIdentitySeg_->setMinimumWidth(statusIdentitySeg_->sizeHint().width());
 
-    const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
-        QStringLiteral("%1 %2  %3 µs / %4 µs").arg(dot, transport).arg(transportKernelUs).arg(transportRttUs));
+        connecting ? QStringLiteral("Connecting…")
+                   : QStringLiteral("%1 · %2 µs").arg(transport).arg(transportRttUs));
     statusTransportSeg_->setStyleSheet(
         !connected
-            ? QStringLiteral("color: #EF4444; font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 0px 6px;")
+            ? (connecting
+                   ? QStringLiteral("color: #E5C28B; font-family: 'IBM Plex Sans', sans-serif; font-size: %1pt; font-weight: 600; padding: 0px 8px; background: transparent;").arg(theme::metrics().tinyFontPt())
+                   : QStringLiteral("color: #ECA6AA; font-family: 'IBM Plex Sans', sans-serif; font-size: %1pt; font-weight: 600; padding: 0px 8px; background: transparent;").arg(theme::metrics().tinyFontPt()))
             : (transport == QStringLiteral("SHM")
-                   ? QStringLiteral("color: #4ADE80; font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 0px 6px;")
-                   : QStringLiteral("color: #F59E0B; font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 0px 6px;")));
+                   ? QStringLiteral("color: #B5DEC8; font-family: 'IBM Plex Sans', sans-serif; font-size: %1pt; font-weight: 600; padding: 0px 8px; background: transparent;").arg(theme::metrics().tinyFontPt())
+                   : QStringLiteral("color: #E5C28B; font-family: 'IBM Plex Sans', sans-serif; font-size: %1pt; font-weight: 600; padding: 0px 8px; background: transparent;").arg(theme::metrics().tinyFontPt())));
 
+    // Keep detailed operation and graph telemetry in tooltips/summary rather
+    // than crowding the bottom edge. The status bar is glanceable by default.
     if (!lastOpName_.isEmpty()) {
         statusOpSeg_->setText(QStringLiteral("Last: %1 %2").arg(lastOpName_, formatOpDuration(lastOpDurationUs_)));
-        statusOpSeg_->setVisible(true);
     } else {
         statusOpSeg_->clear();
-        statusOpSeg_->setVisible(false);
     }
-
+    statusOpSeg_->setVisible(false);
     statusGraphSeg_->setText(
         QStringLiteral("Graph: %1f/%2s · %3 FFI | Tools: %4")
             .arg(graphFiles_)
             .arg(graphSymbols_)
             .arg(graphFfi_)
             .arg(indexedTools_));
+    statusGraphSeg_->setVisible(false);
+    statusTransportSeg_->setToolTip(
+        QStringLiteral("%1 · Kernel %2 µs · RTT %3 µs%4")
+            .arg(transport)
+            .arg(transportKernelUs)
+            .arg(transportRttUs)
+            .arg(lastOpName_.isEmpty()
+                     ? QString()
+                     : QStringLiteral(" · Last %1 %2").arg(lastOpName_, formatOpDuration(lastOpDurationUs_))));
 
     if (auto* cv = codeView(); cv && !cv->currentPath().isEmpty()) {
         const QString mc = cv->activeCursorCount() > 1
                                ? QStringLiteral(" (%1 cursors)").arg(cv->activeCursorCount())
                                : QString();
         statusCursorSeg_->setText(
-            QStringLiteral("Ln %1, Col %2%3 | %4 | UTF-8")
+            QStringLiteral("Ln %1, Col %2 · %3%4 · UTF-8")
                 .arg(cv->cursorLine())
                 .arg(cv->cursorColumn())
-                .arg(mc, inferLanguageLabel(cv->currentPath())));
+                .arg(inferLanguageLabel(cv->currentPath()))
+                .arg(mc));
     } else if (auto* surf = activeSurface()) {
         statusCursorSeg_->setText(
-            QStringLiteral("%1 | %2")
+            QStringLiteral("%1 · %2")
                 .arg(surfaces::surfaceKindLabel(surf->surfaceKind()),
-                     surf->isEditable() ? QStringLiteral("Editable") : QStringLiteral("Read-Only")));
+                     surf->isEditable() ? QStringLiteral("Editable") : QStringLiteral("Read-only")));
     } else {
-        statusCursorSeg_->setText(QStringLiteral("Ready | UTF-8"));
+        statusCursorSeg_->setText(QStringLiteral("Ready · UTF-8"));
     }
 
     const QString compactAgent = WRIGHT_ENABLE_AGENTS
                                      ? QStringLiteral("SeccompBPF")
-                                     : QStringLiteral("Air-Gapped");
-    statusSecuritySeg_->setText(QStringLiteral("LSP: %1 | Agents: %2").arg(lspStatusSummary_, compactAgent));
+                                     : QStringLiteral("Air-gapped");
+    statusSecuritySeg_->setText(QStringLiteral("%1 · %2").arg(compactAgent, lspStatusSummary_));
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
@@ -6262,6 +7170,18 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         (void)dockHost_->focusPanel(QStringLiteral("panel.policy"));
         if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(7); }
         if (policyPanel_) policyPanel_->refresh();
+    } else if (actionId == QStringLiteral("panel.compliance")) {
+        (void)ensureCompliancePanel();
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.compliance"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.compliance"));
+        if (activityRail_) activityRail_->setBottomVisible(true);
+        if (compliancePanel_) compliancePanel_->refresh();
+    } else if (actionId == QStringLiteral("panel.swarm") || actionId == QStringLiteral("frontier_swarm_deck")) {
+        (void)ensureSwarmPanel();
+        if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.swarm"))) g->setVisible(true);
+        (void)dockHost_->focusPanel(QStringLiteral("panel.swarm"));
+        if (activityRail_) activityRail_->setRightVisible(true);
+        if (swarmPanel_ && client_.isConnected()) swarmPanel_->refresh();
     } else if (actionId == QStringLiteral("panel.tools")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.tools"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.tools"));
@@ -6450,6 +7370,8 @@ CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
         {QStringLiteral("panel.cicd"), QStringLiteral("CI/CD: Focus Sovereign Air-Gapped CI/CD Engine"), QStringLiteral("Ctrl+Shift+B")},
         {QStringLiteral("panel.artifacts"), QStringLiteral("Artifacts: Open Sealed Artifact Plane (ML-DSA-65)"), QStringLiteral("")},
         {QStringLiteral("panel.policy"), QStringLiteral("Policy: Open Effective Policy-as-Data Inspector"), QStringLiteral("")},
+        {QStringLiteral("panel.compliance"), QStringLiteral("Compliance: Open Control Observations & Evidence Packs"), QStringLiteral("")},
+        {QStringLiteral("frontier_swarm_deck"), QStringLiteral("Frontier: Open Swarm Deck (Mega-Swarm DAG Visualization)"), QStringLiteral("Ctrl+Alt+D")},
         {QStringLiteral("panel.tools"), QStringLiteral("Tools: Open Browsable Capability & Tool Inventory"), QStringLiteral("")},
         {QStringLiteral("panel.oss"), QStringLiteral("OSS: Open Operational Super System v5.0 Cockpit"), QStringLiteral("")},
         {QStringLiteral("oss_evolve"), QStringLiteral("OSS: Evolve Desktop Layout (Sovereign Operator Model)"), QStringLiteral("")},
@@ -6501,6 +7423,181 @@ CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
                 (void)ptyCtrl_->spawnPtyCommand(tool, args);
             });
     return dlg;
+}
+
+void WrightMainWindow::showSettingsDialog() {
+    if (settingsDialog_) {
+        settingsDialog_->show();
+        settingsDialog_->raise();
+        settingsDialog_->activateWindow();
+        return;
+    }
+    auto* dialog = new QDialog(this);
+    settingsDialog_ = dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(QStringLiteral("Wright MDE - Settings"));
+    dialog->resize(780, 560);
+    auto* layout = new QVBoxLayout(dialog);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(new wright::settings::SettingsPanel(dialog));
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
+}
+
+void WrightMainWindow::showOpenCodeWindow() {
+    if (openCodeDialog_ && openCodeDialog_->isVisible()) {
+        openCodeDialog_->show();
+        openCodeDialog_->raise();
+        openCodeDialog_->activateWindow();
+        if (openCodePanel_) {
+            openCodePanel_->setWorkspaceRoot(workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_);
+        }
+        return;
+    }
+    if (!openCodeDialog_) {
+        auto* dialog = new QDialog(this);
+        openCodeDialog_ = dialog;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(QStringLiteral("Wright MDE - OpenCode"));
+        dialog->resize(900, 720);
+        auto* layout = new QVBoxLayout(dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        openCodePanel_ = new wright::agents::WrightOpenCodePanel(dialog);
+        openCodePanel_->setWorkspaceRoot(workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_);
+        connect(openCodePanel_, &wright::agents::WrightOpenCodePanel::statusMessage, this,
+                [this](const QString& msg, bool err) {
+                    if (err) showBanner(QStringLiteral("OpenCode: %1").arg(msg), true);
+                    statusBar()->showMessage(QStringLiteral("OpenCode: %1").arg(msg), 5000);
+                });
+        layout->addWidget(openCodePanel_);
+    }
+    openCodeDialog_->show();
+    openCodeDialog_->raise();
+    openCodeDialog_->activateWindow();
+}
+
+void WrightMainWindow::showCreativeWindow() {
+    const QString currentWorkspace =
+        workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_;
+    if (creativeDialog_ && creativeDialog_->isVisible()) {
+        if (creativePanel_) creativePanel_->setWorkspaceRoot(currentWorkspace);
+        creativeDialog_->show();
+        creativeDialog_->raise();
+        creativeDialog_->activateWindow();
+        return;
+    }
+    if (!creativeDialog_) {
+        auto* dialog = new QDialog(this);
+        creativeDialog_ = dialog;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(QStringLiteral("Wright MDE - Creative Studio"));
+        dialog->resize(1320, 820);
+        auto* layout = new QVBoxLayout(dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        creativePanel_ = new wright::creative::WrightCreativePanel(&client_, dialog);
+        creativePanel_->setWorkspaceRoot(currentWorkspace);
+        connect(creativePanel_, &wright::creative::WrightCreativePanel::statusMessage, this,
+                [this](const QString& msg, bool err) {
+                    if (err) showBanner(QStringLiteral("Creative: %1").arg(msg), true);
+                    statusBar()->showMessage(QStringLiteral("Creative: %1").arg(msg), 5000);
+                });
+        layout->addWidget(creativePanel_);
+    }
+    creativeDialog_->show();
+    creativeDialog_->raise();
+    creativeDialog_->activateWindow();
+}
+
+void WrightMainWindow::showCadWindow() {
+    const QString currentWorkspace =
+        workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_;
+    if (cadDialog_ && cadDialog_->isVisible()) {
+        if (cadPanel_) cadPanel_->setWorkspaceRoot(currentWorkspace);
+        cadDialog_->show();
+        cadDialog_->raise();
+        cadDialog_->activateWindow();
+        return;
+    }
+    if (!cadDialog_) {
+        auto* dialog = new QDialog(this);
+        cadDialog_ = dialog;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(QStringLiteral("Wright MDE - 3D CAD Studio"));
+        dialog->resize(1360, 840);
+        auto* layout = new QVBoxLayout(dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        cadPanel_ = new wright::cad::WrightCadPanel(&client_, dialog);
+        cadPanel_->setWorkspaceRoot(currentWorkspace);
+        connect(cadPanel_, &wright::cad::WrightCadPanel::statusMessage, this,
+                [this](const QString& msg, bool err) {
+                    if (err) showBanner(QStringLiteral("CAD: %1").arg(msg), true);
+                    statusBar()->showMessage(QStringLiteral("CAD: %1").arg(msg), 5000);
+                });
+        layout->addWidget(cadPanel_);
+    }
+    cadDialog_->show();
+    cadDialog_->raise();
+    cadDialog_->activateWindow();
+}
+
+void WrightMainWindow::openUtilityWindow(const QString& windowId) {
+    if (windowId == QLatin1String("settings")) {
+        showSettingsDialog();
+        return;
+    }
+    if (windowId == QLatin1String("opencode")) {
+        showOpenCodeWindow();
+        return;
+    }
+    if (windowId == QLatin1String("creative")) {
+        showCreativeWindow();
+        return;
+    }
+    if (windowId == QLatin1String("cad")) {
+        showCadWindow();
+        return;
+    }
+    QString panelId;
+    if (windowId == QLatin1String("agents")) {
+        (void)ensureAgentChatPanel();
+        panelId = QStringLiteral("panel.agents");
+    } else if (windowId == QLatin1String("swarm")) {
+        (void)ensureSwarmPanel();
+        panelId = QStringLiteral("panel.swarm");
+    } else if (windowId == QLatin1String("compliance")) {
+        (void)ensureCompliancePanel();
+        panelId = QStringLiteral("panel.compliance");
+    }
+    if (panelId.isEmpty() || !dockHost_) {
+        return;
+    }
+    for (dock::FloatingDockWindow* fw : dockHost_->floatingWindows()) {
+        if (!fw || !fw->group()) continue;
+        for (const auto& panel : fw->group()->panels()) {
+            if (panel.id == panelId) {
+                fw->showNormal();
+                fw->raise();
+                fw->activateWindow();
+                return;
+            }
+        }
+    }
+    auto* group = dockHost_->findGroupForPanel(panelId);
+    if (!group) {
+        return;
+    }
+    if (!group->isVisible()) {
+        group->setVisible(true);
+    }
+    if (auto* fw = dockHost_->floatPanel(panelId)) {
+        fw->showNormal();
+        fw->raise();
+        fw->activateWindow();
+    }
 }
 
 void WrightMainWindow::showCommandPalette() {
@@ -6643,6 +7740,88 @@ double readVmRssMiB(const QString& procPath) {
         }
     }
     return 0.0;
+}
+
+void smokeMemTrace(const char* tag) {
+    if (!qEnvironmentVariableIsSet("WRIGHT_SMOKE_MEM_TRACE")) return;
+    const struct mallinfo2 mi = ::mallinfo2();
+    std::cerr << "MEMTRACE " << tag << " "
+              << readVmRssMiB(QStringLiteral("/proc/self/status")) << " MiB"
+              << " | arena=" << (mi.arena / 1048576.0)
+              << " uord=" << (mi.uordblks / 1048576.0)
+              << " ford=" << (mi.fordblks / 1048576.0)
+              << " hblkhd=" << (mi.hblkhd / 1048576.0)
+              << " mmap=" << (mi.hblks) << "\n";
+}
+
+void smokeMemDumpAnon() {
+    if (!qEnvironmentVariableIsSet("WRIGHT_SMOKE_MEM_TRACE")) return;
+    QFile f(QStringLiteral("/proc/self/smaps"));
+    if (!f.open(QIODevice::ReadOnly)) return;
+    struct MapInfo { QString header; QString path; long rssKb{0}; long pssKb{0}; };
+    std::vector<MapInfo> maps;
+    MapInfo cur;
+    bool have = false;
+    auto isHeader = [](const QByteArray& line) -> bool {
+        const int sp = line.indexOf(' ');
+        if (sp <= 0 || !line.contains('-')) return false;
+        const QByteArray addr = line.left(sp);
+        const int dash = addr.indexOf('-');
+        if (dash <= 0 || addr.size() != dash + 1 + dash) return false;
+        for (int i = 0; i < addr.size(); ++i) {
+            if (i == dash) continue;
+            const char c = addr[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    };
+    const QList<QByteArray> lines = f.readAll().split('\n');
+    for (const QByteArray& line : lines) {
+        if (isHeader(line)) {
+            if (have) maps.push_back(cur);
+            const QList<QByteArray> parts = line.simplified().split(' ');
+            QString path;
+            if (parts.size() > 5) {
+                QByteArray rest;
+                for (int i = 5; i < parts.size(); ++i) {
+                    if (i > 5) rest.append(' ');
+                    rest.append(parts[i]);
+                }
+                path = QString::fromLatin1(rest.left(96));
+            }
+            cur = MapInfo{QString::fromLatin1(line.left(140)), path, 0, 0};
+            have = true;
+        } else if (have && line.startsWith("Rss:")) {
+            cur.rssKb = line.simplified().split(' ').value(1).toLong();
+        } else if (have && line.startsWith("Pss:")) {
+            cur.pssKb = line.simplified().split(' ').value(1).toLong();
+        } else if (have && line.indexOf(':') == -1 && !line.startsWith(' ')) {
+            if (cur.path.isEmpty()) cur.path = QString::fromLatin1(line.trimmed().left(96));
+        }
+    }
+    if (have) maps.push_back(cur);
+    long totalKb = 0;
+    long anonKb = 0;
+    long heapKb = 0;
+    long fileKb = 0;
+    for (const MapInfo& m : maps) {
+        totalKb += m.rssKb;
+        if (m.path.isEmpty() || m.path.startsWith('[')) {
+            if (m.path == QStringLiteral("[heap]")) heapKb += m.rssKb;
+            else anonKb += m.rssKb;
+        } else {
+            fileKb += m.rssKb;
+        }
+    }
+    std::cerr << "MEMSNAP total=" << (totalKb / 1024.0) << " MiB | anon=" << (anonKb / 1024.0)
+              << " heap=" << (heapKb / 1024.0) << " file=" << (fileKb / 1024.0) << "\n";
+    std::sort(maps.begin(), maps.end(), [](const MapInfo& a, const MapInfo& b) { return a.rssKb > b.rssKb; });
+    for (std::size_t i = 0; i < maps.size() && i < 18; ++i) {
+        if (maps[i].rssKb <= 0) break;
+        std::cerr << "MEMMAP rss=" << (maps[i].rssKb / 1024.0)
+                  << " MiB pss=" << (maps[i].pssKb / 1024.0)
+                  << " " << maps[i].header.toStdString() << "\n";
+    }
 }
 
 uint64_t readProcCpuTicks(int pid) {
@@ -10294,6 +11473,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: expected kernel version 4.0.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
+    smokeMemTrace("after-connect");
 
     // F9 A2 + A5: Zero truncated/mangled BSP tab buttons & Status Bar non-clipping
     QCoreApplication::processEvents();
@@ -10701,6 +11881,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     }
     win.applyLayoutPreset(QStringLiteral("systems_default"));
     std::cout << "PASS F10: BSP Docking B1(SplitEd) + B2(Move/AutoCollapse) + B3(Float/Redock) + B4(JsonPresets) OK\n";
+    smokeMemTrace("after-F10");
 
     // F6: SHM UI Bench (N=200), VmRSS (< 120 MiB), & 0.0% Idle CPU Gate
     WrightKernelClient& cli = win.kernelClient();
@@ -10782,6 +11963,9 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
 #ifdef __GLIBC__
         ::malloc_trim(0);
 #endif
+        static int traceIdx = 0;
+        const QByteArray traceTag = QStringLiteral("reclaim-%1").arg(traceIdx++).toLatin1();
+        smokeMemTrace(traceTag.constData());
     };
     if (runRealRepoFalsification(win.socketPath()) != 0) {
         return 1;
@@ -10835,6 +12019,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     reclaimWindowBuffers();
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     reclaimWindowBuffers();
+    smokeMemDumpAnon();
 
     const double uiRss = readVmRssMiB(QStringLiteral("/proc/self/status"));
     std::cout << "wright-ui VmRSS: " << uiRss << " MiB\n";
@@ -10895,6 +12080,7 @@ int main(int argc, char** argv) {
     bool smokeTestArg = false;
     bool interactiveTestArg = false;
     bool launcherMode = false;
+    QString configDirOverride;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) {
             smokeTestArg = true;
@@ -10902,8 +12088,23 @@ int main(int argc, char** argv) {
             interactiveTestArg = true;
         } else if (std::strcmp(argv[i], "--launcher") == 0) {
             launcherMode = true;
+        } else if (std::strcmp(argv[i], "--config") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '\0' && std::strncmp(argv[i + 1], "--", 2) != 0) {
+                configDirOverride = QString::fromLocal8Bit(argv[++i]);
+            } else {
+                std::cerr << "wright-ui: --config requires a directory path; ignoring\n";
+            }
+        } else if (std::strncmp(argv[i], "--config=", 9) == 0) {
+            const QString value = QString::fromLocal8Bit(argv[i] + 9);
+            if (!value.isEmpty()) {
+                configDirOverride = value;
+            } else {
+                std::cerr << "wright-ui: --config= requires a directory path; ignoring\n";
+            }
         }
     }
+    wright::settings::setConfigDirOverride(configDirOverride);
+    wright::dock::DockWorkspaceHost::setConfigDirOverride(configDirOverride);
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
         if (!qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
             qputenv("QT_QPA_PLATFORM", "wayland");
@@ -10925,7 +12126,8 @@ int main(int argc, char** argv) {
                              QStringLiteral(":/fonts/IBMPlexMono-Regular.ttf"),
                              QStringLiteral(":/fonts/IBMPlexMono-Italic.ttf"),
                              QStringLiteral(":/fonts/VictorMono-Italic-Variable.ttf"),
-                             QStringLiteral(":/fonts/Newsreader-Variable.ttf")}) {
+                             QStringLiteral(":/fonts/Newsreader-Variable.ttf"),
+                             QStringLiteral(":/fonts/codicon.ttf")}) {
         (void)QFontDatabase::addApplicationFont(face);
     }
     // The stored UI font size wins; on first run its default is the system
@@ -10934,6 +12136,7 @@ int main(int argc, char** argv) {
     app.setFont(wright::theme::uiFont(
         wright::settings::Store::instance().intValue(QStringLiteral("appearance.uiFontPt"))));
     wright::ui::applyApplicationStyleSheet();
+    app.installEventFilter(new wright::ui::AtelierDialogBackdropFilter(&app));
     if (wright::settings::Store::instance().boolValue(QStringLiteral("kernel.enableAgents"))) {
         qputenv("WRIGHT_ENABLE_AGENTS", "1");
     }
@@ -10949,6 +12152,8 @@ int main(int argc, char** argv) {
     int explicitKernelPid = -1;
     QString captureLayoutPath;
     QString captureSettingsPath;
+    QString captureCreativePath;
+    QString captureCadPath;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
@@ -10958,6 +12163,10 @@ int main(int argc, char** argv) {
             captureLayoutPath = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--capture-settings") == 0 && i + 1 < argc) {
             captureSettingsPath = QString::fromLocal8Bit(argv[++i]);
+        } else if (std::strcmp(argv[i], "--capture-creative") == 0 && i + 1 < argc) {
+            captureCreativePath = QString::fromLocal8Bit(argv[++i]);
+        } else if (std::strcmp(argv[i], "--capture-cad") == 0 && i + 1 < argc) {
+            captureCadPath = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--workspace") == 0 && i + 1 < argc) {
             workspaceRoot = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
@@ -11002,16 +12211,80 @@ int main(int argc, char** argv) {
         qApp->setProperty("wright.ephemeral_session", true);
     }
     wright::ui::WrightMainWindow win(socketPath, workspaceRoot);
+    if (smokeTest) smoke_test_helpers::smokeMemTrace("after-ctor");
+    if (!captureCreativePath.isEmpty() || !captureCadPath.isEmpty()) {
+        win.resize(1366, 768);
+        win.show();
+        if (!win.ensureKernelConnected(true)) {
+            std::cerr << "capture-studio: kernel connect/auto-spawn failed: "
+                      << win.kernelClient().lastError().toStdString() << "\n";
+            win.stopOwnedDaemon();
+            return 1;
+        }
+        const auto captureDialog = [&](const QString& titleFragment, const QString& path) -> bool {
+            QDialog* target = nullptr;
+            for (QWidget* w : QApplication::topLevelWidgets()) {
+                if (auto* dlg = qobject_cast<QDialog*>(w)) {
+                    if (dlg->windowTitle().contains(titleFragment) && dlg->isVisible()) {
+                        target = dlg;
+                        break;
+                    }
+                }
+            }
+            if (!target) {
+                std::cerr << "capture-studio: dialog not found for " << titleFragment.toStdString() << "\n";
+                return false;
+            }
+            for (int i = 0; i < 60; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 40);
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            const bool saved = target->grab().save(path, "PNG");
+            std::cerr << "capture-studio: saved=" << saved << " title="
+                      << target->windowTitle().toStdString() << " size="
+                      << target->width() << "x" << target->height() << " path="
+                      << path.toStdString() << "\n";
+            return saved;
+        };
+        if (!captureCreativePath.isEmpty()) {
+            win.showCreativeWindow();
+            if (!captureDialog(QStringLiteral("Creative Studio"), captureCreativePath)) {
+                win.stopOwnedDaemon();
+                return 1;
+            }
+        }
+        if (!captureCadPath.isEmpty()) {
+            win.showCadWindow();
+            if (!captureDialog(QStringLiteral("3D CAD Studio"), captureCadPath)) {
+                win.stopOwnedDaemon();
+                return 1;
+            }
+        }
+        win.stopOwnedDaemon();
+        return 0;
+    }
     if (!captureSettingsPath.isEmpty()) {
         // Debug aid: render the Settings surface offscreen for visual review.
         QDialog dialog;
         dialog.resize(780, 560);
         auto* layout = new QVBoxLayout(&dialog);
         layout->setContentsMargins(0, 0, 0, 0);
-        layout->addWidget(new wright::settings::SettingsPanel(&dialog));
+        auto* settingsScroll = new QScrollArea(&dialog);
+        settingsScroll->setWidgetResizable(true);
+        settingsScroll->setFrameShape(QFrame::NoFrame);
+        settingsScroll->setWidget(new wright::settings::SettingsPanel(settingsScroll));
+        layout->addWidget(settingsScroll);
         dialog.show();
         for (int i = 0; i < 10; ++i) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        }
+        if (dialog.size() != QSize(780, 560)) {
+            std::cerr << "capture-settings: dialog constrained to "
+                      << dialog.width() << "x" << dialog.height()
+                      << " (requested 780x560, minHint="
+                      << dialog.minimumSizeHint().width() << "x"
+                      << dialog.minimumSizeHint().height() << ")\n";
+            return 1;
         }
         const bool saved = dialog.grab().save(captureSettingsPath, "PNG");
         std::cerr << "capture-settings: saved=" << saved << "\n";
@@ -11025,6 +12298,14 @@ int main(int argc, char** argv) {
         win.show();
         for (int i = 0; i < 20; ++i) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        }
+        if (win.size() != QSize(1366, 704)) {
+            std::cerr << "capture-layout: window constrained to "
+                      << win.width() << "x" << win.height()
+                      << " (requested 1366x704, minHint="
+                      << win.minimumSizeHint().width() << "x"
+                      << win.minimumSizeHint().height() << ")\n";
+            return 1;
         }
         const bool saved = win.grab().save(captureLayoutPath, "PNG");
         std::cerr << "capture-layout: saved=" << saved << " path="
@@ -11065,11 +12346,91 @@ int main(int argc, char** argv) {
         !openPath.isEmpty()) {
         (void)win.openFileInViewport(openPath, false);
     }
+    if (qEnvironmentVariableIsSet("WRIGHT_DEBUG_TERMINAL")) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+        auto* ctrl = win.ptyPanel();
+        auto* grid = ctrl->terminalGrid();
+        std::cerr << "TERMPROBE connected=" << win.kernelClient().isConnected()
+                  << " wsRoot='" << win.workspaceRoot().toStdString() << "'"
+                  << " shellActive=" << ctrl->isShellActive()
+                  << " polling=" << ctrl->isPolling()
+                  << " wake=" << ctrl->hasEventWake()
+                  << " jobId=" << ctrl->activeJobId()
+                  << " reads=" << ctrl->ptyReadCalls()
+                  << " bytes=" << ctrl->ptyBytesReceived()
+                  << " lastChunk=" << ctrl->lastPtyChunkBytes()
+                  << " gridVis=" << grid->isVisible()
+                  << " gridGeom=" << grid->width() << "x" << grid->height()
+                  << " gridEnabled=" << grid->isEnabled()
+                  << " status='" << ctrl->statusText().toStdString() << "'\n";
+        const auto directRd = win.kernelClient().jobRead(ctrl->activeJobId(), 0, 262144);
+        std::cerr << "TERMPROBE direct-read ok=" << directRd.ok << " err='" << directRd.error.toStdString()
+                  << "' state='" << directRd.state.toStdString() << "' rawSize=" << directRd.rawData.size()
+                  << " nextOff=" << directRd.nextOffset << " hex='"
+                  << directRd.rawData.left(120).toHex(' ').toStdString() << "'\n";
+        QElapsedTimer probeWait;
+        probeWait.start();
+        while (probeWait.elapsed() < 6000 && ctrl->ptyReadCalls() == 0) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::cerr << "TERMPROBE first-async-read afterMs=" << probeWait.elapsed()
+                  << " reads=" << ctrl->ptyReadCalls()
+                  << " bytes=" << ctrl->ptyBytesReceived()
+                  << " pendingAsync=" << win.kernelClient().pendingAsyncRpcCount()
+                  << " consoleLen=" << ctrl->consoleText().size()
+                  << " status='" << ctrl->statusText().toStdString() << "'\n";
+        grid->setFocus(Qt::OtherFocusReason);
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_A, Qt::NoModifier, QStringLiteral("a"));
+        QKeyEvent rel(QEvent::KeyRelease, Qt::Key_A, Qt::NoModifier, QStringLiteral("a"));
+        QCoreApplication::sendEvent(grid, &press);
+        QCoreApplication::sendEvent(grid, &rel);
+        for (int i = 0; i < 30; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::cerr << "TERMPROBE after-key shellActive=" << ctrl->isShellActive()
+                  << " polling=" << ctrl->isPolling()
+                  << " wake=" << ctrl->hasEventWake()
+                  << " reads=" << ctrl->ptyReadCalls()
+                  << " bytes=" << ctrl->ptyBytesReceived()
+                  << " lastChunk=" << ctrl->lastPtyChunkBytes()
+                  << " status='" << ctrl->statusText().toStdString() << "'"
+                  << " consoleLen=" << ctrl->consoleText().size()
+                  << " console='" << ctrl->consoleText().left(200).toStdString() << "'\n";
+        const auto rd2 = win.kernelClient().jobRead(ctrl->activeJobId(), 0, 262144);
+        std::cerr << "TERMPROBE direct-read2 ok=" << rd2.ok << " state='" << rd2.state.toStdString()
+                  << "' rawSize=" << rd2.rawData.size() << " hex='"
+                  << rd2.rawData.left(160).toHex(' ').toStdString() << "'\n";
+        const auto sh = ctrl->startInteractiveShell(false);
+        std::cerr << "TERMPROBE explicit-shell ok=" << sh.ok << " err='" << sh.error.toStdString()
+                  << "' status='" << ctrl->statusText().toStdString() << "'\n";
+        for (int i = 0; i < 30; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        std::cerr << "TERMPROBE after-explicit shellActive=" << ctrl->isShellActive()
+                  << " status='" << ctrl->statusText().toStdString() << "'"
+                  << " console='" << ctrl->consoleText().right(300).toStdString() << "'\n";
+        win.stopOwnedDaemon();
+        return 0;
+    }
     if (launcherMode) {
         std::cout << "WRIGHT_LAUNCHER_READY version=" << win.kernelVersion().toStdString()
                   << " platform=" << QGuiApplication::platformName().toStdString()
                   << " transport=" << win.kernelClient().transportLabel().toStdString() << "\n";
         std::cout.flush();
     }
-    return app.exec();
+    if (!qEnvironmentVariableIsEmpty("WRIGHT_CAPTURE_READY_PATH")) {
+        const QString capPath = qEnvironmentVariable("WRIGHT_CAPTURE_READY_PATH");
+        QTimer::singleShot(1800, &app, [&win, capPath]() {
+            const bool ok = win.grab().save(capPath, "PNG");
+            std::cerr << "CAPTURE_READY saved=" << ok << " path=" << capPath.toStdString() << "\n";
+            QCoreApplication::quit();
+        });
+    }
+    const int execRc = app.exec();
+    win.stopOwnedDaemon();
+    return execRc;
 }

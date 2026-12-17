@@ -1,0 +1,804 @@
+{
+  "version": "1.1",
+  "generated_utc": "2026-12-17T11:07:53Z",
+  "scope": "Read-only repository audit of /home/kira0/wright-sde and /home/kira0/wright-oss (kernel, maia, tests, tools, scripts, docs) for the Mega Swarm Waves 0-4 frontier / critical-infrastructure / military-grade requirement set and P2 Rapid Resource Governance + Test-Time Scaling. Initial audit: source inspection only; no builds, tests, or source edits performed. Updated 2026-12-17 (Pod R9 docs sync): added Kinematic Ledger legacy-token replay compatibility and CDDRM Discovery/Recovery/Management program entries, refreshed RRG/TTS research and standalone-core status from verified repo docs and source (no builds/tests executed by this update), and recorded the CDDRM diagnostics integration requirement; hardware-gated boundaries unchanged. Wave 0 artifacts owned by other pods (contracts/, docs/swarm/POD_LEASES.json) were not edited or audited as requirements.",
+  "hardware_gated": [
+    {
+      "id": "HW-TPM-DRTM",
+      "item": "TPM 2.0 measured boot / sealing and Intel TXT / AMD SEV dynamic root of trust",
+      "reason": "No TPM, TXT, SEV, or DRTM code exists in either repository; requires TPM 2.0 or TXT/SEV-capable platform and firmware.",
+      "related_items": ["SUP-05", "SEC-02"]
+    },
+    {
+      "id": "HW-CAT",
+      "item": "Intel Cache Allocation Technology (CAT / resctrl) hardware cache partitioning",
+      "reason": "No resctrl/CAT programming exists; requires CAT-capable CPU and privileged resctrl configuration.",
+      "related_items": ["SYS-02"]
+    },
+    {
+      "id": "HW-PCIE-IDE",
+      "item": "PCIe IDE / TDISP link and device memory encryption",
+      "reason": "No PCIe IDE or TDISP support exists; requires IDE/TDISP-capable PCIe devices, IOMMU, and firmware.",
+      "related_items": ["SYS-05"]
+    },
+    {
+      "id": "HW-FPGA",
+      "item": "RTL/FPGA synthesis and bitstream validation",
+      "reason": "No Verilog/VHDL/RTL sources, constraints, synthesis flow, or FPGA target hardware exists in either repository.",
+      "related_items": ["FPGA-01"]
+    },
+    {
+      "id": "HW-CHIPWHISPERER",
+      "item": "Hardware side-channel (DPA/EM) and fault-injection bench validation",
+      "reason": "Requires ChipWhisperer or equivalent oscilloscope/EM/fault-injection hardware; no hardware measurement receipts exist.",
+      "related_items": ["SEC-09", "SEC-06"]
+    },
+    {
+      "id": "HW-ANTITAMPER",
+      "item": "Hardware tamper detection and active tamper response (enclosure/secure element)",
+      "reason": "No secure element, tamper switch, or hardware tamper-response integration exists; software evidence chains are the only tamper evidence.",
+      "related_items": ["SEC-02"]
+    }
+  ],
+  "items": [
+    {
+      "id": "CRYPTO-01",
+      "domain": "crypto",
+      "requirement": "Hybrid post-quantum TLS 1.3 mesh transport (X25519MLKEM768 + ML-DSA-65 + BLAKE3 SPKI pinning)",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/mesh_tls.rs:7-19",
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:642-669",
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:691-760",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/pq_trust.rs:1-17"
+      ],
+      "notes": "Source enforces TLS 1.3 only, X25519MLKEM768 as the only group, AES-256-GCM-SHA384 or ChaCha20-Poly1305 only, mutual authentication, no session tickets/0-RTT, post-handshake assertions on protocol/group/signature/cipher/chain, and a BLAKE3 SPKI pin. Verified by source inspection only; not executed in this audit."
+    },
+    {
+      "id": "CRYPTO-02",
+      "domain": "crypto",
+      "requirement": "ML-DSA-65 signed provenance receipts and in-kernel FIPS 204 signature verification",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/pq.rs:1-29",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/pq_trust.rs:1-17",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_wros_v2.rs:1-41",
+        "/home/kira0/wright-oss/kernel/mldsa65.c:1-11",
+        "/home/kira0/wright-oss/kernel/bundle_verify.c:1-35"
+      ],
+      "notes": "Domain-separated ML-DSA-65 receipts cover audit checkpoints, release CI provenance, handoff bundles, mesh batches, and MDE records. Kernel carries a freestanding ML-DSA-65 verifier used for WROS handoff bundles. Production key defect tracked in CRYPTO-09."
+    },
+    {
+      "id": "CRYPTO-03",
+      "domain": "crypto",
+      "requirement": "CNSA 2.0 algorithm suite compliance",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:117-174",
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:642-650",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/mesh_tls.rs:7-19",
+        "/home/kira0/wright-oss/kernel/mldsa65.c:4-11",
+        "/home/kira0/wright-oss/kernel/keccak_shake.c:1-10"
+      ],
+      "notes": "Implemented primitives are ML-DSA-65, ML-KEM-768, AES-256-GCM, SHA-384 (TLS), BLAKE3, and Keccak/SHAKE for ML-DSA. CNSA 2.0 requires ML-DSA-87 and ML-KEM-1024 in its post-quantum profile; BLAKE3 is not a CNSA 2.0/NIST-approved hash for the roles used here, and no LMS/XMSS firmware-signing path exists. Requires parameter-set upgrade, approved-hash path, and compliance profile."
+    },
+    {
+      "id": "CRYPTO-04",
+      "domain": "crypto",
+      "requirement": "CSfC dual-layer independent cryptographic composition (inner/outer layers, component separation)",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "Only a single hybrid TLS 1.3 layer with ML-DSA-65 plus SPKI pinning exists (see CRYPTO-01). No two independent cryptographic layers/products, outer/inner tunnel composition, or CSfC component packaging and key-management separation."
+    },
+    {
+      "id": "CRYPTO-05",
+      "domain": "crypto",
+      "requirement": "Cryptographic agility (versioned algorithm negotiation, migration, deprecation)",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/pq.rs:24-30",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/mesh_tls.rs:7-19",
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:642-650",
+        "/home/kira0/wright-oss/kernel/wros_pinned_key.h:17-26"
+      ],
+      "notes": "Receipts carry an algorithm identifier so a future migration is a data change, and TLS policy is centralized in one C shim choke point. However group, signature algorithm, cipher suites, and kernel trust anchor are fixed at compile time; no negotiated suite/profile abstraction, deprecation matrix, or runtime algorithm agility."
+    },
+    {
+      "id": "CRYPTO-06",
+      "domain": "crypto",
+      "requirement": "Cryptographic Bill of Materials (CBOM) generation and inventory",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No CycloneDX CBOM or cryptographic algorithm/key/certificate inventory exists in either repo. Federated SBOM provenance only records a caller-supplied BLAKE3 digest, and workspace customization inventory covers governance files rather than crypto algorithms."
+    },
+    {
+      "id": "CRYPTO-07",
+      "domain": "crypto",
+      "requirement": "Crypto module power-on self-test (POST) and pairwise consistency test (PCT)",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:117-174",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/pq.rs:99-118"
+      ],
+      "notes": "Once-per-process backend self-test probes OpenSSL for ML-DSA-65 and X25519MLKEM768 availability, keygens ML-KEM-768 and ML-DSA-65, and signs/verifies a message with the generated ML-DSA-65 key (pairwise consistency style check). Scope is daemon backend only; no KAT/CAVP vectors and no kernel-side POST."
+    },
+    {
+      "id": "CRYPTO-08",
+      "domain": "crypto",
+      "requirement": "Bare-metal kernel crypto POST/PCT and known-answer tests",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "The kernel ML-DSA verifier has no boot-time known-answer or consistency self-test. Kernel kmain runs subsystem selftests for bus, paging, ring3, governor, leases, TENSA guard, NII, Maia VM/runtime, and UI metrics, but none for mldsa65 or bundle_verify."
+    },
+    {
+      "id": "CRYPTO-09",
+      "domain": "crypto",
+      "requirement": "Production WROS ML-DSA-65 trust anchor and key ceremony",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/kernel/wros_pinned_key.h:11-15",
+        "/home/kira0/wright-oss/kernel/wros_pinned_key.h:38-42",
+        "/home/kira0/wright-oss/tools/oss_bundle_intake.py:127-130",
+        "/home/kira0/wright-oss/scripts/build_release.py:272-287",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_wros_v2.rs:515-524"
+      ],
+      "notes": "Critical finding: the default kernel build pins a TEST-ONLY ML-DSA-65 public key whose private half is derived from the published DEV_TEST_SEED_HEX; the release builder refuses to package a test-key kernel unless a production key is substituted or WRIGHT_OSS_ALLOW_TEST_KEY=1 is set. wright-sde dev signing uses the same published seed. Production key generation, pinning, rotation, and dual-anchor ceremony are absent."
+    },
+    {
+      "id": "CRYPTO-10",
+      "domain": "crypto",
+      "requirement": "Encrypted credential vault with authenticated encryption and zeroization",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/agent_providers.rs:5-19",
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:326-366",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/agent_providers.rs:226-280",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/agent_providers.rs:880-890"
+      ],
+      "notes": "Vault uses scrypt (N=2^15, r=8, p=1) + AES-256-GCM with format magic as AAD, 0600 file inside 0700 directory, and zeroizes secrets/passphrase on lock. Released only over peer-credential-checked UDS to Tier 3 grant holder."
+    },
+    {
+      "id": "INFRA-01",
+      "domain": "critical-infrastructure",
+      "requirement": "IEC 62443 SL-4 security controls (zones/conduits, security levels, IACS requirements)",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "Only descriptive domain-pack and UI label text mentions IEC 62443 / IEC 61508; no SL-4 security-level controls, zone/conduit model, reference architecture, or assessment evidence exists."
+    },
+    {
+      "id": "INFRA-02",
+      "domain": "critical-infrastructure",
+      "requirement": "MILS separation kernel and mandatory lattice access control (MAC)",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "Kernel provides Ring 0/1/2 capability-gated isolation and deterministic scheduling, but no MILS separation kernel, partition policy, lattice MAC labels/clearances, or formally verified cross-domain information-flow enforcement across tasks, sockets, and memory."
+    },
+    {
+      "id": "INFRA-03",
+      "domain": "critical-infrastructure",
+      "requirement": "ARINC 653 time and space partitioned scheduling",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No ARINC 653 APEX services, cyclic major-frame partition schedule, partition health monitoring, or time/space partitioning guarantee exists; Ring-3 isolation uses preemptive round-robin scheduling rather than ARINC 653 partitioning."
+    },
+    {
+      "id": "INFRA-04",
+      "domain": "critical-infrastructure",
+      "requirement": "Covert-channel analysis and data-diode / one-way transfer enforcement",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No covert-channel (storage/timing) bandwidth analysis, cross-domain guard, or data-diode hardware/one-way transfer enforcement exists. The seccomp plugin sandbox is process confinement, not a data diode."
+    },
+    {
+      "id": "INFRA-05",
+      "domain": "critical-infrastructure",
+      "requirement": "Ring/capability isolation with hostile task containment",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/kernel/scheduler.c:1-16",
+        "/home/kira0/wright-oss/kernel/scheduler.c:57-140",
+        "/home/kira0/wright-oss/kernel/scheduler64.c:1-24",
+        "/home/kira0/wright-oss/kernel/kmain.c:783-789",
+        "/home/kira0/wright-oss/tests/verify_oss_baremetal.sh:126-175",
+        "/home/kira0/wright-oss/tests/verify_longmode.sh:177-200"
+      ],
+      "notes": "Non-Ring-0 tasks are forbidden OSS_CAP_RING0_HALT and OSS_CAP_OTA_COMMIT; capability violations contain the offending task and emit capability-fault telemetry without halting Ring 0. Acceptance scripts define F4/F5 containment and Ring-3 hardware isolation gates (scripts not executed in this audit)."
+    },
+    {
+      "id": "INFRA-06",
+      "domain": "critical-infrastructure",
+      "requirement": "Seccomp / no-new-privs confinement for generated plugins and native workers",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/synthesis.rs:1-35",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/synthesis.rs:1311-1385",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/synthesis.rs:1500-1625",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/synthesis.rs:1800-1815"
+      ],
+      "notes": "Generated plugin and shared-object workers install PR_SET_NO_NEW_PRIVS plus x86_64 cBPF seccomp filters blocking socket/network syscalls, and a second pre-dlopen filter blocks exec/fork/clone and filesystem writes, with output/time bounds."
+    },
+    {
+      "id": "INFRA-07",
+      "domain": "critical-infrastructure",
+      "requirement": "Fail-closed ML-DSA-65 signed boot bundle verification and A/B OTA rollback",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/kernel/bundle_verify.c:1-35",
+        "/home/kira0/wright-oss/kernel/scheduler.c:253-309",
+        "/home/kira0/wright-oss/tests/verify_oss_baremetal.sh:37-123"
+      ],
+      "notes": "In-kernel verification checks BLAKE3 self-checks, pinned-key BLAKE3 fingerprint, Ring-2 capability allowlist, and a real ML-DSA-65 signature; malformed, tampered, unsigned, foreign-key, and escalated bundles fail closed. A/B OTA flips to fallback and latches rollback on faulted payload. Trust-anchor key defect tracked in CRYPTO-09."
+    },
+    {
+      "id": "SEC-01",
+      "domain": "anti-tamper",
+      "requirement": "Tamper-evident audit, receipt, and Merkle checkpoint chains",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/rbac.rs:2195-2240",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_audit_sentinel.rs:390-450",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_state_continuum.rs:415-445",
+        "/home/kira0/wright-oss/kernel/audit_log.c:1-55",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_wros_v2.rs:211-219"
+      ],
+      "notes": "Daemon uses keyed BLAKE3-MAC audit chain with evicted-frontier anchor and journal attachment, BLAKE3 receipt chain with continuity/recompute checks, and Merkle workspace checkpoint chain. Kernel uses BLAKE3 hash-chained audit ring. Constant-time digest comparisons in Rust and C."
+    },
+    {
+      "id": "SEC-02",
+      "domain": "anti-tamper",
+      "requirement": "Hardware anti-tamper detection and active tamper response",
+      "status": "HARDWARE_GATED",
+      "evidence_paths": [],
+      "notes": "No TPM/secure element, tamper switch, physical enclosure monitoring, or zeroize-on-tamper hardware path exists; only software evidence chains (SEC-01). Requires tamper-capable hardware."
+    },
+    {
+      "id": "SEC-03",
+      "domain": "anti-tamper",
+      "requirement": "Secret and crypto-buffer zeroization",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/agent_providers.rs:226-280",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/pq_trust.rs:92-98",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/pq_trust.rs:185-230",
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:438",
+        "/home/kira0/wright-sde/crates/wright-kerneld/pq_shim.c:511-514",
+        "/home/kira0/wright-oss/kernel/bundle_verify.c:105-117"
+      ],
+      "notes": "Daemon zeroizes secret strings, passphrase, temporary private PEM bytes via write_volatile, and cleanses OpenSSL key/plaintext buffers. Kernel zeros the verified-bundle output struct on failure."
+    },
+    {
+      "id": "SEC-04",
+      "domain": "anti-tamper",
+      "requirement": "Kernel crypto scratch-buffer zeroization",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/kernel/mldsa65.c:74-87",
+        "/home/kira0/wright-oss/kernel/mldsa65.c:669-673"
+      ],
+      "notes": "A static global mldsa_scratch_t holds t1, t1_hat, z, z_hat, hint, w1, c, and sig_copy across verification calls. Cleanup zeroes only sig_copy; the remaining scratch arrays are not deterministically cleared. Verification operates on public data, but defense-in-depth zeroization is incomplete."
+    },
+    {
+      "id": "SEC-05",
+      "domain": "anti-tamper",
+      "requirement": "Deterministic fault-injection test hooks",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_wros_v2.rs:534-537",
+        "/home/kira0/wright-oss/tools/oss_bundle_intake.py:72-73",
+        "/home/kira0/wright-oss/tools/oss_bundle_intake.py:720-725",
+        "/home/kira0/wright-oss/kernel/kmain.c:783-789",
+        "/home/kira0/wright-oss/kernel/kmain64.c:370-374",
+        "/home/kira0/wright-oss/kernel/cyber_plant.c:18-20",
+        "/home/kira0/wright-oss/kernel/cyber_plant.c:401",
+        "/home/kira0/wright-oss/tests/verify_oss_baremetal.sh:126-149"
+      ],
+      "notes": "WROS flags OSS_FLAG_SIMULATE_CAP_FAULT and OSS_FLAG_SIMULATE_OTA_FAIL exercise capability containment and A/B rollback under QEMU; cyber_plant.c has a deterministic MAIA sensor-fault injector for control-loop testing. These are functional test hooks, not attack countermeasures."
+    },
+    {
+      "id": "SEC-06",
+      "domain": "anti-tamper",
+      "requirement": "Fault-injection attack countermeasures (redundant checks, hardened control flow, FI-hardened crypto)",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No redundant verification, dual-rail/control-flow integrity checks, randomized/duplicated signature checks, or FI-hardened crypto paths exist. No fault-injection campaign against the ML-DSA verifier or TLS stack is present."
+    },
+    {
+      "id": "SEC-07",
+      "domain": "anti-tamper",
+      "requirement": "Constant-time comparison of MACs and digests",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/kernel/bundle_verify.c:68-82",
+        "/home/kira0/wright-oss/kernel/mldsa65.c:525-535",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_wros_v2.rs:211-219",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_intent_capability.rs:556-575"
+      ],
+      "notes": "Kernel bundle verifier, ML-DSA challenge comparison, WROS v2 digest comparison, and intent-capability MAC comparison use volatile/black_box XOR accumulators with no data-dependent early exit."
+    },
+    {
+      "id": "SEC-08",
+      "domain": "anti-tamper",
+      "requirement": "Side-channel hardening and leakage assessment for crypto operations",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No masking/blinding, constant-time claims for full ML-DSA/ML-KEM operations, timing/cache/power/EM leakage assessment, or side-channel test harness exists in-repo. OpenSSL 3.5+ is an external provider; kernel ML-DSA verifier has data-dependent goto branches and only the final digest comparison is explicitly constant-time (verification handles public data)."
+    },
+    {
+      "id": "SEC-09",
+      "domain": "anti-tamper",
+      "requirement": "Hardware side-channel and fault-injection bench validation",
+      "status": "HARDWARE_GATED",
+      "evidence_paths": [],
+      "notes": "Requires ChipWhisperer or equivalent hardware bench for DPA/EMA/FI campaigns; no hardware measurement or attack receipts exist."
+    },
+    {
+      "id": "SYS-01",
+      "domain": "platform-resources",
+      "requirement": "PMU/RAPL energy-aware scheduling",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No PMU perf counters, RAPL/energy MSR reads, energy budget model, or energy-aware frequency/scheduling exists. Existing governor is thermal/procfs/cgroup based (temperature, memory, CPU quota), not energy telemetry driven."
+    },
+    {
+      "id": "SYS-02",
+      "domain": "platform-resources",
+      "requirement": "Intel CAT / hardware cache partitioning",
+      "status": "HARDWARE_GATED",
+      "evidence_paths": [],
+      "notes": "No resctrl or CAT programming exists; requires CAT-capable Intel CPU and privileged resctrl setup."
+    },
+    {
+      "id": "SYS-03",
+      "domain": "platform-resources",
+      "requirement": "Software cache coloring / cache-set isolation",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No page-cache coloring, allocator coloring, cache-set analysis, or cache side-channel isolation policy exists."
+    },
+    {
+      "id": "SYS-04",
+      "domain": "platform-resources",
+      "requirement": "Zero-copy sealed-memfd shared-memory hot path and dedicated async lanes",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/shm_mux.rs:1-10",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/shm_mux.rs:210-250",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:2293-2326",
+        "/home/kira0/wright-sde/ui/src/kernel_client.cpp:248-295",
+        "/home/kira0/wright-sde/ui/src/kernel_client.cpp:1337-1338",
+        "/home/kira0/wright-sde/ui/src/kernel_client.hpp:1197-1210"
+      ],
+      "notes": "Daemon allocates anonymous size-sealed memfds with per-slot 256-bit keyed BLAKE3 frame MAC keys, transfers descriptors only via SCM_RIGHTS, and UI maps them MAP_SHARED after seal/identity checks. UI has a dedicated fast async RPC lane for interactive PTY traffic separate from the general bounded async worker."
+    },
+    {
+      "id": "SYS-05",
+      "domain": "platform-resources",
+      "requirement": "PCIe IDE / TDISP memory and link encryption",
+      "status": "HARDWARE_GATED",
+      "evidence_paths": [],
+      "notes": "No PCIe IDE or TDISP implementation exists; requires IDE/TDISP-capable hardware and firmware."
+    },
+    {
+      "id": "SYS-06",
+      "domain": "platform-resources",
+      "requirement": "Thermal/memory resource leases, circuit breakers, and Lane B cgroup caps",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:1-10",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:24-58",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:333-356",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:371-502",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_sys_governor.rs:1-6",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_sys_governor.rs:27-53",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_kinematics.rs:3-20",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_compute_mesh.rs:18-20",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_compute_mesh.rs:64-77",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:625",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:3968-3987",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:7451",
+        "/home/kira0/wright-oss/kernel/resource_governor.c:19-33",
+        "/home/kira0/wright-oss/kernel/resource_governor.c:338-548",
+        "/home/kira0/wright-oss/kernel/lease_manager.c:1-20"
+      ],
+      "notes": "Daemon ResourceLeaseManager enforces compute slots, memory budgets, deadlines, thermal clamp at 88 C, thermal yield/backpressure; oss_sys_governor protects Lane A processes fail-closed and uses cgroup v2 scopes; Lane B caps CPUQuota <= 150%, MemoryHigh <= 4096 MiB, threads = 2. Kernel resource governor has hierarchical slices, 3-violations-in-60s circuit breaker with half-open probe, REFUSE on open breaker, and PSI-style Q8.8 EMAs; lease manager provides TTL-bounded shared/exclusive resource leases."
+    },
+    {
+      "id": "AUDIT-01",
+      "domain": "deterministic-audit",
+      "requirement": "Deterministic execution journal, checkpointing, and bit-exact replay",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/flight_recorder.rs:1-8",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/flight_recorder.rs:286-312",
+        "/home/kira0/wright-sde/crates/wright-kerneld/tests/oss_sovereign_determinism.rs:1-28",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/scheduled_tasks.rs:1-8",
+        "/home/kira0/wright-oss/kernel/scheduler.c:1-16",
+        "/home/kira0/wright-oss/kernel/maia_vm.c:1-30",
+        "/home/kira0/wright-oss/kernel/maia_vm.h:14-27"
+      ],
+      "notes": "Flight recorder records hash-chained stage events, bundle digests, and checkpoints; replay_run returns chain validity and bit-exact bundle match against a supplied digest. Schedules are evaluated on demand against an explicit epoch with no background timer. Determinism integration suite defines eight air-gap-safe BLAKE3-identical tests; source only, tests not executed."
+    },
+    {
+      "id": "AUDIT-02",
+      "domain": "deterministic-audit",
+      "requirement": "Lyapunov stability analysis and contraction certificates",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No Lyapunov exponents/functions, contraction proofs, or stability certificates exist. mde_twin provides deterministic resilience simulation and Kahan compensated summation but does not compute or certify Lyapunov stability."
+    },
+    {
+      "id": "AUDIT-03",
+      "domain": "deterministic-audit",
+      "requirement": "Continuous audit and always-on independent attestation",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/rbac.rs:2195-2240",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:13396-13399",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:13655-13659",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_sentinel.rs:1-16",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_sentinel.rs:190-195",
+        "/home/kira0/wright-oss/kernel/audit_log.c:1-13"
+      ],
+      "notes": "Strong tamper-evident chains and a deterministic sentinel evaluation exist, but chain verification is invoked via RPC/check paths rather than a continuous independent verifier loop, the daemon audit ring retains 4096 entries with an evicted-frontier anchor, and kernel audit is a bounded ring. No remote continuous attestation/quote loop."
+    },
+    {
+      "id": "DDIL-01",
+      "domain": "ddil",
+      "requirement": "Offline-first, transport-independent delta journal for disconnected operations",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/sync_mesh.rs:1-25",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/sync_mesh.rs:185-206",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/sync_mesh.rs:293-337",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/mde_federation.rs:1-6"
+      ],
+      "notes": "State A air-gapped mode queues local deltas but cannot apply inbound network traffic; State B is an explicit peered admission gate. Signed delta envelopes and append-only provenance are present. This is custom offline-first sync, not a DTN transport."
+    },
+    {
+      "id": "DDIL-02",
+      "domain": "ddil",
+      "requirement": "Bundle Protocol v7 (BPv7) and BPSec security blocks",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No BPv7 bundle agent, convergence-layer adapters, status reports, custody transfer, or BPSec integrity/confidentiality blocks exist."
+    },
+    {
+      "id": "DDIL-03",
+      "domain": "ddil",
+      "requirement": "RATS remote attestation architecture and EAT tokens",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "Custom ML-DSA-65 provenance receipts and signed handoff bundles exist, but there are no RATS attestation roles, EAT CBOR tokens, verifier/endorsement/CoRIM structures, or hardware quote evidence."
+    },
+    {
+      "id": "DDIL-04",
+      "domain": "ddil",
+      "requirement": "CRDT state convergence for partitioned replicas",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No CRDT data types or merge semantics (counters, registers, sets, maps) exist; sync_mesh uses canonical counters and admission-gated delta application rather than CRDT convergence."
+    },
+    {
+      "id": "MAIA-01",
+      "domain": "maia-proofs",
+      "requirement": "Maia semantic type/effect checking (units, decimal, f128, ring, secret taint, capability)",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/maia/checker.h:15-70",
+        "/home/kira0/wright-oss/maia/checker.c:344-550",
+        "/home/kira0/wright-oss/maia/checker.c:861-880",
+        "/home/kira0/wright-oss/maia/checker.c:691-745",
+        "/home/kira0/wright-oss/maia/SPEC.md:13-32"
+      ],
+      "notes": "Checker enforces unit dimension algebra, decimal precision/scale/currency exactness, f128/int dimensions, ring privilege ordering, secret taint with declassify as sole sink, and required capabilities. maia/tests only cover lexer and parser; checker/codegen have no dedicated test suite in maia/tests."
+    },
+    {
+      "id": "MAIA-02",
+      "domain": "maia-proofs",
+      "requirement": "Deterministic bounded capability-gated Maia VM and host parity compiler",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/kernel/maia_vm.c:1-30",
+        "/home/kira0/wright-oss/kernel/maia_vm.h:14-27",
+        "/home/kira0/wright-oss/kernel/maia_runtime.c:1-35",
+        "/home/kira0/wright-oss/kernel/maia_host.c:1-35",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/maia_compiler.rs:1-35",
+        "/home/kira0/wright-oss/tools/maia_compile.c:1-20"
+      ],
+      "notes": "Kernel VM caps 512 instructions, 4096 steps, and 64-word int32 stack; capability checks consult only Ring-0-granted masks and any fault contains the payload. Runtime compiles Maia source fail-closed into 8-slot persistent VMs with tick-budget cooperative resume; Rust host compiler mirrors the wire image for pre-handoff verification."
+    },
+    {
+      "id": "MAIA-03",
+      "domain": "maia-proofs",
+      "requirement": "Proof-carrying Maia (machine-checkable safety/effect/termination certificates)",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No proof objects or certificate format attached to Maia AST/bytecode, and no proof checker/verifier. Current assurance is static semantic checking plus bounded VM step budget and containment."
+    },
+    {
+      "id": "MAIA-04",
+      "domain": "maia-proofs",
+      "requirement": "WCET (worst-case execution time) timing analysis",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "VM step budgets bound operation count but there is no WCET timing model, pipeline/cache analysis, loop-bound timing annotation, or timing certificate tooling in either repo."
+    },
+    {
+      "id": "MAIA-05",
+      "domain": "maia-proofs",
+      "requirement": "Cross-domain contract graph and requirements-to-code-to-test traceability",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/maia_ir.rs:1",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/maia_ir.rs:882-960",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/maia_ir.rs:80-98"
+      ],
+      "notes": "Maia IR stores symbols and cross-domain edges and detects unit dimension/scale mismatch, precision narrowing (FixedDecimal/QuadF128/Float64/Float32), ABI shape mismatch, and unrepresentable CAD tolerance. No end-to-end requirements-to-design-to-test traceability matrix, test-link coverage, or certification evidence linkage exists."
+    },
+    {
+      "id": "TYPE-01",
+      "domain": "numerics",
+      "requirement": "Conservation-law types and balance invariant enforcement",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "Maia unit algebra checks dimensional consistency/scale (e.g. kg*m^2) but does not enforce conservation-law balance constraints (mass/energy/momentum/charge conservation) across components or transformations."
+    },
+    {
+      "id": "TYPE-02",
+      "domain": "numerics",
+      "requirement": "Automatic differentiation (dual numbers, forward/reverse mode, adjoints)",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No autodiff, dual-number, tape, reverse-mode adjoint, or gradient type support exists in Maia, the kernel VM, or wright-kerneld."
+    },
+    {
+      "id": "TYPE-03",
+      "domain": "numerics",
+      "requirement": "Mixed-precision type checking and exact runtime arithmetic",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/maia/checker.h:21-33",
+        "/home/kira0/wright-oss/maia/checker.c:691-745",
+        "/home/kira0/wright-oss/maia/codegen.h:1-45",
+        "/home/kira0/wright-oss/kernel/maia_vm.h:25-55",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/maia_ir.rs:80-98"
+      ],
+      "notes": "Front-end checker and Maia IR model FixedDecimal/QuadF128/Float64/Float32 precision classes and decimal scale/precision rules; kernel VM supports only int32 wrapping arithmetic (no f128/decimal opcodes), and codegen.h documents an int32-only target (with limits text stale relative to v0.2 VM). Exact mixed-precision runtime is not implemented end to end."
+    },
+    {
+      "id": "ZK-01",
+      "domain": "zk-proofs",
+      "requirement": "STARK / zkVM / AIR proof system and verifier",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No STARK, AIR constraint system, zkVM, polynomial commitment, or zero-knowledge verifier exists in either repo."
+    },
+    {
+      "id": "FPGA-01",
+      "domain": "rtl-fpga",
+      "requirement": "RTL design, FPGA synthesis flow, and bitstream validation",
+      "status": "HARDWARE_GATED",
+      "evidence_paths": [],
+      "notes": "No Verilog/VHDL/SystemVerilog/RTL sources, synthesis constraints, FPGA toolchain flow, or hardware bitstream validation exists; requires FPGA target and toolchain."
+    },
+    {
+      "id": "SUP-01",
+      "domain": "supply-chain",
+      "requirement": "Deterministic release packaging with SHA-256 manifests and provenance JSON",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/scripts/build_release.py:1-19",
+        "/home/kira0/wright-sde/scripts/verify_release.py:1-19",
+        "/home/kira0/wright-oss/scripts/build_release.py:308-344",
+        "/home/kira0/wright-oss/scripts/provenance_check.sh:1-43",
+        "/home/kira0/wright-oss/docs/reports/provenance-manifest.sha256:1"
+      ],
+      "notes": "Both projects build deterministic tarballs with SHA256SUMS and provenance.json including source tree hashes; verify_release.py validates manifest, tarball member confinement/hashes, and version; wright-oss has deployed-artifact provenance drift sentinel. Signing status is separately tracked in SUP-02."
+    },
+    {
+      "id": "SUP-02",
+      "domain": "supply-chain",
+      "requirement": "SLSA provenance and in-toto signed attestation",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/scripts/build_release.py:11-16",
+        "/home/kira0/wright-sde/scripts/build_release.py:362-376",
+        "/home/kira0/wright-sde/scripts/verify_release.py:13-16",
+        "/home/kira0/wright-oss/scripts/build_release.py:308-344"
+      ],
+      "notes": "Custom provenance JSON and SHA256SUMS exist, but no SLSA provenance predicate, in-toto statement/layout envelope, or signed attestation store. wright-sde release signing is explicitly unconfigured; verify_release reports claimed ML-DSA signatures as unverified offline without a PQ verifier CLI."
+    },
+    {
+      "id": "SUP-03",
+      "domain": "supply-chain",
+      "requirement": "TUF (The Update Framework) metadata, threshold root rotation, and update delegation",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/kernel/wros_pinned_key.h:17-26",
+        "/home/kira0/wright-oss/kernel/bundle_verify.c:1-35",
+        "/home/kira0/wright-oss/kernel/scheduler.c:253-309",
+        "/home/kira0/wright-oss/scripts/build_release.py:272-287"
+      ],
+      "notes": "Signed ML-DSA-65 boot bundles and A/B OTA rollback provide update authentication foundations, but there is no TUF root/targets/snapshot/timestamp metadata, role delegation, threshold signing, or root key rotation."
+    },
+    {
+      "id": "SUP-04",
+      "domain": "supply-chain",
+      "requirement": "DDC control framework integration",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No DDC implementation, schema, or requirement definition was found in either repository. The acronym/requirement needs explicit definition by M before implementation can be assessed."
+    },
+    {
+      "id": "SUP-05",
+      "domain": "supply-chain",
+      "requirement": "DRTM / TPM 2.0 measured boot and hardware-sealed storage",
+      "status": "HARDWARE_GATED",
+      "evidence_paths": [],
+      "notes": "No TPM2, Intel TXT, AMD SEV, measured-boot event log, or hardware-sealed key storage exists. Boot trust is software ML-DSA-65 bundle verification only; requires TPM/DRTM-capable hardware."
+    },
+    {
+      "id": "FORMAL-01",
+      "domain": "formal-fuzzing",
+      "requirement": "Formal verification (model checking, theorem proving, bounded model checking)",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "No Kani, CBMC, TLA+, SMT/proof harness, or formal model/proof artifacts exist in either repository."
+    },
+    {
+      "id": "FUZZ-01",
+      "domain": "formal-fuzzing",
+      "requirement": "Deterministic fuzzing program with sanitizers and repro capture",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-oss/maia/tests/fuzz.c:1-40",
+        "/home/kira0/wright-oss/maia/tests/Makefile:1-38"
+      ],
+      "notes": "Seeded xorshift64 fuzz harness generates random and structured-mutation Maia inputs, builds with ASan/UBSan, enforces 2 s watchdog/CPU budget, and writes hang/crash repros. Coverage is limited to lexer/parser; checker, codegen, Maia VM/runtime, kernel C, and Rust daemon are not fuzzed, and no CI fuzz job was found."
+    },
+    {
+      "id": "RRG-01",
+      "domain": "rrg-tts",
+      "requirement": "Rapid Resource Governance + Test-Time Scaling research document for the MDE",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/docs/swarm/RRG_TTS_RESEARCH.md:1-528"
+      ],
+      "notes": "Research document exists (528 lines, frontmatter status research-complete, dated 2026-12-17) covering the verified MDE/OSS ecosystem map, Rapid Resource Governance admission/priority/circuit-breaker design, and Test-Time Scaling target-frame budget controller. Delivered by Pod R and recorded in docs/swarm/MEGA_SWARM_CHECKLIST.md:70. Existence and contents verified by source inspection; the research pod performed no source edits."
+    },
+    {
+      "id": "RRG-02",
+      "domain": "rrg-tts",
+      "requirement": "Fast-path admission and priority separation for interactive Lane A vs background Lane B/C",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:24-58",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:371-502",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:625",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:3968-3987",
+        "/home/kira0/wright-sde/ui/src/kernel_client.hpp:1197-1210",
+        "/home/kira0/wright-sde/ui/src/wright_fluid.cpp:62-108",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_cognitive_scheduler.rs:1-75",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/rapid_governance.rs:1-60",
+        "/home/kira0/wright-sde/ui/src/wright_resource_governor.hpp:1-22",
+        "/home/kira0/wright-sde/ui/src/wright_resource_governor.cpp:1-35"
+      ],
+      "notes": "Daemon ResourceLeaseManager is wired and has ExecutionLane with FastControl consuming no compute slot, Lane A never blocking on saturation/thermal clamp, and Ring1Cognitive thermal yield; UI has fast async PTY lane and urgent FramePacer path. Standalone remediation cores now exist but are unintegrated: crates/wright-kerneld/src/rapid_governance.rs (pure deterministic RapidGovernor, 25 tests per docs/swarm/MEGA_SWARM_CHECKLIST.md:74, not declared in lib.rs) and ui/src/wright_resource_governor.hpp/.cpp (zero-Qt C++20 governor, 1598 checks per checklist, not listed in CMakeLists.txt or referenced by ui/src runtime files). Missing: unified MDE runtime admission controller for all interactive vs background flows; oss_cognitive_scheduler.rs defines a four-lane posture scheduler but is not declared in lib.rs and is not compiled/wired. Repo-wide reference search on 2026-12-17 confirmed the standalone cores are not wired into runtime/build."
+    },
+    {
+      "id": "RRG-03",
+      "domain": "rrg-tts",
+      "requirement": "Live thermal/memory/queue-pressure circuit breakers with fail-closed behavior",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:333-356",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:394-502",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_sys_governor.rs:1-6",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_sys_governor.rs:240-251",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_kinematics.rs:3-20",
+        "/home/kira0/wright-oss/kernel/resource_governor.c:19-33",
+        "/home/kira0/wright-oss/kernel/resource_governor.c:338-548",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/rapid_governance.rs:1-30",
+        "/home/kira0/wright-sde/ui/src/wright_resource_governor.hpp:1-22"
+      ],
+      "notes": "Kernel governor has per-slice circuit breaker (3 violations in 60 s opens 10 s, half-open probe, chain-wide REFUSE) and pressure EMAs; daemon lease has 88 C clamp, thermal yield, memory/slot backpressure codes, and protected Lane A fail-closed in sys governor; AKP rebalancer reads thermal/memory pressure. Standalone fail-closed breaker/hysteresis cores exist in rapid_governance.rs (RapidGovernor) and wright_resource_governor.hpp/.cpp, but neither is wired into kernel RPC paths/build. Missing: integrated MDE runtime breaker spanning UI/terminal/agent/swarm/index subsystems and queue-pressure state with hysteresis across the hot path."
+    },
+    {
+      "id": "RRG-04",
+      "domain": "rrg-tts",
+      "requirement": "Measurable budget enforcement, runaway-work deferral, and zero idle timers",
+      "status": "HARDEN",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:104",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:130",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/resource_lease.rs:371-502",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_compute_mesh.rs:64-77",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/main.rs:14520-14521",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/scheduled_tasks.rs:1-8",
+        "/home/kira0/wright-sde/ui/src/wright_fluid.cpp:62-67",
+        "/home/kira0/wright-sde/ui/src/wright_fluid.cpp:75-108",
+        "/home/kira0/wright-sde/ui/src/wright_test_time_scaling.hpp:1-50"
+      ],
+      "notes": "Budget counters, backpressure totals, deadlines, Lane B CPU/memory/thread caps, on-demand scheduled task evaluation (no polling thread), and single-shot coalescing FramePacer exist. Standalone rapid_governance.rs and wright_test_time_scaling.hpp/.cpp implement deterministic allocation-free/timer-free budget, deferral, hysteresis, and priority-floor rules in isolation (25 and 693 checks per docs/swarm/MEGA_SWARM_CHECKLIST.md:74), but both are unintegrated: no runtime or build references. Missing: MDE-wide runtime budget telemetry/enforcement wiring across terminal, agent streaming, swarm graph, workspace index, and layout; zero-idle-timer property is not proven across the UI."
+    },
+    {
+      "id": "TTS-01",
+      "domain": "rrg-tts",
+      "requirement": "MDE Test-Time Scaling target-frame/operation budget pressure controller",
+      "status": "IMPLEMENT",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/ui/src/wright_test_time_scaling.hpp:1-90",
+        "/home/kira0/wright-sde/ui/src/wright_test_time_scaling.cpp:1-30",
+        "/home/kira0/wright-sde/ui/src/wright_test_time_scaling_test.cpp:785-804",
+        "/home/kira0/wright-sde/docs/swarm/MEGA_SWARM_CHECKLIST.md:74"
+      ],
+      "notes": "Standalone Test-Time Scaling core now exists: ui/src/wright_test_time_scaling.hpp/.cpp implement a zero-Qt C++20 target-frame budget pressure controller with priority floors, hysteresis deadband, fixed-capacity history, and no heap allocation/timers; ui/src/wright_test_time_scaling_test.cpp defines 10 test groups with 693 checks recorded in docs/swarm/MEGA_SWARM_CHECKLIST.md:74. However it is unintegrated: neither file is listed in CMakeLists.txt nor referenced by ui/src/main.cpp or other UI runtime files, and operation budgets are not wired into runtime subsystems. Missing: MDE runtime integration for terminal paint, agent streaming, swarm graph animation, workspace index, and layout budgets plus deterministic integration tests and smoke receipts; existing FramePacer remains the only live pacer."
+    },
+    {
+      "id": "KINEMATICS-01",
+      "domain": "ledger-integrity",
+      "requirement": "Kinematic Ledger legacy rollback-token replay compatibility (MAC-authenticated rb_<16 lowercase hex>) without weakening fail-closed validation",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_kinematics.rs:675-688",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_kinematics.rs:749-761",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_kinematics.rs:849-854",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/oss_kinematics.rs:1236-1313",
+        "/home/kira0/wright-sde/docs/swarm/catastrophe/SYNTHESIS.md:27-33",
+        "/home/kira0/wright-sde/docs/swarm/MEGA_SWARM_CHECKLIST.md:49-54"
+      ],
+      "notes": "valid_rollback_token accepts 64-hex BLAKE3 digests or legacy 19-byte rb_<16 lowercase hex> tokens while the journal entry MAC still authenticates every field; new writes continue to seal 64-hex BLAKE3 rollback digests for reversible records (oss_kinematics.rs:849-854). Uppercase, short, non-rb, and 64-z malformed tokens still fail closed with INTEGRITY_ERROR. Regression test legacy_rb_rollback_token_ledger_replays_with_mac_intact (current lines 1236-1313) covers the accepted legacy row and four malformed tokens. SYNTHESIS records 11/11 oss_kinematics tests pass at sweep time and real workspace RPC returns ok:true, total_executions=3 with bytes untouched. Verified by source inspection plus sweep receipts; not re-executed by this docs-sync update, and current line ranges exclude unrelated concurrent in-progress C8 edits."
+    },
+    {
+      "id": "CDDRM-01",
+      "domain": "catastrophe-recovery",
+      "requirement": "CDDRM Discovery pillar: 12-pod catastrophe fault sweep, failure register, and root-cause invariant clustering (C1-C10)",
+      "status": "VERIFIED",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/docs/swarm/catastrophe/SYNTHESIS.md:1-26",
+        "/home/kira0/wright-sde/docs/swarm/catastrophe/SYNTHESIS.md:35-83",
+        "/home/kira0/wright-sde/docs/swarm/catastrophe/FRONTIER_REFERENCE.md:1-43",
+        "/home/kira0/wright-sde/docs/swarm/MEGA_SWARM_CHECKLIST.md:55-66"
+      ],
+      "notes": "Discovery sweep is complete: 12 pod reports (K1-K12, files 01_KERNEL_CRASH_RECOVERY.md through 12_CHAOS_SWEEP_MATRIX.md) exist under docs/swarm/catastrophe/ and are consolidated in SYNTHESIS.md into 10 deduplicated root-cause invariant clusters C1-C10 across Tiers 0-3; FRONTIER_REFERENCE.md records locked invariant guidance. This entry covers Discovery sweep/clustering only. Deterministic simulation harness, permanent regression seeds, and CDDRM Recovery/Management implementation remain pending or unintegrated (see CDDRM-02, CDDRM-03, CDDRM-04) and are tracked in REMEDIATION_PLAN.md and REMEDIATION_STATUS.md."
+    },
+    {
+      "id": "CDDRM-02",
+      "domain": "catastrophe-recovery",
+      "requirement": "CDDRM Discovery deterministic simulation/testing (DST) harness, deterministic failure schedule replay, and permanent regression seeds",
+      "status": "IMPLEMENT",
+      "evidence_paths": [],
+      "notes": "Not implemented: no tests/catastrophe/ directory, deterministic catastrophe simulation harness (virtual clock, seeded RNG, scripted IPC delivery/drop/reorder, storage crash-point injection, external invariant checkers on post-crash raw state), or permanent regression seed corpus exists in the repository as of 2026-12-17. SYNTHESIS.md:89-93 and MEGA_SWARM_CHECKLIST.md:60-62 require every fixed finding to leave a permanent deterministic test/seed under tests/catastrophe/ (planned) or Rust/C++ unit suites; tests/seeds are never deleted. Planned ownership and test files are mapped in docs/swarm/catastrophe/REMEDIATION_PLAN.md; no permanent regression implementation is claimed."
+    },
+    {
+      "id": "CDDRM-03",
+      "domain": "catastrophe-recovery",
+      "requirement": "CDDRM Recovery/Management control plane: catastrophe classes, bounded recovery state machine, sealed incident ledger, RTO/RPO budgets, zero-persistence break-glass, kernel RPC and UI surface",
+      "status": "IMPLEMENT",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/contracts/frontier_cddrm.h:1-46",
+        "/home/kira0/wright-sde/contracts/frontier_cdr.h:1-30",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/frontier_cdr.rs:1-28",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/frontier_cdr.rs:898-915",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/frontier_cdr.rs:1486-1516",
+        "/home/kira0/wright-sde/crates/wright-kerneld/src/lib.rs:1-60",
+        "/home/kira0/wright-sde/docs/swarm/MEGA_SWARM_CHECKLIST.md:64-65"
+      ],
+      "notes": "Draft/scaffold held unintegrated, with contracts under active revision: contracts/frontier_cddrm.h (canonical CDDRM ABI 2.0, 529 lines) exists and contracts/frontier_cdr.h is now a legacy CDRM compatibility shim (125 lines) aliasing canonical types; crates/wright-kerneld/src/frontier_cdr.rs (1559 lines, legacy CDRM-named module with in-module tests) is not declared in lib.rs and repo-wide search found no references in main.rs, RPC handlers, UI, or build configuration as of 2026-12-17. Pending against SYNTHESIS.md:87-125: wire revised CDDRM contract/module (state machine with DISCOVERY off hot path; MONITORING->DETECTED->TRIAGE->CONTAINMENT->RECOVERY->VERIFICATION->VERIFIED_FAILBACK->CLOSED, retry ceiling 2 and flap guard to absorbing BREAK_GLASS, monotonic severity preemption), zero-persistence break-glass with frontier_cddrm.db/.anchor/.lock ledger (planned) and Result<CommitReceipt, HardError> semantics, per-store RTO/RPO budgets, frontier_cddrm_diagnostics plus operator-acknowledged repair/re-init, and operator UI panel."
+    },
+    {
+      "id": "CDDRM-04",
+      "domain": "catastrophe-recovery",
+      "requirement": "CDDRM Discovery diagnostics integrated into mainline MDE Diagnostics tree, inline editor diagnostics, and AST panel via bounded frontier_cddrm_diagnostics RPC",
+      "status": "IMPLEMENT",
+      "evidence_paths": [
+        "/home/kira0/wright-sde/docs/swarm/catastrophe/SYNTHESIS.md:89-93",
+        "/home/kira0/wright-sde/ui/src/kernel_client.hpp:479-491",
+        "/home/kira0/wright-sde/ui/src/main.cpp:6825-6885",
+        "/home/kira0/wright-sde/ui/src/sde_docks.cpp:3040-3052",
+        "/home/kira0/wright-sde/ui/src/wright_window.hpp:592-602"
+      ],
+      "notes": "Requirement locked in SYNTHESIS.md:89-93 (M requirement): Discovery emits standard ipc::DiagnosticItem records (file, line, col, severity, code = finding/invariant ID, tool = CDDRM Discovery or CDDRM Recovery, message) so findings appear in the existing Diagnostics tree (panel.diagnostics diagTree_ columns Severity/Tool/Location/Code/Message), inline editor diagnostics, and AstProximityPanel; add bounded kernel RPC frontier_cddrm_diagnostics returning discovery/recovery findings; WrightMainWindow::runWorkspaceCheck() merges them with compiler/Premise-AST diagnostics and dock badge count updates via existing diagnosticCountChanged; no idle timers, on-demand/push only. Existing target surfaces and DiagnosticItem/runWorkspaceCheck/diagTree_ anchors exist, but no frontier_cddrm_diagnostics RPC or CDDRM diagnostics provider is present in repo source as of 2026-12-17; implementation pending under CDDRM program."
+    }
+  ]
+}

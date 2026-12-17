@@ -190,7 +190,7 @@ QString buildMeshQss() {
     namespace th = wright::theme;
     QString qss = QStringLiteral(R"QSS(
 QWidget#WrightComputeMeshWidget {
-    background: @BG_EDITOR@;
+    background: transparent;
 }
 QLabel#MeshFieldLabel {
     color: @TEXT_MUTED@;
