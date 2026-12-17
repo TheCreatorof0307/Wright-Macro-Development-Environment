@@ -10275,6 +10275,121 @@ int runM30OssClosedLoopGate(const QString& socketPath) {
     return 0;
 }
 
+int runF6IdleBench(WrightMainWindow& win, int samples, int warmup, int warmupMs, int slaNsOverride) {
+    win.resize(1440, 900);
+    win.show();
+    QCoreApplication::processEvents();
+    if (!win.ensureKernelConnected(true)) {
+        std::cerr << "FAIL F6 bench: could not connect/auto-spawn wright-kerneld: "
+                  << win.kernelClient().lastError().toStdString() << "\n";
+        return 1;
+    }
+    auto& cli = win.kernelClient();
+    if (!cli.isShmAttached()) {
+        std::cerr << "FAIL F6 bench: SHM transport not attached (transport="
+                  << cli.transportLabel().toStdString() << ")\n";
+        return 1;
+    }
+    if (samples < 10000 || warmup < 1 || warmupMs < 100) {
+        std::cerr << "FAIL F6 bench: protocol requires --f6-samples >= 10000, --f6-warmup >= 1, "
+                     "--f6-warmup-ms >= 100\n";
+        return 2;
+    }
+    const uint64_t slaNs = slaNsOverride > 0
+                               ? static_cast<uint64_t>(slaNsOverride)
+                               : wright::ipc::kShmLatencySlaNs;
+
+    // Warmup: fixed sample floor plus a wall-clock floor so caches, branch
+    // predictors and the client/kernel futex pair reach steady state.
+    const auto warmStart = std::chrono::steady_clock::now();
+    int warmCount = 0;
+    while (warmCount < warmup ||
+           std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - warmStart)
+                   .count() < warmupMs) {
+        const auto r = cli.ping();
+        if (!r.ok) {
+            std::cerr << "FAIL F6 bench: warmup ping failed: "
+                      << cli.lastError().toStdString() << "\n";
+            return 1;
+        }
+        ++warmCount;
+    }
+    const uint64_t warmElapsedMs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - warmStart)
+            .count());
+
+    std::vector<uint64_t> rttNs;
+    std::vector<uint64_t> kernNs;
+    rttNs.reserve(static_cast<std::size_t>(samples));
+    kernNs.reserve(static_cast<std::size_t>(samples));
+    const auto benchStart = std::chrono::steady_clock::now();
+    for (int i = 0; i < samples; ++i) {
+        const auto r = cli.ping();
+        if (!r.ok) {
+            std::cerr << "FAIL F6 bench: sample ping failed at " << i << ": "
+                      << cli.lastError().toStdString() << "\n";
+            return 1;
+        }
+        rttNs.push_back(cli.lastRttNs());
+        kernNs.push_back(cli.lastKernelNs());
+    }
+    const uint64_t benchElapsedNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - benchStart)
+            .count());
+
+    auto percentileSorted = [](const std::vector<uint64_t>& sorted, double pct) -> uint64_t {
+        if (sorted.empty()) return 0;
+        const auto idx = static_cast<std::size_t>(std::clamp(
+            pct * static_cast<double>(sorted.size() - 1),
+            0.0,
+            static_cast<double>(sorted.size() - 1)));
+        return sorted[idx];
+    };
+    std::sort(rttNs.begin(), rttNs.end());
+    std::sort(kernNs.begin(), kernNs.end());
+    uint64_t rttSum = 0;
+    for (uint64_t v : rttNs) rttSum += v;
+    const uint64_t rttMean = static_cast<uint64_t>(rttSum / static_cast<uint64_t>(samples));
+    const uint64_t rttP50 = percentileSorted(rttNs, 0.50);
+    const uint64_t rttP90 = percentileSorted(rttNs, 0.90);
+    const uint64_t rttP95 = percentileSorted(rttNs, 0.95);
+    const uint64_t rttP99 = percentileSorted(rttNs, 0.99);
+    const uint64_t rttMax = rttNs.back();
+    const uint64_t kernP50 = percentileSorted(kernNs, 0.50);
+    const uint64_t kernP99 = percentileSorted(kernNs, 0.99);
+    const uint64_t wallNsPerPing = benchElapsedNs / static_cast<uint64_t>(samples);
+    const bool pass = rttP50 < slaNs;
+
+    std::cout << "F6_IDLE_BENCH: samples=" << samples << " warmup_samples=" << warmCount
+              << " warmup_ms=" << warmElapsedMs << " transport=" << cli.transportLabel().toStdString()
+              << " daemon_pid=" << win.ownedDaemonPid() << "\n";
+    std::cout << "  ping_rtt_ns: p50=" << rttP50 << " mean=" << rttMean << " p90=" << rttP90
+              << " p95=" << rttP95 << " p99=" << rttP99 << " max=" << rttMax
+              << " | kernel_ns p50=" << kernP50 << " p99=" << kernP99
+              << " | wall_ns_per_ping=" << wallNsPerPing
+              << " | bench_ms=" << (benchElapsedNs / 1000000ULL) << "\n";
+    std::cout << "F6_IDLE_BENCH_RESULT {\"schema\":\"wright-f6-idle-bench/v1\",\"samples\":"
+              << samples << ",\"warmup_samples\":" << warmCount
+              << ",\"warmup_ms\":" << warmElapsedMs << ",\"bench_ns\":" << benchElapsedNs
+              << ",\"sla_ns\":" << slaNs << ",\"pass\":" << (pass ? "true" : "false")
+              << ",\"transport\":\"" << cli.transportLabel().toStdString()
+              << "\",\"shm_attached\":" << (cli.isShmAttached() ? "true" : "false")
+              << ",\"ping_rtt_ns\":{\"p50\":" << rttP50 << ",\"mean\":" << rttMean
+              << ",\"p90\":" << rttP90 << ",\"p95\":" << rttP95 << ",\"p99\":" << rttP99
+              << ",\"max\":" << rttMax << "},\"ping_kernel_ns\":{\"p50\":" << kernP50
+              << ",\"p99\":" << kernP99 << "},\"wall_ns_per_ping\":" << wallNsPerPing << "}\n";
+    std::cout.flush();
+    if (!pass) {
+        std::cerr << "FAIL F6 IDLE BENCH SLA: p50=" << rttP50 << " ns >= " << slaNs << " ns\n";
+        return 1;
+    }
+    std::cout << "PASS F6 IDLE BENCH SLA: p50=" << rttP50 << " ns < " << slaNs << " ns\n";
+    return 0;
+}
+
 int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpawn) {
     win.resize(1440, 900);
     win.show();
@@ -10702,15 +10817,15 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     win.applyLayoutPreset(QStringLiteral("systems_default"));
     std::cout << "PASS F10: BSP Docking B1(SplitEd) + B2(Move/AutoCollapse) + B3(Float/Redock) + B4(JsonPresets) OK\n";
 
-    // F6: SHM UI Bench (N=200), VmRSS (< 120 MiB), & 0.0% Idle CPU Gate
+    // F6: SHM UI Bench (N=10,000, warmup=250ms), VmRSS, & 0.0% Idle CPU Gate
     WrightKernelClient& cli = win.kernelClient();
-    const auto warmEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(45);
+    const auto warmEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
     while (std::chrono::steady_clock::now() < warmEnd) {
         (void)cli.ping();
         (void)cli.validatePremise(cleanPatch);
     }
 
-    constexpr int kIters = 200;
+    constexpr int kIters = 10000;
     std::vector<uint64_t> pingKernNs, pingRttNs, premKernNs, premRttNs;
     pingKernNs.reserve(kIters);
     pingRttNs.reserve(kIters);
@@ -10721,13 +10836,13 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         const auto pr = cli.ping();
         if (!pr.ok) return 1;
         pingKernNs.push_back(cli.lastKernelNs());
-        pingRttNs.push_back(static_cast<uint64_t>(cli.lastRttUs() * 1000.0 + 0.5));
+        pingRttNs.push_back(cli.lastRttNs());
     }
     for (int i = 0; i < kIters; ++i) {
         const auto vr = cli.validatePremise(cleanPatch);
         if (!vr.ok) return 1;
         premKernNs.push_back(cli.lastKernelNs());
-        premRttNs.push_back(static_cast<uint64_t>(cli.lastRttUs() * 1000.0 + 0.5));
+        premRttNs.push_back(cli.lastRttNs());
     }
 
     const uint64_t pk50Ns = percentile(pingKernNs, 0.50);
@@ -10740,7 +10855,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     const uint64_t vr99Ns = percentile(premRttNs, 0.99);
 
     win.updateStatusBar(pk50Ns / 1000ULL, pr50Ns / 1000ULL);
-    std::cout << "SHM_UI_BENCH (N=" << kIters << "):\n";
+    std::cout << "SHM_UI_BENCH (N=" << kIters << ", warmup=250ms):\n";
     std::cout << "  ping | kernel_ns p50=" << pk50Ns << " p99=" << pk99Ns
               << " | rtt_ns p50=" << pr50Ns << " p99=" << pr99Ns << "\n";
     std::cout << "  validate_premise | kernel_ns p50=" << vk50Ns << " p99=" << vk99Ns
@@ -10895,6 +11010,7 @@ int main(int argc, char** argv) {
     bool smokeTestArg = false;
     bool interactiveTestArg = false;
     bool launcherMode = false;
+    bool f6BenchArg = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--smoke-test") == 0) {
             smokeTestArg = true;
@@ -10902,12 +11018,15 @@ int main(int argc, char** argv) {
             interactiveTestArg = true;
         } else if (std::strcmp(argv[i], "--launcher") == 0) {
             launcherMode = true;
+        } else if (std::strcmp(argv[i], "--f6-bench") == 0) {
+            f6BenchArg = true;
         }
     }
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
         if (!qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
             qputenv("QT_QPA_PLATFORM", "wayland");
-        } else if ((smokeTestArg || interactiveTestArg || launcherMode) && qEnvironmentVariableIsEmpty("DISPLAY")) {
+        } else if ((smokeTestArg || interactiveTestArg || launcherMode || f6BenchArg) &&
+                   qEnvironmentVariableIsEmpty("DISPLAY")) {
             qputenv("QT_QPA_PLATFORM", "offscreen");
         }
     }
@@ -10946,6 +11065,11 @@ int main(int argc, char** argv) {
     QString openPath;
     bool smokeTest = false;
     bool interactiveTest = false;
+    bool f6Bench = false;
+    int f6Samples = 10000;
+    int f6Warmup = 2000;
+    int f6WarmupMs = 250;
+    int f6SlaNs = -1;
     int explicitKernelPid = -1;
     QString captureLayoutPath;
     QString captureSettingsPath;
@@ -10970,12 +11094,22 @@ int main(int argc, char** argv) {
             interactiveTest = true;
         } else if (std::strcmp(argv[i], "--launcher") == 0) {
             launcherMode = true;
+        } else if (std::strcmp(argv[i], "--f6-bench") == 0) {
+            f6Bench = true;
+        } else if (std::strcmp(argv[i], "--f6-samples") == 0 && i + 1 < argc) {
+            f6Samples = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--f6-warmup") == 0 && i + 1 < argc) {
+            f6Warmup = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--f6-warmup-ms") == 0 && i + 1 < argc) {
+            f6WarmupMs = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--f6-sla-ns") == 0 && i + 1 < argc) {
+            f6SlaNs = std::atoi(argv[++i]);
         }
     }
 
     std::optional<smoke_test_helpers::M16Sandbox> isolatedSockSandbox;
-    if ((smokeTest || interactiveTest) && !explicitSocket && explicitKernelPid <= 0) {
-        isolatedSockSandbox.emplace("uisock");
+    if ((smokeTest || interactiveTest || f6Bench) && !explicitSocket && explicitKernelPid <= 0) {
+        isolatedSockSandbox.emplace(f6Bench ? "f6bench" : "uisock");
         socketPath = isolatedSockSandbox->qpath("wright-sde.sock");
     }
 
@@ -10984,7 +11118,7 @@ int main(int argc, char** argv) {
         if (pdir != QStringLiteral("/") && pdir != QDir::homePath()) {
             workspaceRoot = pdir;
         }
-    } else if (workspaceRoot.isEmpty() && !smokeTest && !interactiveTest) {
+    } else if (workspaceRoot.isEmpty() && !smokeTest && !interactiveTest && !f6Bench) {
         const QString cwd = QDir::currentPath();
         if (cwd != QStringLiteral("/") && cwd != QDir::homePath()) {
             workspaceRoot = cwd;
@@ -10997,11 +11131,16 @@ int main(int argc, char** argv) {
         // the product default stays fail-closed.
         qputenv("WRIGHT_ENABLE_AGENTS", "1");
     }
-    if (smokeTest || interactiveTest) {
+    if (smokeTest || interactiveTest || f6Bench) {
         // Test windows must not restore or overwrite the operator's saved layout.
         qApp->setProperty("wright.ephemeral_session", true);
     }
     wright::ui::WrightMainWindow win(socketPath, workspaceRoot);
+    if (f6Bench) {
+        const int rc = smoke_test_helpers::runF6IdleBench(win, f6Samples, f6Warmup, f6WarmupMs, f6SlaNs);
+        win.stopOwnedDaemon();
+        return rc;
+    }
     if (!captureSettingsPath.isEmpty()) {
         // Debug aid: render the Settings surface offscreen for visual review.
         QDialog dialog;
