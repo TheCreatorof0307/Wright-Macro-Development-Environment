@@ -237,7 +237,7 @@ Store::Store() {
         QStringLiteral("Reserved chords (comma-separated)"),
         QStringLiteral("Chords Wright keeps even with terminal focus: Ctrl+K palette, "
                        "Ctrl+, Settings, Ctrl+S verified save. Edit to add/remove."),
-        QStringLiteral("Ctrl+K,Ctrl+,,Ctrl+S"), 1));
+        QStringLiteral("Ctrl+K,Ctrl+,,Ctrl+S,Ctrl+Alt+M,Ctrl+Alt+R,Ctrl+Alt+H,Ctrl+Alt+S"), 1));
 
     defs_.push_back(boolDef(
         QStringLiteral("layout.menuBarVisible"), QStringLiteral("Layout & Docking"),
@@ -254,6 +254,12 @@ Store::Store() {
         QStringLiteral("layout.statusBarVisible"), QStringLiteral("Layout & Docking"),
         QStringLiteral("Show status bar"),
         QStringLiteral("Collapse the bottom status bar. Toggle live from View > Status Bar."),
+        true));
+    defs_.push_back(boolDef(
+        QStringLiteral("layout.commandHeaderVisible"), QStringLiteral("Layout & Docking"),
+        QStringLiteral("Show command header"),
+        QStringLiteral("Collapse the command header bar below the menu bar. "
+                       "Toggle live from View > Command Header (Ctrl+Alt+H)."),
         true));
     defs_.push_back(boolDef(
         QStringLiteral("layout.persistenceEnabled"), QStringLiteral("Layout & Docking"),

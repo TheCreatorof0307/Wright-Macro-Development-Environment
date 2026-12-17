@@ -436,12 +436,14 @@ DockTabGroup::DockTabGroup(DockRole defaultRole, QWidget* parent)
         if (tabScrollArea_) {
             auto* sb = tabScrollArea_->horizontalScrollBar();
             sb->setValue(sb->value() - 120);
+            updateHeaderActionButtons();
         }
     });
     connect(scrollRightBtn_, &QPushButton::clicked, this, [this]() {
         if (tabScrollArea_) {
             auto* sb = tabScrollArea_->horizontalScrollBar();
             sb->setValue(sb->value() + 120);
+            updateHeaderActionButtons();
         }
     });
     connect(newTabBtn_, &QPushButton::clicked, this, [this]() {
@@ -512,22 +514,38 @@ void DockTabGroup::updateHeaderActionButtons() {
     const bool showScroll = overflows;
     if (scrollLeftBtn_) scrollLeftBtn_->setVisible(showScroll);
     if (scrollRightBtn_) scrollRightBtn_->setVisible(showScroll);
+    if (showScroll && tabScrollArea_) {
+        // End-state disabling so dead scroll buttons never sit there looking live.
+        const auto* sb = tabScrollArea_->horizontalScrollBar();
+        if (scrollLeftBtn_) scrollLeftBtn_->setEnabled(sb->value() > sb->minimum());
+        if (scrollRightBtn_) scrollRightBtn_->setEnabled(sb->value() < sb->maximum());
+    }
     if (newTabBtn_) newTabBtn_->setVisible(true);
     if (splitRightBtn_) splitRightBtn_->setVisible(!narrow);
     if (splitDownBtn_) splitDownBtn_->setVisible(!narrow);
     if (floatBtn_) floatBtn_->setVisible(!narrow);
     if (moreBtn_) {
-        moreBtn_->setVisible(true);
-        if (panels_.size() > 2) {
-            moreBtn_->setText(QString::number(static_cast<qulonglong>(panels_.size())));
+        // Overflow chevron: visible only when tabs actually overflow, labeled
+        // with how many tabs are currently past the right edge.
+        moreBtn_->setVisible(overflows);
+        if (overflows) {
+            int hidden = 0;
+            if (tabScrollArea_) {
+                const int rightEdge =
+                    tabScrollArea_->horizontalScrollBar()->value() + tabScrollArea_->viewport()->width();
+                for (const auto* btn : tabButtons_) {
+                    if (btn && btn->x() + btn->width() > rightEdge) {
+                        ++hidden;
+                    }
+                }
+            }
+            moreBtn_->setText(hidden > 0 ? QStringLiteral("%1▾").arg(hidden)
+                                         : QStringLiteral("▾"));
             moreBtn_->setFixedWidth(theme::scaled(36));
             moreBtn_->setStyleSheet(
                 QStringLiteral("QPushButton { font-size: %1pt; font-weight: 700; color: #38BDF8; padding: 0 3px; }")
                     .arg(theme::metrics().tinyFontPt()));
-        } else {
-            moreBtn_->setText(QString());
-            moreBtn_->setFixedWidth(theme::scaled(22));
-            moreBtn_->setStyleSheet(QString());
+            moreBtn_->setToolTip(QStringLiteral("Show all %1 panels").arg(panels_.size()));
         }
     }
 }

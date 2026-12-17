@@ -2768,9 +2768,10 @@ WrightMainWindow::WrightMainWindow(
     layoutMenu->addSeparator();
     layoutMenu->addAction(QStringLiteral("Reset Default Layout"), this, &WrightMainWindow::resetLayout);
 
-    // Collapsible chrome: menu bar, activity rail, status bar. State lives in
-    // settings (Layout & Docking) so toggles persist and stay in sync with the
-    // Settings surface; the settings handler below applies visibility live.
+    // Collapsible chrome: menu bar, command header, activity rail, status bar.
+    // State lives in settings (Layout & Docking) so toggles persist and stay in
+    // sync with the Settings surface; the settings handler below applies
+    // visibility live.
     {
         auto& store = wright::settings::Store::instance();
         auto* menuBarAct = viewMenu->addAction(QStringLiteral("Menu Bar"));
@@ -2780,6 +2781,15 @@ WrightMainWindow::WrightMainWindow(
         menuBarAct->setChecked(store.boolValue(QStringLiteral("layout.menuBarVisible")));
         connect(menuBarAct, &QAction::toggled, &store, [&store](bool on) {
             store.setValue(QStringLiteral("layout.menuBarVisible"), on);
+        });
+
+        auto* commandHeaderAct = viewMenu->addAction(QStringLiteral("Command Header"));
+        commandHeaderAct->setObjectName(QStringLiteral("viewCommandHeaderAct"));
+        commandHeaderAct->setCheckable(true);
+        commandHeaderAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+H")));
+        commandHeaderAct->setChecked(store.boolValue(QStringLiteral("layout.commandHeaderVisible")));
+        connect(commandHeaderAct, &QAction::toggled, &store, [&store](bool on) {
+            store.setValue(QStringLiteral("layout.commandHeaderVisible"), on);
         });
 
         auto* railAct = viewMenu->addAction(QStringLiteral("Activity Rail"));
@@ -2794,12 +2804,16 @@ WrightMainWindow::WrightMainWindow(
         auto* statusBarAct = viewMenu->addAction(QStringLiteral("Status Bar"));
         statusBarAct->setObjectName(QStringLiteral("viewStatusBarAct"));
         statusBarAct->setCheckable(true);
+        statusBarAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+S")));
         statusBarAct->setChecked(store.boolValue(QStringLiteral("layout.statusBarVisible")));
         connect(statusBarAct, &QAction::toggled, &store, [&store](bool on) {
             store.setValue(QStringLiteral("layout.statusBarVisible"), on);
         });
 
         menuBar()->setVisible(store.boolValue(QStringLiteral("layout.menuBarVisible")));
+        if (commandHeader_) {
+            commandHeader_->setVisible(store.boolValue(QStringLiteral("layout.commandHeaderVisible")));
+        }
         if (activityRail_) {
             activityRail_->setVisible(store.boolValue(QStringLiteral("layout.activityRailVisible")));
         }
@@ -2855,6 +2869,14 @@ WrightMainWindow::WrightMainWindow(
                 } else if (key == QLatin1String("layout.menuBarVisible")) {
                     menuBar()->setVisible(value.toBool());
                     if (auto* act = findChild<QAction*>(QStringLiteral("viewMenuBarAct"))) {
+                        const QSignalBlocker guard(act);
+                        act->setChecked(value.toBool());
+                    }
+                } else if (key == QLatin1String("layout.commandHeaderVisible")) {
+                    if (commandHeader_) {
+                        commandHeader_->setVisible(value.toBool());
+                    }
+                    if (auto* act = findChild<QAction*>(QStringLiteral("viewCommandHeaderAct"))) {
                         const QSignalBlocker guard(act);
                         act->setChecked(value.toBool());
                     }
@@ -6286,11 +6308,14 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         (void)ensureKernelConnected(true);
     } else if (actionId == QStringLiteral("toggle_explorer")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.explorer"))) {
-            g->setVisible(true);
+            const bool show = !g->isVisible() || g->activeWidget() != workspacePanel_;
+            g->setVisible(show);
+            activityRail_->setLeftVisible(show);
+            if (show) {
+                (void)dockHost_->focusPanel(QStringLiteral("panel.explorer"));
+                activityRail_->setActiveLeftIndex(0);
+            }
         }
-        (void)dockHost_->focusPanel(QStringLiteral("panel.explorer"));
-        activityRail_->setLeftVisible(true);
-        activityRail_->setActiveLeftIndex(0);
     } else if (actionId == QStringLiteral("toggle_right")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.graph"))) {
             const bool show = !g->isVisible() || g->activeWidget() != semanticPanel_;
@@ -6305,6 +6330,22 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
             activityRail_->setBottomVisible(show);
             if (show) (void)dockHost_->focusPanel(QStringLiteral("panel.terminal"));
         }
+    } else if (actionId == QStringLiteral("toggle_menu_bar")) {
+        auto& store = wright::settings::Store::instance();
+        store.setValue(QStringLiteral("layout.menuBarVisible"),
+                       !store.boolValue(QStringLiteral("layout.menuBarVisible")));
+    } else if (actionId == QStringLiteral("toggle_command_header")) {
+        auto& store = wright::settings::Store::instance();
+        store.setValue(QStringLiteral("layout.commandHeaderVisible"),
+                       !store.boolValue(QStringLiteral("layout.commandHeaderVisible")));
+    } else if (actionId == QStringLiteral("toggle_activity_rail")) {
+        auto& store = wright::settings::Store::instance();
+        store.setValue(QStringLiteral("layout.activityRailVisible"),
+                       !store.boolValue(QStringLiteral("layout.activityRailVisible")));
+    } else if (actionId == QStringLiteral("toggle_status_bar")) {
+        auto& store = wright::settings::Store::instance();
+        store.setValue(QStringLiteral("layout.statusBarVisible"),
+                       !store.boolValue(QStringLiteral("layout.statusBarVisible")));
     } else if (actionId == QStringLiteral("layout_default")) {
         applyLayoutPreset(QStringLiteral("systems_default"));
     } else if (actionId == QStringLiteral("layout_split")) {
@@ -6427,6 +6468,10 @@ CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
         {QStringLiteral("layout_audit"), QStringLiteral("Layout Preset: Verification / Audit"), QStringLiteral("")},
         {QStringLiteral("layout_zen"), QStringLiteral("Layout Preset: Zen Focus"), QStringLiteral("")},
         {QStringLiteral("reset_layout"), QStringLiteral("Reset Default Layout"), QStringLiteral("")},
+        {QStringLiteral("toggle_menu_bar"), QStringLiteral("View: Toggle Menu Bar"), QStringLiteral("Ctrl+Alt+M")},
+        {QStringLiteral("toggle_command_header"), QStringLiteral("View: Toggle Command Header"), QStringLiteral("Ctrl+Alt+H")},
+        {QStringLiteral("toggle_activity_rail"), QStringLiteral("View: Toggle Activity Rail"), QStringLiteral("Ctrl+Alt+R")},
+        {QStringLiteral("toggle_status_bar"), QStringLiteral("View: Toggle Status Bar"), QStringLiteral("Ctrl+Alt+S")},
         {QStringLiteral("workspace_search"), QStringLiteral("Workspace Search & Replace"), QStringLiteral("Ctrl+Shift+F")},
         {QStringLiteral("add_next_occurrence"), QStringLiteral("Multi-Cursor: Add Next Occurrence"), QStringLiteral("Ctrl+D")},
         {QStringLiteral("toggle_breakpoint"), QStringLiteral("Debug: Toggle Gutter Breakpoint"), QStringLiteral("F9")},
