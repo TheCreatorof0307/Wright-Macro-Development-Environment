@@ -19,6 +19,16 @@ UI is 49,000 lines of C++20/Qt6; the session toolbox is 27,000 lines of
 Python. Every layer is real code with real tests, verified by the same
 gate a release must pass.
 
+## The Atelier
+
+Wright is an atelier, not just an editor: a calm, precise workspace for
+developers, creatives, and engineers to read code, shape ideas, and verify
+every step locally. Actual captures from the current UI:
+
+| Welcome + live telemetry | Real-repo split editors |
+|---|---|
+| ![Wright welcome workspace with live kernel telemetry](assets/screenshots/atelier-welcome-telemetry.png) | ![Wright split editors over the kerneld workspace](assets/screenshots/atelier-split-editors.png) |
+
 ## The journey: SDE → RDE → MDE
 
 Three eras of one lineage. Each name records what the environment made
