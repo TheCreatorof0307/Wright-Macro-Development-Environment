@@ -8,12 +8,12 @@ Creates, in the output directory:
 * ``SHA256SUMS`` - sha256 of the tarball.
 * ``provenance.json`` - machine-readable provenance for the tarball.
 
-Signing: ``wright-kerneld`` exposes no CLI for ML-DSA-65 signing of arbitrary
-release artifacts (``PqTrustAuthority`` is a library-internal control-plane
-path, see ``crates/wright-kerneld/src/pq_trust.rs``), so provenance records
-signing as ``unconfigured`` honestly. A PQ receipt produced by the kernel's own
-CI/CD PACKAGE stage (``.wright/ci-artifacts/*/provenance.json``) is referenced
-when present, clearly labelled as attesting that CI run - not this tarball.
+Signing: ``wright-kerneld pq-sign`` signs both the release tarball and
+``SHA256SUMS`` with the node's persistent ML-DSA-65 (FIPS 204) authority
+(``pq.rs`` receipts). Detached envelope files (``*.mldsa65.json``) and the
+signatures/public key are embedded in ``provenance.json``. The release gate
+fails unless the worktree is clean; provenance records commit, toolchain, and
+an SBOM generated from ``Cargo.lock``.
 
 Operator: M. Host: PolyARCH.
 """
@@ -38,9 +38,12 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 
 SCHEMA_PROVENANCE = "wright-sde-release-provenance/v1"
+SCHEMA_SBOM = "wright-sde-sbom/v1"
 PRODUCT = "wright-sde"
 PQ_ALG = "ML-DSA-65"
-PQ_DOMAIN = "wright-cicd-release-v1"
+PQ_DOMAIN_TARBALL = "wright-sde-release-tarball-v1"
+PQ_DOMAIN_SHA256SUMS = "wright-sde-release-sha256sums-v1"
+SIGNATURE_SUFFIX = ".mldsa65.json"
 
 # Runtime / VCS / build state that must never enter a release tarball even if
 # a checkout has them untracked and not ignored.
@@ -211,32 +214,37 @@ def collect_sources(root: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def cargo_target_dir(root: Path) -> Path | None:
+def cargo_target_dir(root: Path) -> Path:
     env = os.environ.get("CARGO_TARGET_DIR")
     if env:
-        return Path(env)
+        p = Path(env)
+        return p if p.is_absolute() else root / p
     config = root / ".cargo" / "config.toml"
     if config.is_file():
         match = re.search(r'^target-dir\s*=\s*"([^"]+)"', config.read_text(encoding="utf-8"), re.MULTILINE)
         if match:
-            return Path(match.group(1))
-    return None
+            p = Path(match.group(1))
+            return p if p.is_absolute() else root / p
+    return root / "target"
 
 
-def discover_binaries(root: Path) -> list[dict]:
+def discover_binaries(root: Path, kernel_bin: Path | None = None) -> list[dict]:
     """Return unique built binaries, release builds preferred over debug."""
     candidates: list[tuple[Path, str]] = []
+    if kernel_bin is not None:
+        candidates.append((kernel_bin, "rust-release"))
     target = cargo_target_dir(root)
-    if target:
-        candidates += [
-            (target / "release" / "wright-kerneld", "rust-release"),
-            (target / "debug" / "wright-kerneld", "rust-debug"),
-        ]
+    candidates += [
+        (target / "release" / "wright-kerneld", "rust-release"),
+        (target / "debug" / "wright-kerneld", "rust-debug"),
+    ]
+    for env_name, kind in (("WRIGHT_UI_BIN", "cmake-ui"), ("WRIGHT_IPC_TEST_BIN", "cmake-ipc-test")):
+        env_path = os.environ.get(env_name)
+        if env_path:
+            candidates.append((Path(env_path), kind))
     candidates += [
         (root / "build" / "wright-ui", "cmake-ui"),
         (root / "build" / "wright-ipc-test", "cmake-ipc-test"),
-        (Path("/mnt/kira1/build/wright-sde/cmake/wright-ui"), "cmake-ui"),
-        (Path("/mnt/kira1/build/wright-sde/cmake/wright-ipc-test"), "cmake-ipc-test"),
     ]
     found: dict[str, dict] = {}
     for path, kind in candidates:
@@ -359,42 +367,195 @@ def kernel_ci_receipt(root: Path) -> dict | None:
     }
 
 
-def signing_block(root: Path) -> dict:
-    return {
-        "status": "unconfigured",
-        "alg": PQ_ALG,
-        "domain": PQ_DOMAIN,
-        "reason": (
-            "wright-kerneld exposes no CLI for ML-DSA-65 signing of arbitrary release "
-            "artifacts; PqTrustAuthority (crates/wright-kerneld/src/pq_trust.rs, "
-            "ML-DSA-65 via pq_shim.c) is a library-internal control-plane path."
-        ),
-        "how_to_enable": (
-            "Expose a PQ sign/verify CLI from wright-kerneld, then sign provenance.json "
-            "here and flip status to 'signed'."
-        ),
-        "kernel_ci_receipt": kernel_ci_receipt(root),
-    }
-
-
 def git_metadata(root: Path) -> dict:
     head = run_capture(["git", "-C", str(root), "rev-parse", "HEAD"])
     branch = run_capture(["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"])
     status = run_capture(["git", "-C", str(root), "status", "--porcelain"])
+    exact_tag = run_capture(["git", "-C", str(root), "describe", "--tags", "--exact-match"])
     return {
         "git_head": head,
+        "git_commit": head,
         "git_branch": branch,
+        "git_tag": exact_tag,
         "git_dirty": bool(status),
     }
 
 
+def require_clean_tree(root: Path) -> None:
+    proc = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ReleaseError(f"git status failed: {proc.stderr.strip()[:300]}")
+    dirty = [line for line in proc.stdout.splitlines() if line.strip()]
+    if dirty:
+        preview = "; ".join(dirty[:8])
+        raise ReleaseError(
+            "clean-tree rule violated: git status --porcelain is not empty "
+            f"({len(dirty)} entries): {preview}"
+        )
+
+
 def toolchain() -> dict:
+    def rustc_verbose() -> dict | None:
+        raw = run_capture(["rustc", "-vV"])
+        if not raw:
+            return None
+        out: dict[str, str] = {}
+        for line in raw.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                out[k.strip()] = v.strip()
+        return out or None
+
+    rv = rustc_verbose()
     return {
         "rustc": first_line(run_capture(["rustc", "--version"])),
+        "rustc_host": (rv or {}).get("host"),
+        "rustc_llvm": (rv or {}).get("LLVM version"),
         "cargo": first_line(run_capture(["cargo", "--version"])),
         "cmake": first_line(run_capture(["cmake", "--version"])),
         "cc": first_line(run_capture(["cc", "--version"])),
+        "openssl": first_line(run_capture(["openssl", "version"])),
         "python": platform.python_version(),
+    }
+
+
+def generate_sbom(root: Path) -> dict:
+    lock_path = root / "Cargo.lock"
+    if not lock_path.is_file():
+        raise ReleaseError(f"missing Cargo.lock for SBOM: {lock_path}")
+    try:
+        lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        raise ReleaseError(f"Cargo.lock parse failed for SBOM: {exc}") from exc
+    packages = []
+    for pkg in sorted(
+        lock.get("package", []),
+        key=lambda p: (str(p.get("name", "")), str(p.get("version", ""))),
+    ):
+        if not isinstance(pkg, dict) or not pkg.get("name") or not pkg.get("version"):
+            continue
+        packages.append(
+            {
+                "name": str(pkg["name"]),
+                "version": str(pkg["version"]),
+                "source": pkg.get("source"),
+                "checksum": pkg.get("checksum"),
+            }
+        )
+    return {
+        "schema": SCHEMA_SBOM,
+        "cargo_lock": {"path": "Cargo.lock", "sha256": sha256_file(lock_path)},
+        "packages": packages,
+    }
+
+
+def find_kernel_bin(root: Path, override: str | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if override:
+        p = Path(override)
+        candidates.append(p if p.is_absolute() else root / p)
+    env_bin = os.environ.get("WRIGHT_KERNELD_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        candidates.append(p if p.is_absolute() else root / p)
+    target = cargo_target_dir(root)
+    candidates += [target / "release" / "wright-kerneld", target / "debug" / "wright-kerneld"]
+    candidates += [
+        root / "target" / "release" / "wright-kerneld",
+        root / "target" / "debug" / "wright-kerneld",
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def run_pq_sign(
+    kernel_bin: Path,
+    input_path: Path,
+    domain: str,
+    key_dir: str | None = None,
+) -> dict:
+    cmd = [
+        str(kernel_bin),
+        "pq-sign",
+        "--input",
+        str(input_path),
+        "--domain",
+        domain,
+        "--json",
+    ]
+    if key_dir:
+        cmd += ["--key-dir", key_dir]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise ReleaseError(f"pq-sign failed for {input_path.name} (exit {proc.returncode}): {detail[:500]}")
+    try:
+        envelope = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ReleaseError(f"pq-sign emitted invalid JSON: {exc}: {proc.stdout[:200]!r}") from exc
+    required = ("alg", "domain", "root", "signature_hex", "public_fingerprint", "public_pem")
+    if not isinstance(envelope, dict) or any(not envelope.get(k) for k in required):
+        raise ReleaseError(f"pq-sign envelope missing required fields: {sorted(envelope) if isinstance(envelope, dict) else type(envelope)}")
+    if envelope["alg"] != PQ_ALG or envelope["domain"] != domain:
+        raise ReleaseError(f"pq-sign envelope alg/domain mismatch: {envelope.get('alg')}/{envelope.get('domain')}")
+    return envelope
+
+
+def signing_block(
+    root: Path,
+    out_dir: Path,
+    artifacts: list[tuple[str, str, Path]],
+    kernel_bin: Path | None,
+    key_dir: str | None,
+    unsigned: bool,
+) -> dict:
+    """Sign artifact files via the kernel ML-DSA-65 CLI and emit detached envelopes."""
+    if unsigned:
+        return {
+            "status": "unconfigured",
+            "alg": PQ_ALG,
+            "reason": "signing explicitly disabled with --unsigned (not a release-grade bundle)",
+            "kernel_ci_receipt": kernel_ci_receipt(root),
+        }
+    if kernel_bin is None:
+        raise ReleaseError(
+            "pq-sign requires a built wright-kerneld binary; build with cargo build --release "
+            "or pass --kernel-bin / set CARGO_TARGET_DIR"
+        )
+    envelopes: list[dict] = []
+    for name, domain, path in artifacts:
+        env = run_pq_sign(kernel_bin, path, domain, key_dir)
+        env_file = f"{name}{SIGNATURE_SUFFIX}"
+        (out_dir / env_file).write_text(
+            json.dumps(env, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        envelopes.append(
+            {
+                "name": name,
+                "domain": domain,
+                "envelope_file": env_file,
+                **{k: env[k] for k in ("alg", "domain", "root", "signature_hex", "public_fingerprint", "public_pem")},
+            }
+        )
+    fingerprints = {e["public_fingerprint"] for e in envelopes}
+    if len(fingerprints) != 1:
+        raise ReleaseError("ML-DSA-65 signing produced inconsistent public key fingerprints")
+    first = envelopes[0]
+    return {
+        "status": "signed",
+        "alg": PQ_ALG,
+        "public_fingerprint": first["public_fingerprint"],
+        "public_pem": first["public_pem"],
+        "artifacts": envelopes,
+        "kernel_ci_receipt": kernel_ci_receipt(root),
     }
 
 
@@ -403,11 +564,20 @@ def toolchain() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def build(root: Path, out_dir: Path, include_binaries: bool, source_date_epoch: int) -> dict:
+def build(
+    root: Path,
+    out_dir: Path,
+    include_binaries: bool,
+    source_date_epoch: int,
+    kernel_bin: Path | None = None,
+    key_dir: str | None = None,
+    unsigned: bool = False,
+) -> dict:
+    require_clean_tree(root)
     version = read_version(root)
     cross_check_version(root, version)
     sources = collect_sources(root)
-    binaries = discover_binaries(root) if include_binaries else []
+    binaries = discover_binaries(root, kernel_bin) if include_binaries else []
 
     prefix = f"{PRODUCT}-{version}"
     entries: list[dict] = []
@@ -437,6 +607,20 @@ def build(root: Path, out_dir: Path, include_binaries: bool, source_date_epoch: 
     write_deterministic_tarball(tar_path, root, entries, source_date_epoch)
     tar_sha = sha256_file(tar_path)
     tar_bytes = tar_path.stat().st_size
+    sums_path = out_dir / "SHA256SUMS"
+    sums_path.write_text(f"{tar_sha}  {tar_name}\n", encoding="utf-8")
+
+    signing = signing_block(
+        root,
+        out_dir,
+        [
+            (tar_name, PQ_DOMAIN_TARBALL, tar_path),
+            ("SHA256SUMS", PQ_DOMAIN_SHA256SUMS, sums_path),
+        ],
+        kernel_bin,
+        key_dir,
+        unsigned,
+    )
 
     manifest = [
         {
@@ -468,6 +652,7 @@ def build(root: Path, out_dir: Path, include_binaries: bool, source_date_epoch: 
             "node": platform.node(),
         },
         "toolchain": toolchain(),
+        "sbom": generate_sbom(root),
         "binaries": [
             {
                 "name": binary["name"],
@@ -481,22 +666,28 @@ def build(root: Path, out_dir: Path, include_binaries: bool, source_date_epoch: 
         ],
         "artifacts": [{"name": tar_name, "sha256": tar_sha, "bytes": tar_bytes}],
         "files": manifest,
-        "signing": signing_block(root),
+        "signing": signing,
     }
 
     provenance_path = out_dir / "provenance.json"
     provenance_path.write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    (out_dir / "SHA256SUMS").write_text(f"{tar_sha}  {tar_name}\n", encoding="utf-8")
     return provenance
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Build wright-sde-<VERSION>.tar.gz + SHA256SUMS + provenance.json",
+        description="Build wright-sde-<VERSION>.tar.gz + SHA256SUMS + signed provenance.json",
     )
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--out", type=Path, default=None, help="output directory (default: <root>/dist)")
     parser.add_argument("--no-binaries", action="store_true", help="source-only tarball")
+    parser.add_argument("--kernel-bin", default=None, help="path to wright-kerneld built with pq-sign")
+    parser.add_argument("--pq-key-dir", default=None, help="override PQ node key directory (default: kernel state dir)")
+    parser.add_argument(
+        "--unsigned",
+        action="store_true",
+        help="explicitly skip ML-DSA-65 signing (not release-grade; verify_release --require-signature rejects it)",
+    )
     parser.add_argument(
         "--source-date-epoch",
         type=int,
@@ -506,8 +697,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root.resolve()
     out_dir = (args.out or (root / "dist")).resolve()
+    kernel_bin = find_kernel_bin(root, args.kernel_bin)
+    if not args.unsigned and kernel_bin is None:
+        print(
+            "RELEASE_BUILD_FAILED: pq-sign requires a built wright-kerneld binary "
+            "(pass --kernel-bin or set CARGO_TARGET_DIR)",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
     try:
-        provenance = build(root, out_dir, not args.no_binaries, args.source_date_epoch)
+        provenance = build(
+            root,
+            out_dir,
+            not args.no_binaries,
+            args.source_date_epoch,
+            kernel_bin=kernel_bin,
+            key_dir=args.pq_key_dir,
+            unsigned=args.unsigned,
+        )
     except (ReleaseError, OSError, KeyError, tomllib.TOMLDecodeError) as exc:
         print(f"RELEASE_BUILD_FAILED: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -517,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  bytes:    {artifact['bytes']}")
     print(f"  files:    {provenance['source']['file_count']}")
     print(f"  binaries: {len(provenance['binaries'])}")
+    print(f"  sbom:     {len(provenance['sbom']['packages'])} Cargo packages")
     print(f"  signing:  {provenance['signing']['status']} ({provenance['signing']['alg']})")
     print(f"  out:      {out_dir}")
     return EXIT_OK

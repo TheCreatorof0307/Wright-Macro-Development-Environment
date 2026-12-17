@@ -1,8 +1,8 @@
 name: Frontier Release
 
-# Tag v* -> full frontier gate -> package (tarball + SHA256SUMS + provenance)
-# -> GitHub Release. Signing is recorded honestly as unconfigured until the
-# kernel exposes an ML-DSA-65 sign/verify CLI (see scripts/build_release.py).
+# Tag v* -> full frontier gate -> package (tarball + SHA256SUMS + provenance,
+# ML-DSA-65 signed via `wright-kerneld pq-sign`) -> reproducible check ->
+# cryptographic `verify_release.py --require-signature` -> GitHub Release.
 
 on:
   push:
@@ -56,11 +56,14 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace -j 2
 
-      - name: Package tarball + SHA256SUMS + provenance
-        run: python3 scripts/build_release.py --out dist
+      - name: Package tarball + SHA256SUMS + provenance (ML-DSA-65 signed)
+        run: python3 scripts/build_release.py --out dist --kernel-bin target/release/wright-kerneld
 
-      - name: Verify release bundle
-        run: python3 scripts/verify_release.py --dir dist
+      - name: Two-build reproducibility check
+        run: python3 scripts/reproducibility_check.py --root . --kernel-bin target/release/wright-kerneld --out-dir "${{ runner.temp }}/repro"
+
+      - name: Verify release bundle (cryptographic ML-DSA-65 verification)
+        run: python3 scripts/verify_release.py --dir dist --kernel-bin target/release/wright-kerneld --require-signature
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

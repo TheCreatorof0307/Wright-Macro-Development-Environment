@@ -10,10 +10,11 @@ Checks, without extracting anything:
   has no absolute or ``..`` paths, is a regular file / directory / symlink, and
   matches the per-file sha256, byte length, mode and symlink target recorded in
   provenance (and nothing is missing or extra).
-* signing - ML-DSA-65 provenance is reported honestly: ``unconfigured`` is a
-  warning by default and a failure with ``--require-signature``; a claimed
-  signature cannot be cryptographically verified offline without the PQ
-  verifier CLI, so it is reported UNVERIFIED.
+* signing - ML-DSA-65 provenance is verified cryptographically by invoking
+  ``wright-kerneld pq-verify`` for both the tarball and ``SHA256SUMS`` using
+  the embedded public key. ``unconfigured`` is a warning by default and a
+  failure with ``--require-signature``; claimed ``signed`` provenance that
+  cannot be verified fails closed even without that flag.
 
 Exit codes: 0 verified, 1 verification failed, 2 usage error.
 """
@@ -23,16 +24,24 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import tarfile
+import tempfile
 from pathlib import Path, PurePosixPath
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 
 SCHEMA_PROVENANCE = "wright-sde-release-provenance/v1"
+SCHEMA_SBOM = "wright-sde-sbom/v1"
 PRODUCT = "wright-sde"
+PQ_ALG = "ML-DSA-65"
+PQ_DOMAIN_TARBALL = "wright-sde-release-tarball-v1"
+PQ_DOMAIN_SHA256SUMS = "wright-sde-release-sha256sums-v1"
+SIGNATURE_SUFFIX = ".mldsa65.json"
 HASH_CHUNK = 1024 * 1024
 SUMS_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._+-]+)$")
 MODE_RE = re.compile(r"^[0-7]{4}$")
@@ -92,7 +101,101 @@ def parse_sums(path: Path) -> dict[str, str]:
     return sums
 
 
-def verify(out_dir: Path, version_override: str | None, require_signature: bool) -> int:
+def find_kernel_bin(root: Path, override: str | None) -> Path | None:
+    candidates: list[Path] = []
+    if override:
+        p = Path(override)
+        candidates.append(p if p.is_absolute() else root / p)
+    env_bin = os.environ.get("WRIGHT_KERNELD_BIN")
+    if env_bin:
+        p = Path(env_bin)
+        candidates.append(p if p.is_absolute() else root / p)
+    env_target = os.environ.get("CARGO_TARGET_DIR")
+    if env_target:
+        candidates += [
+            Path(env_target) / "release" / "wright-kerneld",
+            Path(env_target) / "debug" / "wright-kerneld",
+        ]
+    candidates += [
+        root / "target" / "release" / "wright-kerneld",
+        root / "target" / "debug" / "wright-kerneld",
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def verify_signature(
+    kernel_bin: Path,
+    target: Path,
+    record: dict,
+    expected_domain: str,
+    expected_fp: str,
+    public_pem: str,
+) -> tuple[bool, str]:
+    env = record.get("envelope_file")
+    if not isinstance(env, str) or not env:
+        return (False, "missing envelope_file")
+    envelope_path = target.parent / env
+    if not envelope_path.is_file():
+        return (False, f"missing detached envelope {env}")
+    try:
+        envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return (False, f"envelope unreadable: {exc}")
+    for key in ("alg", "domain", "root", "signature_hex", "public_fingerprint", "public_pem"):
+        if envelope.get(key) != record.get(key):
+            return (False, f"envelope field mismatch: {key}")
+    if envelope.get("alg") != PQ_ALG or envelope.get("domain") != expected_domain:
+        return (False, f"envelope alg/domain mismatch: {envelope.get('alg')}/{envelope.get('domain')}")
+    if envelope.get("public_fingerprint") != expected_fp or envelope.get("public_pem") != public_pem:
+        return (False, "envelope public key differs from signing block")
+    with tempfile.NamedTemporaryFile("w", suffix=".pub.pem", delete=False, encoding="utf-8") as pem_file:
+        pem_file.write(public_pem)
+        pem_path = Path(pem_file.name)
+    try:
+        cmd = [
+            str(kernel_bin),
+            "pq-verify",
+            "--input",
+            str(target),
+            "--domain",
+            str(envelope["domain"]),
+            "--root",
+            str(envelope["root"]),
+            "--signature",
+            str(envelope["signature_hex"]),
+            "--public-pem",
+            str(pem_path),
+            "--public-fingerprint",
+            str(envelope["public_fingerprint"]),
+            "--json",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip()
+            return (False, f"pq-verify exit {proc.returncode}: {detail[:300]}")
+        try:
+            out = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            return (False, f"pq-verify invalid JSON: {exc}")
+        if out.get("verified") is not True or out.get("alg") != PQ_ALG:
+            return (False, f"pq-verify result invalid: {out}")
+        return (True, f"root={out.get('root')} fingerprint={out.get('public_fingerprint')}")
+    finally:
+        try:
+            pem_path.unlink()
+        except OSError:
+            pass
+
+
+def verify(
+    out_dir: Path,
+    version_override: str | None,
+    require_signature: bool,
+    kernel_bin_override: str | None = None,
+) -> int:
     v = Verifier()
     root = Path(__file__).resolve().parent.parent
 
@@ -249,6 +352,38 @@ def verify(out_dir: Path, version_override: str | None, require_signature: bool)
     v.check(not missing, "every provenance entry present in tarball", f"{len(missing)} missing: {missing[:5]}")
     v.check(tar_ok, "all tar members verified")
 
+    v.check(
+        provenance.get("source", {}).get("git_dirty") is False,
+        "provenance records a clean git worktree",
+        str(provenance.get("source", {}).get("git_dirty")),
+    )
+    git_commit = provenance.get("source", {}).get("git_commit") or provenance.get("source", {}).get("git_head")
+    v.check(
+        isinstance(git_commit, str) and re.fullmatch(r"[0-9a-f]{40}", git_commit) is not None,
+        "provenance records full git commit",
+        str(git_commit),
+    )
+    toolchain = provenance.get("toolchain")
+    v.check(
+        isinstance(toolchain, dict) and bool(toolchain.get("rustc")) and bool(toolchain.get("cargo")),
+        "provenance records toolchain",
+    )
+    sbom = provenance.get("sbom")
+    v.check(
+        isinstance(sbom, dict) and sbom.get("schema") == SCHEMA_SBOM,
+        "provenance SBOM schema",
+        str(sbom.get("schema") if isinstance(sbom, dict) else sbom),
+    )
+    if isinstance(sbom, dict):
+        pkgs = sbom.get("packages")
+        v.check(isinstance(pkgs, list) and len(pkgs) > 0, "SBOM lists Cargo packages", str(len(pkgs) if isinstance(pkgs, list) else pkgs))
+        lock_path = root / "Cargo.lock"
+        if lock_path.is_file():
+            v.check(
+                (sbom.get("cargo_lock") or {}).get("sha256") == sha256_file(lock_path),
+                "SBOM Cargo.lock sha256 matches",
+            )
+
     signing = provenance.get("signing") or {}
     status = signing.get("status")
     if status == "unconfigured":
@@ -257,12 +392,39 @@ def verify(out_dir: Path, version_override: str | None, require_signature: bool)
         else:
             v.warn("ML-DSA-65 provenance signature unconfigured", str(signing.get("reason", ""))[:160])
     elif status == "signed":
-        has_fields = all(signing.get(f) for f in ("alg", "domain", "root", "signature"))
-        v.check(has_fields, "signed provenance carries ML-DSA-65 fields")
-        if require_signature:
-            v.check(False, "ML-DSA-65 signature cryptographically verified", "no offline PQ verifier CLI available")
+        kernel_bin = find_kernel_bin(root, kernel_bin_override)
+        v.check(kernel_bin is not None, "wright-kerneld pq-verify binary available", str(kernel_bin))
+        alg = signing.get("alg")
+        v.check(alg == PQ_ALG, "signing algorithm is ML-DSA-65", str(alg))
+        public_fp = signing.get("public_fingerprint")
+        public_pem = signing.get("public_pem")
+        v.check(isinstance(public_fp, str) and len(public_fp) == 64, "signing public fingerprint present")
+        v.check(isinstance(public_pem, str) and "BEGIN PUBLIC KEY" in public_pem, "signing public PEM present")
+        records = signing.get("artifacts")
+        v.check(isinstance(records, list), "signing artifacts list present")
+        if isinstance(records, list):
+            by_name = {r.get("name"): r for r in records if isinstance(r, dict)}
+            expected = [
+                (tar_name, PQ_DOMAIN_TARBALL, tar_path),
+                ("SHA256SUMS", PQ_DOMAIN_SHA256SUMS, sums_path),
+            ]
+            for art_name, domain, art_path in expected:
+                rec = by_name.get(art_name)
+                if not v.check(isinstance(rec, dict), f"signature record present: {art_name}"):
+                    continue
+                v.check(rec.get("domain") == domain, f"signature domain: {art_name}", str(rec.get("domain")))
+                v.check(rec.get("alg") == PQ_ALG, f"signature alg: {art_name}", str(rec.get("alg")))
+                sig_hex = rec.get("signature_hex")
+                root_hex = rec.get("root")
+                v.check(isinstance(sig_hex, str) and len(sig_hex) == 3309 * 2, f"signature length: {art_name}", str(len(sig_hex) if isinstance(sig_hex, str) else sig_hex))
+                v.check(isinstance(root_hex, str) and len(root_hex) == 64, f"signature root present: {art_name}")
+                if kernel_bin is not None and isinstance(public_fp, str) and isinstance(public_pem, str):
+                    ok, detail = verify_signature(kernel_bin, art_path, rec, domain, public_fp, public_pem)
+                    v.check(ok, f"ML-DSA-65 signature verified: {art_name}", detail)
+                else:
+                    v.check(False, f"ML-DSA-65 signature verified: {art_name}", "verifier binary or key unavailable")
         else:
-            v.warn("ML-DSA-65 signature present but UNVERIFIED offline", "no PQ verifier CLI available")
+            v.check(False, "signing artifacts list well-formed")
     else:
         v.check(False, "signing status recognized", str(status))
     receipt = signing.get("kernel_ci_receipt")
@@ -284,10 +446,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verify a Wright SDE release bundle")
     parser.add_argument("--dir", type=Path, default=None, help="release directory (default: <root>/dist)")
     parser.add_argument("--version", default=None, help="expected version (default: VERSION file)")
+    parser.add_argument("--kernel-bin", default=None, help="path to wright-kerneld built with pq-verify")
     parser.add_argument(
         "--require-signature",
         action="store_true",
-        help="fail when ML-DSA-65 provenance is unconfigured or unverifiable",
+        help="fail when ML-DSA-65 provenance is unconfigured",
     )
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
@@ -295,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
     if not out_dir.is_dir():
         print(f"RELEASE_VERIFY_FAILED: not a directory: {out_dir}", file=sys.stderr)
         return EXIT_ERROR
-    return verify(out_dir, args.version, args.require_signature)
+    return verify(out_dir, args.version, args.require_signature, args.kernel_bin)
 
 
 if __name__ == "__main__":
