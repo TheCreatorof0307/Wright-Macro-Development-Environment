@@ -623,9 +623,24 @@ void WrightOpenCodePanel::connectBackend()
         failBackend(QStringLiteral("Open a workspace folder before connecting OpenCode."));
         return;
     }
-    const QString executable = QStandardPaths::findExecutable(QStringLiteral("opencode"));
+    QString executable = QStandardPaths::findExecutable(QStringLiteral("opencode"));
     if (executable.isEmpty()) {
-        failBackend(QStringLiteral("OpenCode CLI was not found in PATH."));
+        // Desktop/systemd sessions do not always inherit interactive-shell PATH
+        // entries such as ~/.opencode/bin, where the official CLI installs.
+        const QStringList candidates = {
+            QDir::homePath() + QStringLiteral("/.opencode/bin/opencode"),
+            QStringLiteral("/usr/local/bin/opencode"),
+            QStringLiteral("/usr/bin/opencode"),
+        };
+        for (const QString& candidate : candidates) {
+            if (QFileInfo(candidate).isExecutable()) {
+                executable = candidate;
+                break;
+            }
+        }
+    }
+    if (executable.isEmpty()) {
+        failBackend(QStringLiteral("OpenCode CLI was not found in PATH or ~/.opencode/bin."));
         return;
     }
     clearNotice();
@@ -634,6 +649,13 @@ void WrightOpenCodePanel::connectBackend()
     process_->setWorkingDirectory(workspaceRoot_);
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert(QStringLiteral("TERM"), QStringLiteral("dumb"));
+    const QString executableDir = QFileInfo(executable).absolutePath();
+    const QString currentPath = environment.value(QStringLiteral("PATH"));
+    if (!currentPath.split(QLatin1Char(':'), Qt::SkipEmptyParts).contains(executableDir)) {
+        environment.insert(QStringLiteral("PATH"),
+                           currentPath.isEmpty() ? executableDir
+                                                 : executableDir + QLatin1Char(':') + currentPath);
+    }
     process_->setProcessEnvironment(environment);
     setState(State::Starting);
     setNotice(QStringLiteral("Starting local OpenCode ACP server…"), false);

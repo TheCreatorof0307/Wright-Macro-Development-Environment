@@ -5917,6 +5917,31 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
         return false;
     }
 
+    if (socketPath_ != ipc::WrightKernelClient::defaultSocketPath()) {
+        const QString auditJournal = socketPath_ + QStringLiteral(".audit.jsonl");
+        if (!QFileInfo::exists(auditJournal)) {
+            QProcess provision;
+            provision.setProgram(binPath);
+            provision.setArguments({QStringLiteral("--socket"), socketPath_,
+                                    QStringLiteral("--provision-audit-log")});
+            provision.setProcessChannelMode(QProcess::SeparateChannels);
+            provision.start();
+            if (!provision.waitForFinished(10000) ||
+                provision.exitStatus() != QProcess::NormalExit ||
+                provision.exitCode() != 0) {
+                const QString err = QString::fromUtf8(provision.readAllStandardError()).trimmed();
+                kernelConnecting_ = false;
+                updateStatusBar(0, 0);
+                refreshWelcomeDashboard();
+                showBanner(
+                    QStringLiteral("Failed to provision isolated kernel audit journal: %1")
+                        .arg(err.isEmpty() ? QStringLiteral("timeout") : err),
+                    true);
+                return false;
+            }
+        }
+    }
+
     stopOwnedDaemon();
     kernelConnecting_ = true;
     kernelConnectError_.clear();
