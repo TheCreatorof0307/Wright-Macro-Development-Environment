@@ -53,8 +53,10 @@ SettingsPanel::SettingsPanel(QWidget* parent) : QWidget(parent) {
     }
 
     auto* bottom = new QHBoxLayout();
+    statusLabel_ = new QLabel(this);
+    statusLabel_->setStyleSheet(QStringLiteral("color: #FBBF24;"));
     resetBtn_ = new QPushButton(QStringLiteral("Reset section to defaults"), this);
-    bottom->addStretch(1);
+    bottom->addWidget(statusLabel_, 1);
     bottom->addWidget(resetBtn_);
     root->addLayout(bottom);
 
@@ -68,6 +70,14 @@ SettingsPanel::SettingsPanel(QWidget* parent) : QWidget(parent) {
     connect(&store, &Store::changed, this, [this](const QString& key, const QVariant& value) {
         syncControl(key, value);
     });
+    connect(&store, &Store::validationFailed, this,
+            [this, &store](const QString& key, const QString& reason) {
+                if (statusLabel_) {
+                    statusLabel_->setText(QStringLiteral("Rejected %1: %2").arg(key, reason));
+                }
+                // Revert the control to the stored (valid) value.
+                syncControl(key, store.value(key));
+            });
 
     if (sections_->count() > 0) {
         sections_->setCurrentRow(0);
@@ -100,6 +110,13 @@ QWidget* SettingsPanel::buildSectionPage(const QString& section) {
             connect(spin, &QSpinBox::valueChanged, &store,
                     [&store, key = d.key](int v) { store.setValue(key, v); });
             field = spin;
+        } else if (d.kind == Kind::String) {
+            auto* edit = new QLineEdit(page);
+            edit->setText(store.stringValue(d.key));
+            edit->setMinimumWidth(220);
+            connect(edit, &QLineEdit::editingFinished, &store,
+                    [edit, &store, key = d.key]() { store.setValue(key, edit->text().trimmed()); });
+            field = edit;
         } else {
             auto* combo = new QComboBox(page);
             combo->addItems(d.choices);
@@ -114,7 +131,8 @@ QWidget* SettingsPanel::buildSectionPage(const QString& section) {
         auto* labelLayout = new QVBoxLayout(labelCol);
         labelLayout->setContentsMargins(0, 0, 0, 0);
         labelLayout->setSpacing(2);
-        auto* title = new QLabel(d.title, labelCol);
+        auto* title = new QLabel(
+            d.tier > 0 ? QStringLiteral("%1 · T%2").arg(d.title).arg(d.tier) : d.title, labelCol);
         auto* desc = new QLabel(d.description, labelCol);
         desc->setWordWrap(true);
         desc->setStyleSheet(QStringLiteral("color: #94A3B8;"));
@@ -173,6 +191,9 @@ void SettingsPanel::syncControl(const QString& key, const QVariant& value) {
     } else if (auto* combo = qobject_cast<QComboBox*>(w)) {
         const QSignalBlocker guard(combo);
         combo->setCurrentText(value.toString());
+    } else if (auto* edit = qobject_cast<QLineEdit*>(w)) {
+        const QSignalBlocker guard(edit);
+        edit->setText(value.toString());
     }
 }
 

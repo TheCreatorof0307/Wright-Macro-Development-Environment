@@ -4,6 +4,7 @@
 #include <QList>
 #include <QWidget>
 
+class QLabel;
 class QLineEdit;
 class QListWidget;
 class QStackedWidget;
@@ -37,6 +38,7 @@ private:
     QListWidget* sections_{nullptr};
     QStackedWidget* pages_{nullptr};
     QPushButton* resetBtn_{nullptr};
+    QLabel* statusLabel_{nullptr};
     QHash<QString, QList<Row>> rowsBySection_;
     QHash<QString, QWidget*> controls_;
 };

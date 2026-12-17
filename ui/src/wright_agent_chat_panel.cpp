@@ -1,6 +1,7 @@
 #include "wright_agent_chat_panel.hpp"
 
 #include "kernel_client.hpp"
+#include "wright_settings.hpp"
 
 #include <QComboBox>
 #include <QDialog>
@@ -155,6 +156,26 @@ void WrightAgentChatPanel::refreshProviders() {
             restore = i;
         }
     }
+    if (previous.isEmpty()) {
+        // First load: honor frontier settings defaults (local-first if asked,
+        // otherwise the operator's configured default provider).
+        auto& store = wright::settings::Store::instance();
+        QString preferred;
+        if (store.boolValue(QStringLiteral("engines.preferLocalInference"))) {
+            preferred = QStringLiteral("ollama-local");
+        }
+        if (preferred.isEmpty()) {
+            preferred = store.stringValue(QStringLiteral("agents.defaultProvider"));
+        }
+        if (!preferred.isEmpty()) {
+            for (int i = 0; i < providers_.size(); ++i) {
+                if (providers_[i].id == preferred) {
+                    restore = i;
+                    break;
+                }
+            }
+        }
+    }
     providerCombo_->setCurrentIndex(restore);
     providerCombo_->blockSignals(false);
     loadProviderIntoUi(restore);
@@ -165,7 +186,22 @@ void WrightAgentChatPanel::loadProviderIntoUi(int index) {
         return;
     }
     const auto& p = providers_[index];
-    baseUrlEdit_->setText(p.defaultBaseUrl);
+    QString baseUrl = p.defaultBaseUrl;
+    // AI Engines settings override local preset endpoints (loopback-validated
+    // at the settings layer; empty means keep the preset default).
+    auto& store = wright::settings::Store::instance();
+    if (p.id == QLatin1String("ollama-local")) {
+        const QString configured = store.stringValue(QStringLiteral("engines.ollamaBaseUrl"));
+        if (!configured.isEmpty()) {
+            baseUrl = configured;
+        }
+    } else if (p.id == QLatin1String("llama-server-local")) {
+        const QString configured = store.stringValue(QStringLiteral("engines.llamaBaseUrl"));
+        if (!configured.isEmpty()) {
+            baseUrl = configured;
+        }
+    }
+    baseUrlEdit_->setText(baseUrl);
     baseUrlEdit_->setPlaceholderText(
         p.defaultBaseUrl.isEmpty()
             ? QStringLiteral("Base URL required for this provider")
@@ -248,6 +284,26 @@ void WrightAgentChatPanel::sendCurrentMessage() {
         appendTranscript(QStringLiteral("system"),
                          QStringLiteral("Select a provider, a model and an endpoint first."));
         return;
+    }
+    // Frontier egress gate: fail closed on plain-HTTP non-loopback endpoints
+    // (credentials would cross the LAN in cleartext). Loopback and official
+    // HTTPS provider endpoints are always permitted.
+    {
+        const QUrl url(baseUrl);
+        const QString host = url.host();
+        const bool loopback = host == QLatin1String("127.0.0.1") ||
+                              host == QLatin1String("localhost") || host == QLatin1String("::1");
+        const bool tls = url.scheme() == QLatin1String("https");
+        if (!loopback && !tls && !wright::settings::Store::instance().boolValue(
+                                        QStringLiteral("agents.allowLoopback"))) {
+            appendTranscript(QStringLiteral("system"),
+                             QStringLiteral("Blocked: plain-HTTP endpoint %1 is not loopback "
+                                            "and would expose credentials in cleartext. Use an "
+                                            "HTTPS or loopback endpoint, or enable \"Allow "
+                                            "non-loopback chat endpoints\" in Settings.")
+                                 .arg(host));
+            return;
+        }
     }
     QString secret;
     QString headerName;
@@ -503,6 +559,12 @@ void WrightAgentChatPanel::fetchModels() {
         modelCombo_->addItems(ids);
         if (!current.isEmpty()) {
             modelCombo_->setCurrentText(current);
+        } else {
+            const QString preferred =
+                wright::settings::Store::instance().stringValue(QStringLiteral("agents.defaultModel"));
+            if (ids.contains(preferred)) {
+                modelCombo_->setCurrentText(preferred);
+            }
         }
         appendTranscript(QStringLiteral("system"),
                          QStringLiteral("%1 model(s) discovered.").arg(ids.size()));

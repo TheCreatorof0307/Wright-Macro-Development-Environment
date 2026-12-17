@@ -448,8 +448,7 @@ MmapCodeView::MmapCodeView(QWidget* parent)
       lineNumberArea_(new LineNumberArea(this)),
       highlighter_(new WrightSyntaxHighlighter(document())),
       diagDebounceTimer_(new QTimer(this)) {
-    setFont(theme::monoFont(fontPt_));
-    setTabStopDistance(fontMetrics().horizontalAdvance(QLatin1Char(' ')) * 4);
+    applyEditorSettings();
     setFrameShape(QFrame::NoFrame);
     setStyleSheet(QStringLiteral(
         "QPlainTextEdit { background: #0A0E14; color: #E2E8F0; border: none; selection-background-color: #1D4ED8; }"));
@@ -476,6 +475,24 @@ void MmapCodeView::refreshSyntaxHighlighting() {
     if (highlighter_) {
         highlighter_->rebuildRules();
     }
+}
+
+void MmapCodeView::applyEditorSettings() {
+    auto& store = wright::settings::Store::instance();
+    fontPt_ = store.intValue(QStringLiteral("editor.fontPt"));
+    if (fontPt_ <= 0) {
+        fontPt_ = 10;
+    }
+    setFont(theme::monoFont(fontPt_));
+    const int tabWidth = std::max(1, store.intValue(QStringLiteral("editor.tabWidthSpaces")));
+    setTabStopDistance(fontMetrics().horizontalAdvance(QLatin1Char(' ')) * tabWidth);
+    const int pct = std::max(100, store.intValue(QStringLiteral("editor.lineHeightPct")));
+    QTextBlockFormat fmt;
+    fmt.setLineHeight(pct / 100.0, QTextBlockFormat::ProportionalHeight);
+    QTextCursor cursor(document());
+    cursor.select(QTextCursor::Document);
+    cursor.setBlockFormat(fmt);
+    updateLineNumberAreaWidth(0);
 }
 
 int MmapCodeView::lineNumberAreaWidth() const {
@@ -2523,6 +2540,14 @@ WrightMainWindow::WrightMainWindow(
     if (layoutPersistenceEnabled && !ephemeralSession) {
         (void)dockHost_->loadNamedLayout(QStringLiteral("last_session"));
     }
+    if (wright::settings::Store::instance().boolValue(
+            QStringLiteral("kernel.sanityCheckOnStartup"))) {
+        const QStringList problems = wright::settings::Store::instance().sanityProblems();
+        if (!problems.isEmpty()) {
+            showBanner(QStringLiteral("Settings sanity: %1").arg(problems.join(QStringLiteral("; "))),
+                       true);
+        }
+    }
     if (!ephemeralSession) {
         auto* layoutSaveTimer = new QTimer(this);
         layoutSaveTimer->setSingleShot(true);
@@ -2759,6 +2784,12 @@ WrightMainWindow::WrightMainWindow(
                 } else if (key == QLatin1String("editor.atelierCommentFont")) {
                     for (auto* view : findChildren<MmapCodeView*>(QString(), Qt::FindChildrenRecursively)) {
                         view->refreshSyntaxHighlighting();
+                    }
+                } else if (key == QLatin1String("editor.fontPt") ||
+                           key == QLatin1String("editor.tabWidthSpaces") ||
+                           key == QLatin1String("editor.lineHeightPct")) {
+                    for (auto* view : findChildren<MmapCodeView*>(QString(), Qt::FindChildrenRecursively)) {
+                        view->applyEditorSettings();
                     }
                 }
             });
@@ -10741,6 +10772,9 @@ int main(int argc, char** argv) {
     app.setFont(wright::theme::uiFont(
         wright::settings::Store::instance().intValue(QStringLiteral("appearance.uiFontPt"))));
     wright::ui::applyApplicationStyleSheet();
+    if (wright::settings::Store::instance().boolValue(QStringLiteral("kernel.enableAgents"))) {
+        qputenv("WRIGHT_ENABLE_AGENTS", "1");
+    }
     app.setWindowIcon(wright::icons::loadBrandIcon());
     QGuiApplication::setDesktopFileName(QStringLiteral("wright-sde"));
 
@@ -10864,7 +10898,9 @@ int main(int argc, char** argv) {
     }
 
     win.show();
-    if (win.ensureKernelConnected(true) && !openPath.isEmpty()) {
+    if (win.ensureKernelConnected(wright::settings::Store::instance().boolValue(
+            QStringLiteral("kernel.daemonAutoSpawn"))) &&
+        !openPath.isEmpty()) {
         (void)win.openFileInViewport(openPath, false);
     }
     if (launcherMode) {

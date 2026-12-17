@@ -131,6 +131,8 @@ public:
         const std::vector<ipc::ProximitySpan>& moduleSig);
     void setInlineDiagnostics(const std::vector<ipc::InlineDiagnostic>& diags);
     void refreshSyntaxHighlighting();
+    /// Apply editor.* settings (font size, tab width, line height) live.
+    void applyEditorSettings();
     [[nodiscard]] const std::vector<ipc::InlineDiagnostic>& inlineDiagnostics() const {
         return inlineDiagnostics_;
     }

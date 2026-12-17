@@ -9,7 +9,7 @@
 
 namespace wright::settings {
 
-enum class Kind { Bool, Int, Choice };
+enum class Kind { Bool, Int, Choice, String };
 
 /// One user-facing setting. Adding a new entry to the registry is all that is
 /// needed for it to appear in the Settings surface - no hand-built dialogs.
@@ -23,6 +23,11 @@ struct Definition {
     int minInt{0};
     int maxInt{100};
     QStringList choices;
+    /// RBAC-style gate for changing this setting (0 = any local operator,
+    /// 2 = operator tier required, 3 = confirm-required). The kernel remains
+    /// the authoritative enforcer for daemon RPCs; the UI surfaces the tier
+    /// so dangerous settings never masquerade as harmless preferences.
+    int tier{0};
 };
 
 /// Schema-driven settings store persisted to ~/.config/wright-sde/settings.json.
@@ -42,17 +47,28 @@ public:
     void setValue(const QString& key, const QVariant& v);
     void resetSection(const QString& section);
 
+    /// Frontier sanity self-checks: endpoint loopback policy and settings
+    /// audit-chain integrity. Empty means healthy.
+    [[nodiscard]] QStringList sanityProblems() const;
+
 signals:
     void changed(const QString& key, const QVariant& value);
+    void validationFailed(const QString& key, const QString& reason);
 
 private:
     Store();
     void load();
     void save() const;
+    [[nodiscard]] bool validate(const QString& key, const QVariant& v, QString& reason) const;
+    void appendAudit(const QString& key, const QVariant& oldValue, const QVariant& newValue);
+    void loadAuditTail();
 
     QVector<Definition> defs_;
     QHash<QString, QVariant> values_;
     QString path_;
+    QString auditPath_;
+    QString auditLastHash_;
+    uint64_t auditSeq_{0};
 };
 
 }  // namespace wright::settings
