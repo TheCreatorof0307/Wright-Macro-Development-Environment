@@ -668,12 +668,12 @@ pub(crate) mod sealed {
 
     #[cfg(test)]
     pub(crate) fn scratch() -> PathBuf {
-        let offload = Path::new("/mnt/kira1/build/wright-sde");
-        let base = if offload.is_dir() {
-            offload.to_owned()
-        } else {
-            std::env::temp_dir()
-        };
+        // Keep sealed-journal test scratch dirs in the system temp directory
+        // (tmpfs / local scratch). The previous machine-specific offload path
+        // put every fsync'd Journal::update on a slow external HDD, stretching
+        // the ring-bound test from seconds to many minutes and hardcoding a
+        // PolyARCH-only path into shipped test code.
+        let base = std::env::temp_dir();
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("test clock")
