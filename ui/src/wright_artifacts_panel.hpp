@@ -21,7 +21,8 @@ namespace wright::daily {
 ///   walkthroughs, reviews, audit receipts) with kind/state/search filtering.
 /// - Selecting a row fetches the full sealed Markdown body and shows a
 ///   read-only preview plus PQ/review metadata.
-/// - Drives the Tier-3 approve/reject flow, PQ verification, and editor hand-off.
+/// - Drives the Tier-3 approve/reject/delete flow, revision editing, PQ
+///   verification, and editor hand-off.
 /// ZERO repeating QTimers; explicit refresh only.
 class WrightArtifactsPanel final : public QWidget {
     Q_OBJECT
@@ -42,6 +43,8 @@ public slots:
     void createDraftArtifact();
     void approveSelected();
     void rejectSelected();
+    void editSelected();
+    void deleteSelected();
     void verifySelectedPq();
     void openSelectedInEditor();
 
@@ -88,6 +91,8 @@ private:
     QPushButton* verifyBtn_{nullptr};
     QPushButton* approveBtn_{nullptr};
     QPushButton* rejectBtn_{nullptr};
+    QPushButton* editBtn_{nullptr};
+    QPushButton* deleteBtn_{nullptr};
     QPushButton* openEditorBtn_{nullptr};
     QTableWidget* artifactsTable_{nullptr};
     QLabel* metadataLabel_{nullptr};

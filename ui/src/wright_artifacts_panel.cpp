@@ -2,13 +2,18 @@
 
 #include <QAbstractItemView>
 #include <QBrush>
+#include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSignalBlocker>
@@ -16,6 +21,8 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
+
+#include <optional>
 
 namespace wright::daily {
 
@@ -82,6 +89,178 @@ QString shortHash(const QString& hash, int len = 12) {
 QString captionSheet() {
     return QStringLiteral("color: #94A3B8; font-family: %1; font-size: 11px;")
         .arg(QLatin1String(kMonoFont));
+}
+
+/// Canonicalizes kernel ArtifactKind wire values (artifacts.rs wire_enum) into
+/// their exact wire spelling, tolerating case and underscore-less spellings.
+QString canonicalKindWire(const QString& kind) {
+    QString k = kind.trimmed().toUpper();
+    if (k == QStringLiteral("TASKCHECKLIST")) return QStringLiteral("TASK_CHECKLIST");
+    if (k == QStringLiteral("AUDITRECEIPT")) return QStringLiteral("AUDIT_RECEIPT");
+    return k;
+}
+
+/// Draft payload for the Atelier artifact editor dialog. The create path keeps
+/// its one-click template flow (createDraftArtifact); this dialog backs
+/// revision editing today and is shaped to accept a create draft unchanged.
+struct ArtifactDraft {
+    QString artifactId;
+    QString kind{QStringLiteral("PLAN")};
+    QString title;
+    QString contentMd;
+    bool requestReview{false};
+};
+
+QString artifactDialogStyle() {
+    return QStringLiteral(
+        "QDialog { background: #0F141E; }"
+        "QLabel { color: #94a3b8; font-family: 'JetBrains Mono', monospace; font-size: 11px; }"
+        "QLabel#AtelierTitle { color: #e2e8f0; font-size: 13px; font-weight: 700; }"
+        "QLabel#AtelierNotice { color: #fbbf24; background: #3a2a10; border: 1px solid #d97706; "
+        "border-radius: 4px; padding: 6px 8px; font-size: 10px; }"
+        "QLineEdit, QComboBox, QPlainTextEdit { background: #141923; color: #e2e8f0; "
+        "border: 1px solid #2a3446; border-radius: 4px; padding: 4px 6px; "
+        "font-family: 'JetBrains Mono', monospace; font-size: 11px; }"
+        "QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus { border-color: #38bdf8; }"
+        "QLineEdit:read-only { color: #64748b; background: #0A0E14; }"
+        "QComboBox QAbstractItemView { background: #141923; color: #e2e8f0; "
+        "selection-background-color: #1e3a5f; }"
+        "QCheckBox { color: #e2e8f0; font-family: 'JetBrains Mono', monospace; font-size: 11px; }"
+        "QPushButton { background: #1b2432; color: #e2e8f0; border: 1px solid #2a3446; "
+        "border-radius: 4px; padding: 5px 12px; font-family: 'JetBrains Mono', monospace; "
+        "font-size: 11px; }"
+        "QPushButton:hover { background: #243044; border-color: #38bdf8; }"
+        "QPushButton:disabled { color: #56637a; }"
+        "QPushButton#AtelierPrimary { background: #0284c7; border-color: #38bdf8; color: #f8fafc; "
+        "font-weight: 700; }"
+        "QPushButton#AtelierPrimary:hover { background: #0369a1; }"
+        "QPushButton#AtelierPrimary:disabled { background: #111722; color: #56637a; "
+        "border-color: #1b2434; }");
+}
+
+/// Dark Atelier artifact editor shared by EDIT (today) and a future CREATE.
+/// In edit mode the artifact id is locked and a revision/approval-reset
+/// warning is shown. Returns nullopt when cancelled or a required field is
+/// empty; the caller must not touch the kernel in that case.
+std::optional<ArtifactDraft> promptArtifactDraft(QWidget* parent, const QString& title,
+                                                 const ArtifactDraft& initial,
+                                                 bool lockArtifactId) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle(title);
+    dlg.setModal(true);
+    dlg.setMinimumWidth(560);
+    dlg.setStyleSheet(artifactDialogStyle());
+
+    auto* lay = new QVBoxLayout(&dlg);
+    lay->setContentsMargins(14, 12, 14, 12);
+    lay->setSpacing(8);
+
+    auto* titleLabel = new QLabel(title, &dlg);
+    titleLabel->setObjectName(QStringLiteral("AtelierTitle"));
+    titleLabel->setTextFormat(Qt::PlainText);
+    lay->addWidget(titleLabel);
+
+    auto* form = new QFormLayout();
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(6);
+
+    auto* idEdit = new QLineEdit(initial.artifactId, &dlg);
+    idEdit->setPlaceholderText(
+        QStringLiteral("unique artifact id (e.g. plan-draft-20261217-120000-000)"));
+    idEdit->setReadOnly(lockArtifactId);
+    if (lockArtifactId) {
+        idEdit->setToolTip(QStringLiteral(
+            "Artifact ID is immutable while editing; delete and recreate to rename."));
+    }
+
+    auto* kindCombo = new QComboBox(&dlg);
+    kindCombo->addItem(QStringLiteral("Plan"), QStringLiteral("PLAN"));
+    kindCombo->addItem(QStringLiteral("Checklist"), QStringLiteral("TASK_CHECKLIST"));
+    kindCombo->addItem(QStringLiteral("Walkthrough"), QStringLiteral("WALKTHROUGH"));
+    kindCombo->addItem(QStringLiteral("Review"), QStringLiteral("REVIEW"));
+    kindCombo->addItem(QStringLiteral("AuditReceipt"), QStringLiteral("AUDIT_RECEIPT"));
+    kindCombo->addItem(QStringLiteral("ArchitectureSpec"), QStringLiteral("ARCHITECTURE_SPEC"));
+    if (const int idx = kindCombo->findData(canonicalKindWire(initial.kind)); idx >= 0) {
+        kindCombo->setCurrentIndex(idx);
+    }
+
+    auto* titleEdit = new QLineEdit(initial.title, &dlg);
+    titleEdit->setPlaceholderText(QStringLiteral("artifact title"));
+
+    form->addRow(QStringLiteral("Artifact ID"), idEdit);
+    form->addRow(QStringLiteral("Kind"), kindCombo);
+    form->addRow(QStringLiteral("Title"), titleEdit);
+    lay->addLayout(form);
+
+    auto* requestReviewCheck = new QCheckBox(QStringLiteral("Request review after save"), &dlg);
+    requestReviewCheck->setChecked(initial.requestReview);
+    lay->addWidget(requestReviewCheck);
+
+    auto* contentCaption = new QLabel(QStringLiteral("Content (Markdown)"), &dlg);
+    contentCaption->setTextFormat(Qt::PlainText);
+    lay->addWidget(contentCaption);
+
+    auto* contentEdit = new QPlainTextEdit(&dlg);
+    contentEdit->setPlainText(initial.contentMd);
+    contentEdit->setPlaceholderText(QStringLiteral("Sealed Markdown content"));
+    contentEdit->setMinimumHeight(220);
+    lay->addWidget(contentEdit);
+
+    if (lockArtifactId) {
+        auto* notice = new QLabel(
+            QStringLiteral("Warning: saving creates a new sealed revision of this artifact and "
+                           "resets its approval state; any prior approval no longer applies to "
+                           "the new revision."),
+            &dlg);
+        notice->setObjectName(QStringLiteral("AtelierNotice"));
+        notice->setTextFormat(Qt::PlainText);
+        notice->setWordWrap(true);
+        lay->addWidget(notice);
+    }
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    if (auto* okBtn = buttons->button(QDialogButtonBox::Ok)) {
+        okBtn->setObjectName(QStringLiteral("AtelierPrimary"));
+        okBtn->setText(lockArtifactId ? QStringLiteral("Save Revision")
+                                      : QStringLiteral("Create Artifact"));
+        okBtn->setDefault(true);
+    }
+    if (auto* cancelBtn = buttons->button(QDialogButtonBox::Cancel)) {
+        cancelBtn->setText(QStringLiteral("Cancel"));
+    }
+    lay->addWidget(buttons);
+
+    const auto syncOk = [buttons, idEdit, titleEdit, contentEdit]() {
+        if (auto* okBtn = buttons->button(QDialogButtonBox::Ok)) {
+            okBtn->setEnabled(!idEdit->text().trimmed().isEmpty() &&
+                              !titleEdit->text().trimmed().isEmpty() &&
+                              !contentEdit->toPlainText().trimmed().isEmpty());
+        }
+    };
+    QObject::connect(idEdit, &QLineEdit::textChanged, &dlg, [syncOk](const QString&) { syncOk(); });
+    QObject::connect(titleEdit, &QLineEdit::textChanged, &dlg,
+                     [syncOk](const QString&) { syncOk(); });
+    QObject::connect(contentEdit, &QPlainTextEdit::textChanged, &dlg, [syncOk]() { syncOk(); });
+    syncOk();
+
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    if (dlg.exec() != QDialog::Accepted) {
+        return std::nullopt;
+    }
+
+    ArtifactDraft out;
+    out.artifactId = idEdit->text().trimmed();
+    out.kind = kindCombo->currentData().toString();
+    out.title = titleEdit->text().trimmed();
+    out.contentMd = contentEdit->toPlainText();
+    out.requestReview = requestReviewCheck->isChecked();
+    if (out.artifactId.isEmpty() || out.title.isEmpty() || out.contentMd.trimmed().isEmpty()) {
+        return std::nullopt;
+    }
+    return out;
 }
 
 }  // namespace
@@ -171,12 +350,22 @@ void WrightArtifactsPanel::buildUi() {
                        "QPushButton:hover { background: #3A1519; border-color: #EF4444; }"
                        "QPushButton:disabled { background: #0C1018; color: #475569; "
                        "border-color: #1B2434; }"));
+    editBtn_ = new QPushButton(QStringLiteral("Edit"), this);
+    deleteBtn_ = new QPushButton(QStringLiteral("Delete (T3)"), this);
+    deleteBtn_->setStyleSheet(
+        QStringLiteral("QPushButton { background: #2A0F12; color: #F87171; border: 1px solid #7F1D1D; "
+                       "border-radius: 5px; padding: 4px 10px; font-weight: 600; }"
+                       "QPushButton:hover { background: #3A1519; border-color: #EF4444; }"
+                       "QPushButton:disabled { background: #0C1018; color: #475569; "
+                       "border-color: #1B2434; }"));
     openEditorBtn_ = new QPushButton(QStringLiteral("Open in Editor"), this);
     toolbar->addWidget(refreshBtn_);
     toolbar->addWidget(newPlanBtn_);
     toolbar->addWidget(verifyBtn_);
     toolbar->addWidget(approveBtn_);
+    toolbar->addWidget(editBtn_);
     toolbar->addWidget(rejectBtn_);
+    toolbar->addWidget(deleteBtn_);
     toolbar->addWidget(openEditorBtn_);
     toolbar->addStretch(1);
     root->addLayout(toolbar);
@@ -230,6 +419,8 @@ void WrightArtifactsPanel::buildUi() {
     connect(verifyBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::verifySelectedPq);
     connect(approveBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::approveSelected);
     connect(rejectBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::rejectSelected);
+    connect(editBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::editSelected);
+    connect(deleteBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::deleteSelected);
     connect(openEditorBtn_, &QPushButton::clicked, this, &WrightArtifactsPanel::openSelectedInEditor);
     connect(artifactsTable_, &QTableWidget::itemSelectionChanged, this,
             &WrightArtifactsPanel::onRowSelectionChanged);
@@ -543,6 +734,96 @@ void WrightArtifactsPanel::rejectSelected() {
     reviewSelected(false);
 }
 
+void WrightArtifactsPanel::editSelected() {
+    const QString artifactId = selectedArtifactId_;
+    if (artifactId.isEmpty()) {
+        emit statusMessage(QStringLiteral("Select an artifact before editing it"), true);
+        return;
+    }
+    if (!client_ || !client_->isConnected() || workspaceRoot_.isEmpty()) {
+        showError(QStringLiteral("Cannot edit %1: kernel transport or workspace root is "
+                                 "unavailable.")
+                      .arg(artifactId));
+        emit statusMessage(
+            QStringLiteral("Artifact edit failed: kernel/workspace unavailable"), true);
+        return;
+    }
+    if (!currentRecord_.ok || currentRecord_.summary.artifactId != artifactId) {
+        if (!loadArtifact(artifactId)) {
+            emit statusMessage(
+                QStringLiteral("Cannot edit %1: sealed content unavailable").arg(artifactId),
+                true);
+            return;
+        }
+    }
+
+    ArtifactDraft draft;
+    draft.artifactId = artifactId;
+    draft.kind = currentRecord_.summary.kind;
+    draft.title = currentRecord_.summary.title;
+    draft.contentMd = currentRecord_.contentMd;
+    draft.requestReview = false;
+    const QString runId = currentRecord_.summary.runId.isEmpty()
+                              ? QStringLiteral("ui-draft")
+                              : currentRecord_.summary.runId;
+
+    const auto draftOpt =
+        promptArtifactDraft(this, QStringLiteral("Edit Artifact"), draft, true);
+    if (!draftOpt) return;
+
+    const auto& sealed = *draftOpt;
+    const auto res = client_->artifactUpsert(workspaceRoot_, sealed.artifactId, sealed.kind,
+                                             sealed.title, runId, sealed.contentMd,
+                                             sealed.requestReview);
+    if (!res.ok) {
+        showError(
+            QStringLiteral("artifactUpsert(%1) failed: %2").arg(sealed.artifactId, res.error));
+        emit statusMessage(QStringLiteral("Artifact edit failed: %1").arg(res.error), true);
+        return;
+    }
+    clearError();
+    refresh();
+    selectArtifact(sealed.artifactId);
+    emit statusMessage(
+        QStringLiteral("Saved %1 at revision %2")
+            .arg(sealed.artifactId, QString::number(static_cast<qulonglong>(res.summary.revision))),
+        false);
+}
+
+void WrightArtifactsPanel::deleteSelected() {
+    const QString artifactId = selectedArtifactId_;
+    if (artifactId.isEmpty()) {
+        emit statusMessage(QStringLiteral("Select an artifact before deleting it"), true);
+        return;
+    }
+    if (!client_ || !client_->isConnected() || workspaceRoot_.isEmpty()) {
+        showError(QStringLiteral("Cannot delete %1: kernel transport or workspace root is "
+                                 "unavailable.")
+                      .arg(artifactId));
+        emit statusMessage(
+            QStringLiteral("Artifact delete failed: kernel/workspace unavailable"), true);
+        return;
+    }
+    const auto answer = QMessageBox::question(
+        this, QStringLiteral("Delete Artifact"),
+        QStringLiteral("Delete sealed artifact '%1'?\n\n"
+                       "This is a T3 action: the sealed artifact is removed and cannot be "
+                       "restored.")
+            .arg(artifactId),
+        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+    if (answer != QMessageBox::Yes) return;
+
+    const auto res = client_->artifactDelete(workspaceRoot_, artifactId);
+    if (!res.ok) {
+        showError(QStringLiteral("artifactDelete(%1) failed: %2").arg(artifactId, res.error));
+        emit statusMessage(QStringLiteral("Artifact delete failed: %1").arg(res.error), true);
+        return;
+    }
+    clearError();
+    refresh();
+    emit statusMessage(QStringLiteral("Deleted artifact %1").arg(artifactId), false);
+}
+
 void WrightArtifactsPanel::reviewSelected(bool approve) {
     const QString artifactId = selectedArtifactId_;
     if (artifactId.isEmpty()) {
@@ -702,6 +983,8 @@ void WrightArtifactsPanel::updateActionStates() {
     if (verifyBtn_) verifyBtn_->setEnabled(hasSelection && live);
     if (approveBtn_) approveBtn_->setEnabled(hasSelection && live);
     if (rejectBtn_) rejectBtn_->setEnabled(hasSelection && live);
+    if (editBtn_) editBtn_->setEnabled(hasSelection && live);
+    if (deleteBtn_) deleteBtn_->setEnabled(hasSelection && live);
     if (openEditorBtn_) openEditorBtn_->setEnabled(hasSelection);
 }
 
