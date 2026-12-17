@@ -2244,8 +2244,12 @@ mod tests {
 
     #[test]
     fn test_m8_latency_bench_n100() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("canonicalize repository root");
         let mut engine = AstQueryEngine::new().unwrap();
-        let ws = Path::new("/home/kira0/wright-sde");
+        let ws = root.as_path();
         let (graph, stats) = SemanticGraph::index_workspace(ws, &mut engine).unwrap();
         assert!(stats.files_indexed >= 8 && stats.symbols >= 50);
 
