@@ -2471,9 +2471,15 @@ mod tests {
 
     #[test]
     fn test_m11a_f5_real_workspace_ffi_forensic_audit() {
+        // Index this checkout (derived from the crate manifest), not a
+        // machine-specific absolute path; otherwise a fresh clone or default
+        // worktree audits whatever happens to live at the hardcoded path.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("canonicalize repository root");
         let mut engine = AstQueryEngine::new().unwrap();
-        let (graph, stats) =
-            SemanticGraph::index_workspace(Path::new("/home/kira0/wright-sde"), &mut engine).unwrap();
+        let (graph, stats) = SemanticGraph::index_workspace(&root, &mut engine).unwrap();
         println!(
             "M11A_FFI_AUDIT: files={} symbols={} ref_edges={} ffi_edges={} (was 1002)",
             stats.files_indexed, stats.symbols, stats.ref_edges, stats.ffi_edges
