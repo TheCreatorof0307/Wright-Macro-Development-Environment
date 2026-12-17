@@ -1586,7 +1586,7 @@ WelcomeSurface::WelcomeSurface(QWidget* parent)
 
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT MDE  v4.0.0"), centerBox);
+    auto* titleLbl = new QLabel(QStringLiteral("WRIGHT MDE  v4.1.0"), centerBox);
     titleLbl->setObjectName(QStringLiteral("WelcomeTitle"));
     titleLbl->setTextFormat(Qt::PlainText);
     titleLbl->setStyleSheet(QStringLiteral("color: #F8FAFC; font-size: %1pt; font-weight: 700; letter-spacing: 0.8px; background: transparent;").arg(theme::metrics().fontPt() + 5));
@@ -2408,7 +2408,7 @@ WrightMainWindow::WrightMainWindow(
       isSecondaryWindow_(secondaryWindow) {
     static std::atomic<uint64_t> sWindowSeq{1};
     windowId_ = QStringLiteral("win_%1").arg(sWindowSeq.fetch_add(1, std::memory_order_relaxed));
-    setWindowTitle(QStringLiteral("Wright MDE v4.0.0"));
+    setWindowTitle(QStringLiteral("Wright MDE v4.1.0"));
     qApp->installEventFilter(this);
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
@@ -4655,8 +4655,8 @@ void WrightMainWindow::syncUiToActivePanel() {
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
-                ? QStringLiteral("Wright MDE v4.0.0")
-                : QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
+                ? QStringLiteral("Wright MDE v4.1.0")
+                : QStringLiteral("Wright MDE v4.1.0 (Kernel v%1)").arg(kernelVersion_));
         updateStatusBar(transportKernelUs_, transportRttUs_);
         return;
     }
@@ -4684,7 +4684,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         semanticPanel_->setCurrentLocation({}, 0);
         synthesisPanel_->setActiveTarget({});
         pipelinePanel_->setActiveTarget({});
-        setWindowTitle(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1) — %2%3%4")
+        setWindowTitle(QStringLiteral("Wright MDE v4.1.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
                                 surf->isDirty() ? QStringLiteral(" •") : QString(),
@@ -4734,7 +4734,7 @@ void WrightMainWindow::syncUiToActivePanel() {
         }
     }
     setWindowTitle(
-        QStringLiteral("Wright MDE v4.0.0 (Kernel v%1) — %2%3%4")
+        QStringLiteral("Wright MDE v4.1.0 (Kernel v%1) — %2%3%4")
             .arg(kernelVersion_,
                  absPath,
                  cv->isDirty() ? QStringLiteral(" •") : QString(),
@@ -5033,7 +5033,7 @@ bool WrightMainWindow::connectKernel() {
                 (void)client_.ping();
             }
         }
-        setWindowTitle(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
+        setWindowTitle(QStringLiteral("Wright MDE v4.1.0 (Kernel v%1)").arg(kernelVersion_));
         transportKernelUs_ = client_.pingP50KernelUs();
         transportRttUs_ = client_.pingP50RttUs();
         attachBusWake();
@@ -6166,7 +6166,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
                                    ? QStringLiteral("OPT-IN (SeccompBPF)")
                                    : QStringLiteral("DISABLED (Air-Gapped)");
 
-    statusIdentitySeg_->setText(QStringLiteral("Wright MDE v4.0.0 (Kernel v%1)").arg(kernelVersion_));
+    statusIdentitySeg_->setText(QStringLiteral("Wright MDE v4.1.0 (Kernel v%1)").arg(kernelVersion_));
 
     const QString dot = connected ? QStringLiteral("●") : QStringLiteral("○");
     statusTransportSeg_->setText(
@@ -6218,7 +6218,7 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright MDE v4.0.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
+        QStringLiteral("Wright MDE v4.1.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
@@ -6847,7 +6847,7 @@ int runRealRepoFalsification(const QString& socketPath) {
 
     // 4. Verify decoupled steady-state p50 SHM Transport RTT (< 15 us, no stale 49 us cold bleed) & v2.0.0 status
     if (win.transportRttUs() >= 15 || win.lastOpDurationUs() == 0 ||
-        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)"))) {
         std::cerr << "FAIL F12: telemetry/RTT regression (transportRttUs=" << win.transportRttUs()
                   << ", lastOpDurationUs=" << win.lastOpDurationUs()
                   << ", status='" << win.statusBarText().toStdString() << "')\n";
@@ -7625,8 +7625,8 @@ int runDailyDriverM185Gate(const QString& socketPath) {
     }
 
     // 1. Version parity check: exact v2.0.0 on UI + Kernel
-    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)"))) {
         std::cerr << "FAIL F13.5: version skew title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -8172,8 +8172,8 @@ int runFlagshipV200Gate(const QString& sockPath) {
         std::cerr << "FAIL F15: connectKernel failed\n";
         return 1;
     }
-    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)"))) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)"))) {
         std::cerr << "FAIL F15: v2.0.0 version parity failed: title='" << win.windowTitle().toStdString()
                   << "' status='" << win.statusBarText().toStdString() << "'\n";
         return 1;
@@ -8409,10 +8409,10 @@ int runFlagshipV200Gate(const QString& sockPath) {
     // F16: M21 RdeMuxRbacAndShells
     {
         // version parity
-        if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-            !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-            win.kernelVersion() != QStringLiteral("4.0.0")) {
-            std::cerr << "FAIL F16: version parity Wright MDE v4.0.0 (Kernel v4.0.0) not met\n"; return 1;
+        if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+            !win.statusBarText().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+            win.kernelVersion() != QStringLiteral("4.1.0")) {
+            std::cerr << "FAIL F16: version parity Wright MDE v4.1.0 (Kernel v4.1.0) not met\n"; return 1;
         }
         if (!win.rdePanel()) { std::cerr << "FAIL F16: RdeSessionsPanel missing\n"; return 1; }
         (void)win.dockHost()->focusPanel(QStringLiteral("panel.rde"));
@@ -8703,9 +8703,9 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
     QCoreApplication::processEvents();
 
     // 1. Version Parity Check
-    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-        win.kernelVersion() != QStringLiteral("4.0.0")) {
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+        win.kernelVersion() != QStringLiteral("4.1.0")) {
         std::cerr << "FAIL F17: version parity mismatch title=" << win.windowTitle().toStdString()
                   << " status=" << win.statusBarText().toStdString() << "\n";
         return 1;
@@ -8799,7 +8799,7 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
         return 1;
     }
     const auto pingAfterSec = win.kernelClient().ping();
-    if (!pingAfterSec.ok || pingAfterSec.version != QStringLiteral("4.0.0")) {
+    if (!pingAfterSec.ok || pingAfterSec.version != QStringLiteral("4.1.0")) {
         std::cerr << "FAIL F17: closing secondary window disrupted primary daemon!\n";
         return 1;
     }
@@ -9073,10 +9073,10 @@ int runM23SuperKernelSwarmGate(const QString& socketPath) {
     }
     QCoreApplication::processEvents();
 
-    // 1. Strict Version Parity: Wright MDE v4.0.0 (Kernel v4.0.0)
-    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-        win.kernelVersion() != QStringLiteral("4.0.0")) {
+    // 1. Strict Version Parity: Wright MDE v4.1.0 (Kernel v4.1.0)
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+        win.kernelVersion() != QStringLiteral("4.1.0")) {
         std::cerr << "FAIL F18: version parity mismatch title=" << win.windowTitle().toStdString()
                   << " status=" << win.statusBarText().toStdString() << "\n";
         return 1;
@@ -9338,10 +9338,10 @@ int runM24SwarmQuorumOptimizerGate(const QString& socketPath) {
     }
     QCoreApplication::processEvents();
 
-    // 1. Strict Version Parity: Wright MDE v4.0.0 (Kernel v4.0.0)
-    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)")) ||
-        win.kernelVersion() != QStringLiteral("4.0.0")) {
+    // 1. Strict Version Parity: Wright MDE v4.1.0 (Kernel v4.1.0)
+    if (!win.windowTitle().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)")) ||
+        win.kernelVersion() != QStringLiteral("4.1.0")) {
         std::cerr << "FAIL F19: version parity mismatch title=" << win.windowTitle().toStdString()
                   << " status=" << win.statusBarText().toStdString() << "\n";
         return 1;
@@ -9632,7 +9632,7 @@ int runM24SwarmQuorumOptimizerGate(const QString& socketPath) {
               << " Optimizer=" << optPlan.regime.toStdString()
               << " dT/dt=" << optPlan.thermalSlopeCPerS.toStdString()
               << " T_pred=" << optPlan.predictedTempC.toStdString()
-              << "C + Wright MDE v4.0.0) OK\n";
+              << "C + Wright MDE v4.1.0) OK\n";
     return 0;
 }
 
@@ -9646,7 +9646,7 @@ int runM25ToM28FrontierMdePqGate(const QString& socketPath) {
         box.root / ".wright" / "ci.json",
         "{\n"
         "  \"name\": \"f20-frontier-ci\",\n"
-        "  \"version\": \"4.0.0\",\n"
+        "  \"version\": \"4.1.0\",\n"
         "  \"default_deploy_dir\": \".wright/releases\",\n"
         "  \"stages\": [\n"
         "    { \"id\": \"prem\", \"phase\": \"VERIFY_PREMISE\", \"depends_on\": [] },\n"
@@ -10405,8 +10405,8 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         std::cerr << "FAIL: could not connect/auto-spawn wright-kerneld at " << win.socketPath().toStdString() << "\n";
         return 1;
     }
-    if (win.kernelVersion() != QStringLiteral("4.0.0")) {
-        std::cerr << "FAIL: expected kernel version 4.0.0, got " << win.kernelVersion().toStdString() << "\n";
+    if (win.kernelVersion() != QStringLiteral("4.1.0")) {
+        std::cerr << "FAIL: expected kernel version 4.1.0, got " << win.kernelVersion().toStdString() << "\n";
         return 1;
     }
 
@@ -10428,7 +10428,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         }
     }
     if (win.statusBar()->height() < win.statusBar()->fontMetrics().height() + 2 ||
-        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.0.0 (Kernel v4.0.0)"))) {
+        !win.statusBarText().contains(QStringLiteral("Wright MDE v4.1.0 (Kernel v4.1.0)"))) {
         std::cerr << "FAIL F9-A5: status bar clipped or version mismatch\n";
         return 1;
     }

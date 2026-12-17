@@ -573,7 +573,7 @@ std::optional<MsgValue> decodeStr(const uint8_t* buf, std::size_t total, std::si
             break;
         case 5:
             if (std::memcmp(cp, "error", 5) == 0) return MsgValue(QStringLiteral("error"));
-            if (std::memcmp(cp, "4.0.0", 5) == 0) return MsgValue(QStringLiteral("4.0.0"));
+            if (std::memcmp(cp, "4.1.0", 5) == 0) return MsgValue(QStringLiteral("4.1.0"));
             break;
         case 6:
             if (std::memcmp(cp, "status", 6) == 0) return MsgValue(QStringLiteral("status"));
@@ -10801,7 +10801,7 @@ int main(int argc, char** argv) {
         }
 
         const PingResult p = client.ping();
-        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("4.0.0") || p.indexedTools <= 100) {
+        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("4.1.0") || p.indexedTools <= 100) {
             std::cerr << "FAIL: ping version mismatch or low tools (version=" << p.version.toStdString() << ")\n";
             return 1;
         }

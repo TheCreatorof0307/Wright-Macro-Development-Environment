@@ -588,7 +588,7 @@ def build_self_bench_fixture() -> MsgMap:
         ("array", [1, "two", None, True, [3, 4]]),
         ("nested", MsgMap([
             ("ok", True),
-            ("version", "4.0.0"),
+            ("version", "4.1.0"),
             ("indexed_tools", 239),
         ])),
     ])

@@ -2107,7 +2107,7 @@ fn dispatch_rpc(
             MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("4.0.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str(env!("CARGO_PKG_VERSION").into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(count)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -15503,7 +15503,7 @@ fn try_dispatch_inline_ping(req: &MsgValue, shared: &SharedKernelContext) -> Opt
             let base = MsgValue::Map(vec![
                 (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                 (MsgValue::Str("status".into()), MsgValue::Str("ok".into())),
-                (MsgValue::Str("version".into()), MsgValue::Str("4.0.0".into())),
+                (MsgValue::Str("version".into()), MsgValue::Str(env!("CARGO_PKG_VERSION").into())),
                 (MsgValue::Str("indexed_tools".into()), MsgValue::Uint(shared.indexed_tools_cached)),
                 (
                     MsgValue::Str("canonical_path_dirs".into()),
@@ -16647,7 +16647,7 @@ mod tests {
         );
         let MsgValue::Map(m) = ping_resp else { panic!("expected map") };
         assert_eq!(map_get(&m, "status"), Some(&MsgValue::Str("ok".into())));
-        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str("4.0.0".into())));
+        assert_eq!(map_get(&m, "version"), Some(&MsgValue::Str(env!("CARGO_PKG_VERSION").into())));
         assert!(as_u64(map_get(&m, "kernel_ns")).is_some());
 
         let neg_resp = rpc_call(
@@ -16960,7 +16960,7 @@ mod tests {
             ]),
         );
         let MsgValue::Map(pa) = ping_a else { panic!("shm ping_a") };
-        assert_eq!(as_str(map_get(&pa, "version")), Some("4.0.0"));
+        assert_eq!(as_str(map_get(&pa, "version")), Some(env!("CARGO_PKG_VERSION")));
 
         // 2. Client B connects while A is live -> gets shm_lease_busy, runs ping over UDS cleanly!
         let mut client_b = UnixStream::connect(&sock_path).unwrap();
@@ -17013,7 +17013,7 @@ mod tests {
             ]),
         );
         let MsgValue::Map(pc) = ping_c else { panic!("shm ping_c") };
-        assert_eq!(as_str(map_get(&pc, "version")), Some("4.0.0"));
+        assert_eq!(as_str(map_get(&pc, "version")), Some(env!("CARGO_PKG_VERSION")));
 
         drop(shm_c);
         drop(client_c);
@@ -17358,7 +17358,7 @@ mod tests {
             let us = t0.elapsed().as_micros() as u64;
             shm_us.push(us);
             let MsgValue::Map(pm) = pr else { panic!("ping map") };
-            assert_eq!(as_str(map_get(&pm, "version")), Some("4.0.0"));
+            assert_eq!(as_str(map_get(&pm, "version")), Some(env!("CARGO_PKG_VERSION")));
         }
         shm_us.sort_unstable();
         let shm_median = shm_us[shm_us.len() / 2];
@@ -20022,7 +20022,7 @@ mod tests {
             let r = send_rpc(&mut c_ping, &ping_req);
             let us = t0.elapsed().as_micros() as u64;
             assert_eq!(map_get(&r, "ok"), Some(&MsgValue::Bool(true)));
-            assert_eq!(as_str(map_get(&r, "version")), Some("4.0.0"));
+            assert_eq!(as_str(map_get(&r, "version")), Some(env!("CARGO_PKG_VERSION")));
             samples_us.push(us);
         }
         samples_us.sort_unstable();
@@ -20964,7 +20964,7 @@ mod tests {
         let (r_ping, _) = dispatch_rpc(&ping_req, &mut st, None);
         let ping_us = t0.elapsed().as_micros() as u64;
         let MsgValue::Map(m_ping) = r_ping else { panic!("expected map") };
-        assert_eq!(as_str(map_get(&m_ping, "version")), Some("4.0.0"));
+        assert_eq!(as_str(map_get(&m_ping, "version")), Some(env!("CARGO_PKG_VERSION")));
         assert!(ping_us < 1000, "Ring 0 ping stalled: {ping_us} us");
 
         let t1 = Instant::now();
@@ -22966,7 +22966,7 @@ print("H4_ALL_CHECKS_PASSED")
             sb.root.join(".wright/ci.json"),
             r#"{
   "name": "frontier-ci",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "default_deploy_dir": ".wright/releases",
   "stages": [
     { "id": "prem", "phase": "VERIFY_PREMISE", "depends_on": [] },
