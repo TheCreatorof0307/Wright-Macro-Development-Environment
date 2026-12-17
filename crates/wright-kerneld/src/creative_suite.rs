@@ -573,6 +573,30 @@ pub(crate) fn j_u32(v: &Json, ctx: &str) -> Result<u32, CreativeError> {
         .map_err(|_| CreativeError::new("INVALID_ARGUMENT", format!("{ctx} out of u32 range")))
 }
 
+pub(crate) fn j_i32(v: &Json, ctx: &str) -> Result<i32, CreativeError> {
+    match v {
+        Json::Int(n) => i32::try_from(*n)
+            .map_err(|_| CreativeError::new("INVALID_ARGUMENT", format!("{ctx} out of i32 range"))),
+        Json::Uint(n) => i32::try_from(*n)
+            .map_err(|_| CreativeError::new("INVALID_ARGUMENT", format!("{ctx} out of i32 range"))),
+        _ => Err(CreativeError::new(
+            "INVALID_ARGUMENT",
+            format!("{ctx} must be an integer"),
+        )),
+    }
+}
+
+pub(crate) fn opt_i32(
+    fields: &[(String, Json)],
+    key: &str,
+    ctx: &str,
+) -> Result<Option<i32>, CreativeError> {
+    match fields.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
+        None => Ok(None),
+        Some(v) => Ok(Some(j_i32(v, &format!("{ctx}.{key}"))?)),
+    }
+}
+
 pub(crate) fn j_bool(v: &Json, ctx: &str) -> Result<bool, CreativeError> {
     match v {
         Json::Bool(b) => Ok(*b),
@@ -708,6 +732,58 @@ impl ClipFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipTransition {
+    None,
+    Fade,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+}
+
+impl ClipTransition {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Fade,
+        Self::SlideLeft,
+        Self::SlideRight,
+        Self::SlideUp,
+        Self::SlideDown,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Fade => "fade",
+            Self::SlideLeft => "slide_left",
+            Self::SlideRight => "slide_right",
+            Self::SlideUp => "slide_up",
+            Self::SlideDown => "slide_down",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, CreativeError> {
+        for t in Self::ALL {
+            if t.as_str() == s {
+                return Ok(t);
+            }
+        }
+        Err(CreativeError::new(
+            "INVALID_ARGUMENT",
+            format!("invalid clip transition `{s}` (expected none|fade|slide_left|slide_right|slide_up|slide_down)"),
+        ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Caption {
+    pub caption_id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Marker {
     pub time_ms: u64,
@@ -727,6 +803,18 @@ pub struct Clip {
     pub opacity_pct: u32,
     pub volume_pct: u32,
     pub filter: ClipFilter,
+    pub brightness: i32,
+    pub contrast: u32,
+    pub saturation: u32,
+    pub gamma_pct: u32,
+    pub hue_deg: i32,
+    pub temperature: i32,
+    pub eq_low_db: i32,
+    pub eq_mid_db: i32,
+    pub eq_high_db: i32,
+    pub compressor: bool,
+    pub transition: ClipTransition,
+    pub transition_ms: u32,
 }
 
 impl Clip {
@@ -799,6 +887,67 @@ impl Clip {
                 format!("{ctx}: video filters are not allowed on audio tracks"),
             ));
         }
+        if !(-100..=100).contains(&self.brightness) {
+            return Err(CreativeError::new("INVALID_ARGUMENT", format!("{ctx}.brightness must be -100..=100")));
+        }
+        if !(0..=200).contains(&self.contrast)
+            || !(0..=200).contains(&self.saturation)
+            || !(50..=200).contains(&self.gamma_pct)
+        {
+            return Err(CreativeError::new(
+                "INVALID_ARGUMENT",
+                format!("{ctx}: contrast/saturation must be 0..=200 and gamma_pct 50..=200"),
+            ));
+        }
+        if !(-180..=180).contains(&self.hue_deg) {
+            return Err(CreativeError::new("INVALID_ARGUMENT", format!("{ctx}.hue_deg must be -180..=180")));
+        }
+        if !(-100..=100).contains(&self.temperature) {
+            return Err(CreativeError::new("INVALID_ARGUMENT", format!("{ctx}.temperature must be -100..=100")));
+        }
+        if !(-24..=24).contains(&self.eq_low_db)
+            || !(-24..=24).contains(&self.eq_mid_db)
+            || !(-24..=24).contains(&self.eq_high_db)
+        {
+            return Err(CreativeError::new(
+                "INVALID_ARGUMENT",
+                format!("{ctx}: audio EQ gains must be -24..=24 dB"),
+            ));
+        }
+        if u64::from(self.transition_ms) > dur {
+            return Err(CreativeError::new(
+                "INVALID_ARGUMENT",
+                format!("{ctx}.transition_ms must not exceed clip duration"),
+            ));
+        }
+        if kind == TrackKind::Audio {
+            if self.transition != ClipTransition::None {
+                return Err(CreativeError::new(
+                    "INVALID_ARGUMENT",
+                    format!("{ctx}: video transitions are not allowed on audio tracks"),
+                ));
+            }
+            if self.brightness != 0
+                || self.contrast != 100
+                || self.saturation != 100
+                || self.gamma_pct != 100
+                || self.hue_deg != 0
+                || self.temperature != 0
+            {
+                return Err(CreativeError::new(
+                    "INVALID_ARGUMENT",
+                    format!("{ctx}: color grading is not allowed on audio tracks"),
+                ));
+            }
+        }
+        if kind == TrackKind::Video
+            && (self.eq_low_db != 0 || self.eq_mid_db != 0 || self.eq_high_db != 0 || self.compressor)
+        {
+            return Err(CreativeError::new(
+                "INVALID_ARGUMENT",
+                format!("{ctx}: audio EQ/compressor are only allowed on audio tracks"),
+            ));
+        }
         Ok(())
     }
 
@@ -815,11 +964,23 @@ impl Clip {
             ("opacity_pct".into(), Json::Uint(u64::from(self.opacity_pct))),
             ("volume_pct".into(), Json::Uint(u64::from(self.volume_pct))),
             ("filter".into(), Json::Str(self.filter.as_str().into())),
+            ("brightness".into(), Json::Int(i64::from(self.brightness))),
+            ("contrast".into(), Json::Uint(u64::from(self.contrast))),
+            ("saturation".into(), Json::Uint(u64::from(self.saturation))),
+            ("gamma_pct".into(), Json::Uint(u64::from(self.gamma_pct))),
+            ("hue_deg".into(), Json::Int(i64::from(self.hue_deg))),
+            ("temperature".into(), Json::Int(i64::from(self.temperature))),
+            ("eq_low_db".into(), Json::Int(i64::from(self.eq_low_db))),
+            ("eq_mid_db".into(), Json::Int(i64::from(self.eq_mid_db))),
+            ("eq_high_db".into(), Json::Int(i64::from(self.eq_high_db))),
+            ("compressor".into(), Json::Bool(self.compressor)),
+            ("transition".into(), Json::Str(self.transition.as_str().into())),
+            ("transition_ms".into(), Json::Uint(u64::from(self.transition_ms))),
         ])
     }
 
     fn from_json(j: &Json, ctx: &str) -> Result<Self, CreativeError> {
-        const KEYS: [&str; 11] = [
+        const KEYS: [&str; 23] = [
             "clip_id",
             "asset_id",
             "label",
@@ -831,9 +992,21 @@ impl Clip {
             "opacity_pct",
             "volume_pct",
             "filter",
+            "brightness",
+            "contrast",
+            "saturation",
+            "gamma_pct",
+            "hue_deg",
+            "temperature",
+            "eq_low_db",
+            "eq_mid_db",
+            "eq_high_db",
+            "compressor",
+            "transition",
+            "transition_ms",
         ];
         let fields = json_obj(j, ctx)?;
-        expect_keys(fields, &KEYS, ctx)?;
+        check_allowed(fields, &KEYS, ctx)?;
         let clip = Self {
             clip_id: j_str(field(fields, "clip_id", ctx)?, &format!("{ctx}.clip_id"))?.to_owned(),
             asset_id: j_str(field(fields, "asset_id", ctx)?, &format!("{ctx}.asset_id"))?.to_owned(),
@@ -870,6 +1043,21 @@ impl Clip {
                 field(fields, "filter", ctx)?,
                 &format!("{ctx}.filter"),
             )?)?,
+            brightness: opt_i32(fields, "brightness", ctx)?.unwrap_or(0),
+            contrast: opt_u32(fields, "contrast", ctx)?.unwrap_or(100),
+            saturation: opt_u32(fields, "saturation", ctx)?.unwrap_or(100),
+            gamma_pct: opt_u32(fields, "gamma_pct", ctx)?.unwrap_or(100),
+            hue_deg: opt_i32(fields, "hue_deg", ctx)?.unwrap_or(0),
+            temperature: opt_i32(fields, "temperature", ctx)?.unwrap_or(0),
+            eq_low_db: opt_i32(fields, "eq_low_db", ctx)?.unwrap_or(0),
+            eq_mid_db: opt_i32(fields, "eq_mid_db", ctx)?.unwrap_or(0),
+            eq_high_db: opt_i32(fields, "eq_high_db", ctx)?.unwrap_or(0),
+            compressor: opt_bool(fields, "compressor", ctx)?.unwrap_or(false),
+            transition: match opt_str(fields, "transition", ctx)? {
+                Some(v) => ClipTransition::parse(v)?,
+                None => ClipTransition::None,
+            },
+            transition_ms: opt_u32(fields, "transition_ms", ctx)?.unwrap_or(0),
         };
         Ok(clip)
     }
@@ -971,6 +1159,7 @@ pub struct ProjectManifest {
     pub sample_rate: u32,
     pub tracks: Vec<Track>,
     pub markers: Vec<Marker>,
+    pub captions: Vec<Caption>,
 }
 
 impl ProjectManifest {
@@ -1014,6 +1203,22 @@ impl ProjectManifest {
                         .collect(),
                 ),
             ),
+            (
+                "captions".into(),
+                Json::Array(
+                    self.captions
+                        .iter()
+                        .map(|c| {
+                            Json::Object(vec![
+                                ("caption_id".into(), Json::Str(c.caption_id.clone())),
+                                ("start_ms".into(), Json::Uint(c.start_ms)),
+                                ("end_ms".into(), Json::Uint(c.end_ms)),
+                                ("text".into(), Json::Str(c.text.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ])
     }
 
@@ -1025,7 +1230,7 @@ impl ProjectManifest {
             ));
         }
         let root = parse_json(text)?;
-        const KEYS: [&str; 12] = [
+        const KEYS: [&str; 13] = [
             "format_version",
             "project_id",
             "name",
@@ -1038,9 +1243,10 @@ impl ProjectManifest {
             "sample_rate",
             "tracks",
             "markers",
+            "captions",
         ];
         let fields = json_obj(&root, "project")?;
-        expect_keys(fields, &KEYS, "project")?;
+        check_allowed(fields, &KEYS, "project")?;
         let tracks_j = match field(fields, "tracks", "project")? {
             Json::Array(items) => items,
             _ => {
@@ -1073,6 +1279,26 @@ impl ProjectManifest {
                 label: j_str(field(mf, "label", &ctx)?, &format!("{ctx}.label"))?.to_owned(),
             });
         }
+        let mut captions = Vec::new();
+        if let Some(caps_j) = opt_field(fields, "captions") {
+            let Json::Array(items) = caps_j else {
+                return Err(CreativeError::new(
+                    "INVALID_ARGUMENT",
+                    "project.captions must be an array",
+                ));
+            };
+            for (i, cj) in items.iter().enumerate() {
+                let ctx = format!("project.captions[{i}]");
+                let cf = json_obj(cj, &ctx)?;
+                expect_keys(cf, &["caption_id", "start_ms", "end_ms", "text"], &ctx)?;
+                captions.push(Caption {
+                    caption_id: j_str(field(cf, "caption_id", &ctx)?, &format!("{ctx}.caption_id"))?.to_owned(),
+                    start_ms: j_u64(field(cf, "start_ms", &ctx)?, &format!("{ctx}.start_ms"))?,
+                    end_ms: j_u64(field(cf, "end_ms", &ctx)?, &format!("{ctx}.end_ms"))?,
+                    text: j_str(field(cf, "text", &ctx)?, &format!("{ctx}.text"))?.to_owned(),
+                });
+            }
+        }
         let manifest = Self {
             format_version: j_u32(
                 field(fields, "format_version", "project")?,
@@ -1099,6 +1325,7 @@ impl ProjectManifest {
             sample_rate: j_u32(field(fields, "sample_rate", "project")?, "project.sample_rate")?,
             tracks,
             markers,
+            captions,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -1198,6 +1425,46 @@ impl ProjectManifest {
                 ));
             }
             prev_marker = marker.time_ms;
+        }
+        if self.captions.len() > 512 {
+            return Err(CreativeError::new(
+                "LIMIT_EXCEEDED",
+                "too many captions (max 512)",
+            ));
+        }
+        let mut prev_caption_end = 0u64;
+        let mut caption_ids = BTreeSet::new();
+        for (i, cap) in self.captions.iter().enumerate() {
+            validate_id(&cap.caption_id, &format!("project.captions[{i}].caption_id"))?;
+            if !caption_ids.insert(cap.caption_id.as_str()) {
+                return Err(CreativeError::new(
+                    "INVALID_ARGUMENT",
+                    format!("duplicate caption_id `{}`", cap.caption_id),
+                ));
+            }
+            if cap.text.is_empty()
+                || cap.text.len() > 256
+                || cap.text.trim().is_empty()
+                || cap.text.chars().any(|c| c.is_control() && c != '\n')
+            {
+                return Err(CreativeError::new(
+                    "INVALID_ARGUMENT",
+                    format!("project.captions[{i}].text must be 1..=256 bytes without control characters"),
+                ));
+            }
+            if cap.start_ms >= cap.end_ms || cap.end_ms > MAX_TIMELINE_MS {
+                return Err(CreativeError::new(
+                    "INVALID_ARGUMENT",
+                    format!("project.captions[{i}] must have start_ms < end_ms within timeline bounds"),
+                ));
+            }
+            if i > 0 && cap.start_ms < prev_caption_end {
+                return Err(CreativeError::new(
+                    "INVALID_ARGUMENT",
+                    "captions must be ordered and must not overlap",
+                ));
+            }
+            prev_caption_end = cap.end_ms;
         }
         Ok(())
     }
@@ -2889,6 +3156,7 @@ pub fn create_project(
         sample_rate,
         tracks: Vec::new(),
         markers: Vec::new(),
+        captions: Vec::new(),
     };
     manifest.validate()?;
     commit_project_snapshot(&root, &manifest)
@@ -3132,6 +3400,18 @@ pub fn apply_project_edit(
                     "opacity_pct",
                     "volume_pct",
                     "filter",
+                    "brightness",
+                    "contrast",
+                    "saturation",
+                    "gamma_pct",
+                    "hue_deg",
+                    "temperature",
+                    "eq_low_db",
+                    "eq_mid_db",
+                    "eq_high_db",
+                    "compressor",
+                    "transition",
+                    "transition_ms",
                 ],
                 "edit",
             )?;
@@ -3177,6 +3457,21 @@ pub fn apply_project_edit(
                 opacity_pct: opt_u32(fields, "opacity_pct", "edit")?.unwrap_or(100),
                 volume_pct: opt_u32(fields, "volume_pct", "edit")?.unwrap_or(100),
                 filter,
+                brightness: opt_i32(fields, "brightness", "edit")?.unwrap_or(0),
+                contrast: opt_u32(fields, "contrast", "edit")?.unwrap_or(100),
+                saturation: opt_u32(fields, "saturation", "edit")?.unwrap_or(100),
+                gamma_pct: opt_u32(fields, "gamma_pct", "edit")?.unwrap_or(100),
+                hue_deg: opt_i32(fields, "hue_deg", "edit")?.unwrap_or(0),
+                temperature: opt_i32(fields, "temperature", "edit")?.unwrap_or(0),
+                eq_low_db: opt_i32(fields, "eq_low_db", "edit")?.unwrap_or(0),
+                eq_mid_db: opt_i32(fields, "eq_mid_db", "edit")?.unwrap_or(0),
+                eq_high_db: opt_i32(fields, "eq_high_db", "edit")?.unwrap_or(0),
+                compressor: opt_bool(fields, "compressor", "edit")?.unwrap_or(false),
+                transition: match opt_str(fields, "transition", "edit")? {
+                    Some(v) => ClipTransition::parse(v)?,
+                    None => ClipTransition::None,
+                },
+                transition_ms: opt_u32(fields, "transition_ms", "edit")?.unwrap_or(0),
             };
             clip.validate(project.tracks[ti].kind, "edit.add_clip")?;
             project.tracks[ti].clips.push(clip);
@@ -3185,12 +3480,16 @@ pub fn apply_project_edit(
         "trim_clip" => {
             check_allowed(
                 fields,
-                &["op", "clip_id", "source_in_ms", "source_out_ms"],
+                &["op", "clip_id", "source_in_ms", "source_out_ms", "timeline_start_ms"],
                 "edit",
             )?;
             let clip_id = j_str(field(fields, "clip_id", "edit")?, "edit.clip_id")?;
             let source_in = j_u64(field(fields, "source_in_ms", "edit")?, "edit.source_in_ms")?;
             let source_out = j_u64(field(fields, "source_out_ms", "edit")?, "edit.source_out_ms")?;
+            let new_start = match opt_field(fields, "timeline_start_ms") {
+                Some(v) => Some(j_u64(v, "edit.timeline_start_ms")?),
+                None => None,
+            };
             let (ti, ci) = find_clip_indices(&project, clip_id)?;
             if project.tracks[ti].locked {
                 return Err(CreativeError::new("POLICY_BLOCKED", "track is locked"));
@@ -3200,6 +3499,9 @@ pub fn apply_project_edit(
                 let clip = &mut project.tracks[ti].clips[ci];
                 clip.source_in_ms = source_in;
                 clip.source_out_ms = source_out;
+                if let Some(start) = new_start {
+                    clip.timeline_start_ms = start;
+                }
                 let dur = clip.source_duration_ms();
                 if u64::from(clip.fade_in_ms) > dur {
                     clip.fade_in_ms = dur.min(u64::from(u32::MAX)) as u32;
@@ -3340,6 +3642,18 @@ pub fn apply_project_edit(
                     "opacity_pct",
                     "volume_pct",
                     "filter",
+                    "brightness",
+                    "contrast",
+                    "saturation",
+                    "gamma_pct",
+                    "hue_deg",
+                    "temperature",
+                    "eq_low_db",
+                    "eq_mid_db",
+                    "eq_high_db",
+                    "compressor",
+                    "transition",
+                    "transition_ms",
                 ],
                 "edit",
             )?;
@@ -3368,6 +3682,42 @@ pub fn apply_project_edit(
             if let Some(f) = opt_str(fields, "filter", "edit")? {
                 clip.filter = ClipFilter::parse(f)?;
             }
+            if let Some(v) = opt_i32(fields, "brightness", "edit")? {
+                clip.brightness = v;
+            }
+            if let Some(v) = opt_u32(fields, "contrast", "edit")? {
+                clip.contrast = v;
+            }
+            if let Some(v) = opt_u32(fields, "saturation", "edit")? {
+                clip.saturation = v;
+            }
+            if let Some(v) = opt_u32(fields, "gamma_pct", "edit")? {
+                clip.gamma_pct = v;
+            }
+            if let Some(v) = opt_i32(fields, "hue_deg", "edit")? {
+                clip.hue_deg = v;
+            }
+            if let Some(v) = opt_i32(fields, "temperature", "edit")? {
+                clip.temperature = v;
+            }
+            if let Some(v) = opt_i32(fields, "eq_low_db", "edit")? {
+                clip.eq_low_db = v;
+            }
+            if let Some(v) = opt_i32(fields, "eq_mid_db", "edit")? {
+                clip.eq_mid_db = v;
+            }
+            if let Some(v) = opt_i32(fields, "eq_high_db", "edit")? {
+                clip.eq_high_db = v;
+            }
+            if let Some(v) = opt_bool(fields, "compressor", "edit")? {
+                clip.compressor = v;
+            }
+            if let Some(v) = opt_str(fields, "transition", "edit")? {
+                clip.transition = ClipTransition::parse(v)?;
+            }
+            if let Some(v) = opt_u32(fields, "transition_ms", "edit")? {
+                clip.transition_ms = v;
+            }
             clip.validate(kind, "edit.set_clip")?;
         }
         "rename_project" => {
@@ -3386,6 +3736,80 @@ pub fn apply_project_edit(
             }
             project.markers.push(Marker { time_ms, label });
             project.markers.sort_by_key(|m| m.time_ms);
+        }
+        "remove_marker" => {
+            check_allowed(fields, &["op", "time_ms", "label"], "edit")?;
+            let time_ms = j_u64(field(fields, "time_ms", "edit")?, "edit.time_ms")?;
+            let label = opt_str(fields, "label", "edit")?;
+            let before = project.markers.len();
+            project.markers.retain(|m| {
+                !(m.time_ms == time_ms && label.is_none_or(|l| l == m.label))
+            });
+            if project.markers.len() == before {
+                return Err(CreativeError::new("NOT_FOUND", "marker not found"));
+            }
+        }
+        "add_caption" => {
+            check_allowed(
+                fields,
+                &["op", "caption_id", "start_ms", "end_ms", "text"],
+                "edit",
+            )?;
+            let start_ms = j_u64(field(fields, "start_ms", "edit")?, "edit.start_ms")?;
+            let end_ms = j_u64(field(fields, "end_ms", "edit")?, "edit.end_ms")?;
+            let text = j_str(field(fields, "text", "edit")?, "edit.text")?.to_owned();
+            if project.captions.len() >= 512 {
+                return Err(CreativeError::new("LIMIT_EXCEEDED", "caption limit reached (512)"));
+            }
+            let caption_id = match opt_str(fields, "caption_id", "edit")? {
+                Some(v) => v.to_owned(),
+                None => next_numbered_id(
+                    project.captions.iter().map(|c| c.caption_id.as_str()),
+                    "cap-",
+                )?,
+            };
+            let caption = Caption { caption_id, start_ms, end_ms, text };
+            // Validate in-place ordering without mutating on failure.
+            let mut probe = project.clone();
+            probe.captions.push(caption.clone());
+            probe.captions.sort_by_key(|c| c.start_ms);
+            probe.validate()?;
+            project.captions = probe.captions;
+        }
+        "set_caption" => {
+            check_allowed(
+                fields,
+                &["op", "caption_id", "start_ms", "end_ms", "text"],
+                "edit",
+            )?;
+            let caption_id = j_str(field(fields, "caption_id", "edit")?, "edit.caption_id")?;
+            let idx = project
+                .captions
+                .iter()
+                .position(|c| c.caption_id == caption_id)
+                .ok_or_else(|| CreativeError::new("NOT_FOUND", format!("unknown caption `{caption_id}`")))?;
+            let mut probe = project.clone();
+            if let Some(v) = opt_field(fields, "start_ms") {
+                probe.captions[idx].start_ms = j_u64(v, "edit.start_ms")?;
+            }
+            if let Some(v) = opt_field(fields, "end_ms") {
+                probe.captions[idx].end_ms = j_u64(v, "edit.end_ms")?;
+            }
+            if let Some(v) = opt_str(fields, "text", "edit")? {
+                probe.captions[idx].text = v.to_owned();
+            }
+            probe.captions.sort_by_key(|c| c.start_ms);
+            probe.validate()?;
+            project.captions = probe.captions;
+        }
+        "remove_caption" => {
+            check_allowed(fields, &["op", "caption_id"], "edit")?;
+            let caption_id = j_str(field(fields, "caption_id", "edit")?, "edit.caption_id")?;
+            let before = project.captions.len();
+            project.captions.retain(|c| c.caption_id != caption_id);
+            if project.captions.len() == before {
+                return Err(CreativeError::new("NOT_FOUND", format!("unknown caption `{caption_id}`")));
+            }
         }
         other => {
             return Err(CreativeError::new(
@@ -3916,12 +4340,41 @@ fn preset_dimensions(project: &ProjectManifest, preset: RenderPreset) -> (u32, u
     }
 }
 
+struct TempPathGuard(PathBuf);
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn srt_timestamp(ms: u64) -> String {
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1000;
+    let milli = ms % 1000;
+    format!("{h:02}:{m:02}:{s:02},{milli:03}")
+}
+
+fn escape_ffmpeg_filter_value(value: &str) -> String {
+    let mut out = String::from("'");
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '\'' | ':' | ',' | '[' | ']' | ';') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
+}
+
 fn build_render_filtergraph(
     project: &ProjectManifest,
     asset_inputs: &BTreeMap<String, usize>,
     render_w: u32,
     render_h: u32,
     duration_ms: u64,
+    caption_filter: Option<&str>,
 ) -> Result<String, CreativeError> {
     let dur = secs3(duration_ms);
     let sr = project.sample_rate;
@@ -3956,16 +4409,46 @@ fn build_render_filtergraph(
                 chain.push(',');
                 chain.push_str(filter);
             }
+            if clip.brightness != 0
+                || clip.contrast != 100
+                || clip.saturation != 100
+                || clip.gamma_pct != 100
+            {
+                chain.push_str(&format!(
+                    ",eq=brightness={:.3}:contrast={:.3}:saturation={:.3}:gamma={:.3}",
+                    clip.brightness as f64 / 100.0,
+                    clip.contrast as f64 / 100.0,
+                    clip.saturation as f64 / 100.0,
+                    clip.gamma_pct as f64 / 100.0
+                ));
+            }
+            if clip.hue_deg != 0 {
+                chain.push_str(&format!(",hue=h={}", clip.hue_deg));
+            }
+            if clip.temperature != 0 {
+                let t = clip.temperature as f64 / 100.0;
+                chain.push_str(&format!(
+                    ",colorbalance=rs={:.3}:gs={:.3}:bs={:.3}",
+                    t * 0.5,
+                    t * 0.15,
+                    -t * 0.5
+                ));
+            }
             if clip.opacity_pct < 100 {
                 chain.push_str(&format!(
                     ",colorchannelmixer=aa={:.3}",
                     clip.opacity_pct as f64 / 100.0
                 ));
             }
-            if clip.fade_in_ms > 0 {
+            let fade_in_ms = if clip.transition == ClipTransition::Fade {
+                clip.fade_in_ms.max(clip.transition_ms)
+            } else {
+                clip.fade_in_ms
+            };
+            if fade_in_ms > 0 {
                 chain.push_str(&format!(
                     ",fade=t=in:st=0:d={}:alpha=1",
-                    secs3(u64::from(clip.fade_in_ms))
+                    secs3(u64::from(fade_in_ms))
                 ));
             }
             if clip.fade_out_ms > 0 {
@@ -3992,13 +4475,42 @@ fn build_render_filtergraph(
             chain.push_str(&format!("[{clip_label}];"));
             graph.push_str(&chain);
             let next = format!("vx{ti}_{ci}");
+            let start_s = secs3(clip.timeline_start_ms);
+            let tr_s = secs3(u64::from(clip.transition_ms));
+            let (ox, oy) = if clip.transition_ms > 0 {
+                match clip.transition {
+                    ClipTransition::SlideLeft => (
+                        format!("if(lt(t,{start_s}+{tr_s}),-w*(1-(t-{start_s})/{tr_s}),0)"),
+                        "0".to_string(),
+                    ),
+                    ClipTransition::SlideRight => (
+                        format!("if(lt(t,{start_s}+{tr_s}),w*(1-(t-{start_s})/{tr_s}),0)"),
+                        "0".to_string(),
+                    ),
+                    ClipTransition::SlideUp => (
+                        "0".to_string(),
+                        format!("if(lt(t,{start_s}+{tr_s}),-h*(1-(t-{start_s})/{tr_s}),0)"),
+                    ),
+                    ClipTransition::SlideDown => (
+                        "0".to_string(),
+                        format!("if(lt(t,{start_s}+{tr_s}),h*(1-(t-{start_s})/{tr_s}),0)"),
+                    ),
+                    ClipTransition::None | ClipTransition::Fade => ("0".to_string(), "0".to_string()),
+                }
+            } else {
+                ("0".to_string(), "0".to_string())
+            };
             graph.push_str(&format!(
-                "[{vcur}][{clip_label}]overlay=x=0:y=0:format=auto:eof_action=pass:shortest=0[{next}];"
+                "[{vcur}][{clip_label}]overlay=x='{ox}':y='{oy}':format=auto:eof_action=pass:shortest=0[{next}];"
             ));
             vcur = next;
         }
     }
-    graph.push_str(&format!("[{vcur}]null[vout];"));
+    if let Some(filter) = caption_filter {
+        graph.push_str(&format!("[{vcur}]{filter}[vout];"));
+    } else {
+        graph.push_str(&format!("[{vcur}]null[vout];"));
+    }
 
     let mut audio_labels: Vec<String> = vec!["basea".to_string()];
     for (ti, track) in project.tracks.iter().enumerate() {
@@ -4032,6 +4544,18 @@ fn build_render_filtergraph(
                     secs3(st_ms),
                     secs3(u64::from(clip.fade_out_ms))
                 ));
+            }
+            if clip.eq_low_db != 0 {
+                chain.push_str(&format!(",equalizer=f=100:t=q:w=1:g={}", clip.eq_low_db));
+            }
+            if clip.eq_mid_db != 0 {
+                chain.push_str(&format!(",equalizer=f=1000:t=q:w=1:g={}", clip.eq_mid_db));
+            }
+            if clip.eq_high_db != 0 {
+                chain.push_str(&format!(",equalizer=f=10000:t=q:w=1:g={}", clip.eq_high_db));
+            }
+            if clip.compressor {
+                chain.push_str(",acompressor=threshold=-18dB:ratio=4:attack=5:release=80");
             }
             if clip.timeline_start_ms > 0 {
                 chain.push_str(&format!(
@@ -4102,12 +4626,53 @@ pub fn render_project(
     for (i, asset_id) in asset_paths.keys().enumerate() {
         asset_inputs.insert(asset_id.clone(), 2 + i);
     }
+    let renders_dir = creative_dir(&root, Some("renders"))?;
+    let _caption_guard = if project.captions.is_empty() {
+        None
+    } else {
+        let path = renders_dir.join(format!(
+            ".captions-{}-{}.srt",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut srt = String::new();
+        for (i, cap) in project.captions.iter().enumerate() {
+            srt.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                i + 1,
+                srt_timestamp(cap.start_ms),
+                srt_timestamp(cap.end_ms),
+                cap.text
+            ));
+        }
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(PRIVATE_FILE_MODE)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map_err(|e| CreativeError::new("IO_ERROR", format!("create caption temp: {e}")))?;
+            f.write_all(srt.as_bytes())
+                .and_then(|_| f.sync_all())
+                .map_err(|e| CreativeError::new("IO_ERROR", format!("write caption temp: {e}")))?;
+        }
+        Some(TempPathGuard(path))
+    };
+    let caption_filter = _caption_guard.as_ref().map(|guard| {
+        format!(
+            "subtitles=filename={}:force_style='FontName=DejaVu Sans,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=1,Shadow=0'",
+            escape_ffmpeg_filter_value(&guard.0.to_string_lossy())
+        )
+    });
     let graph = build_render_filtergraph(
         &project,
         &asset_inputs,
         render_w,
         render_h,
         duration_ms,
+        caption_filter.as_deref(),
     )?;
     let fps_arg = format!("{}/{}", project.fps_num, project.fps_den);
     let dur_secs = secs3(duration_ms);
@@ -4143,7 +4708,6 @@ pub fn render_project(
             path.to_string_lossy().into_owned(),
         ]);
     }
-    let renders_dir = creative_dir(&root, Some("renders"))?;
     let temp = renders_dir.join(format!(
         ".render-{}-{}.mp4",
         std::process::id(),
@@ -4528,6 +5092,7 @@ mod tests {
             sample_rate: 48_000,
             tracks: Vec::new(),
             markers: vec![],
+            captions: vec![],
         };
         manifest.validate().expect("valid manifest");
         let json = manifest.canonical_json();
@@ -4923,4 +5488,89 @@ mod tests {
         assert_eq!(rippled.tracks[0].clips[0].source_out_ms, 300);
         assert_eq!(rippled.duration_ms(), 500);
     }
+
+    #[test]
+    fn full_scale_grade_transition_captions_markers_and_audio_dsp() {
+        let root = scratch();
+        initialize_creative_suite_store(&root).expect("provision");
+        let fixture = fixture_mp4(&root, "full.mp4");
+        let asset = ingest_media(&root, &fixture).expect("ingest");
+        let (project, _, _) =
+            create_project(&root, "Full Scale", 320, 180, 24, 1, 48_000).expect("create");
+        let pid = project.project_id;
+        edit_json(&root, &pid, r#"{"op":"add_track","kind":"video","name":"V1"}"#).expect("vtrack");
+        edit_json(&root, &pid, r#"{"op":"add_track","kind":"audio","name":"A1"}"#).expect("atrack");
+        edit_json(
+            &root,
+            &pid,
+            &format!(
+                r#"{{"op":"add_clip","track_id":"trk-0001","asset_id":"{}","timeline_start_ms":0,"source_in_ms":0,"source_out_ms":800,"filter":"cinematic","brightness":10,"contrast":115,"saturation":120,"gamma_pct":105,"hue_deg":12,"temperature":20,"transition":"slide_left","transition_ms":150}}"#,
+                asset.asset_id
+            ),
+        )
+        .expect("add graded video clip");
+        edit_json(
+            &root,
+            &pid,
+            &format!(
+                r#"{{"op":"add_clip","track_id":"trk-0002","asset_id":"{}","timeline_start_ms":0,"source_in_ms":0,"source_out_ms":800,"volume_pct":90,"fade_in_ms":50,"fade_out_ms":50,"eq_low_db":3,"eq_mid_db":-2,"eq_high_db":2,"compressor":true}}"#,
+                asset.asset_id
+            ),
+        )
+        .expect("add processed audio clip");
+        edit_json(&root, &pid, r#"{"op":"add_marker","time_ms":200,"label":"Beat"}"#)
+            .expect("add marker");
+        edit_json(
+            &root,
+            &pid,
+            r#"{"op":"add_caption","start_ms":100,"end_ms":700,"text":"Frontier Caption Test"}"#,
+        )
+        .expect("add caption");
+        let (edited, _, _) = edit_json(
+            &root,
+            &pid,
+            r#"{"op":"set_clip","clip_id":"clip-0001","filter":"high_contrast","brightness":-5,"contrast":90,"saturation":80,"gamma_pct":95,"hue_deg":-10,"temperature":-15,"transition":"fade","transition_ms":100}"#,
+        )
+        .expect("update grade and transition");
+        let vclip = &edited.tracks[0].clips[0];
+        assert_eq!(vclip.brightness, -5);
+        assert_eq!(vclip.transition, ClipTransition::Fade);
+        assert_eq!(edited.markers.len(), 1);
+        assert_eq!(edited.captions.len(), 1);
+        assert_eq!(edited.captions[0].text, "Frontier Caption Test");
+        let (trimmed, _, _) = edit_json(
+            &root,
+            &pid,
+            r#"{"op":"trim_clip","clip_id":"clip-0001","timeline_start_ms":50,"source_in_ms":50,"source_out_ms":650}"#,
+        )
+        .expect("left trim + start move");
+        assert_eq!(trimmed.tracks[0].clips[0].timeline_start_ms, 50);
+        assert_eq!(trimmed.tracks[0].clips[0].source_in_ms, 50);
+        let (slide_again, _, _) = edit_json(
+            &root,
+            &pid,
+            r#"{"op":"set_clip","clip_id":"clip-0001","transition":"slide_left","transition_ms":150}"#,
+        )
+        .expect("slide transition");
+        assert_eq!(slide_again.tracks[0].clips[0].transition, ClipTransition::SlideLeft);
+        let receipt = render_project(&root, &pid, "preview").expect("render graded + captioned");
+        let rendered = render_receipt_file_path(&root, &receipt).expect("render path");
+        let probe = probe_media_with_ffprobe(&rendered).expect("probe render");
+        assert!(probe.has_video && probe.has_audio);
+        let verified = verify_render(&root, receipt.seq).expect("verify render");
+        assert!(verified.exists && verified.hash_matches && verified.size_matches);
+        edit_json(
+            &root,
+            &pid,
+            r#"{"op":"set_caption","caption_id":"cap-0001","text":"Updated Frontier Caption"}"#,
+        )
+        .expect("update caption");
+        edit_json(&root, &pid, r#"{"op":"remove_marker","time_ms":200}"#).expect("remove marker");
+        edit_json(&root, &pid, r#"{"op":"remove_caption","caption_id":"cap-0001"}"#)
+            .expect("remove caption");
+        let (final_manifest, _, _) = load_project(&root, &pid).expect("load final");
+        assert!(final_manifest.markers.is_empty());
+        assert!(final_manifest.captions.is_empty());
+    }
+
 }

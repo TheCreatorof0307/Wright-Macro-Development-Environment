@@ -277,21 +277,35 @@ daemon (`lib.rs` declares them all).
 
 ## Frontier studios and assurance cores
 
-### Creative Studio (P4)
+### Creative Studio (full-scale local NLE)
 
-`ui/src/wright_creative_panel.cpp` + `crates/wright-kerneld/src/creative_suite.rs`.
+`ui/src/wright_creative_panel.{hpp,cpp}` + `crates/wright-kerneld/src/creative_suite.rs`.
 
-- Media ingest with content-addressed asset metadata (ffprobe/ffmpeg),
-  bounded metadata inspection, and explicit `creative_media_*` RPCs.
-- Multi-track timeline editing (`creative_project_*`): video/audio tracks,
-  add/move/split/delete clips, ripple delete, clip fades, opacity, volume,
-  filter selection (`none`, `grayscale`, `sepia`, `invert`, `blur`), undo/redo.
-- Audio tab: waveform peaks derivation, trim/fade/normalize processing and
-  output playback.
-- Image tab: source preview and deterministic effects (`grayscale`, `sepia`,
-  `invert`, `blur`, `resize`) with bounded dimensions.
-- Render tab: preview/draft/final presets, sealed render receipts, and
-  hash/size/on-disk verification through `creative_render_verify`.
+- **Media ingest and derivation:** content-addressed ingestion for video/audio
+  (`mp4`, `mov`, `mkv`, `webm`, `avi`, `m4v`, `mp3`, `wav`, `flac`, `ogg`,
+  `m4a`, `aac`, `opus`), ffprobe metadata, thumbnail/proxy generation, and
+  FFmpeg waveform peak extraction.
+- **Timeline editing:** video/audio tracks; add/move/split/delete clips;
+  ripple delete; left/right trim handles and drag-to-move clips directly on
+  the timeline; click-to-seek playhead; undo/redo snapshots; markers on the
+  timeline ruler.
+- **Clip transitions and grades:** fade and directional slide transitions
+  (`slide_left`, `slide_right`, `slide_up`, `slide_down`); per-clip filter
+  rack (`none`, `grayscale`, `sepia`, `invert`, `high_contrast`, `cinematic`,
+  `blur`); color grading for brightness, contrast, saturation, gamma, hue and
+  temperature; opacity, fades and volume controls.
+- **Audio DSP:** per-clip 3-band EQ (low/mid/high dB), compressor, fades,
+  volume; audio processing tab for trim/fades/normalize; output formats
+  `wav`, `mp3`, `flac`; playback of processed output.
+- **Captions/subtitles:** timestamped caption CRUD with overlap/order
+  validation, burned into renders through FFmpeg/libass `subtitles` with
+  bounded temp SRT and deterministic cleanup.
+- **Preview and render:** `Preview Timeline` renders a low-resolution
+  composite preview and plays it; `Render & Seal Receipt` supports
+  `preview`/`balanced`/`high` presets (H.264/AAC, CPU-only two-thread bounded
+  graph) with content-addressed output and sealed receipt verification.
+- **Image tab:** ImageMagick effects (`grayscale`, `sepia`, `invert`, `blur`,
+  `resize`) with preview and bounded dimensions.
 
 ### 3D CAD Studio (P4)
 

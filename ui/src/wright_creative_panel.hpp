@@ -85,6 +85,18 @@ struct CreativeClipInfo {
     uint64_t fadeOutMs{0};
     uint32_t opacityPct{100};
     uint32_t volumePct{100};
+    int brightness{0};
+    uint32_t contrast{100};
+    uint32_t saturation{100};
+    uint32_t gammaPct{100};
+    int hueDeg{0};
+    int temperature{0};
+    int eqLowDb{0};
+    int eqMidDb{0};
+    int eqHighDb{0};
+    bool compressor{false};
+    QString transition;
+    uint32_t transitionMs{0};
 
     [[nodiscard]] uint64_t durationMs() const {
         return sourceOutMs > sourceInMs ? sourceOutMs - sourceInMs : 0;
@@ -112,6 +124,18 @@ struct CreativeProjectInfo {
     uint64_t durationMs{0};
     uint32_t trackCount{0};
     uint32_t clipCount{0};
+};
+
+struct CreativeMarkerInfo {
+    uint64_t timeMs{0};
+    QString label;
+};
+
+struct CreativeCaptionInfo {
+    QString captionId;
+    uint64_t startMs{0};
+    uint64_t endMs{0};
+    QString text;
 };
 
 struct CreativeRenderInfo {
@@ -190,6 +214,7 @@ private:
     void populateMediaTable();
     void populateAudioAssetCombo();
     void populateRendersTable();
+    void populateCaptionsTable();
     void updateAssetMeta();
     void updateTimelineUi();
     void updatePlayheadLabel();
@@ -208,12 +233,18 @@ private:
     void undoProject();
     void redoProject();
     void renderExport();
+    void previewTimeline();
+    void renderWithPreset(const QString& preset, bool jumpToRenders, const QString& successPrefix);
     void applyClipInspector();
+    void addMarker();
+    void addCaption();
+    void deleteSelectedCaption();
     void runApplyOp(const QJsonObject& op, std::function<void(bool)> onDone);
     void runApplyChain(const std::vector<QJsonObject>& ops,
                        std::size_t index,
                        const QString& successMessage);
     void handleTimelineClick(const QString& clipId, uint64_t seekMs);
+    void handleTimelineEdit(const QString& clipId, const QString& kind, uint64_t a, uint64_t b);
 
     void fetchWaveform();
     void processAudio();
@@ -260,6 +291,8 @@ private:
     QString selectedAssetId_;
     std::vector<CreativeProjectInfo> projects_;
     std::vector<CreativeRenderInfo> renders_;
+    std::vector<CreativeMarkerInfo> markers_;
+    std::vector<CreativeCaptionInfo> captions_;
     uint64_t selectedRenderSeq_{0};
 
     QString projectId_;
@@ -303,6 +336,7 @@ private:
     QPushButton* videoSaveBtn_{nullptr};
     QComboBox* renderPresetCombo_{nullptr};
     QPushButton* renderBtn_{nullptr};
+    QPushButton* previewTimelineBtn_{nullptr};
 
     QTableWidget* mediaTable_{nullptr};
     QPushButton* importBtn_{nullptr};
@@ -327,12 +361,27 @@ private:
     QSpinBox* clipOpacitySpin_{nullptr};
     QSpinBox* clipVolumeSpin_{nullptr};
     QComboBox* clipFilterCombo_{nullptr};
+    QSpinBox* clipBrightnessSpin_{nullptr};
+    QSpinBox* clipContrastSpin_{nullptr};
+    QSpinBox* clipSaturationSpin_{nullptr};
+    QSpinBox* clipGammaSpin_{nullptr};
+    QSpinBox* clipHueSpin_{nullptr};
+    QSpinBox* clipTemperatureSpin_{nullptr};
+    QComboBox* clipTransitionCombo_{nullptr};
+    QSpinBox* clipTransitionMsSpin_{nullptr};
+    QSpinBox* clipEqLowSpin_{nullptr};
+    QSpinBox* clipEqMidSpin_{nullptr};
+    QSpinBox* clipEqHighSpin_{nullptr};
+    QCheckBox* clipCompressorCheck_{nullptr};
     QPushButton* clipApplyBtn_{nullptr};
 
     CreativeTimelineWidget* timelineWidget_{nullptr};
     QScrollArea* timelineScroll_{nullptr};
     QCheckBox* rippleCheck_{nullptr};
     QLabel* timelineInfoLabel_{nullptr};
+    QSpinBox* markerTimeSpin_{nullptr};
+    QLineEdit* markerLabelEdit_{nullptr};
+    QPushButton* addMarkerBtn_{nullptr};
 
     QComboBox* audioAssetCombo_{nullptr};
     QLabel* audioAssetInfoLabel_{nullptr};
@@ -367,6 +416,13 @@ private:
     QPushButton* rendersVerifyBtn_{nullptr};
     QPushButton* rendersPlayBtn_{nullptr};
     QLabel* rendersVerifyLabel_{nullptr};
+
+    QTableWidget* captionsTable_{nullptr};
+    QSpinBox* captionStartSpin_{nullptr};
+    QSpinBox* captionEndSpin_{nullptr};
+    QLineEdit* captionTextEdit_{nullptr};
+    QPushButton* addCaptionBtn_{nullptr};
+    QPushButton* deleteCaptionBtn_{nullptr};
 
 #if defined(WRIGHT_HAS_QT_MULTIMEDIA)
     QMediaPlayer* player_{nullptr};

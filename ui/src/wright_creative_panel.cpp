@@ -153,9 +153,20 @@ public:
         update();
     }
 
+    void setMarkers(const std::vector<CreativeMarkerInfo>& markers)
+    {
+        markers_ = markers;
+        update();
+    }
+
     void setClickHandler(std::function<void(const QString&, uint64_t)> handler)
     {
         clickHandler_ = std::move(handler);
+    }
+
+    void setEditHandler(std::function<void(const QString&, const QString&, uint64_t, uint64_t)> handler)
+    {
+        editHandler_ = std::move(handler);
     }
 
 protected:
@@ -193,8 +204,17 @@ protected:
             const QRect lane(trackRect.left() + labelWidth, y + 4, contentWidth, rowHeight - 11);
             painter.fillRect(lane, QColor(10, 14, 24, 190));
             for (const auto& clip : track.clips) {
-                const int x0 = timeToX(clip.timelineStartMs);
-                const int x1 = timeToX(clip.timelineEndMs());
+                uint64_t start = clip.timelineStartMs;
+                uint64_t srcIn = clip.sourceInMs;
+                uint64_t srcOut = clip.sourceOutMs;
+                if (dragMode_ != DragMode::None && clip.clipId == dragClipId_) {
+                    start = previewStartMs_;
+                    srcIn = previewInMs_;
+                    srcOut = previewOutMs_;
+                }
+                const uint64_t end = start + std::max<uint64_t>(srcOut > srcIn ? srcOut - srcIn : 0, 1);
+                const int x0 = timeToX(start);
+                const int x1 = timeToX(end);
                 QRect clipRect(x0, lane.top() + 2, std::max(4, x1 - x0), lane.height() - 4);
                 if (clipRect.right() > lane.right()) clipRect.setRight(lane.right());
                 const QColor base = clip.trackKind == QLatin1String("audio")
@@ -202,11 +222,28 @@ protected:
                 painter.fillRect(clipRect, clip.clipId == selectedClipId_ ? base.lighter(140) : base);
                 painter.setPen(QPen(QColor(230, 238, 252), 1));
                 painter.drawRect(clipRect);
+                if (clip.trackKind != QLatin1String("audio")) {
+                    const int trPx = clip.transition == QLatin1String("none") || clip.transition.isEmpty() ? 0
+                        : std::min(clipRect.width(), static_cast<int>(clip.transitionMs * contentWidth / std::max<uint64_t>(durationMs_, 1)));
+                    if (trPx > 2) {
+                        painter.fillRect(QRect(clipRect.left(), clipRect.top(), trPx, clipRect.height()),
+                                         QColor(255, 190, 92, 80));
+                    }
+                }
                 painter.setPen(QColor(240, 246, 255));
                 painter.drawText(clipRect.adjusted(4, 0, -2, 0), Qt::AlignVCenter | Qt::AlignLeft,
                                  clip.label.isEmpty() ? clip.clipId : clip.label);
             }
         }
+
+        for (const auto& marker : markers_) {
+            const int mx = timeToX(marker.timeMs);
+            painter.setPen(QPen(QColor(255, 170, 80, 190), 1, Qt::DashLine));
+            painter.drawLine(mx, area.top() + 4, mx, area.bottom() - 16);
+            painter.setPen(QColor(255, 200, 125));
+            painter.drawText(mx + 3, area.top() + 12, marker.label.left(12));
+        }
+
         painter.setPen(QPen(QColor(255, 190, 92), 2));
         const int playX = timeToX(playheadMs_);
         painter.drawLine(playX, area.top() + 4, playX, area.bottom() - 4);
@@ -226,7 +263,7 @@ protected:
 
     void mousePressEvent(QMouseEvent* event) override
     {
-        if (event->button() != Qt::LeftButton || !clickHandler_) {
+        if (event->button() != Qt::LeftButton) {
             QWidget::mousePressEvent(event);
             return;
         }
@@ -234,30 +271,121 @@ protected:
         const int rowHeight = 42;
         const int labelWidth = 120;
         const int contentWidth = std::max(10, area.width() - labelWidth - 8);
-        const int row = (event->position().toPoint().y() - area.top() - 4) / rowHeight;
+        const QPoint pos = event->position().toPoint();
+        const int row = (pos.y() - area.top() - 4) / rowHeight;
         if (row < 0 || row >= static_cast<int>(tracks_.size())) return;
-        const int x = event->position().toPoint().x();
+        const int x = pos.x();
         const int laneLeft = area.left() + 4 + labelWidth;
         if (x < laneLeft) return;
         const double ratio = std::clamp(
             static_cast<double>(x - laneLeft) / static_cast<double>(contentWidth), 0.0, 1.0);
         const uint64_t seekMs = static_cast<uint64_t>(ratio * static_cast<double>(durationMs_));
         const auto& track = tracks_[static_cast<std::size_t>(row)];
-        for (const auto& clip : track.clips) {
-            if (seekMs >= clip.timelineStartMs && seekMs <= clip.timelineEndMs()) {
-                clickHandler_(clip.clipId, seekMs);
-                return;
+        const int laneTop = area.top() + 4 + row * rowHeight + 4;
+        const int laneBottom = laneTop + rowHeight - 11;
+        if (pos.y() >= laneTop && pos.y() <= laneBottom) {
+            for (const auto& clip : track.clips) {
+                const int x0 = laneLeft + static_cast<int>(static_cast<double>(clip.timelineStartMs) / static_cast<double>(durationMs_) * contentWidth);
+                const uint64_t endMs = clip.timelineEndMs();
+                const int x1 = laneLeft + static_cast<int>(static_cast<double>(endMs) / static_cast<double>(durationMs_) * contentWidth);
+                if (x >= x0 - 3 && x <= std::max(x1, x0 + 4) + 3) {
+                    if (clickHandler_) clickHandler_(clip.clipId, seekMs);
+                    dragClipId_ = clip.clipId;
+                    dragOrigStart_ = clip.timelineStartMs;
+                    dragOrigIn_ = clip.sourceInMs;
+                    dragOrigOut_ = clip.sourceOutMs;
+                    previewStartMs_ = dragOrigStart_;
+                    previewInMs_ = dragOrigIn_;
+                    previewOutMs_ = dragOrigOut_;
+                    dragPressX_ = static_cast<double>(x);
+                    dragMoved_ = false;
+                    if (x <= x0 + 8) dragMode_ = DragMode::TrimLeft;
+                    else if (x >= x1 - 8) dragMode_ = DragMode::TrimRight;
+                    else dragMode_ = DragMode::Move;
+                    update();
+                    return;
+                }
             }
         }
-        clickHandler_(QString(), seekMs);
+        if (clickHandler_) clickHandler_(QString(), seekMs);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (dragMode_ == DragMode::None) return;
+        const QRect area = rect().adjusted(8, 8, -8, -8);
+        const int contentWidth = std::max(10, area.width() - 120 - 8);
+        const double pixelsPerMs = static_cast<double>(contentWidth) / static_cast<double>(durationMs_);
+        const double dx = event->position().toPoint().x() - dragPressX_;
+        if (std::abs(dx) > 2.0) dragMoved_ = true;
+        const int64_t deltaMs = static_cast<int64_t>(std::llround(dx / pixelsPerMs));
+        constexpr int64_t kMaxTimelineMs = 24LL * 60 * 60 * 1000;
+        if (dragMode_ == DragMode::Move) {
+            int64_t ns = static_cast<int64_t>(dragOrigStart_) + deltaMs;
+            ns = std::max<int64_t>(0, std::min<int64_t>(ns, kMaxTimelineMs));
+            previewStartMs_ = static_cast<uint64_t>(ns);
+            previewInMs_ = dragOrigIn_;
+            previewOutMs_ = dragOrigOut_;
+        } else if (dragMode_ == DragMode::TrimLeft) {
+            const int64_t minDelta = -static_cast<int64_t>(dragOrigStart_);
+            const int64_t maxDelta = static_cast<int64_t>(dragOrigOut_) - static_cast<int64_t>(dragOrigIn_) - 40;
+            int64_t d = std::max(minDelta, std::min(deltaMs, std::max<int64_t>(maxDelta, minDelta)));
+            previewStartMs_ = static_cast<uint64_t>(static_cast<int64_t>(dragOrigStart_) + d);
+            previewInMs_ = static_cast<uint64_t>(static_cast<int64_t>(dragOrigIn_) + d);
+            previewOutMs_ = dragOrigOut_;
+        } else if (dragMode_ == DragMode::TrimRight) {
+            const int64_t minOut = static_cast<int64_t>(dragOrigIn_) + 40;
+            const int64_t maxOut = static_cast<int64_t>(dragOrigStart_) + kMaxTimelineMs < 0 ? minOut : minOut + kMaxTimelineMs;
+            int64_t no = static_cast<int64_t>(dragOrigOut_) + deltaMs;
+            no = std::max(minOut, std::min(no, maxOut));
+            previewStartMs_ = dragOrigStart_;
+            previewInMs_ = dragOrigIn_;
+            previewOutMs_ = static_cast<uint64_t>(no);
+        }
+        update();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        if (event->button() != Qt::LeftButton) {
+            QWidget::mouseReleaseEvent(event);
+            return;
+        }
+        if (dragMode_ != DragMode::None && dragMoved_ && editHandler_) {
+            if (dragMode_ == DragMode::Move) {
+                editHandler_(dragClipId_, QStringLiteral("move"), previewStartMs_, 0);
+            } else if (dragMode_ == DragMode::TrimLeft) {
+                editHandler_(dragClipId_, QStringLiteral("trim_left"), previewStartMs_, previewInMs_);
+            } else if (dragMode_ == DragMode::TrimRight) {
+                editHandler_(dragClipId_, QStringLiteral("trim_right"), previewOutMs_, 0);
+            }
+        }
+        dragMode_ = DragMode::None;
+        dragClipId_.clear();
+        update();
     }
 
 private:
+    enum class DragMode { None, Move, TrimLeft, TrimRight };
+
     std::vector<CreativeTrackInfo> tracks_;
+    std::vector<CreativeMarkerInfo> markers_;
     uint64_t durationMs_{1000};
     uint64_t playheadMs_{0};
     QString selectedClipId_;
     std::function<void(const QString&, uint64_t)> clickHandler_;
+    std::function<void(const QString&, const QString&, uint64_t, uint64_t)> editHandler_;
+
+    DragMode dragMode_{DragMode::None};
+    QString dragClipId_;
+    uint64_t dragOrigStart_{0};
+    uint64_t dragOrigIn_{0};
+    uint64_t dragOrigOut_{0};
+    uint64_t previewStartMs_{0};
+    uint64_t previewInMs_{0};
+    uint64_t previewOutMs_{0};
+    double dragPressX_{0.0};
+    bool dragMoved_{false};
 };
 
 class CreativeWaveformWidget final : public QWidget {
@@ -521,6 +649,14 @@ void WrightCreativePanel::buildUi()
     redoBtn_ = new QPushButton(QStringLiteral("Redo"), videoPage);
     rippleCheck_ = new QCheckBox(QStringLiteral("Ripple"), videoPage);
     rippleCheck_->setChecked(true);
+    markerTimeSpin_ = new QSpinBox(videoPage);
+    markerTimeSpin_->setRange(0, 24 * 60 * 60 * 1000);
+    markerTimeSpin_->setSingleStep(1000);
+    markerTimeSpin_->setToolTip(QStringLiteral("Marker time (ms)"));
+    markerLabelEdit_ = new QLineEdit(videoPage);
+    markerLabelEdit_->setPlaceholderText(QStringLiteral("Marker label"));
+    markerLabelEdit_->setMaximumWidth(120);
+    addMarkerBtn_ = new QPushButton(QStringLiteral("+ Marker"), videoPage);
     timelineInfoLabel_ = new QLabel(videoPage);
     timelineInfoLabel_->setObjectName(QStringLiteral("CreativeTimelineInfo"));
     timelineBar->addWidget(addVideoTrackBtn_);
@@ -530,6 +666,9 @@ void WrightCreativePanel::buildUi()
     timelineBar->addWidget(undoBtn_);
     timelineBar->addWidget(redoBtn_);
     timelineBar->addWidget(rippleCheck_);
+    timelineBar->addWidget(markerTimeSpin_);
+    timelineBar->addWidget(markerLabelEdit_);
+    timelineBar->addWidget(addMarkerBtn_);
     timelineBar->addWidget(timelineInfoLabel_, 1);
     videoLayout->addLayout(timelineBar);
 
@@ -546,7 +685,11 @@ void WrightCreativePanel::buildUi()
     timelineScroll_->setWidget(timelineHolder);
     timelineScroll_->hide();
 
-    auto* inspector = new QFrame(midSplit);
+    auto* inspectorScroll = new QScrollArea(midSplit);
+    inspectorScroll->setObjectName(QStringLiteral("CreativeInspectorScroll"));
+    inspectorScroll->setWidgetResizable(true);
+    inspectorScroll->setFrameShape(QFrame::NoFrame);
+    auto* inspector = new QFrame(inspectorScroll);
     inspector->setObjectName(QStringLiteral("CreativeInspector"));
     auto* inspectorLayout = new QVBoxLayout(inspector);
     inspectorLayout->setContentsMargins(8, 4, 4, 4);
@@ -590,15 +733,49 @@ void WrightCreativePanel::buildUi()
     clipFilterCombo_ = new QComboBox(inspector);
     clipFilterCombo_->addItems({QStringLiteral("none"), QStringLiteral("grayscale"),
                                 QStringLiteral("sepia"), QStringLiteral("invert"),
+                                QStringLiteral("high_contrast"), QStringLiteral("cinematic"),
                                 QStringLiteral("blur")});
     filterRow->addWidget(clipFilterCombo_, 1);
     inspectorLayout->addLayout(filterRow);
+    const auto addSigned = [&](const char* label, QSpinBox*& spin, int minV, int maxV, int val) {
+        auto* row = new QHBoxLayout();
+        row->addWidget(new QLabel(QString::fromLatin1(label), inspector));
+        spin = new QSpinBox(inspector);
+        spin->setRange(minV, maxV);
+        spin->setValue(val);
+        row->addWidget(spin, 1);
+        inspectorLayout->addLayout(row);
+    };
+    addSigned("Brightness", clipBrightnessSpin_, -100, 100, 0);
+    addSigned("Contrast %", clipContrastSpin_, 0, 200, 100);
+    addSigned("Saturation %", clipSaturationSpin_, 0, 200, 100);
+    addSigned("Gamma %", clipGammaSpin_, 50, 200, 100);
+    addSigned("Hue deg", clipHueSpin_, -180, 180, 0);
+    addSigned("Temp", clipTemperatureSpin_, -100, 100, 0);
+    auto* transRow = new QHBoxLayout();
+    transRow->addWidget(new QLabel(QStringLiteral("Transition"), inspector));
+    clipTransitionCombo_ = new QComboBox(inspector);
+    clipTransitionCombo_->addItems({QStringLiteral("none"), QStringLiteral("fade"),
+                                    QStringLiteral("slide_left"), QStringLiteral("slide_right"),
+                                    QStringLiteral("slide_up"), QStringLiteral("slide_down")});
+    clipTransitionMsSpin_ = new QSpinBox(inspector);
+    clipTransitionMsSpin_->setRange(0, 60000);
+    clipTransitionMsSpin_->setSuffix(QStringLiteral(" ms"));
+    transRow->addWidget(clipTransitionCombo_, 1);
+    transRow->addWidget(clipTransitionMsSpin_);
+    inspectorLayout->addLayout(transRow);
+    addSigned("EQ low dB", clipEqLowSpin_, -24, 24, 0);
+    addSigned("EQ mid dB", clipEqMidSpin_, -24, 24, 0);
+    addSigned("EQ high dB", clipEqHighSpin_, -24, 24, 0);
+    clipCompressorCheck_ = new QCheckBox(QStringLiteral("Audio compressor"), inspector);
+    inspectorLayout->addWidget(clipCompressorCheck_);
     clipApplyBtn_ = new QPushButton(QStringLiteral("Apply Clip Edits"), inspector);
     inspectorLayout->addWidget(clipApplyBtn_);
     inspectorLayout->addStretch(1);
+    inspectorScroll->setWidget(inspector);
     midSplit->addWidget(timelineWidget_);
     midSplit->addWidget(timelineScroll_);
-    midSplit->addWidget(inspector);
+    midSplit->addWidget(inspectorScroll);
     midSplit->setStretchFactor(0, 1);
     midSplit->setStretchFactor(2, 0);
     midSplit->setSizes({780, 0, 260});
@@ -651,11 +828,13 @@ void WrightCreativePanel::buildUi()
     renderRow->setSpacing(8);
     renderRow->addWidget(new QLabel(QStringLiteral("Render preset"), videoPage));
     renderPresetCombo_ = new QComboBox(videoPage);
-    renderPresetCombo_->addItems({QStringLiteral("preview"), QStringLiteral("draft"), QStringLiteral("final")});
+    renderPresetCombo_->addItems({QStringLiteral("preview"), QStringLiteral("balanced"), QStringLiteral("high")});
     renderBtn_ = new QPushButton(QStringLiteral("Render & Seal Receipt"), videoPage);
+    previewTimelineBtn_ = new QPushButton(QStringLiteral("Preview Timeline"), videoPage);
     videoSaveBtn_ = new QPushButton(QStringLiteral("Save Project"), videoPage);
     videoSaveBtn_->hide();
     renderRow->addWidget(renderPresetCombo_);
+    renderRow->addWidget(previewTimelineBtn_);
     renderRow->addWidget(renderBtn_);
     renderRow->addStretch(1);
     videoLayout->addLayout(renderRow);
@@ -699,7 +878,7 @@ void WrightCreativePanel::buildUi()
     audioOutputNameEdit_->setPlaceholderText(QStringLiteral("processed-audio"));
     audioParams->addWidget(audioOutputNameEdit_, 1);
     audioExtCombo_ = new QComboBox(audioPage);
-    audioExtCombo_->addItems({QStringLiteral("wav"), QStringLiteral("mp3"), QStringLiteral("m4a")});
+    audioExtCombo_->addItems({QStringLiteral("wav"), QStringLiteral("mp3"), QStringLiteral("flac")});
     audioParams->addWidget(audioExtCombo_);
     audioProcessBtn_ = new QPushButton(QStringLiteral("Process Audio"), audioPage);
     audioPlayBtn_ = new QPushButton(QStringLiteral("Play Output"), audioPage);
@@ -804,6 +983,46 @@ void WrightCreativePanel::buildUi()
     rendersLayout->addWidget(rendersVerifyLabel_);
     tabs_->addTab(rendersPage, QStringLiteral("Renders"));
 
+    // ---- Captions tab ----
+    auto* captionsPage = new QWidget(tabs_);
+    auto* captionsLayout = new QVBoxLayout(captionsPage);
+    captionsLayout->setContentsMargins(10, 10, 10, 10);
+    captionsLayout->setSpacing(8);
+    auto* captionBar = new QHBoxLayout();
+    captionBar->setSpacing(6);
+    captionBar->addWidget(new QLabel(QStringLiteral("Start ms"), captionsPage));
+    captionStartSpin_ = new QSpinBox(captionsPage);
+    captionStartSpin_->setRange(0, 24 * 60 * 60 * 1000);
+    captionStartSpin_->setSingleStep(250);
+    captionBar->addWidget(captionStartSpin_);
+    captionBar->addWidget(new QLabel(QStringLiteral("End ms"), captionsPage));
+    captionEndSpin_ = new QSpinBox(captionsPage);
+    captionEndSpin_->setRange(0, 24 * 60 * 60 * 1000);
+    captionEndSpin_->setSingleStep(250);
+    captionEndSpin_->setValue(2000);
+    captionBar->addWidget(captionEndSpin_);
+    captionTextEdit_ = new QLineEdit(captionsPage);
+    captionTextEdit_->setPlaceholderText(QStringLiteral("Caption text"));
+    captionBar->addWidget(captionTextEdit_, 1);
+    addCaptionBtn_ = new QPushButton(QStringLiteral("Add Caption"), captionsPage);
+    deleteCaptionBtn_ = new QPushButton(QStringLiteral("Delete Selected"), captionsPage);
+    captionBar->addWidget(addCaptionBtn_);
+    captionBar->addWidget(deleteCaptionBtn_);
+    captionsLayout->addLayout(captionBar);
+    captionsTable_ = new QTableWidget(captionsPage);
+    captionsTable_->setObjectName(QStringLiteral("CreativeCaptionsTable"));
+    captionsTable_->setColumnCount(4);
+    captionsTable_->setHorizontalHeaderLabels({
+        QStringLiteral("ID"), QStringLiteral("Start"), QStringLiteral("End"), QStringLiteral("Text"),
+    });
+    captionsTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
+    captionsTable_->verticalHeader()->setVisible(false);
+    captionsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    captionsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    captionsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    captionsLayout->addWidget(captionsTable_, 1);
+    tabs_->addTab(captionsPage, QStringLiteral("Captions"));
+
     connect(refreshBtn_, &QPushButton::clicked, this, &WrightCreativePanel::refresh);
     connect(newProjectBtn_, &QPushButton::clicked, this, &WrightCreativePanel::newProject);
     connect(saveBtn_, &QPushButton::clicked, this, &WrightCreativePanel::saveProject);
@@ -818,7 +1037,11 @@ void WrightCreativePanel::buildUi()
     connect(undoBtn_, &QPushButton::clicked, this, &WrightCreativePanel::undoProject);
     connect(redoBtn_, &QPushButton::clicked, this, &WrightCreativePanel::redoProject);
     connect(renderBtn_, &QPushButton::clicked, this, &WrightCreativePanel::renderExport);
+    connect(previewTimelineBtn_, &QPushButton::clicked, this, &WrightCreativePanel::previewTimeline);
     connect(clipApplyBtn_, &QPushButton::clicked, this, &WrightCreativePanel::applyClipInspector);
+    connect(addMarkerBtn_, &QPushButton::clicked, this, &WrightCreativePanel::addMarker);
+    connect(addCaptionBtn_, &QPushButton::clicked, this, &WrightCreativePanel::addCaption);
+    connect(deleteCaptionBtn_, &QPushButton::clicked, this, &WrightCreativePanel::deleteSelectedCaption);
     connect(playBtn_, &QPushButton::clicked, this, [this]() {
 #if defined(WRIGHT_HAS_QT_MULTIMEDIA) && WRIGHT_HAS_QT_MULTIMEDIA
         if (player_) player_->play();
@@ -859,10 +1082,17 @@ void WrightCreativePanel::buildUi()
         }
         updateActionStates();
     });
+    connect(captionsTable_, &QTableWidget::itemSelectionChanged, this, [this]() {
+        updateActionStates();
+    });
     connect(timelineWidget_, &QWidget::customContextMenuRequested, this, []() {});
     timelineWidget_->setClickHandler([this](const QString& clipId, uint64_t seekMs) {
         handleTimelineClick(clipId, seekMs);
     });
+    timelineWidget_->setEditHandler(
+        [this](const QString& clipId, const QString& kind, uint64_t a, uint64_t b) {
+            handleTimelineEdit(clipId, kind, a, b);
+        });
     populateRenderPresets();
 }
 
@@ -924,6 +1154,8 @@ void WrightCreativePanel::resetWorkspaceState()
     selectedAssetId_.clear();
     projects_.clear();
     renders_.clear();
+    markers_.clear();
+    captions_.clear();
     selectedRenderSeq_ = 0;
     projectId_.clear();
     projectName_.clear();
@@ -953,6 +1185,7 @@ void WrightCreativePanel::resetWorkspaceState()
     updateWorkspaceUi();
     populateMediaTable();
     populateRendersTable();
+    populateCaptionsTable();
     updateTimelineUi();
     updateStatusUi();
     updateActionStates();
@@ -1178,6 +1411,8 @@ bool WrightCreativePanel::handleProjectPayload(const wright::ipc::MsgMap& map, b
     projectSeq_ = asUint(mapGet(map, "seq"));
     projectName_.clear();
     tracks_.clear();
+    markers_.clear();
+    captions_.clear();
     projectDurationMs_ = 0;
     playheadMs_ = 0;
     selectedClipId_.clear();
@@ -1212,6 +1447,18 @@ bool WrightCreativePanel::handleProjectPayload(const wright::ipc::MsgMap& map, b
                 clip.fadeOutMs = static_cast<uint64_t>(co.value(QStringLiteral("fade_out_ms")).toInteger(0));
                 clip.opacityPct = static_cast<uint32_t>(co.value(QStringLiteral("opacity_pct")).toInteger(100));
                 clip.volumePct = static_cast<uint32_t>(co.value(QStringLiteral("volume_pct")).toInteger(100));
+                clip.brightness = static_cast<int>(co.value(QStringLiteral("brightness")).toInteger(0));
+                clip.contrast = static_cast<uint32_t>(co.value(QStringLiteral("contrast")).toInteger(100));
+                clip.saturation = static_cast<uint32_t>(co.value(QStringLiteral("saturation")).toInteger(100));
+                clip.gammaPct = static_cast<uint32_t>(co.value(QStringLiteral("gamma_pct")).toInteger(100));
+                clip.hueDeg = static_cast<int>(co.value(QStringLiteral("hue_deg")).toInteger(0));
+                clip.temperature = static_cast<int>(co.value(QStringLiteral("temperature")).toInteger(0));
+                clip.eqLowDb = static_cast<int>(co.value(QStringLiteral("eq_low_db")).toInteger(0));
+                clip.eqMidDb = static_cast<int>(co.value(QStringLiteral("eq_mid_db")).toInteger(0));
+                clip.eqHighDb = static_cast<int>(co.value(QStringLiteral("eq_high_db")).toInteger(0));
+                clip.compressor = co.value(QStringLiteral("compressor")).toBool(false);
+                clip.transition = co.value(QStringLiteral("transition")).toString(QStringLiteral("none"));
+                clip.transitionMs = static_cast<uint32_t>(co.value(QStringLiteral("transition_ms")).toInteger(0));
                 if (!clip.clipId.isEmpty()) {
                     projectDurationMs_ = std::max(projectDurationMs_, clip.timelineEndMs());
                     track.clips.push_back(std::move(clip));
@@ -1219,9 +1466,28 @@ bool WrightCreativePanel::handleProjectPayload(const wright::ipc::MsgMap& map, b
             }
             if (!track.trackId.isEmpty()) tracks_.push_back(std::move(track));
         }
+        const QJsonArray markerArr = obj.value(QStringLiteral("markers")).toArray();
+        for (const QJsonValue& mv : markerArr) {
+            const QJsonObject mo = mv.toObject();
+            CreativeMarkerInfo marker;
+            marker.timeMs = static_cast<uint64_t>(mo.value(QStringLiteral("time_ms")).toInteger(0));
+            marker.label = mo.value(QStringLiteral("label")).toString();
+            markers_.push_back(std::move(marker));
+        }
+        const QJsonArray captionArr = obj.value(QStringLiteral("captions")).toArray();
+        for (const QJsonValue& cv : captionArr) {
+            const QJsonObject co = cv.toObject();
+            CreativeCaptionInfo cap;
+            cap.captionId = co.value(QStringLiteral("caption_id")).toString();
+            cap.startMs = static_cast<uint64_t>(co.value(QStringLiteral("start_ms")).toInteger(0));
+            cap.endMs = static_cast<uint64_t>(co.value(QStringLiteral("end_ms")).toInteger(0));
+            cap.text = co.value(QStringLiteral("text")).toString();
+            if (!cap.captionId.isEmpty()) captions_.push_back(std::move(cap));
+        }
     }
     projectLoaded_ = true;
     updateTimelineUi();
+    populateCaptionsTable();
     updateProjectCombo();
     updateActionStates();
     return true;
@@ -1232,7 +1498,7 @@ void WrightCreativePanel::populateRenderPresets()
     if (!renderPresetCombo_) return;
     const QString current = renderPresetCombo_->currentText();
     QStringList presets = status_.renderPresets;
-    if (presets.isEmpty()) presets = {QStringLiteral("preview"), QStringLiteral("draft"), QStringLiteral("final")};
+    if (presets.isEmpty()) presets = {QStringLiteral("preview"), QStringLiteral("balanced"), QStringLiteral("high")};
     renderPresetCombo_->blockSignals(true);
     renderPresetCombo_->clear();
     renderPresetCombo_->addItems(presets);
@@ -1306,7 +1572,11 @@ void WrightCreativePanel::updateActionStates()
     if (undoBtn_) undoBtn_->setEnabled(doc && !undoStack_.isEmpty());
     if (redoBtn_) redoBtn_->setEnabled(doc && !redoStack_.isEmpty());
     if (renderBtn_) renderBtn_->setEnabled(doc && !renderInFlight_);
+    if (previewTimelineBtn_) previewTimelineBtn_->setEnabled(doc && !renderInFlight_);
     if (clipApplyBtn_) clipApplyBtn_->setEnabled(doc && !selectedClipId_.isEmpty());
+    if (addMarkerBtn_) addMarkerBtn_->setEnabled(doc);
+    if (addCaptionBtn_) addCaptionBtn_->setEnabled(doc);
+    if (deleteCaptionBtn_) deleteCaptionBtn_->setEnabled(doc && captionsTable_ && captionsTable_->currentRow() >= 0);
     if (fetchWaveformBtn_) fetchWaveformBtn_->setEnabled(ready && !busy && audioAssetCombo_ && audioAssetCombo_->count() > 0);
     if (audioProcessBtn_) audioProcessBtn_->setEnabled(ready && !busy && audioAssetCombo_ && audioAssetCombo_->count() > 0 && !audioBusy_);
     if (audioPlayBtn_) audioPlayBtn_->setEnabled(!audioOutputPath_.isEmpty());
@@ -1399,6 +1669,21 @@ void WrightCreativePanel::populateRendersTable()
     rendersTable_->blockSignals(false);
 }
 
+void WrightCreativePanel::populateCaptionsTable()
+{
+    if (!captionsTable_) return;
+    captionsTable_->blockSignals(true);
+    captionsTable_->setRowCount(static_cast<int>(captions_.size()));
+    for (int i = 0; i < static_cast<int>(captions_.size()); ++i) {
+        const auto& c = captions_[static_cast<std::size_t>(i)];
+        captionsTable_->setItem(i, 0, new QTableWidgetItem(c.captionId));
+        captionsTable_->setItem(i, 1, new QTableWidgetItem(formatMs(c.startMs)));
+        captionsTable_->setItem(i, 2, new QTableWidgetItem(formatMs(c.endMs)));
+        captionsTable_->setItem(i, 3, new QTableWidgetItem(c.text));
+    }
+    captionsTable_->blockSignals(false);
+}
+
 void WrightCreativePanel::updateAssetMeta()
 {
     const CreativeAssetInfo* asset = findAsset(selectedAssetId_);
@@ -1427,6 +1712,7 @@ void WrightCreativePanel::updateTimelineUi()
 {
     if (timelineWidget_) {
         timelineWidget_->setData(tracks_, projectDurationMs_, playheadMs_, selectedClipId_);
+        timelineWidget_->setMarkers(markers_);
     }
     updatePlayheadLabel();
     if (timelineInfoLabel_) {
@@ -1487,9 +1773,36 @@ void WrightCreativePanel::syncClipInspector()
         clipVolumeSpin_->setEnabled(hasClip);
     }
     if (clipFilterCombo_) {
-        clipFilterCombo_->setEnabled(hasClip);
+        clipFilterCombo_->setEnabled(hasClip && clip->trackKind == QLatin1String("video"));
         const int idx = clipFilterCombo_->findText(hasClip && !clip->filter.isEmpty() ? clip->filter : QStringLiteral("none"));
         clipFilterCombo_->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    const bool videoClip = hasClip && clip->trackKind == QLatin1String("video");
+    const bool audioClip = hasClip && clip->trackKind == QLatin1String("audio");
+    const auto setSpin = [hasClip](QSpinBox* spin, int value, bool enabled) {
+        if (!spin) return;
+        spin->setValue(hasClip ? value : 0);
+        spin->setEnabled(hasClip && enabled);
+    };
+    setSpin(clipBrightnessSpin_, hasClip ? clip->brightness : 0, videoClip);
+    setSpin(clipContrastSpin_, hasClip ? static_cast<int>(clip->contrast) : 100, videoClip);
+    setSpin(clipSaturationSpin_, hasClip ? static_cast<int>(clip->saturation) : 100, videoClip);
+    setSpin(clipGammaSpin_, hasClip ? static_cast<int>(clip->gammaPct) : 100, videoClip);
+    setSpin(clipHueSpin_, hasClip ? clip->hueDeg : 0, videoClip);
+    setSpin(clipTemperatureSpin_, hasClip ? clip->temperature : 0, videoClip);
+    if (clipTransitionCombo_) {
+        clipTransitionCombo_->setEnabled(videoClip);
+        const int idx = clipTransitionCombo_->findText(videoClip && !clip->transition.isEmpty()
+            ? clip->transition : QStringLiteral("none"));
+        clipTransitionCombo_->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    setSpin(clipTransitionMsSpin_, hasClip ? static_cast<int>(clip->transitionMs) : 0, videoClip);
+    setSpin(clipEqLowSpin_, hasClip ? clip->eqLowDb : 0, audioClip);
+    setSpin(clipEqMidSpin_, hasClip ? clip->eqMidDb : 0, audioClip);
+    setSpin(clipEqHighSpin_, hasClip ? clip->eqHighDb : 0, audioClip);
+    if (clipCompressorCheck_) {
+        clipCompressorCheck_->setChecked(hasClip && clip->compressor);
+        clipCompressorCheck_->setEnabled(audioClip);
     }
     if (clipApplyBtn_) clipApplyBtn_->setEnabled(hasClip && pendingCount_ == 0);
 }
@@ -1768,19 +2081,32 @@ void WrightCreativePanel::saveProject()
 
 void WrightCreativePanel::renderExport()
 {
+    const QString preset = renderPresetCombo_ ? renderPresetCombo_->currentText() : QStringLiteral("preview");
+    renderWithPreset(preset, true, QStringLiteral("Rendered sealed receipt"));
+}
+
+void WrightCreativePanel::previewTimeline()
+{
+    renderWithPreset(QStringLiteral("preview"), false, QStringLiteral("Timeline preview rendered"));
+}
+
+void WrightCreativePanel::renderWithPreset(const QString& preset, bool jumpToRenders,
+                                           const QString& successPrefix)
+{
     if (!projectLoaded_ || projectId_.isEmpty()) {
         notify(QStringLiteral("Load a project before rendering"), true);
         return;
     }
+    if (renderInFlight_) return;
     renderInFlight_ = true;
-    const QString preset = renderPresetCombo_ ? renderPresetCombo_->currentText() : QStringLiteral("preview");
+    updateActionStates();
     const wright::ipc::MsgMap params{
         {wright::ipc::MsgValue::fromStr("workspace_root"), wright::ipc::MsgValue(workspaceRoot_)},
         {wright::ipc::MsgValue::fromStr("project_id"), wright::ipc::MsgValue(projectId_)},
         {wright::ipc::MsgValue::fromStr("preset"), wright::ipc::MsgValue(preset)},
     };
-    callRpc(QStringLiteral("creative_project_render"), params, 120000,
-            [this](bool ok, const wright::ipc::MsgMap& map, const QString& error) {
+    callRpc(QStringLiteral("creative_project_render"), params, 240000,
+            [this, jumpToRenders, successPrefix](bool ok, const wright::ipc::MsgMap& map, const QString& error) {
                 renderInFlight_ = false;
                 if (!ok) {
                     showFailure(QStringLiteral("Render"), error);
@@ -1812,8 +2138,15 @@ void WrightCreativePanel::renderExport()
                 }
                 if (!replaced && r.seq > 0) renders_.push_back(r);
                 populateRendersTable();
-                if (tabs_) tabs_->setCurrentIndex(3);
-                notify(QStringLiteral("Rendered sealed receipt seq=%1 (%2 bytes)").arg(r.seq).arg(r.sizeBytes), false, true);
+                if (!r.outputPath.isEmpty()) {
+                    if (previewSourceLabel_) {
+                        previewSourceLabel_->setText(
+                            QStringLiteral("%1: %2×%3 · %4").arg(successPrefix).arg(r.width).arg(r.height).arg(r.outputPath));
+                    }
+                    playOrShowPath(r.outputPath, QStringLiteral("Timeline preview"));
+                }
+                if (jumpToRenders && tabs_) tabs_->setCurrentIndex(3);
+                notify(QStringLiteral("%1 seq=%2 (%3 bytes)").arg(successPrefix).arg(r.seq).arg(r.sizeBytes), false, true);
                 loadRenders();
             });
 }
@@ -1833,9 +2166,90 @@ void WrightCreativePanel::applyClipInspector()
     if (clipFadeOutSpin_) op.insert(QStringLiteral("fade_out_ms"), clipFadeOutSpin_->value());
     if (clipOpacitySpin_) op.insert(QStringLiteral("opacity_pct"), clipOpacitySpin_->value());
     if (clipVolumeSpin_) op.insert(QStringLiteral("volume_pct"), clipVolumeSpin_->value());
-    if (clipFilterCombo_) op.insert(QStringLiteral("filter"), clipFilterCombo_->currentText());
+    if (clipFilterCombo_ && clip->trackKind == QLatin1String("video")) {
+        op.insert(QStringLiteral("filter"), clipFilterCombo_->currentText());
+    }
+    if (clip->trackKind == QLatin1String("video")) {
+        if (clipBrightnessSpin_) op.insert(QStringLiteral("brightness"), clipBrightnessSpin_->value());
+        if (clipContrastSpin_) op.insert(QStringLiteral("contrast"), clipContrastSpin_->value());
+        if (clipSaturationSpin_) op.insert(QStringLiteral("saturation"), clipSaturationSpin_->value());
+        if (clipGammaSpin_) op.insert(QStringLiteral("gamma_pct"), clipGammaSpin_->value());
+        if (clipHueSpin_) op.insert(QStringLiteral("hue_deg"), clipHueSpin_->value());
+        if (clipTemperatureSpin_) op.insert(QStringLiteral("temperature"), clipTemperatureSpin_->value());
+        if (clipTransitionCombo_) op.insert(QStringLiteral("transition"), clipTransitionCombo_->currentText());
+        if (clipTransitionMsSpin_) op.insert(QStringLiteral("transition_ms"), clipTransitionMsSpin_->value());
+    } else if (clip->trackKind == QLatin1String("audio")) {
+        if (clipEqLowSpin_) op.insert(QStringLiteral("eq_low_db"), clipEqLowSpin_->value());
+        if (clipEqMidSpin_) op.insert(QStringLiteral("eq_mid_db"), clipEqMidSpin_->value());
+        if (clipEqHighSpin_) op.insert(QStringLiteral("eq_high_db"), clipEqHighSpin_->value());
+        if (clipCompressorCheck_) op.insert(QStringLiteral("compressor"), clipCompressorCheck_->isChecked());
+    }
     runApplyOp(op, [this](bool ok) {
         if (ok) notify(QStringLiteral("Updated clip"), false, true);
+    });
+}
+
+void WrightCreativePanel::addMarker()
+{
+    if (!projectLoaded_) {
+        notify(QStringLiteral("Load a project first"), true);
+        return;
+    }
+    const uint64_t timeMs = markerTimeSpin_ ? static_cast<uint64_t>(markerTimeSpin_->value()) : playheadMs_;
+    QString label = markerLabelEdit_ ? markerLabelEdit_->text().trimmed() : QString();
+    if (label.isEmpty()) label = QStringLiteral("Marker %1").arg(markers_.size() + 1);
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("add_marker"));
+    op.insert(QStringLiteral("time_ms"), static_cast<qint64>(timeMs));
+    op.insert(QStringLiteral("label"), label);
+    runApplyOp(op, [this](bool ok) {
+        if (ok) {
+            if (markerLabelEdit_) markerLabelEdit_->clear();
+            notify(QStringLiteral("Added marker"), false, true);
+        }
+    });
+}
+
+void WrightCreativePanel::addCaption()
+{
+    if (!projectLoaded_) {
+        notify(QStringLiteral("Load a project first"), true);
+        return;
+    }
+    const uint64_t startMs = captionStartSpin_ ? static_cast<uint64_t>(captionStartSpin_->value()) : 0;
+    const uint64_t endMs = captionEndSpin_ ? static_cast<uint64_t>(captionEndSpin_->value()) : 0;
+    const QString text = captionTextEdit_ ? captionTextEdit_->text().trimmed() : QString();
+    if (endMs <= startMs || text.isEmpty()) {
+        notify(QStringLiteral("Caption needs end_ms > start_ms and non-empty text"), true);
+        return;
+    }
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("add_caption"));
+    op.insert(QStringLiteral("start_ms"), static_cast<qint64>(startMs));
+    op.insert(QStringLiteral("end_ms"), static_cast<qint64>(endMs));
+    op.insert(QStringLiteral("text"), text);
+    runApplyOp(op, [this](bool ok) {
+        if (ok) {
+            if (captionTextEdit_) captionTextEdit_->clear();
+            notify(QStringLiteral("Added caption"), false, true);
+        }
+    });
+}
+
+void WrightCreativePanel::deleteSelectedCaption()
+{
+    if (!captionsTable_) return;
+    const int row = captionsTable_->currentRow();
+    if (row < 0 || row >= static_cast<int>(captions_.size())) {
+        notify(QStringLiteral("Select a caption to delete"), true);
+        return;
+    }
+    const QString id = captions_[static_cast<std::size_t>(row)].captionId;
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("remove_caption"));
+    op.insert(QStringLiteral("caption_id"), id);
+    runApplyOp(op, [this](bool ok) {
+        if (ok) notify(QStringLiteral("Removed caption"), false, true);
     });
 }
 
@@ -1901,7 +2315,40 @@ void WrightCreativePanel::handleTimelineClick(const QString& clipId, uint64_t se
             previewSourceLabel_->setText(
                 QStringLiteral("%1 · clip %2 at %3").arg(clip->label, clip->clipId, formatMs(seekMs)));
         }
+    } else if (markerTimeSpin_) {
+        markerTimeSpin_->setValue(static_cast<int>(std::min<uint64_t>(playheadMs_, 24ULL * 60 * 60 * 1000)));
     }
+}
+
+void WrightCreativePanel::handleTimelineEdit(const QString& clipId, const QString& kind,
+                                             uint64_t a, uint64_t b)
+{
+    const CreativeClipInfo* clip = findClip(clipId);
+    if (!clip || !projectLoaded_) return;
+    selectedClipId_ = clipId;
+    QJsonObject op;
+    if (kind == QLatin1String("move")) {
+        op.insert(QStringLiteral("op"), QStringLiteral("move_clip"));
+        op.insert(QStringLiteral("clip_id"), clipId);
+        op.insert(QStringLiteral("timeline_start_ms"), static_cast<qint64>(a));
+    } else if (kind == QLatin1String("trim_left")) {
+        op.insert(QStringLiteral("op"), QStringLiteral("trim_clip"));
+        op.insert(QStringLiteral("clip_id"), clipId);
+        op.insert(QStringLiteral("timeline_start_ms"), static_cast<qint64>(a));
+        op.insert(QStringLiteral("source_in_ms"), static_cast<qint64>(b));
+        op.insert(QStringLiteral("source_out_ms"), static_cast<qint64>(clip->sourceOutMs));
+    } else if (kind == QLatin1String("trim_right")) {
+        op.insert(QStringLiteral("op"), QStringLiteral("trim_clip"));
+        op.insert(QStringLiteral("clip_id"), clipId);
+        op.insert(QStringLiteral("source_in_ms"), static_cast<qint64>(clip->sourceInMs));
+        op.insert(QStringLiteral("source_out_ms"), static_cast<qint64>(a));
+    } else {
+        return;
+    }
+    const QString kindCopy = kind;
+    runApplyOp(op, [this, kindCopy](bool ok) {
+        if (ok) notify(QStringLiteral("Timeline %1 applied").arg(kindCopy), false, true);
+    });
 }
 
 void WrightCreativePanel::fetchWaveform()
