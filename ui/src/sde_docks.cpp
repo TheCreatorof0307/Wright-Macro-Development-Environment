@@ -2619,31 +2619,136 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
         QStringLiteral("QPlainTextEdit { background: #090C12; color: #94A3B8; border: none; padding: 6px; }"));
 
     connect(pollTimer_, &QTimer::timeout, this, &TerminalDiagnosticsController::onPollTick);
+    // PTY input/resize run on the client's single FIFO async RPC worker (the same queue
+    // drainJobAndCheckExit uses for job_read), never as synchronous RPCs on the UI thread.
+    // Pending-resize state is ctor-local because the class definition lives in
+    // wright_window.hpp, outside this change's ownership.
+    struct PendingPtyResize {
+        uint16_t cols{0};
+        uint16_t rows{0};
+        uint64_t jobId{0};
+    };
+    auto pendingResize = std::make_shared<PendingPtyResize>();
+    auto* resizeTimer = new QTimer(this);
+    resizeTimer->setObjectName(QStringLiteral("PtyResizeDebounceTimer"));
+    resizeTimer->setSingleShot(true);
+    resizeTimer->setInterval(75);
+    connect(resizeTimer, &QTimer::timeout, this, [this, pendingResize]() {
+        const uint16_t cols = pendingResize->cols;
+        const uint16_t rows = pendingResize->rows;
+        const uint64_t expectedJobId = pendingResize->jobId;
+        if (!jobRunning_ || activeJobId_ == 0 || activeJobId_ != expectedJobId || !client_.isConnected()) {
+            return;
+        }
+        if (cols == 0 || rows == 0) {
+            return;
+        }
+        // Request shape mirrors WrightKernelClient::jobResize (kernel_client.cpp).
+        ipc::MsgMap req{
+            {ipc::MsgValue::fromStr("method"), ipc::MsgValue::fromStr("job_resize")},
+            {ipc::MsgValue::fromStr("job_id"), ipc::MsgValue(expectedJobId)},
+            {ipc::MsgValue::fromStr("cols"), ipc::MsgValue(static_cast<uint64_t>(cols))},
+            {ipc::MsgValue::fromStr("rows"), ipc::MsgValue(static_cast<uint64_t>(rows))},
+        };
+        (void)client_.enqueueAsyncRpc(
+            ipc::MsgValue(std::move(req)),
+            5000,
+            nullptr,
+            this,
+            [this, expectedJobId](std::optional<ipc::MsgValue> respOpt, QString err) {
+                if (!jobRunning_ || activeJobId_ != expectedJobId) {
+                    return;
+                }
+                bool ok = false;
+                QString errText = err;
+                if (respOpt.has_value()) {
+                    if (const auto* m = std::get_if<ipc::MsgMap>(&respOpt->data)) {
+                        for (const auto& [k, v] : *m) {
+                            const auto* ks = std::get_if<QString>(&k.data);
+                            if (!ks) continue;
+                            if (*ks == QStringLiteral("ok")) {
+                                if (const auto* b = std::get_if<bool>(&v.data)) ok = *b;
+                            } else if (*ks == QStringLiteral("error")) {
+                                if (const auto* s = std::get_if<QString>(&v.data)) errText = *s;
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    return;
+                }
+                if (errText.isEmpty()) {
+                    errText = QStringLiteral("unknown error");
+                }
+                jobStatusLabel_->setText(QStringLiteral("PTY Resize Error: ") + errText);
+                emit statusNotification(QStringLiteral("PTY resize failed: ") + errText, true);
+            });
+    });
     connect(termGrid_, &wright::term::WrightTerminalWidget::bytesInput, this, [this](const QByteArray& bytes) {
         if (!jobRunning_ || activeJobId_ == 0) {
             const auto sh = startInteractiveShell();
             if (!sh.ok) return;
         }
-        const auto wr = client_.jobWrite(activeJobId_, bytes);
-        if (!wr.ok) {
-            jobStatusLabel_->setText(QStringLiteral("PTY Write Error: ") + wr.error);
-            emit statusNotification(QStringLiteral("PTY stdin write failed: ") + wr.error, true);
-            return;
-        }
+        // FIFO enqueue preserves byte-stream order; the callback runs on the UI thread
+        // and reports failure exactly like the previous synchronous path did.
+        const uint64_t expectedJobId = activeJobId_;
+        ipc::MsgMap req{
+            {ipc::MsgValue::fromStr("method"), ipc::MsgValue::fromStr("job_write")},
+            {ipc::MsgValue::fromStr("job_id"), ipc::MsgValue(expectedJobId)},
+            {ipc::MsgValue::fromStr("data"), ipc::MsgValue(bytes)},
+        };
+        (void)client_.enqueueAsyncRpc(
+            ipc::MsgValue(std::move(req)),
+            5000,
+            nullptr,
+            this,
+            [this, expectedJobId](std::optional<ipc::MsgValue> respOpt, QString err) {
+                if (!jobRunning_ || activeJobId_ != expectedJobId) {
+                    return;
+                }
+                bool ok = false;
+                QString errText = err;
+                if (respOpt.has_value()) {
+                    if (const auto* m = std::get_if<ipc::MsgMap>(&respOpt->data)) {
+                        for (const auto& [k, v] : *m) {
+                            const auto* ks = std::get_if<QString>(&k.data);
+                            if (!ks) continue;
+                            if (*ks == QStringLiteral("ok")) {
+                                if (const auto* b = std::get_if<bool>(&v.data)) ok = *b;
+                            } else if (*ks == QStringLiteral("error")) {
+                                if (const auto* s = std::get_if<QString>(&v.data)) errText = *s;
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    return;
+                }
+                if (errText.isEmpty()) {
+                    errText = QStringLiteral("unknown error");
+                }
+                jobStatusLabel_->setText(QStringLiteral("PTY Write Error: ") + errText);
+                emit statusNotification(QStringLiteral("PTY stdin write failed: ") + errText, true);
+            });
         idleDrainTicks_ = 0;
         if (!wakeNotifier_ && !pollTimer_->isActive()) {
             pollTimer_->start();
         }
     });
-    connect(termGrid_, &wright::term::WrightTerminalWidget::gridResized, this, [this](uint16_t cols, uint16_t rows) {
-        if (jobRunning_ && activeJobId_ > 0 && client_.isConnected()) {
-            (void)client_.jobResize(activeJobId_, cols, rows);
-            if (shellMode_) {
-                jobStatusLabel_->setText(
-                    QStringLiteral("Shell: %1x%2 · #%3").arg(cols).arg(rows).arg(activeJobId_));
-            }
-        }
-    });
+    connect(termGrid_, &wright::term::WrightTerminalWidget::gridResized, this,
+            [this, pendingResize, resizeTimer](uint16_t cols, uint16_t rows) {
+                if (jobRunning_ && activeJobId_ > 0 && client_.isConnected()) {
+                    // Trailing debounce: only the final size reaches the PTY (one SIGWINCH).
+                    pendingResize->cols = cols;
+                    pendingResize->rows = rows;
+                    pendingResize->jobId = activeJobId_;
+                    resizeTimer->start();
+                    if (shellMode_) {
+                        jobStatusLabel_->setText(
+                            QStringLiteral("Shell: %1x%2 · #%3").arg(cols).arg(rows).arg(activeJobId_));
+                    }
+                }
+            });
     connect(shellProfileCombo_, &QComboBox::activated, this, [this](int idx) {
         if (idx < 0) return;
         const QString prof = shellProfileCombo_->itemData(idx).toString();
