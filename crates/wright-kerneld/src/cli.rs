@@ -1633,6 +1633,265 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Offline ML-DSA-65 artifact signing / verification (pq.rs receipts)
+// ---------------------------------------------------------------------------
+
+const MAX_PQ_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PQ_PEM_BYTES: u64 = 64 * 1024;
+
+fn read_pq_file_bounded(path: &Path, limit: u64, label: &str) -> Result<Vec<u8>, String> {
+    let md = fs::symlink_metadata(path)
+        .map_err(|e| format!("{label} '{}' unavailable: {e}", path.display()))?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return Err(format!("{label} '{}' must be a regular file", path.display()));
+    }
+    if md.len() == 0 || md.len() > limit {
+        return Err(format!(
+            "{label} '{}' has invalid size {} (allowed 1..={limit})",
+            path.display(),
+            md.len()
+        ));
+    }
+    fs::read(path).map_err(|e| format!("read {label} '{}': {e}", path.display()))
+}
+
+fn valid_pq_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 128
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn pq_sign_path(
+    input: &Path,
+    domain: &str,
+    key_dir: Option<&Path>,
+) -> Result<wright_kerneld::pq_trust::PqSignedEnvelope, String> {
+    if !valid_pq_domain(domain) {
+        return Err("invalid --domain (expected 1..=128 ascii alnum/._:-)".into());
+    }
+    let data = read_pq_file_bounded(input, MAX_PQ_ARTIFACT_BYTES, "input artifact")?;
+    let root_hex = wright_kerneld::vcs::blake3_hex(&data);
+    let authority = match key_dir {
+        Some(dir) => wright_kerneld::pq_trust::PqTrustAuthority::load_or_create(dir)
+            .map_err(|e| format!("load PQ key dir '{}': {e}", dir.display()))?,
+        None => {
+            let dir = wright_kerneld::pq_trust::default_pq_state_dir();
+            wright_kerneld::pq_trust::PqTrustAuthority::load_or_create(&dir)
+                .map_err(|e| format!("load PQ node authority '{}': {e}", dir.display()))?
+        }
+    };
+    authority
+        .sign_domain_root(domain, &root_hex)
+        .map_err(|e| format!("ML-DSA-65 signing failed: {e}"))
+}
+
+fn pq_verify_path(
+    input: &Path,
+    domain: &str,
+    expected_root: Option<&str>,
+    signature_hex: &str,
+    public_pem: &str,
+    expected_fingerprint: Option<&str>,
+) -> Result<(String, String), String> {
+    if !valid_pq_domain(domain) {
+        return Err("invalid --domain (expected 1..=128 ascii alnum/._:-)".into());
+    }
+    if signature_hex.len() != 3309 * 2
+        || !signature_hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("-signature must be 6618 hex chars (3309-byte ML-DSA-65 signature)".into());
+    }
+    let data = read_pq_file_bounded(input, MAX_PQ_ARTIFACT_BYTES, "input artifact")?;
+    let actual_root = wright_kerneld::vcs::blake3_hex(&data);
+    if let Some(expected) = expected_root {
+        if !expected.eq_ignore_ascii_case(&actual_root) {
+            return Err(format!(
+                "root mismatch for {}: computed {actual_root}, supplied {expected}",
+                input.display()
+            ));
+        }
+    }
+    let fingerprint = wright_kerneld::vcs::blake3_hex(public_pem.as_bytes());
+    if let Some(expected_fp) = expected_fingerprint {
+        if !expected_fp.eq_ignore_ascii_case(&fingerprint) {
+            return Err(format!(
+                "public key fingerprint mismatch: computed {fingerprint}, supplied {expected_fp}"
+            ));
+        }
+    }
+    wright_kerneld::pq_trust::PqTrustAuthority::verify_receipt(
+        public_pem,
+        wright_kerneld::pq::RECEIPT_ALG,
+        domain,
+        &actual_root,
+        signature_hex,
+    )
+    .map_err(|e| format!("ML-DSA-65 verification failed: {e}"))?;
+    Ok((actual_root, fingerprint))
+}
+
+fn envelope_json(env: &wright_kerneld::pq_trust::PqSignedEnvelope) -> String {
+    format!(
+        "{{\"alg\":{},\"domain\":{},\"root\":{},\"signature_hex\":{},\"public_fingerprint\":{},\"public_pem\":{}}}",
+        json_escape(&env.alg),
+        json_escape(&env.domain),
+        json_escape(&env.root),
+        json_escape(&env.signature_hex),
+        json_escape(&env.public_fingerprint),
+        json_escape(&env.public_pem),
+    )
+}
+
+fn run_pq_sign(args: &[String], _json: bool) -> i32 {
+    let input = match take_opt(args, "--input") {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            eprintln!("pq-sign: error: requires --input <file>");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("pq-sign: error: {e}");
+            return 1;
+        }
+    };
+    let domain = match take_opt(args, "--domain") {
+        Ok(Some(v)) => v.to_string(),
+        _ => {
+            eprintln!("pq-sign: error: requires --domain <domain>");
+            return 1;
+        }
+    };
+    let key_dir = match take_opt(args, "--key-dir") {
+        Ok(v) => v.map(|s| PathBuf::from(s)),
+        Err(e) => {
+            eprintln!("pq-sign: error: {e}");
+            return 1;
+        }
+    };
+    let envelope_out = match take_opt(args, "--envelope-out") {
+        Ok(v) => v.map(|s| PathBuf::from(s)),
+        Err(e) => {
+            eprintln!("pq-sign: error: {e}");
+            return 1;
+        }
+    };
+    match pq_sign_path(Path::new(input), &domain, key_dir.as_deref()) {
+        Ok(env) => {
+            let payload = envelope_json(&env);
+            if let Some(out) = envelope_out {
+                if let Err(e) = fs::write(&out, payload.as_bytes()) {
+                    eprintln!("pq-sign: error: write {}: {e}", out.display());
+                    return 1;
+                }
+            }
+            println!("{payload}");
+            0
+        }
+        Err(e) => {
+            eprintln!("pq-sign: error: {e}");
+            1
+        }
+    }
+}
+
+fn run_pq_verify(args: &[String], _json: bool) -> i32 {
+    let input = match take_opt(args, "--input") {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            eprintln!("pq-verify: error: requires --input <file>");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("pq-verify: error: {e}");
+            return 1;
+        }
+    };
+    let domain = match take_opt(args, "--domain") {
+        Ok(Some(v)) => v.to_string(),
+        _ => {
+            eprintln!("pq-verify: error: requires --domain <domain>");
+            return 1;
+        }
+    };
+    let signature = match take_opt(args, "--signature") {
+        Ok(Some(v)) => v.to_string(),
+        Ok(None) => {
+            eprintln!("pq-verify: error: requires --signature <hex>");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("pq-verify: error: {e}");
+            return 1;
+        }
+    };
+    let public_pem_path = match take_opt(args, "--public-pem") {
+        Ok(Some(v)) => PathBuf::from(v),
+        Ok(None) => {
+            eprintln!("pq-verify: error: requires --public-pem <file>");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("pq-verify: error: {e}");
+            return 1;
+        }
+    };
+    let expected_root = match take_opt(args, "--root") {
+        Ok(v) => v.map(str::to_string),
+        Err(e) => {
+            eprintln!("pq-verify: error: {e}");
+            return 1;
+        }
+    };
+    let expected_fp = match take_opt(args, "--public-fingerprint") {
+        Ok(v) => v.map(str::to_string),
+        Err(e) => {
+            eprintln!("pq-verify: error: {e}");
+            return 1;
+        }
+    };
+    let pem_bytes = match read_pq_file_bounded(&public_pem_path, MAX_PQ_PEM_BYTES, "public PEM") {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("pq-verify: error: {e}");
+            return 1;
+        }
+    };
+    let public_pem = match String::from_utf8(pem_bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("pq-verify: error: public PEM is not valid UTF-8");
+            return 1;
+        }
+    };
+    match pq_verify_path(
+        Path::new(input),
+        &domain,
+        expected_root.as_deref(),
+        &signature,
+        &public_pem,
+        expected_fp.as_deref(),
+    ) {
+        Ok((root, fp)) => {
+            println!(
+                "{{\"ok\":true,\"verified\":true,\"alg\":\"ML-DSA-65\",\"domain\":{},\"root\":{},\"public_fingerprint\":{}}}",
+                json_escape(&domain),
+                json_escape(&root),
+                json_escape(&fp),
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("pq-verify: error: {e}");
+            1
+        }
+    }
+}
+
 fn print_usage() {
     println!(
         "Wright Kernel CLI v{}\n\

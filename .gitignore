@@ -23,7 +23,7 @@ data/capabilities.db-shm
 data/capabilities.db-wal
 data/grammars/*.so
 
-# Runtime latch files and release output (must never dirty the tree)
+# Runtime latch/initialized files and release output (must never dirty the tree)
 .wright-*.initialized
 .wright-*.latch
 /.wright-*

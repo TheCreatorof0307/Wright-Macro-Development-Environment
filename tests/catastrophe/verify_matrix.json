@@ -1243,7 +1243,7 @@
         "command": "pytest -q tests/catastrophe/test_c5_ipc_bounds.py::test_malformed_frames_and_cli_wire_contract",
         "seed": "CDDRM-C5-07"
       },
-      "positive_case": "Real temp daemon accepts valid ping; CLI ping returns version 4.0.0 and exits 0.",
+      "positive_case": "Real temp daemon accepts valid ping; CLI ping returns version 4.1.0 and exits 0.",
       "negative_cases": [
         "15-case malformed UDS frame matrix (bad length/tag/depth/trailing/oversized/truncated/zero/invalid auth)",
         "Fake UDS servers: garbage text, bad tag, huge length, truncated close, wrong version oldv99 ok:true, hold-open forever, immediate close"

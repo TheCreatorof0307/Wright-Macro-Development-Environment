@@ -2245,8 +2245,12 @@ mod tests {
 
     #[test]
     fn test_m8_latency_bench_n100() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("canonicalize repository root");
         let mut engine = AstQueryEngine::new().unwrap();
-        let ws = Path::new("/home/kira0/wright-sde");
+        let ws = root.as_path();
         let (graph, stats) = SemanticGraph::index_workspace(ws, &mut engine).unwrap();
         assert!(stats.files_indexed >= 8 && stats.symbols >= 50);
 
@@ -2473,13 +2477,13 @@ mod tests {
 
     #[test]
     fn test_m11a_f5_real_workspace_ffi_forensic_audit() {
-        // Derive the repo root from this crate's manifest dir
-        // (crates/wright-kerneld -> repo root) instead of a machine-specific
-        // absolute home path, so the audit runs on any fresh clone.
+        // Index this checkout (derived from the crate manifest), not a
+        // machine-specific absolute path; otherwise a fresh clone or default
+        // worktree audits whatever happens to live at the hardcoded path.
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .canonicalize()
-            .unwrap();
+            .expect("canonicalize repository root");
         let mut engine = AstQueryEngine::new().unwrap();
         let (graph, stats) = SemanticGraph::index_workspace(&root, &mut engine).unwrap();
         println!(

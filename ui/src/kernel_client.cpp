@@ -608,7 +608,7 @@ std::optional<MsgValue> decodeStr(const uint8_t* buf, std::size_t total, std::si
             break;
         case 5:
             if (std::memcmp(cp, "error", 5) == 0) return MsgValue(QStringLiteral("error"));
-            if (std::memcmp(cp, "4.0.0", 5) == 0) return MsgValue(QStringLiteral("4.0.0"));
+            if (std::memcmp(cp, "4.1.0", 5) == 0) return MsgValue(QStringLiteral("4.1.0"));
             break;
         case 6:
             if (std::memcmp(cp, "status", 6) == 0) return MsgValue(QStringLiteral("status"));
@@ -10940,13 +10940,13 @@ bool runFalsification6ShmLatencyBench(wright::ipc::WrightKernelClient& client) {
     const QString cleanPatch = QStringLiteral(
         "--- a/x.rs\n+++ b/x.rs\n-fn f(x: f128) {}\n+fn f(x: f128) { let _ = x; }\n");
 
-    const auto warmEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+    const auto warmEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
     while (std::chrono::steady_clock::now() < warmEnd) {
         (void)client.ping();
         (void)client.validatePremise(cleanPatch);
     }
 
-    constexpr int kIters = 1000;
+    constexpr int kIters = 10000;
     std::vector<uint64_t> pingRttNs, pingKernNs, premRttNs, premKernNs;
     pingRttNs.reserve(kIters);
     pingKernNs.reserve(kIters);
@@ -10956,13 +10956,13 @@ bool runFalsification6ShmLatencyBench(wright::ipc::WrightKernelClient& client) {
     for (int i = 0; i < kIters; ++i) {
         const auto r = client.ping();
         if (!r.ok) return false;
-        pingRttNs.push_back(static_cast<uint64_t>(client.lastRttUs() * 1000.0));
+        pingRttNs.push_back(client.lastRttNs());
         pingKernNs.push_back(client.lastKernelNs());
     }
     for (int i = 0; i < kIters; ++i) {
         const auto r = client.validatePremise(cleanPatch);
         if (!r.ok) return false;
-        premRttNs.push_back(static_cast<uint64_t>(client.lastRttUs() * 1000.0));
+        premRttNs.push_back(client.lastRttNs());
         premKernNs.push_back(client.lastKernelNs());
     }
 
@@ -10975,7 +10975,7 @@ bool runFalsification6ShmLatencyBench(wright::ipc::WrightKernelClient& client) {
     const uint64_t vr50 = percentileU64(premRttNs, 0.50);
     const uint64_t vr99 = percentileU64(premRttNs, 0.99);
 
-    std::cout << "SHM_BENCH (N=" << kIters << "):\n";
+    std::cout << "SHM_BENCH (N=" << kIters << ", warmup=250ms):\n";
     std::cout << "  ping | kernel_ns p50=" << pk50 << " (" << (pk50 / 1000.0) << " us) p99=" << pk99
               << " (" << (pk99 / 1000.0) << " us) | rtt_ns p50=" << pr50 << " (" << (pr50 / 1000.0)
               << " us) p99=" << pr99 << " (" << (pr99 / 1000.0) << " us)\n";
@@ -11727,7 +11727,7 @@ bool f7BuildCoalescedWire(QByteArray& wire) {
     const auto ping = encodeFrame(MsgValue(MsgMap{
         {MsgValue::fromStr("ok"), MsgValue(true)},
         {MsgValue::fromStr("status"), MsgValue::fromStr("ok")},
-        {MsgValue::fromStr("version"), MsgValue::fromStr("4.0.0")},
+        {MsgValue::fromStr("version"), MsgValue::fromStr("4.1.0")},
         {MsgValue::fromStr("indexed_tools"), MsgValue(uint64_t{200})},
     }));
     if (!neg.has_value() || !ping.has_value()) return false;
@@ -11895,7 +11895,7 @@ bool testF7UdsCoalescedTrailingFramePreserved() {
         return false;
     }
     const PingResult p = cli.ping(1000);
-    const bool ok = p.ok && p.status == QStringLiteral("ok") && p.version == QStringLiteral("4.0.0") &&
+    const bool ok = p.ok && p.status == QStringLiteral("ok") && p.version == QStringLiteral("4.1.0") &&
                     p.indexedTools == 200;
     if (!ok) {
         std::cerr << "FAIL F7-UDS-COALESCE: ping via preserved trailing frame failed: " << p.error.toStdString() << "\n";
@@ -12005,7 +12005,7 @@ bool testF7UdsEintrRetry() {
     restore.stop();
     const bool srvOk = srv.finish();
     const long signalCount = static_cast<long>(gF7EintrSignals);
-    if (!connected || !p.ok || p.version != QStringLiteral("4.0.0") || signalCount <= 0 || !srvOk) {
+    if (!connected || !p.ok || p.version != QStringLiteral("4.1.0") || signalCount <= 0 || !srvOk) {
         std::cerr << "FAIL F7-UDS-EINTR: connected=" << connected << " ok=" << p.ok
                   << " signals=" << signalCount << " err=" << p.error.toStdString() << "\n";
         return false;
@@ -12297,7 +12297,7 @@ int main(int argc, char** argv) {
         }
 
         const PingResult p = client.ping();
-        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("4.0.0") || p.indexedTools <= 100) {
+        if (!p.ok || p.status != QStringLiteral("ok") || p.version != QStringLiteral("4.1.0") || p.indexedTools <= 100) {
             std::cerr << "FAIL: ping version mismatch or low tools (version=" << p.version.toStdString() << ")\n";
             return 1;
         }

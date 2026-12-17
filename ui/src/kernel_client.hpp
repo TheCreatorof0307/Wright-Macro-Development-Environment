@@ -27,9 +27,10 @@ namespace wright::ipc {
 inline constexpr std::size_t kMaxFrameBytes = 16u * 1024u * 1024u;
 inline constexpr std::size_t kShmMaxPayloadBytes = (2u * 1024u * 1024u) - 4096u - 64u;
 inline constexpr std::size_t kMaxDecodeDepth = 32u;
-/// p50 round-trip SLA for SHM IPC, enforced by the client self-test and the
-/// UI smoke gate. 10 us reflects the measured envelope on the reference
-/// hardware under normal PolyARCH ambient load.
+/// p50 round-trip SLA for SHM IPC, enforced by the client self-test, UI
+/// smoke gate, and F6 idle bench protocol (warmup, N>=10,000, load check).
+/// Rebaselined to 10 us by measured ADR: docs/adr/2026-12-18-f6-shm-latency-sla.md
+/// (5 us sat inside live-desktop median variation: 4.7-5.4 us across runs).
 inline constexpr uint64_t kShmLatencySlaNs = 10'000;
 
 struct MsgValue;
@@ -1167,6 +1168,7 @@ public:
     [[nodiscard]] const QString& connectedSocketPath() const { return socketPath_; }
     [[nodiscard]] uint64_t lastKernelNs() const { return lastKernelNs_; }
     [[nodiscard]] double lastKernelUs() const { return static_cast<double>(lastKernelNs_) / 1000.0; }
+    [[nodiscard]] uint64_t lastRttNs() const { return lastRttNs_; }
     [[nodiscard]] double lastRttUs() const { return static_cast<double>(lastRttNs_) / 1000.0; }
     [[nodiscard]] uint64_t pingP50RttUs() const;
     [[nodiscard]] uint64_t pingP50KernelUs() const;

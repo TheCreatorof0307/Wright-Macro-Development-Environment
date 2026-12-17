@@ -143,6 +143,8 @@ def cross_check_version(root: Path, version: str) -> None:
     ws_version = workspace.get("workspace", {}).get("package", {}).get("version")
     crate_toml = root / "crates" / "wright-kerneld" / "Cargo.toml"
     crate_version = tomllib.loads(crate_toml.read_text(encoding="utf-8"))["package"]["version"]
+    if isinstance(crate_version, dict) and crate_version.get("workspace") is True:
+        crate_version = ws_version
     cmake_text = (root / "CMakeLists.txt").read_text(encoding="utf-8")
     match = re.search(r"^project\(wright_sde VERSION ([0-9][0-9.]*)", cmake_text, re.MULTILINE)
     cmake_version = match.group(1) if match else None
@@ -214,32 +216,37 @@ def collect_sources(root: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def cargo_target_dir(root: Path) -> Path | None:
+def cargo_target_dir(root: Path) -> Path:
     env = os.environ.get("CARGO_TARGET_DIR")
     if env:
-        return Path(env)
+        p = Path(env)
+        return p if p.is_absolute() else root / p
     config = root / ".cargo" / "config.toml"
     if config.is_file():
         match = re.search(r'^target-dir\s*=\s*"([^"]+)"', config.read_text(encoding="utf-8"), re.MULTILINE)
         if match:
-            return Path(match.group(1))
-    return None
+            p = Path(match.group(1))
+            return p if p.is_absolute() else root / p
+    return root / "target"
 
 
-def discover_binaries(root: Path) -> list[dict]:
+def discover_binaries(root: Path, kernel_bin: Path | None = None) -> list[dict]:
     """Return unique built binaries, release builds preferred over debug."""
     candidates: list[tuple[Path, str]] = []
+    if kernel_bin is not None:
+        candidates.append((kernel_bin, "rust-release"))
     target = cargo_target_dir(root)
-    if target:
-        candidates += [
-            (target / "release" / "wright-kerneld", "rust-release"),
-            (target / "debug" / "wright-kerneld", "rust-debug"),
-        ]
+    candidates += [
+        (target / "release" / "wright-kerneld", "rust-release"),
+        (target / "debug" / "wright-kerneld", "rust-debug"),
+    ]
+    for env_name, kind in (("WRIGHT_UI_BIN", "cmake-ui"), ("WRIGHT_IPC_TEST_BIN", "cmake-ipc-test")):
+        env_path = os.environ.get(env_name)
+        if env_path:
+            candidates.append((Path(env_path), kind))
     candidates += [
         (root / "build" / "wright-ui", "cmake-ui"),
         (root / "build" / "wright-ipc-test", "cmake-ipc-test"),
-        (Path("/mnt/kira1/build/wright-sde/cmake/wright-ui"), "cmake-ui"),
-        (Path("/mnt/kira1/build/wright-sde/cmake/wright-ipc-test"), "cmake-ipc-test"),
     ]
     found: dict[str, dict] = {}
     for path, kind in candidates:
@@ -453,13 +460,14 @@ def generate_sbom(root: Path) -> dict:
 def find_kernel_bin(root: Path, override: str | None = None) -> Path | None:
     candidates: list[Path] = []
     if override:
-        candidates.append(Path(override))
+        p = Path(override)
+        candidates.append(p if p.is_absolute() else root / p)
     env_bin = os.environ.get("WRIGHT_KERNELD_BIN")
     if env_bin:
-        candidates.append(Path(env_bin))
+        p = Path(env_bin)
+        candidates.append(p if p.is_absolute() else root / p)
     target = cargo_target_dir(root)
-    if target:
-        candidates += [target / "release" / "wright-kerneld", target / "debug" / "wright-kerneld"]
+    candidates += [target / "release" / "wright-kerneld", target / "debug" / "wright-kerneld"]
     candidates += [
         root / "target" / "release" / "wright-kerneld",
         root / "target" / "debug" / "wright-kerneld",
@@ -571,7 +579,7 @@ def build(
     version = read_version(root)
     cross_check_version(root, version)
     sources = collect_sources(root)
-    binaries = discover_binaries(root) if include_binaries else []
+    binaries = discover_binaries(root, kernel_bin) if include_binaries else []
 
     prefix = f"{PRODUCT}-{version}"
     entries: list[dict] = []

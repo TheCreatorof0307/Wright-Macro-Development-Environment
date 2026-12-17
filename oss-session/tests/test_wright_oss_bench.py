@@ -88,7 +88,7 @@ class _MockKerneld:
         response = wob.MsgMap([
             ("ok", True),
             ("status", "ok"),
-            ("version", "4.0.0"),
+            ("version", "4.1.0"),
             ("echo_method", method),
         ])
         conn.sendall(wob.encode_frame(response))

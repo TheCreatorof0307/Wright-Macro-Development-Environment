@@ -4,7 +4,8 @@
 #
 # Stages (full mode):
 #   version      VERSION == workspace Cargo.toml == crate Cargo.toml == CMake
-#   rust-tests   cargo test --workspace -j 2   (single documented flake retry)
+#                + scripts/version_stage.py selftest (all four sources)
+#   rust-tests   cargo test --workspace -j 2   (no automatic retry)
 #   clippy       cargo clippy --workspace --all-targets -j 2
 #                (warnings are fatal only if the repo defines a clippy policy)
 #   smoke-ui     wright-ui --smoke-test (F1-F23 + H3 + H5), if built & runnable
@@ -28,7 +29,7 @@ cd "$ROOT"
 
 MODE="full"
 ONLINE=0
-FLAKE_RETRY="${WRIGHT_CI_FLAKE_RETRY:-1}"
+FLAKE_RETRY="${WRIGHT_CI_FLAKE_RETRY:-0}"
 
 usage() {
     cat <<'EOF'
@@ -36,7 +37,7 @@ usage: scripts/ci_gate.sh [--fast] [--online] [--no-retry]
 
   --fast      run version + Rust tests only (skip clippy, Qt UI smoke, dogfood)
   --online    allow cargo network access (default: offline gate)
-  --no-retry  never retry a failed cargo test run
+  --no-retry  never retry a failed cargo test run (default; kept for compatibility)
 
 env overrides:
   CARGO_JOBS / CARGO_BUILD_JOBS    parallelism cap (default 2)
@@ -45,7 +46,7 @@ env overrides:
   WRIGHT_CI_RECEIPT_DIR           receipt directory
   WRIGHT_UI_BIN                   wright-ui binary for the smoke stage
   WRIGHT_KERNELD_BIN              wright-kerneld binary for the dogfood stage
-  WRIGHT_CI_FLAKE_RETRY           0 disables the single flake retry
+  WRIGHT_CI_FLAKE_RETRY           0 disables the optional diagnostic retry (default 0)
   WRIGHT_CLIPPY_DENY_WARNINGS     1 forces -D warnings, 0 forces advisory
 EOF
 }
@@ -113,13 +114,14 @@ git_dirty() {
 }
 
 aggregate_summary() { # reads "test result:" lines on stdin
-    local passed failed ignored targets
-    passed="$(grep -oE '[0-9]+ passed' | awk '{s += $1} END {print s + 0}')"
-    failed="$(grep -oE '[0-9]+ failed' | awk '{s += $1} END {print s + 0}')"
-    ignored="$(grep -oE '[0-9]+ ignored' | awk '{s += $1} END {print s + 0}')"
-    targets="$(grep -c '^test result:' || true)"
+    local input passed failed ignored targets
+    input="$(cat)"
+    passed="$(printf '%s\n' "$input" | grep -oE '[0-9]+ passed' | awk '{s += $1} END {print s + 0}' || true)"
+    failed="$(printf '%s\n' "$input" | grep -oE '[0-9]+ failed' | awk '{s += $1} END {print s + 0}' || true)"
+    ignored="$(printf '%s\n' "$input" | grep -oE '[0-9]+ ignored' | awk '{s += $1} END {print s + 0}' || true)"
+    targets="$(printf '%s\n' "$input" | grep -c '^test result:' || true)"
     printf '%s passed; %s failed; %s ignored across %s test target(s)' \
-        "$passed" "$failed" "$ignored" "${targets:-0}"
+        "${passed:-0}" "${failed:-0}" "${ignored:-0}" "${targets:-0}"
 }
 
 say "Wright SDE Frontier CI Gate"
@@ -163,9 +165,24 @@ stage_version() {
             fi
         done
     fi
+    banner "STAGE version self-test: scripts/version_stage.py selftest"
+    local selftest_ok=1
+    if [[ ! -f "$ROOT/scripts/version_stage.py" ]]; then
+        say "FAIL version self-test: scripts/version_stage.py missing"
+        selftest_ok=0
+    elif ! python3 "$ROOT/scripts/version_stage.py" selftest 2>&1 | tee -a "$LOG"; then
+        say "FAIL version self-test"
+        selftest_ok=0
+    fi
+    if ((selftest_ok == 0)); then
+        ok=0
+        if [[ -z "$detail" ]]; then
+            detail="version stage self-test failed"
+        fi
+    fi
     if ((ok)); then
         say "PASS version $vf"
-        add_stage version PASS 0 "$((SECONDS - start))" "VERSION=$vf matches Cargo.toml (workspace+crate) and CMakeLists.txt"
+        add_stage version PASS 0 "$((SECONDS - start))" "VERSION=$vf matches Cargo.toml (workspace+crate) and CMakeLists.txt; stage self-test PASS"
     else
         say "FAIL version: $detail"
         add_stage version FAIL 1 "$((SECONDS - start))" "$detail"
@@ -196,7 +213,7 @@ rust_deps_missing() {
 }
 
 # -----------------------------------------------------------------------------
-# Stage: Rust test suite (single documented flake retry)
+# Stage: Rust test suite (no automatic retry; retry only by explicit env opt-in)
 # -----------------------------------------------------------------------------
 stage_tests() {
     local start=$SECONDS summary=""

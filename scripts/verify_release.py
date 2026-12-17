@@ -104,10 +104,12 @@ def parse_sums(path: Path) -> dict[str, str]:
 def find_kernel_bin(root: Path, override: str | None) -> Path | None:
     candidates: list[Path] = []
     if override:
-        candidates.append(Path(override))
+        p = Path(override)
+        candidates.append(p if p.is_absolute() else root / p)
     env_bin = os.environ.get("WRIGHT_KERNELD_BIN")
     if env_bin:
-        candidates.append(Path(env_bin))
+        p = Path(env_bin)
+        candidates.append(p if p.is_absolute() else root / p)
     env_target = os.environ.get("CARGO_TARGET_DIR")
     if env_target:
         candidates += [

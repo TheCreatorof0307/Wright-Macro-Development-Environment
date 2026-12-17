@@ -4,9 +4,9 @@
   <img src="assets/mallard-company-cover.png" alt="Mallard Company" width="100%">
 </p>
 
-<p align="center"><strong>Wright Macro Development Environment</strong> · v4.0.0</p>
+<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0</p>
 
-Wright Macro Development Environment (MDE) v4.0.0 is the sovereign
+Wright Macro Development Environment (MDE) v4.1.0 is the sovereign
 development, operations and cognition environment of the Mallard Company
 stack. It is not an editor with plugins bolted on: it is a governed system
 in which a long-running Rust daemon (`wright-kerneld`) owns policy and
@@ -18,6 +18,16 @@ The daemon alone is 116,000 lines of Rust across 61 modules; the operator
 UI is 49,000 lines of C++20/Qt6; the session toolbox is 27,000 lines of
 Python. Every layer is real code with real tests, verified by the same
 gate a release must pass.
+
+## The Atelier
+
+Wright is an atelier, not just an editor: a calm, precise workspace for
+developers, creatives, and engineers to read code, shape ideas, and verify
+every step locally. Actual captures from the current UI:
+
+| Welcome + live telemetry | Real-repo split editors |
+|---|---|
+| ![Wright welcome workspace with live kernel telemetry](assets/screenshots/atelier-welcome-telemetry.png) | ![Wright split editors over the kerneld workspace](assets/screenshots/atelier-split-editors.png) |
 
 ## The journey: SDE → RDE → MDE
 
@@ -47,7 +57,7 @@ Swarm Merkle-AST WrightVCS and an isolated Ring-1 co-processor. The
 lesson: multiple users and multiple fields demand isolation and
 concurrency primitives at every layer, not at the edges.
 
-**Wright MDE (v4.0.0) — Macro Development Environment.**
+**Wright MDE (v4.1.0) — Macro Development Environment.**
 All of that and so much more, built to handle scale. "Macro" is the
 claim that the unit of work is no longer a file, a field or a machine
 but the whole estate: a Rust kernel daemon supervising the stack, a Qt6
@@ -398,7 +408,7 @@ runs CodeQL analysis for actions, C/C++, Python and Rust.
 
 ## Provenance and releases
 
-`VERSION` carries the release line (`4.0.0`) and is enforced against the
+`VERSION` carries the release line (`4.1.0`) and is enforced against the
 workspace manifest, the crate manifest and `CMakeLists.txt` by the gate's
 first stage. Deployment artifacts are tracked by SHA-256 manifests;
 `scripts/build_release.py` produces the deterministic release tarball
