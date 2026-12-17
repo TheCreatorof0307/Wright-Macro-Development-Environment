@@ -1655,6 +1655,498 @@ fn creative_project_summary_msg(s: &creative_suite::ProjectSummary) -> MsgValue 
     ])
 }
 
+
+fn frontier_status_response(scenario: &str) -> MsgValue {
+    use wright_kerneld::frontier_audit_assurance as aa;
+    use wright_kerneld::frontier_cddrm as cddrm;
+    use wright_kerneld::frontier_crypto_policy as crypto;
+    use wright_kerneld::frontier_ddil_maia as ddil;
+    use wright_kerneld::frontier_mils_policy as mils;
+    use wright_kerneld::rapid_governance as rg;
+
+    let map = |entries: Vec<(&str, MsgValue)>| -> MsgValue {
+        MsgValue::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (MsgValue::Str(k.to_string()), v))
+                .collect(),
+        )
+    };
+    let check_msg = |ok: bool, code: &str, detail: &str| {
+        map(vec![
+            ("ok", MsgValue::Bool(ok)),
+            ("code", MsgValue::Str(code.to_string())),
+            ("detail", MsgValue::Str(detail.to_string())),
+        ])
+    };
+
+    // 1. Crypto agility / CNSA 2.0 / CBOM policy core
+    let gaps: Vec<MsgValue> = crypto::audit_current_mde_stack()
+        .into_iter()
+        .map(|s| MsgValue::Str(s.to_string()))
+        .collect();
+    let all_suites: Vec<u32> = (1..crypto::SUITE_COUNT).collect();
+    let cbom: Vec<MsgValue> = match crypto::generate_cbom(&all_suites) {
+        Ok(entries) => entries
+            .into_iter()
+            .map(|e| {
+                map(vec![
+                    ("suite_id", MsgValue::Uint(u64::from(e.suite_id))),
+                    ("name", MsgValue::Str(e.name.to_string())),
+                    ("class", MsgValue::Str(format!("{:?}", e.class))),
+                    ("standard", MsgValue::Str(e.standard.to_string())),
+                    ("cnsa2_approved", MsgValue::Bool(e.cnsa2_approved)),
+                    ("quantum_resistant", MsgValue::Bool(e.quantum_resistant)),
+                    ("deprecated", MsgValue::Bool(e.deprecated)),
+                ])
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let cnsa_count = all_suites
+        .iter()
+        .filter(|id| crypto::suite_info(**id).is_some_and(|i| i.cnsa2_approved))
+        .count() as u64;
+    let crypto_msg = map(vec![
+        ("abi_version", MsgValue::Uint(u64::from(crypto::CRYPTO_ABI_VERSION))),
+        ("suite_count", MsgValue::Uint(u64::from(crypto::SUITE_COUNT))),
+        ("cnsa2_approved_suites", MsgValue::Uint(cnsa_count)),
+        ("stack_gaps", MsgValue::Array(gaps)),
+        ("cbom", MsgValue::Array(cbom)),
+    ]);
+
+    // 2. MILS / IEC 62443 / ARINC 653 / covert barrier / data diode / RTB
+    let subj = mils::LatticeLabel {
+        level: mils::SecurityLevel::TopSecret,
+        compartments: 3,
+        integrity: 7,
+        flags: mils::LABEL_FLAG_VALID | mils::LABEL_FLAG_SL4_ELIGIBLE,
+    };
+    let obj = mils::LatticeLabel {
+        level: mils::SecurityLevel::Secret,
+        compartments: 1,
+        integrity: 5,
+        flags: mils::LABEL_FLAG_VALID | mils::LABEL_FLAG_SL4_ELIGIBLE,
+    };
+    let mac = mils::evaluate_mac(&mils::MacRequest {
+        subject: subj,
+        object: obj,
+        access: mils::Access::Read,
+        flags: 0,
+    });
+    let iec = mils::validate_iec62443(
+        &[mils::Iec62443Zone {
+            id: "zone-1".to_string(),
+            target_sl: 4,
+            fail_closed: true,
+            hardware_gated: false,
+        }],
+        &[],
+    );
+    let arinc = mils::validate_arinc653(&mils::ArincSchedule {
+        major_frame_ms: 100,
+        partitions: vec![mils::ArincPartition {
+            id: "p1".to_string(),
+            period_ms: 100,
+            budget_ms: 50,
+            criticality: 3,
+        }],
+        windows: vec![mils::ArincWindow {
+            partition_id: "p1".to_string(),
+            offset_ms: 0,
+            duration_ms: 50,
+        }],
+    });
+    let barrier = mils::validate_covert_barrier(&mils::CovertBarrierRequirement {
+        required_mask: mils::BARRIER_IBPB | mils::BARRIER_STIBP | mils::BARRIER_VERW | mils::BARRIER_L1D_FLUSH,
+        enforced_mask: mils::BARRIER_IBPB | mils::BARRIER_STIBP | mils::BARRIER_VERW | mils::BARRIER_L1D_FLUSH,
+        fail_closed: true,
+    });
+    let diode = mils::validate_data_diode(&mils::DataDiodeDescriptor {
+        device_path: "/dev/diode0".to_string(),
+        direction: mils::DiodeDirection::LowToHigh,
+        state: mils::DiodeState::Verified,
+        hardware_enforced: true,
+        no_reverse_path: true,
+        no_ack_channel: true,
+        drop_on_overflow: true,
+        no_routing: true,
+        fail_closed: true,
+    });
+    let rtb = mils::evaluate_rtb(
+        &mils::RtbRequest {
+            source_label: subj,
+            target_label: subj,
+            access: mils::Access::Read,
+            direction_permitted: true,
+            diode_verified: true,
+            covert_barrier_ok: true,
+            require_operator_ack: false,
+            operator_ack: false,
+        },
+        true,
+    );
+    let mils_msg = map(vec![
+        ("abi_version", MsgValue::Uint(u64::from(mils::MILS_ABI_VERSION))),
+        (
+            "mac_sample",
+            map(vec![
+                ("allow", MsgValue::Bool(mac.allow)),
+                ("verdict", MsgValue::Int(i64::from(mac.verdict))),
+                ("detail", MsgValue::Str(mac.detail.to_string())),
+            ]),
+        ),
+        ("iec62443", check_msg(iec.ok, "IEC62443", iec.detail)),
+        ("arinc653", check_msg(arinc.ok, "ARINC653", arinc.detail)),
+        ("covert_barrier", check_msg(barrier.ok, "COVERT_BARRIER", barrier.detail)),
+        ("data_diode", check_msg(diode.ok, "DATA_DIODE", diode.detail)),
+        (
+            "rtb_sample",
+            map(vec![
+                ("allow", MsgValue::Bool(rtb.allow)),
+                ("verdict", MsgValue::Str(format!("{:?}", rtb.verdict))),
+                ("code", MsgValue::Int(i64::from(rtb.code))),
+                ("detail", MsgValue::Str(rtb.detail.to_string())),
+            ]),
+        ),
+    ]);
+
+    // 3. DDIL / MAIA bounded validators (deterministic canonical fixtures)
+    let mut ddil_checks: Vec<MsgValue> = Vec::new();
+    let mut push_check = |name: &str, ok: bool, code: &str, detail: &str| {
+        let mut m = check_msg(ok, code, detail);
+        if let MsgValue::Map(ref mut entries) = m {
+            entries.insert(0, (MsgValue::Str("name".into()), MsgValue::Str(name.to_string())));
+        }
+        ddil_checks.push(m);
+    };
+    let primary = ddil::BpPrimaryBlock {
+        version: ddil::BP_V7_VERSION,
+        flags: 0,
+        crc_type: 2,
+        dest_scheme: 1,
+        dest_ssp: "node-b".into(),
+        source_scheme: 1,
+        source_ssp: "node-a".into(),
+        report_to_scheme: 1,
+        report_to_ssp: "node-a".into(),
+        lifetime_ms: 3_600_000,
+        blocks: vec![ddil::BpBlock { block_type: 1, block_number: 1, flags: 0, payload_len: 512, crc_type: 2 }],
+    };
+    let c = ddil::validate_bpv7_bundle(&primary);
+    push_check("bpv7_bundle", c.ok, c.code, c.detail);
+    let bpsec = ddil::validate_bpsec_targets(
+        &[ddil::BpsecTarget { target_block_number: 1, security_block_number: 2, result: 0, context_id: 1 }],
+        true,
+    );
+    push_check("bpsec_targets", bpsec.ok, bpsec.code, bpsec.detail);
+    let now_ms = 1_700_000_000_000u64;
+    let eat = ddil::validate_eat_claims(
+        &ddil::EatClaims {
+            iss: "attester-1".into(),
+            sub: "node-7".into(),
+            nonce: vec![1, 2, 3, 4],
+            iat_ms: now_ms - 1000,
+            exp_ms: now_ms + 60_000,
+            measurement_count: 4,
+            debug_status: 0,
+            boot_debug_enabled: false,
+            intended_use: vec!["operational".into()],
+            token_bytes_len: 1024,
+        },
+        now_ms,
+    );
+    push_check("eat_claims", eat.ok, eat.code, eat.detail);
+    let custody = ddil::validate_custody_epochs(&ddil::CustodyTransfer {
+        custody_status: ddil::CustodyStatus::Intact,
+        revocation: ddil::RevocationKind::None,
+        revocation_epoch: 0,
+        last_seen_epoch: 10,
+        offline_epoch: 10,
+    });
+    push_check("custody_epochs", custody.ok, custody.code, custody.detail);
+    let mut crdt_state = ddil::CrdtState::default();
+    let crdt = ddil::apply_crdt_delta(
+        &mut crdt_state,
+        &ddil::CrdtEnvelope { replica_id: "r1".into(), lamport: 1, operation: 1, payload_len: 16 },
+    );
+    push_check("crdt_delta", crdt.ok, crdt.code, crdt.detail);
+    let ext = ddil::validate_maia_ext_header(&ddil::MaiaExtHeader {
+        abi_version: 1,
+        payload_len: 128,
+        sections: vec![
+            ddil::MaiaSectionRef { kind: 1, offset: 0, length: 32 },
+            ddil::MaiaSectionRef { kind: 7, offset: 32, length: 32 },
+        ],
+    });
+    push_check("maia_ext_header", ext.ok, ext.code, ext.detail);
+    let wcet = ddil::validate_wcet_bound(&ddil::WcetBound {
+        bound_ns: 1000,
+        period_ns: 100_000,
+        domain: 1,
+        flags: 3,
+    });
+    push_check("wcet_bound", wcet.ok, wcet.code, wcet.detail);
+    let precision = ddil::validate_precision_bound(&ddil::PrecisionBound {
+        kind: 1,
+        rounding_mode: 0,
+        overflow_mode: 0,
+        eps_positive: true,
+        max_abs_finite: true,
+    });
+    push_check("precision_bound", precision.ok, precision.code, precision.detail);
+    let conservation = ddil::validate_conservation_law(&ddil::ConservationLaw {
+        kind: 1,
+        dims: 4,
+        tolerance_positive: true,
+        equation_id_present: true,
+        checked_flag: true,
+    });
+    push_check("conservation_law", conservation.ok, conservation.code, conservation.detail);
+    let air = ddil::validate_air_descriptor(&ddil::AirStarkDescriptor {
+        proof_system: 1,
+        field_id: 1,
+        hash_id: 1,
+        trace_length: 1024,
+        blowup_factor: 8,
+        query_count: 32,
+        proof_digest: vec![0u8; 32],
+        proof_cryptographically_verified: false,
+    });
+    push_check("air_descriptor", air.ok, air.code, air.detail);
+    let rtl = ddil::validate_rtl_lowering_tag(&ddil::RtlLoweringTag {
+        target: 1,
+        reset_kind: 0,
+        constraints_present: true,
+        hardware_gated: false,
+    });
+    push_check("rtl_lowering_tag", rtl.ok, rtl.code, rtl.detail);
+    let ni = ddil::validate_capability_non_interference(&ddil::CapabilityNonInterference {
+        capability_proof_present: true,
+        non_interference_present: true,
+        scheduler_model_known: true,
+        lane_a_protected: true,
+    });
+    push_check("capability_non_interference", ni.ok, ni.code, ni.detail);
+    let ddil_msg = map(vec![
+        ("abi_version", MsgValue::Uint(u64::from(ddil::DDIL_ABI_VERSION))),
+        ("checks", MsgValue::Array(ddil_checks)),
+    ]);
+
+    // 4. Continuous audit assurance / safety / supply-chain policy
+    let mut audit_checks: Vec<MsgValue> = Vec::new();
+    let mut push_audit = |name: &str, ok: bool, code: &str, detail: &str| {
+        let mut m = check_msg(ok, code, detail);
+        if let MsgValue::Map(ref mut entries) = m {
+            entries.insert(0, (MsgValue::Str("name".into()), MsgValue::Str(name.to_string())));
+        }
+        audit_checks.push(m);
+    };
+    let evidence = vec![aa::EvidenceRecord {
+        seq: 1,
+        kind: 1,
+        hash_algorithm: 1,
+        prev_mac: [0u8; 32],
+        digest: [1u8; 32],
+        entry_mac: [2u8; 32],
+    }];
+    let chain = aa::verify_evidence_chain(&evidence, &[9u8; 32], |_, _, _, _| true);
+    push_audit("evidence_chain", chain.ok, chain.code, "deterministic callback verification");
+    let pmu = aa::validate_pmu_rapl(&aa::PmuRaplSnapshot {
+        hardware_available: false,
+        rapl_energy_uj: 0,
+        package_temp_mc: 0,
+        instructions: 0,
+        cycles: 0,
+        flags: 0,
+    });
+    push_audit("pmu_rapl_gate", pmu.verified, pmu.code, "hardware-gated when PMU unavailable");
+    let lyap = aa::lyapunov_contraction_inf_norm(&[0.5, 0.0, 0.0, 0.5], 2, 0.75);
+    push_audit("lyapunov_inf_norm", lyap.ok, lyap.code, lyap.detail);
+    let att = aa::validate_hardware_attestation(&aa::HardwareAttestation {
+        tpm_present: false,
+        drtm_verified: false,
+        iommu_enabled: false,
+        secure_boot_measured: false,
+        pcr_entries: Vec::new(),
+        rollback_counter: 0,
+        expected_rollback_counter: 0,
+    });
+    push_audit(
+        "hardware_attestation_gate",
+        att.status == aa::AttestationStatus::Verified as u8,
+        att.code,
+        "hardware-gated without TPM/DRTM/IOMMU evidence",
+    );
+    let zero = aa::validate_zeroization_plan(&aa::ZeroizationPlan {
+        csp_buffers: 4,
+        zeroized_buffers: 4,
+        volatile_writes: true,
+        compiler_fence: true,
+        memory_fence: true,
+    });
+    push_audit("zeroization_plan", zero.ok, zero.code, zero.detail);
+    match aa::dual_rail_consistent(true, false) {
+        Ok(v) => push_audit("dual_rail_consistency", v, "OK", "dual rail agrees"),
+        Err(code) => push_audit("dual_rail_consistency", false, code, "dual-rail fault"),
+    }
+    let ct = aa::validate_constant_time_evidence(&aa::ConstantTimeEvidence {
+        dudect_runs: 1000,
+        ctgrind_clean: true,
+        max_abs_t_stat: 1.0,
+        threshold_t: 5.0,
+    });
+    push_audit("constant_time_evidence", ct.ok, ct.code, ct.detail);
+    let cip010 = aa::check_cip010_config_lock(&aa::ConfigLock {
+        zone_id: "zone-1".into(),
+        baseline_hash: [7u8; 32],
+        current_hash: [7u8; 32],
+        approved_change_ticket: None,
+        baseline_trusted: true,
+    });
+    push_audit("cip010_config_lock", cip010.ok, cip010.code, cip010.detail);
+    let cip015 = aa::check_cip015_behavior(
+        &aa::ZoneBehaviorBaseline {
+            trusted: true,
+            baseline_protocols: 2,
+            baseline_mean_ms: 100,
+            baseline_p95_ms: 120,
+            max_deviation_pct: 10,
+        },
+        &aa::ZoneBehaviorSample { protocols_observed: 2, mean_interval_ms: 100, p95_interval_ms: 120 },
+    );
+    push_audit("cip015_behavior", cip015.ok, cip015.code, cip015.detail);
+    let trace = aa::validate_traceability(
+        &aa::TraceabilityCounts {
+            requirements: 4,
+            traced_to_source: 4,
+            traced_to_ir: 4,
+            traced_to_bytecode: 4,
+        },
+        true,
+    );
+    push_audit("traceability", trace.ok, trace.code, trace.detail);
+    let mcdc = aa::validate_mcdc_coverage(
+        &aa::CoverageEvidence {
+            decisions_total: 10,
+            decisions_covered: 10,
+            conditions_total: 10,
+            conditions_covered: 10,
+            mcdc_total: 10,
+            mcdc_covered: 10,
+        },
+        true,
+    );
+    push_audit("mcdc_coverage", mcdc.ok, mcdc.code, mcdc.detail);
+    let wcet = aa::validate_frontier_wcet(1000, true);
+    push_audit("frontier_wcet_sla", wcet.ok, wcet.code, wcet.detail);
+    let intoto = aa::validate_intoto(&aa::IntotoStatement {
+        statement_type: "https://in-toto.io/Statement/v1".into(),
+        predicate_type: "https://slsa.dev/provenance/v1".into(),
+        subject_count: 1,
+        digest: aa::DigestSet { sha256_present: true, sha256_hex: "0".repeat(64) },
+    });
+    push_audit("intoto_slsa", intoto.ok, intoto.code, intoto.detail);
+    let tuf = aa::validate_tuf_root(
+        &aa::TufRoot {
+            version: 1,
+            expires_epoch_s: 2000,
+            threshold: 1,
+            key_ids: vec!["key-1".into()],
+            root_role_signed: true,
+        },
+        1000,
+    );
+    push_audit("tuf_root", tuf.ok, tuf.code, tuf.detail);
+    let ddc = aa::validate_ddc(&aa::DdcResult {
+        toolchain_a: "gcc".into(),
+        toolchain_b: "clang".into(),
+        hash_a: "1".repeat(64),
+        hash_b: "1".repeat(64),
+        source_hash_match: true,
+    });
+    push_audit("ddc_build", ddc.ok, ddc.code, ddc.detail);
+    let repro = aa::validate_reproducible_build(&aa::ReproducibleBuild {
+        source_date_epoch_present: true,
+        normalized_paths: true,
+        pinned_timestamps: true,
+        artifact_hash_valid: true,
+    });
+    push_audit("reproducible_build", repro.ok, repro.code, repro.detail);
+    let formal = aa::validate_formal_fuzz_evidence(&aa::FormalEvidence {
+        tool: aa::FormalTool::Verus,
+        target_invariant: "lane_a_isolation".into(),
+        passed: true,
+        sanitizer_asan: true,
+        sanitizer_ubsan: true,
+        crashes: 0,
+        corpus_seeds: 1,
+    });
+    push_audit("formal_fuzz_evidence", formal.ok, formal.code, formal.detail);
+    let audit_msg = map(vec![
+        ("abi_version", MsgValue::Uint(u64::from(aa::TELEMETRY_AUDIT_ABI_VERSION))),
+        ("checks", MsgValue::Array(audit_checks)),
+    ]);
+
+    // 5. CDDRM tabletop assessment and recovery plan
+    let inputs = cddrm::tabletop_inputs(scenario);
+    let assessment = cddrm::evaluate(&inputs);
+    let plan = cddrm::plan_from_assessment(&inputs, &assessment);
+    let diags = cddrm::assessment_diagnostics(&inputs, &assessment);
+    let cddrm_msg = map(vec![
+        ("scenario", MsgValue::Str(scenario.to_string())),
+        ("valid_inputs", MsgValue::Bool(inputs.valid)),
+        ("incident_id", MsgValue::Str(assessment.incident_id.clone())),
+        ("primary_class", MsgValue::Str(format!("{:?}", assessment.primary_class))),
+        ("severity", MsgValue::Str(format!("{:?}", assessment.severity))),
+        ("phase", MsgValue::Str(format!("{:?}", assessment.phase))),
+        ("lane_a_protected", MsgValue::Bool(assessment.lane_a_protected)),
+        ("fail_closed", MsgValue::Bool(assessment.fail_closed)),
+        ("operator_ack_required", MsgValue::Bool(assessment.operator_ack_required)),
+        ("recommended_rto_seconds", MsgValue::Uint(u64::from(assessment.recommended_rto_seconds))),
+        ("estimated_rto_seconds", MsgValue::Uint(u64::from(assessment.estimated_rto_seconds))),
+        ("step_count", MsgValue::Uint(plan.steps.len() as u64)),
+        ("plan_summary", MsgValue::Str(plan.summary.clone())),
+        ("diagnostics_count", MsgValue::Uint(diags.len() as u64)),
+    ]);
+
+    // 6. Rapid resource governance policy (Rust core)
+    let mut gov = rg::RapidGovernor::new();
+    let gp = gov.decide(&rg::PressureSnapshot::healthy(1_000_000_000));
+    let gov_msg = map(vec![
+        ("tick", MsgValue::Uint(gp.tick)),
+        ("pressure_level", MsgValue::Str(format!("{:?}", gp.pressure_level))),
+        ("fail_closed", MsgValue::Bool(gp.fail_closed)),
+        ("kill_switch_active", MsgValue::Bool(gp.kill_switch_active)),
+        ("checksum_fnv1a64", MsgValue::Uint(gp.plan_checksum_fnv1a64)),
+        ("checksum_valid", MsgValue::Bool(gp.checksum_valid())),
+        ("lane_a_concurrency_cap", MsgValue::Uint(u64::from(rg::LANE_A_CONCURRENCY_CAP))),
+    ]);
+
+    let modules = vec![
+        "frontier_crypto_policy",
+        "frontier_mils_policy",
+        "frontier_ddil_maia",
+        "frontier_audit_assurance",
+        "frontier_cddrm",
+        "rapid_governance",
+    ]
+    .into_iter()
+    .map(|m| MsgValue::Str(m.to_string()))
+    .collect();
+
+    map(vec![
+        ("ok", MsgValue::Bool(true)),
+        ("modules", MsgValue::Array(modules)),
+        ("crypto", crypto_msg),
+        ("mils", mils_msg),
+        ("ddil", ddil_msg),
+        ("audit_assurance", audit_msg),
+        ("cddrm", cddrm_msg),
+        ("rapid_governance", gov_msg),
+    ])
+}
+
 fn creative_status_msg(s: &creative_suite::CreativeSuiteStatus) -> MsgValue {
     MsgValue::Map(vec![
         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -2256,7 +2748,7 @@ const MUTATING_RPC_AUDIT_ALLOWLIST: &[&str] = &[
     "policy_matrix_set_override", "policy_matrix_remove_override", "mde_policy_kill_switch",
     "scheduled_task_upsert", "scheduled_task_set_enabled", "agent_provider_set_credential",
     "agent_provider_clear_credential", "agent_vault_unlock", "agent_vault_lock",
-    "compliance_evidence_pack",
+    "compliance_evidence_pack", "workspace_provision",
     "creative_media_ingest", "creative_media_derive", "creative_project_create", "creative_project_save",
     "creative_project_apply", "creative_project_render", "creative_image_effect", "creative_audio_process",
     "cad_doc_create", "cad_doc_save", "cad_doc_apply", "cad_doc_export",
@@ -3834,6 +4326,31 @@ fn dispatch_rpc_inner(
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (err_response(e.to_string(), ns), ns);
+                }
+            }
+        }
+        "workspace_provision" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root"))
+                .or_else(|| as_str(map_get(params, "repo_root")))
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match provision_workspace_stores(Path::new(ws)) {
+                Ok(()) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("workspace_root".into()),
+                        MsgValue::Str(
+                            fs::canonicalize(ws)
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_else(|_| ws.to_string()),
+                        ),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
                 }
             }
         }
@@ -15103,6 +15620,10 @@ fn dispatch_rpc_inner(
                     MsgValue::Array(snap.active_mitigations.into_iter().map(MsgValue::Str).collect()),
                 ),
             ])
+        }
+        "frontier_status" => {
+            let scenario = as_str(map_get(params, "scenario")).unwrap_or("nominal");
+            frontier_status_response(scenario)
         }
         "creative_status" => {
             let Some(ws) = as_str(map_get(params, "workspace_root")) else {

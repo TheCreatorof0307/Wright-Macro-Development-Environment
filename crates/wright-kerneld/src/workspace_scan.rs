@@ -139,6 +139,24 @@ pub fn resolve_confined_existing_or_target(
     canon_root: &Path,
     raw_path: &str,
 ) -> Result<(String, PathBuf), String> {
+    resolve_confined_path_inner(canon_root, raw_path, false)
+}
+
+/// CI/CD artifact/spec resolver: identical confinement, symlink and secret
+/// protections, but permits ignored build-output directories (for example
+/// `dist/`, `build/`, `target/` or `node_modules/`) as artifact targets.
+pub fn resolve_confined_ci_path(
+    canon_root: &Path,
+    raw_path: &str,
+) -> Result<(String, PathBuf), String> {
+    resolve_confined_path_inner(canon_root, raw_path, true)
+}
+
+fn resolve_confined_path_inner(
+    canon_root: &Path,
+    raw_path: &str,
+    allow_ignored_dirs: bool,
+) -> Result<(String, PathBuf), String> {
     if raw_path.is_empty() || raw_path.as_bytes().contains(&0) {
         return Err("POLICY_BLOCKED: empty or NUL path".into());
     }
@@ -181,9 +199,18 @@ pub fn resolve_confined_existing_or_target(
     } else {
         &clean_rel
     };
-    if crate::vcs::is_protected_workspace_path(policy_rel, false)
-        || crate::vcs::is_protected_workspace_path(policy_rel, true)
-    {
+    let rejected = if allow_ignored_dirs {
+        policy_rel.components().any(|comp| match comp {
+            Component::Normal(seg) => {
+                crate::vcs::is_protected_workspace_component(&seg.to_string_lossy())
+            }
+            _ => false,
+        })
+    } else {
+        crate::vcs::is_protected_workspace_path(policy_rel, false)
+            || crate::vcs::is_protected_workspace_path(policy_rel, true)
+    };
+    if rejected {
         return Err(format!(
             "POLICY_BLOCKED: secret or protected path rejected: {raw_path}"
         ));

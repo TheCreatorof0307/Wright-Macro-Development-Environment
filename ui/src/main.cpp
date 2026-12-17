@@ -2224,6 +2224,7 @@ ActivityRail::ActivityRail(QWidget* parent)
     openCodeBtn_ = makeRailBtn(icons::IconId::SynthesisSpark, QStringLiteral("OpenCode"), QStringLiteral("Open the local OpenCode ACP agent in its own window"), false);
     creativeBtn_ = makeRailBtn(icons::IconId::ImageMedia, QStringLiteral("Creative"), QStringLiteral("Open Creative Studio (video · audio · image)"), false);
     cadBtn_ = makeRailBtn(icons::IconId::MeshCube3d, QStringLiteral("CAD 3D"), QStringLiteral("Open the full 3D CAD workspace"), false);
+    frontierBtn_ = makeRailBtn(icons::IconId::ShieldStage, QStringLiteral("Frontier"), QStringLiteral("Open Frontier Assurance (crypto · MILS · DDIL · audit · CDDRM · governance)"), false);
     swarmBtn_ = makeRailBtn(icons::IconId::SwarmDeck, QStringLiteral("Swarm"), QStringLiteral("Open the Frontier Swarm deck in its own window"), false);
     complianceBtn_ = makeRailBtn(icons::IconId::Lock, QStringLiteral("Compliance"), QStringLiteral("Open Compliance controls and evidence in its own window"), false);
     settingsBtn_ = makeRailBtn(icons::IconId::SettingsGear, QStringLiteral("Settings"), QStringLiteral("Open Settings (Ctrl+,)"), false);
@@ -2250,6 +2251,7 @@ ActivityRail::ActivityRail(QWidget* parent)
     col->addWidget(openCodeBtn_);
     col->addWidget(creativeBtn_);
     col->addWidget(cadBtn_);
+    col->addWidget(frontierBtn_);
     col->addWidget(agentsBtn_);
     col->addWidget(swarmBtn_);
     col->addWidget(complianceBtn_);
@@ -2274,6 +2276,7 @@ ActivityRail::ActivityRail(QWidget* parent)
     connect(openCodeBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("opencode")); });
     connect(creativeBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("creative")); });
     connect(cadBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("cad")); });
+    connect(frontierBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("frontier")); });
     connect(swarmBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("swarm")); });
     connect(complianceBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("compliance")); });
     connect(settingsBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("settings")); });
@@ -3437,6 +3440,10 @@ WrightMainWindow::WrightMainWindow(
     cadAct->setObjectName(QStringLiteral("viewCadStudioAct"));
     cadAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+C")));
     connect(cadAct, &QAction::triggered, this, &WrightMainWindow::showCadWindow);
+    auto* frontierAct = viewMenu->addAction(QStringLiteral("Frontier Assurance..."));
+    frontierAct->setObjectName(QStringLiteral("viewFrontierAssuranceAct"));
+    frontierAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+F")));
+    connect(frontierAct, &QAction::triggered, this, &WrightMainWindow::showFrontierWindow);
     // Live application of settings that affect the whole shell.
     connect(&wright::settings::Store::instance(), &wright::settings::Store::changed, this,
             [this](const QString& key, const QVariant& value) {
@@ -6143,6 +6150,9 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     if (cadPanel_) {
         cadPanel_->setWorkspaceRoot(workspaceRoot_);
     }
+    if (frontierPanel_) {
+        frontierPanel_->setWorkspaceRoot(workspaceRoot_);
+    }
     if (compliancePanel_) {
         compliancePanel_->setWorkspaceRoot(workspaceRoot_);
     }
@@ -6154,6 +6164,16 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     }
     lastPublishedFocusRel_.clear();
     if (!workspaceRoot_.isEmpty() && client_.isConnected()) {
+        const QString policyMarker =
+            QDir(workspaceRoot_).filePath(QStringLiteral(".wright-mde-policy.initialized"));
+        if (!QFileInfo::exists(policyMarker)) {
+            const auto provision = client_.provisionWorkspace(workspaceRoot_);
+            if (!provision.ok) {
+                showBanner(QStringLiteral("Workspace provisioning failed: %1")
+                               .arg(provision.error),
+                           true);
+            }
+        }
         (void)client_.setWorkspaceRootOnKernel(workspaceRoot_);
         if (ptyCtrl_ && !ptyCtrl_->isShellActive()) {
             ptyCtrl_->scheduleInteractiveShellStart();
@@ -7569,6 +7589,40 @@ void WrightMainWindow::showCadWindow() {
     cadDialog_->activateWindow();
 }
 
+void WrightMainWindow::showFrontierWindow() {
+    const QString currentWorkspace =
+        workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_;
+    if (frontierDialog_ && frontierDialog_->isVisible()) {
+        if (frontierPanel_) frontierPanel_->setWorkspaceRoot(currentWorkspace);
+        frontierDialog_->show();
+        frontierDialog_->raise();
+        frontierDialog_->activateWindow();
+        return;
+    }
+    if (!frontierDialog_) {
+        auto* dialog = new QDialog(this);
+        frontierDialog_ = dialog;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(QStringLiteral("Wright MDE - Frontier Assurance"));
+        dialog->resize(1060, 780);
+        auto* layout = new QVBoxLayout(dialog);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        frontierPanel_ = new wright::frontier::WrightFrontierPanel(&client_, dialog);
+        frontierPanel_->setWorkspaceRoot(currentWorkspace);
+        connect(frontierPanel_, &wright::frontier::WrightFrontierPanel::statusMessage, this,
+                [this](const QString& msg, bool err) {
+                    if (err) showBanner(QStringLiteral("Frontier: %1").arg(msg), true);
+                    statusBar()->showMessage(QStringLiteral("Frontier: %1").arg(msg), 5000);
+                });
+        layout->addWidget(frontierPanel_);
+    }
+    frontierDialog_->show();
+    frontierDialog_->raise();
+    frontierDialog_->activateWindow();
+    if (frontierPanel_ && !currentWorkspace.isEmpty()) frontierPanel_->refresh();
+}
+
 void WrightMainWindow::openUtilityWindow(const QString& windowId) {
     if (windowId == QLatin1String("settings")) {
         showSettingsDialog();
@@ -7584,6 +7638,10 @@ void WrightMainWindow::openUtilityWindow(const QString& windowId) {
     }
     if (windowId == QLatin1String("cad")) {
         showCadWindow();
+        return;
+    }
+    if (windowId == QLatin1String("frontier")) {
+        showFrontierWindow();
         return;
     }
     QString panelId;
@@ -8299,6 +8357,14 @@ int runUniversalSurfacesGate(const QString& socketPath) {
         std::cerr << "FAIL F12-Surfaces: kernel connect failed\n";
         return 1;
     }
+    auto mustOpen = [&win](const QString& rel, bool split) {
+        const bool ok = win.openFileInViewport(rel, split);
+        if (!ok) {
+            std::cerr << "FAIL F12-open: " << rel.toStdString()
+                      << " banner=" << win.bannerText().toStdString() << "\n";
+        }
+        return ok;
+    };
 
     // Wait briefly for non-blocking background directory scan to land on GUI thread
     {
@@ -8333,7 +8399,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     }
 
     // Check 1: ImageSurface
-    if (!win.openFileInViewport(QStringLiteral("assets/sample.png"), false)) return 1;
+    if (!mustOpen(QStringLiteral("assets/sample.png"), false)) return 1;
     auto* imgSurf = qobject_cast<wright::surfaces::ImageSurface*>(win.activeSurface());
     if (!imgSurf || imgSurf->imageSize() != QSize(64, 48)) {
         std::cerr << "FAIL F12-Image: ImageSurface failed to decode 64x48 PNG\n";
@@ -8347,7 +8413,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     (void)win.closeTab(0);
 
     // Check 2: SvgSurface (live XML edit -> dirty -> verified save)
-    if (!win.openFileInViewport(QStringLiteral("diagrams/arch.svg"), false)) return 1;
+    if (!mustOpen(QStringLiteral("diagrams/arch.svg"), false)) return 1;
     auto* svgSurf = qobject_cast<wright::surfaces::SvgSurface*>(win.activeSurface());
     if (!svgSurf || !svgSurf->isSvgValid()) {
         std::cerr << "FAIL F12-Svg: invalid SvgSurface\n";
@@ -8357,7 +8423,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     (void)win.closeTab(0);
 
     // Check 3: DataSurface (JSON, TOML, RFC-4180 CSV)
-    if (!win.openFileInViewport(QStringLiteral("data/telemetry.json"), false)) return 1;
+    if (!mustOpen(QStringLiteral("data/telemetry.json"), false)) return 1;
     auto* jsonSurf = qobject_cast<wright::surfaces::DataSurface*>(win.activeSurface());
     if (!jsonSurf || jsonSurf->structuredNodeCount() < 5) {
         std::cerr << "FAIL F12-Data: JSON tree node count too small\n";
@@ -8365,7 +8431,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     }
     (void)win.closeTab(0);
 
-    if (!win.openFileInViewport(QStringLiteral("data/config.toml"), false)) return 1;
+    if (!mustOpen(QStringLiteral("data/config.toml"), false)) return 1;
     auto* tomlSurf = qobject_cast<wright::surfaces::DataSurface*>(win.activeSurface());
     if (!tomlSurf || tomlSurf->structuredNodeCount() < 4) {
         std::cerr << "FAIL F12-Data: TOML tree node count too small\n";
@@ -8373,7 +8439,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     }
     (void)win.closeTab(0);
 
-    if (!win.openFileInViewport(QStringLiteral("data/metrics.csv"), false)) return 1;
+    if (!mustOpen(QStringLiteral("data/metrics.csv"), false)) return 1;
     auto* csvSurf = qobject_cast<wright::surfaces::DataSurface*>(win.activeSurface());
     if (!csvSurf || csvSurf->csvRowCount() != 2 || csvSurf->csvColCount() != 3) {
         std::cerr << "FAIL F12-Data: RFC-4180 CSV failed rows=" << (csvSurf ? csvSurf->csvRowCount() : -1) << "\n";
@@ -8382,7 +8448,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     (void)win.closeTab(0);
 
     // Check 4: Binary STL
-    if (!win.openFileInViewport(QStringLiteral("cad/turret_mount.stl"), false)) return 1;
+    if (!mustOpen(QStringLiteral("cad/turret_mount.stl"), false)) return 1;
     auto* stlSurf = qobject_cast<wright::surfaces::Mesh3DSurface*>(win.activeSurface());
     if (!stlSurf || stlSurf->faceCount() != 2) {
         std::cerr << "FAIL F12-Mesh3D: STL failed to parse 2 facets\n";
@@ -8391,7 +8457,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
     (void)win.closeTab(0);
 
     // Capture 1 (1440x900): 3D CAD (.obj) + Code split side-by-side + BreadcrumbBar < 460px elision check
-    if (!win.openFileInViewport(QStringLiteral("cad/craft_alpha.obj"), false)) return 1;
+    if (!mustOpen(QStringLiteral("cad/craft_alpha.obj"), false)) return 1;
     auto* objSurf = qobject_cast<wright::surfaces::Mesh3DSurface*>(win.activeSurface());
     if (!objSurf || objSurf->vertexCount() != 8 || objSurf->faceCount() != 12) {
         std::cerr << "FAIL F12-Mesh3D: craft_alpha.obj expected 8V/12F\n";
@@ -8416,7 +8482,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
             return 1;
         }
     }
-    if (!win.openFileInViewport(QStringLiteral("src/lib.rs"), true)) return 1;
+    if (!mustOpen(QStringLiteral("src/lib.rs"), true)) return 1;
     win.resize(1440, 900);
     QCoreApplication::processEvents();
     if (win.activeEditorPage() && win.activeEditorPage()->width() < 460 &&
@@ -8450,7 +8516,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
 
     // Capture 3 (1440x900): Real ELF64 Binary (/mnt/kira1/build/wright-sde/cargo/release/wright-kerneld) + Air-Gapped HTML + Native PDF
     const QString kernelElf = QStringLiteral("/mnt/kira1/build/wright-sde/cargo/release/wright-kerneld");
-    if (!win.openFileInViewport(kernelElf, false)) return 1;
+    if (!mustOpen(kernelElf, false)) return 1;
     auto* binSurf = qobject_cast<wright::surfaces::BinaryInspectorSurface*>(win.activeSurface());
     if (!binSurf || !binSurf->isElf64() || binSurf->openElapsedMs() >= 150 ||
         !binSurf->sectionNames().contains(QStringLiteral(".text")) ||
@@ -8466,7 +8532,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
         return 1;
     }
 
-    if (!win.openFileInViewport(QStringLiteral("docs/preview.html"), true)) return 1;
+    if (!mustOpen(QStringLiteral("docs/preview.html"), true)) return 1;
     auto* htmlSurf = qobject_cast<wright::surfaces::HtmlSurface*>(win.activeSurface());
     if (!htmlSurf || htmlSurf->blockedExternalCount() == 0 ||
         !htmlSurf->securityPillText().contains(QStringLiteral("blocked"))) {
@@ -8475,7 +8541,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
         return 1;
     }
 
-    if (!win.openFileInViewport(QStringLiteral("docs/brief.pdf"), false)) return 1;
+    if (!mustOpen(QStringLiteral("docs/brief.pdf"), false)) return 1;
     auto* pdfSurf = qobject_cast<wright::surfaces::PdfSurface*>(win.activeSurface());
     if (!pdfSurf || pdfSurf->pageCount() != 2) {
         std::cerr << "FAIL F12-Pdf: expected 2-page PDF, got " << (pdfSurf ? pdfSurf->pageCount() : -1) << "\n";
@@ -10107,7 +10173,9 @@ int runM22AtomicCrudCiCdGate(const QString& socketPath) {
     }
     (void)win.dockHost()->focusPanel(QStringLiteral("panel.cicd"));
     if (!cicd->loadSpec()) {
-        std::cerr << "FAIL F17: CiCdPanel::loadSpec failed\n";
+        std::cerr << "FAIL F17: CiCdPanel::loadSpec failed banner="
+                  << win.bannerText().toStdString() << " specLabel="
+                  << win.bannerText().toStdString() << "\n";
         return 1;
     }
 
@@ -11671,10 +11739,26 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
         img.save(QString::fromStdString(samplePng.string()), "PNG");
     }
 
+    {
+        const auto provision = win.kernelClient().provisionWorkspace(sb.qpath());
+        if (!provision.ok) {
+            std::cerr << "FAIL F1: workspace provisioning failed: "
+                      << provision.error.toStdString() << "\n";
+            return 1;
+        }
+    }
     win.setWorkspaceRoot(sb.qpath());
-    if (!win.vcsPanel()->initRepo().ok || !win.vcsPanel()->takeSnapshot(QStringLiteral("initial")).ok) {
-        std::cerr << "FAIL F1: vcsPanel init/snapshot failed\n";
-        return 1;
+    {
+        const auto vcsInit = win.vcsPanel()->initRepo();
+        if (!vcsInit.ok) {
+            std::cerr << "FAIL F1: vcsPanel init failed: " << vcsInit.error.toStdString() << "\n";
+            return 1;
+        }
+        const auto vcsSnap = win.vcsPanel()->takeSnapshot(QStringLiteral("initial"));
+        if (!vcsSnap.ok) {
+            std::cerr << "FAIL F1: vcsPanel snapshot failed: " << vcsSnap.error.toStdString() << "\n";
+            return 1;
+        }
     }
 
     // F9 A3: PNG routes cleanly to native ImageSurface, closing returns cleanly to WelcomeSurface
@@ -12303,6 +12387,7 @@ int main(int argc, char** argv) {
     QString captureSettingsPath;
     QString captureCreativePath;
     QString captureCadPath;
+    QString captureFrontierPath;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
@@ -12316,6 +12401,8 @@ int main(int argc, char** argv) {
             captureCreativePath = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--capture-cad") == 0 && i + 1 < argc) {
             captureCadPath = QString::fromLocal8Bit(argv[++i]);
+        } else if (std::strcmp(argv[i], "--capture-frontier") == 0 && i + 1 < argc) {
+            captureFrontierPath = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--workspace") == 0 && i + 1 < argc) {
             workspaceRoot = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
@@ -12371,7 +12458,7 @@ int main(int argc, char** argv) {
     }
     wright::ui::WrightMainWindow win(socketPath, workspaceRoot);
     if (smokeTest) smoke_test_helpers::smokeMemTrace("after-ctor");
-    if (!captureCreativePath.isEmpty() || !captureCadPath.isEmpty()) {
+    if (!captureCreativePath.isEmpty() || !captureCadPath.isEmpty() || !captureFrontierPath.isEmpty()) {
         win.resize(1366, 768);
         win.show();
         if (!win.ensureKernelConnected(true)) {
@@ -12415,6 +12502,13 @@ int main(int argc, char** argv) {
         if (!captureCadPath.isEmpty()) {
             win.showCadWindow();
             if (!captureDialog(QStringLiteral("3D CAD Studio"), captureCadPath)) {
+                win.stopOwnedDaemon();
+                return 1;
+            }
+        }
+        if (!captureFrontierPath.isEmpty()) {
+            win.showFrontierWindow();
+            if (!captureDialog(QStringLiteral("Frontier Assurance"), captureFrontierPath)) {
                 win.stopOwnedDaemon();
                 return 1;
             }

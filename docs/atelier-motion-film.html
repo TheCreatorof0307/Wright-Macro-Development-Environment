@@ -1,0 +1,2566 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wright MDE — Atelier Motion Film</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Editorial & Technical Fonts: Newsreader (Serif), Inter (UI), JetBrains Mono (Telemetry) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;0,6..72,500;1,6..72,300;1,6..72,400&display=swap" rel="stylesheet" />
+
+  <!-- Three.js r128 (Museum-Lit Horological 3D Studio Engine) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <!-- Tone.js (112 BPM Atelier Escapement, Warm Felt Keys & Mechanical Shutter Score) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.js"></script>
+
+  <style>
+    :root {
+      --obsidian: #080a0f;
+      --chrome: #0e1119;
+      --sidebar: #12151f;
+      --parchment: #f1ece3;
+      --ivory: #f3eee5;
+      --sage: #7ec29f;
+      --steel: #7ba4d8;
+      --ochre: #cfa25e;
+      --hairline: rgba(255, 255, 255, 0.13);
+      --hairline-strong: rgba(255, 255, 255, 0.26);
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 20%, #12151e 0%, #080a0f 58%, #040508 100%);
+      color: #e6eaf2;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    .font-serif-wright { font-family: 'Newsreader', Georgia, serif; }
+    .font-mono-code { font-family: 'JetBrains Mono', monospace; }
+
+    /* Master Shell */
+    #cinema-shell {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 10px;
+      gap: 10px;
+    }
+
+    /* 16:9 Gallery Viewport */
+    #viewport-frame {
+      position: relative;
+      width: 100%;
+      max-width: 1400px;
+      aspect-ratio: 16 / 9;
+      max-height: calc(100vh - 106px);
+      border-radius: 12px;
+      overflow: hidden;
+      background: #07090e;
+      box-shadow:
+        0 40px 120px rgba(0, 0, 0, 0.92),
+        0 0 0 1px rgba(255, 255, 255, 0.09);
+    }
+
+    body.clean-mode #cinema-shell { padding: 0; gap: 0; }
+    body.clean-mode #viewport-frame {
+      max-width: 100vw;
+      max-height: 100vh;
+      border-radius: 0;
+      box-shadow: none;
+    }
+    body.clean-mode #player-controls,
+    body.clean-mode #top-demo-bar {
+      opacity: 0;
+      pointer-events: none;
+      position: fixed;
+    }
+
+    /* Locked 1280x720 Composition Stage */
+    #stage-scaler {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 1280px;
+      height: 720px;
+      transform-origin: center center;
+      overflow: hidden;
+      background: #07090e;
+    }
+
+    /* Subtle Atelier Background Editorial Watermark (Ultra-delicate serif, never shouting) */
+    #atelier-watermark {
+      position: absolute;
+      inset: 0;
+      z-index: 8;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 48px 56px;
+      opacity: 0;
+      will-change: opacity, transform;
+    }
+    .wm-line {
+      white-space: nowrap;
+      font-family: 'Newsreader', Georgia, serif;
+      font-weight: 300;
+      font-style: italic;
+      font-size: 132px;
+      line-height: 0.95;
+      letter-spacing: -0.025em;
+      color: rgba(243, 238, 229, 0.032);
+      will-change: transform;
+    }
+
+    /* 3D Camera Space */
+    #camera-world {
+      position: absolute;
+      inset: 0;
+      z-index: 20;
+      perspective: 1600px;
+      perspective-origin: 50% 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transform-style: preserve-3d;
+      will-change: transform, opacity;
+    }
+
+    /* Wright MDE Main Window — Exact 1:1 Desktop Proportions & Graphite Chrome */
+    #wright-app {
+      width: 1268px;
+      height: 704px;
+      border-radius: 10px;
+      background: rgba(14, 17, 25, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      box-shadow:
+        0 50px 130px rgba(0, 0, 0, 0.92),
+        0 0 0 1px rgba(0, 0, 0, 0.85),
+        inset 0 1px 0 rgba(255, 255, 255, 0.09);
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      transform-style: preserve-3d;
+      will-change: transform, opacity, filter;
+    }
+
+    .asm-part {
+      transform-style: preserve-3d;
+      will-change: transform, opacity;
+    }
+
+    /* Soft Warm Atelier Reading-Lamp Specular Sheen */
+    #glass-glare {
+      position: absolute;
+      inset: -45%;
+      pointer-events: none;
+      z-index: 60;
+      background: linear-gradient(
+        116deg,
+        transparent 44%,
+        rgba(243, 238, 229, 0.018) 48%,
+        rgba(243, 238, 229, 0.055) 50%,
+        rgba(243, 238, 229, 0.018) 52%,
+        transparent 56%
+      );
+      mix-blend-mode: screen;
+      will-change: transform, opacity;
+    }
+
+    /* Exact Wright MDE Action & Signal Surfaces */
+    .w-action-btn {
+      background: rgba(15, 19, 28, 0.56);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 7px;
+      height: 41px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 12.5px;
+      color: #cfd5e0;
+    }
+    .w-action-btn.focused {
+      background: rgba(19, 24, 35, 0.72);
+      border-color: rgba(255, 255, 255, 0.42);
+      color: #f3f5f8;
+      font-weight: 600;
+    }
+
+    .w-signal-card {
+      background: rgba(13, 17, 25, 0.58);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      border-radius: 9px;
+      padding: 12px 15px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .w-card {
+      background: rgba(14, 18, 27, 0.80);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.13);
+    }
+
+    /* ATELIER FLOATING SPECIMEN MONOGRAPH LAYER (Act III) */
+    #bento-3d-world {
+      position: absolute;
+      inset: 0;
+      z-index: 35;
+      perspective: 1500px;
+      pointer-events: none;
+      opacity: 0;
+      transform-style: preserve-3d;
+      will-change: opacity, transform;
+    }
+    #bento-rig {
+      position: absolute;
+      inset: 0;
+      transform-style: preserve-3d;
+      will-change: transform;
+    }
+    .specimen-slab {
+      position: absolute;
+      border-radius: 10px;
+      background: linear-gradient(160deg, rgba(19, 23, 33, 0.92), rgba(11, 14, 21, 0.95));
+      border: 1px solid rgba(243, 238, 229, 0.16);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+      box-shadow:
+        0 34px 85px rgba(0, 0, 0, 0.88),
+        inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      transform-style: preserve-3d;
+      will-change: transform, opacity;
+    }
+
+    /* SWISS 4-PANEL EDITORIAL GALLERY GRID (Act VI) */
+    #quad-montage {
+      position: absolute;
+      inset: 34px;
+      z-index: 42;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      grid-template-rows: 1fr 1fr;
+      gap: 14px;
+      opacity: 0;
+      pointer-events: none;
+      will-change: opacity, transform;
+    }
+    .quad-cell {
+      position: relative;
+      border-radius: 9px;
+      overflow: hidden;
+      background: rgba(13, 16, 24, 0.94);
+      border: 1px solid rgba(243, 238, 229, 0.16);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      will-change: transform, opacity;
+    }
+
+    /* RS(4,2) CERAMIC PARITY TILES (Act VI) */
+    #rs42-stage {
+      position: absolute;
+      inset: 0;
+      z-index: 44;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at 50% 42%, rgba(19, 23, 33, 0.95), rgba(8, 10, 15, 0.98));
+      opacity: 0;
+      pointer-events: none;
+      will-change: opacity, transform;
+    }
+    .shard-tile {
+      width: 144px;
+      height: 164px;
+      border-radius: 9px;
+      background: linear-gradient(180deg, rgba(18, 22, 32, 0.94), rgba(11, 14, 20, 0.96));
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 16px;
+      box-shadow: 0 24px 55px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      will-change: transform, border-color, box-shadow;
+    }
+    .shard-tile.locked {
+      border-color: rgba(126, 194, 159, 0.65);
+      background: linear-gradient(180deg, rgba(20, 31, 29, 0.94), rgba(12, 18, 18, 0.96));
+      box-shadow: 0 22px 50px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(126, 194, 159, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+    .shard-tile.parity.locked {
+      border-color: rgba(207, 162, 94, 0.65);
+      background: linear-gradient(180deg, rgba(30, 26, 19, 0.94), rgba(17, 15, 12, 0.96));
+      box-shadow: 0 22px 50px rgba(0, 0, 0, 0.8), 0 0 0 1px rgba(207, 162, 94, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+
+    /* Exact Compact Sidebar & Crisp Tab Bar Matching Actual Screenshot */
+    .side-cat {
+      padding: 6px 12px 3px;
+      font-size: 9px;
+      font-weight: 600;
+      letter-spacing: 0.09em;
+      color: #6b7384;
+      text-transform: uppercase;
+    }
+    .side-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      margin: 0 4px;
+      font-size: 11.5px;
+      line-height: 1.25;
+      color: #b7c0d0;
+      border-radius: 5px;
+      position: relative;
+      letter-spacing: -0.005em;
+    }
+    .side-item svg {
+      width: 13.5px;
+      height: 13.5px;
+      color: #8b95a7;
+      flex-shrink: 0;
+    }
+    .side-item.active {
+      background: rgba(255, 255, 255, 0.08);
+      color: #f3f5f8;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+    }
+    .side-item.active svg { color: #f3eee5; }
+
+    .mde-tab {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 14px;
+      height: 34px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: #9ba4b5;
+      position: relative;
+      white-space: nowrap;
+    }
+    .mde-tab.active {
+      color: #f3f5f8;
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .mde-tab.active::after {
+      content: '';
+      position: absolute;
+      left: 6px;
+      right: 6px;
+      bottom: 0;
+      height: 1.5px;
+      background: #e9e4db;
+    }
+
+    /* EDITORIAL MONOGRAPH TITLE STAGE (Gallery Typography — Pure Newsreader + Hairlines) */
+    #editorial-stage {
+      position: absolute;
+      inset: 0;
+      z-index: 82;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      will-change: opacity, background-color;
+    }
+    .mask-clip {
+      overflow: hidden;
+      padding: 8px 36px;
+    }
+    #editorial-headline {
+      font-family: 'Newsreader', Georgia, serif;
+      font-weight: 400;
+      line-height: 1.02;
+      letter-spacing: -0.028em;
+      text-align: center;
+      will-change: transform, letter-spacing, opacity;
+    }
+    #editorial-rule {
+      height: 1px;
+      width: 0px;
+      margin-top: 22px;
+      background: rgba(243, 238, 229, 0.28);
+      will-change: width, background-color;
+    }
+
+    /* ARCHITECTURAL SHUTTER WIPE CURTAIN (Crisp gallery transition — no glitch!) */
+    #shutter-curtain {
+      position: absolute;
+      inset: 0;
+      z-index: 87;
+      pointer-events: none;
+      background: #07090e;
+      transform: scaleY(0);
+      transform-origin: bottom center;
+      will-change: transform, background-color;
+    }
+
+    /* Cinema Letterbox & Subtle Optical Vignette */
+    #letterbox-top, #letterbox-bottom {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 0px;
+      background: #050609;
+      z-index: 92;
+      pointer-events: none;
+      will-change: height;
+    }
+    #letterbox-top { top: 0; }
+    #letterbox-bottom { bottom: 0; }
+
+    #vignette-layer {
+      position: absolute;
+      inset: 0;
+      z-index: 89;
+      pointer-events: none;
+      background: radial-gradient(ellipse 84% 82% at 50% 48%, transparent 58%, rgba(3, 4, 7, 0.56) 100%);
+    }
+
+    /* Minimal Atelier Plate Index (Quiet gallery folio corners — NOT a military HUD) */
+    #folio-marks {
+      position: absolute;
+      inset: 22px 28px;
+      z-index: 85;
+      pointer-events: none;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 9.5px;
+      letter-spacing: 0.16em;
+      color: rgba(220, 224, 232, 0.48);
+      transition: opacity 0.2s ease, color 0.15s ease;
+    }
+
+    /* Editorial Code Syntax Palette */
+    .syn-kw { color: #b898e0; }
+    .syn-fn { color: #83aee0; }
+    .syn-ty { color: #7ec29f; }
+    .syn-str { color: #d8b272; }
+    .syn-num { color: #d98c9c; }
+    .syn-cm { color: #647084; font-style: italic; }
+    .syn-mac { color: #8ec5d6; }
+
+    /* Scrubber */
+    #timeline-scrubber {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 4px;
+      border-radius: 9999px;
+      background: rgba(255, 255, 255, 0.12);
+      outline: none;
+      cursor: pointer;
+    }
+    #timeline-scrubber::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #f3eee5;
+      border: 2px solid #7ec29f;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.6);
+      cursor: pointer;
+    }
+
+    /* Clean mode exit hint */
+    #clean-exit-hint {
+      position: fixed;
+      top: 14px;
+      right: 14px;
+      z-index: 200;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.25s ease;
+    }
+    body.clean-mode:hover #clean-exit-hint {
+      opacity: 0.92;
+      pointer-events: auto;
+    }
+  </style>
+</head>
+<body>
+  <button id="clean-exit-hint" class="px-3.5 py-1.5 rounded-full bg-[#131722]/90 border border-white/20 text-xs text-slate-100 hover:bg-slate-800 shadow-2xl backdrop-blur">
+    Press <span class="font-mono-code px-1.5 py-0.5 rounded bg-white/10 mx-1">H</span> or Click to Show Controls
+  </button>
+
+  <div id="cinema-shell">
+    <!-- Top Atelier Monograph Header -->
+    <div id="top-demo-bar" class="w-full max-w-[1400px] flex flex-wrap items-center justify-between gap-2 px-1">
+      <div class="flex items-center gap-3">
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#162721] border border-[#2c4d40] text-[#8bc7a8] text-[10.5px] font-mono-code">
+          ATELIER EDITION · 112 BPM
+        </span>
+        <span class="text-sm font-normal text-[#f3eee5] tracking-tight font-serif-wright italic">Wright MDE v4.0.0 — Precision Film</span>
+      </div>
+
+      <!-- 8 Movement Jumpers -->
+      <div class="flex items-center gap-1 flex-wrap">
+        <button data-jump="0" class="chapter-btn px-2 py-1 rounded-md text-[10.5px] bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition">I. Monograph</button>
+        <button data-jump="3.75" class="chapter-btn px-2 py-1 rounded-md text-[10.5px] bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition">II. Workbench</button>
+        <button data-jump="7.50" class="chapter-btn px-2 py-1 rounded-md text-[10.5px] bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition">III. Signals</button>
+        <button data-jump="11.25" class="chapter-btn px-2 py-1 rounded-md text-[10.5px] bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition">IV. Reading</button>
+        <button data-jump="15.00" class="chapter-btn px-2 py-1 rounded-md text-[10.5px] bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition">V. CAD 3D</button>
+        <button data-jump="18.75" class="chapter-btn px-2 py-1 rounded-md text-[10.5px] bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition">VI. Diptychs</button>
+        <button data-jump="22.50" class="chapter-btn px-2 py-1 rounded-md text-[10.5px] bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition">VII. Ledger</button>
+        <button data-jump="25.50" class="chapter-btn px-2 py-1 rounded-md text-[10.5px] bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 transition">VIII. Signature</button>
+      </div>
+    </div>
+
+    <!-- ==================== 16:9 ATELIER CINEMA STAGE ==================== -->
+    <div id="viewport-frame">
+      <div id="stage-scaler">
+        <!-- LAYER 0: REAL THREE.JS MUSEUM-LIT HOROLOGICAL STUDIO ENGINE -->
+        <canvas id="three-canvas" width="1280" height="720" class="absolute inset-0 w-full h-full z-[5]"></canvas>
+
+        <!-- LAYER 1: SUBTLE SERIF ARCHITECTURAL WATERMARK -->
+        <div id="atelier-watermark">
+          <div class="wm-line" id="wm-1">Make the next change count — Wright Development Workspace —</div>
+          <div class="wm-line" id="wm-2">— Calm, precise, air-gapped — Four microseconds p50 —</div>
+          <div class="wm-line" id="wm-3">Read code, shape ideas, verify each step — Tier A —</div>
+        </div>
+
+        <!-- LAYER 2: 3D CAMERA WORLD — EXACT 1:1 WRIGHT MDE DESKTOP SYSTEM -->
+        <div id="camera-world">
+          <div id="wright-app">
+            <div id="glass-glare"></div>
+
+            <!-- TOP TITLE BAR (38px — Exact Match) -->
+            <div id="asm-topbar" class="asm-part h-[38px] bg-[#0e1119] flex items-center justify-between px-3 shrink-0 z-20 rounded-t-[9px]">
+              <div class="flex items-center gap-2.5">
+                <svg class="w-[15px] h-[15px] text-[#9aa3b4]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 7h16M4 12h16M4 17h16" stroke-linecap="round"/></svg>
+                <div class="w-[21px] h-[21px] rounded-[4px] bg-[#050608] border border-white/[0.08] flex items-center justify-center shrink-0">
+                  <svg class="w-[15px] h-[15px] text-[#ece8df]" viewBox="0 0 32 32" fill="currentColor">
+                    <path d="M12.2 6.8c-1.5 0-2.6.8-3.1 1.7-.9.2-1.9.5-2.6 1 .8.4 1.6.5 2.4.5.3 1.4 1.1 2.7 2.1 3.7-2.2 1.2-3.5 3.1-3.3 5.2 2.4.9 5.5 1.1 8.4.4l.7 3.6h-2.1v1.1h6.2v-1.1h-2.1l-.4-3.7c2.4-.8 4.6-2.4 6.1-4.8-2.3.5-4.7.2-6.8-.9-1.8-1-3.1-2.8-3.6-4.7-.4-1.2-1-2-1.9-2z"/>
+                  </svg>
+                </div>
+                <span class="font-serif-wright text-[15px] font-normal text-[#eee9df] tracking-tight">Wright</span>
+                <span class="text-[11px] font-medium tracking-[0.06em] text-[#838c9e] ml-0.5">MDE</span>
+                <span class="h-3.5 w-[1px] bg-white/[0.12] mx-1"></span>
+                <div class="flex items-center gap-1.5 text-[11.5px] text-[#bfc7d6]">
+                  <svg class="w-[13.5px] h-[13.5px] text-[#8d96a8]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+                  <span>wright-sde</span>
+                </div>
+              </div>
+
+              <div class="w-[378px] h-[27px] rounded-[6px] bg-[#10141e] border border-white/[0.12] px-3 flex items-center gap-2 text-[11.5px] text-[#a1aab9]">
+                <svg class="w-[13px] h-[13px] text-[#7c8596]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5" stroke-linecap="round"/></svg>
+                <span>Search files, tools, and commands...</span>
+              </div>
+
+              <div class="flex items-center gap-3">
+                <span class="text-[#8a93a5] text-xs tracking-widest">···</span>
+                <div class="px-2.5 py-[3px] rounded-[6px] bg-[#162721] border border-[#2c4d40] text-[11px] font-medium text-[#8bc7a8] tracking-tight">
+                  SHM · 4 μs
+                </div>
+                <div class="flex items-center gap-3.5 text-[#8f98aa] pl-1">
+                  <svg class="w-3 h-3" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 6h8"/></svg>
+                  <svg class="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg>
+                  <svg class="w-3 h-3" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
+                </div>
+              </div>
+            </div>
+
+            <!-- BODY (Compact 154px Sidebar + Crisp Rounded Workspace Panel) -->
+            <div class="flex flex-1 min-h-0 bg-[#0e1119] pr-[4px] pb-[4px]" style="transform-style: preserve-3d;">
+              <aside id="asm-sidebar" class="asm-part w-[154px] bg-[#12151f] pt-1 pb-2 flex flex-col justify-between shrink-0 overflow-hidden">
+                <div class="space-y-1">
+                  <div>
+                    <div class="side-cat">WORKSPACE</div>
+                    <div class="side-item" id="nav-explorer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg><span>Explorer</span></div>
+                    <div class="side-item" id="nav-ast"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5V12m0 0-5 3.8M12 12l5 3.8"/></svg><span>AST Symbols</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5" stroke-linecap="round"/></svg><span>Search</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5a6 6 0 0 1-6 6H6"/></svg><span>Git</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="8" y="7" width="8" height="11" rx="4"/><path d="M9 7V5a3 3 0 0 1 6 0v2M4 11h4m8 0h4M5 16h3m8 0h3M6 7l2 2m8-2-2 2"/></svg><span>Debug</span></div>
+                  </div>
+                  <div>
+                    <div class="side-cat">DELIVERY</div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><polygon points="6 4 19 12 6 20 6 4"/></svg><span>CI/CD</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8M10 12h4"/></svg><span>Artifacts</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z"/></svg><span>Policy</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-5.6 5.6 2 2 5.6-5.6a4 4 0 0 0 5.4-5.4l-2.2 2.2-2-2 2.2-2.2z"/></svg><span>Tools</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M14 4c3 0 6 0 6 0s0 3 0 6c0 4-4 8-8 9l-5-5c1-4 5-8 7-10z"/><path d="M7 14l-3 3m6 2-2 2"/></svg><span>OSS</span></div>
+                  </div>
+                  <div>
+                    <div class="side-cat">WINDOWS</div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3l3 6 6 3-6 3-3 6-3-6-6-3 6-3 3-6z"/></svg><span>OpenCode</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="16" height="12" rx="1.5"/><path d="M8 20l4-4 4 4M12 16v4"/></svg><span>Creative</span></div>
+                    <div class="side-item" id="nav-cad"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12 4 7.5"/></svg><span>CAD 3D</span></div>
+                    <div class="side-item" id="nav-agents"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 5h16v11H8l-4 4V5z"/></svg><span>Agents</span></div>
+                    <div class="side-item" id="nav-swarm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="9" cy="8" r="2.5"/><circle cx="16" cy="9" r="2"/><path d="M4 18c0-2.5 2.2-4.5 5-4.5s5 2 5 4.5M14.5 14c2 0 4 1.5 4.5 4"/></svg><span>Swarm</span></div>
+                    <div class="side-item" id="nav-compliance"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Compliance</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M4.9 4.9l2.1 2.1m10 10 2.1 2.1M2 12h3m14 0h3M4.9 19.1 7 17m10-10 2.1-2.1"/></svg><span>Settings</span></div>
+                  </div>
+                  <div>
+                    <div class="side-cat">VIEW</div>
+                    <div class="side-item" id="nav-terminal"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3m5 0h5"/></svg><span>Terminal</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M10 4v16"/></svg><span>Inspector</span></div>
+                    <div class="side-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg><span>System Probe</span></div>
+                  </div>
+                </div>
+              </aside>
+
+              <!-- SIGNATURE ROUNDED WORKSPACE FRAME -->
+              <main class="flex-1 flex flex-col bg-[#080b12]/92 rounded-[10px] border border-white/[0.22] overflow-hidden relative" style="transform-style: preserve-3d;">
+                <div class="h-[34px] bg-[#161a26]/92 border-b border-white/[0.08] flex items-center justify-between pr-3 shrink-0 z-20">
+                  <div class="flex items-center h-full">
+                    <div class="mde-tab" id="tab-terminal">
+                      <svg class="w-[13px] h-[13px] text-[#7ea9e0]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m8 9 3 3-3 3m5 0h4"/></svg>
+                      <span>Terminal</span>
+                    </div>
+                    <div class="mde-tab active" id="tab-welcome">
+                      <span class="w-[14px] h-[14px] rounded-[3px] bg-[#19283c] border border-[#5ba3d8]/60 text-[#72b8eb] flex items-center justify-center text-[8.5px] font-bold">M</span>
+                      <span>Welcome</span>
+                    </div>
+                    <div class="mde-tab" id="tab-agents">
+                      <svg class="w-[13px] h-[13px] text-[#a68be0]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z"/></svg>
+                      <span>Agents</span>
+                    </div>
+                    <div class="mde-tab" id="tab-swarm">
+                      <svg class="w-[13px] h-[13px] text-[#9a8ad6]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="9" cy="8" r="2.2"/><circle cx="16" cy="9" r="1.8"/><path d="M4.5 18c0-2.3 2-4 4.5-4s4.5 1.7 4.5 4M14 14.2c1.8 0 3.6 1.3 4 3.8"/></svg>
+                      <span>Swarm</span>
+                    </div>
+                    <div class="mde-tab hidden" id="tab-code">
+                      <span class="text-[#cfa25e] font-mono-code text-[10px] font-semibold">rs</span>
+                      <span>shm_ring.rs</span>
+                    </div>
+                    <div class="mde-tab hidden" id="tab-cad">
+                      <svg class="w-[13px] h-[13px] text-[#7ba4d8]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/></svg>
+                      <span>CAD 3D</span>
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-3.5 text-[#8892a5] text-[13px]"><span>+</span><span class="text-[11px]">⌄</span><span class="text-xs tracking-widest">···</span></div>
+                </div>
+
+                <!-- CONTENT STAGE -->
+                <div class="relative flex-1" style="transform-style: preserve-3d;">
+                  <!-- Authentic Organic Dark Liquid-Ink Marble Canvas -->
+                  <canvas id="marble-canvas" width="1108" height="602" class="absolute inset-0 w-full h-full"></canvas>
+
+                  <!-- ==================== VIEW 1: PIXEL-EXACT WELCOME VIEW ==================== -->
+                  <section id="view-welcome" class="absolute inset-0 flex items-center justify-center px-12 pb-6" style="transform-style: preserve-3d;">
+                    <div class="w-full max-w-[858px] space-y-5 relative z-10" style="transform-style: preserve-3d;">
+                      <div id="asm-hero" class="asm-part flex items-start gap-[52px] pl-[42px] pb-1">
+                        <div class="w-[46px] h-[46px] rounded-[4px] bg-[#040507] flex flex-col items-center justify-center shrink-0 mt-1 shadow-lg">
+                          <svg class="w-[29px] h-[29px] text-[#f0ece3]" viewBox="0 0 32 32" fill="currentColor">
+                            <path d="M12.2 6.8c-1.5 0-2.6.8-3.1 1.7-.9.2-1.9.5-2.6 1 .8.4 1.6.5 2.4.5.3 1.4 1.1 2.7 2.1 3.7-2.2 1.2-3.5 3.1-3.3 5.2 2.4.9 5.5 1.1 8.4.4l.7 3.6h-2.1v1.1h6.2v-1.1h-2.1l-.4-3.7c2.4-.8 4.6-2.4 6.1-4.8-2.3.5-4.7.2-6.8-.9-1.8-1-3.1-2.8-3.6-4.7-.4-1.2-1-2-1.9-2z"/>
+                          </svg>
+                          <span class="text-[4.2px] tracking-[0.26em] text-[#8d96a6] font-mono-code -mt-0.5">WRIGHT</span>
+                        </div>
+                        <div class="space-y-1.5 max-w-[660px]">
+                          <div class="font-mono-code text-[11px] tracking-[0.18em] text-[#cfd6e2]">WRIGHT &nbsp;/&nbsp; DEVELOPMENT WORKSPACE</div>
+                          <h1 class="font-serif-wright text-[36px] leading-[1.12] text-[#f3eee5] font-normal tracking-[-0.01em]">
+                            Make the next change count.
+                          </h1>
+                          <p class="font-serif-wright italic text-[15.5px] leading-[1.38] text-[#d5dbe6]">
+                            A calm, precise place to read code, shape ideas, and verify each step. Choose a project or open a file to begin.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div id="asm-actions" class="asm-part grid grid-cols-2 gap-x-3 gap-y-2.5 pt-1">
+                        <div class="w-action-btn focused">
+                          <svg class="w-[14px] h-[14px] text-[#c7cfde]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+                          <span>Open project</span>
+                        </div>
+                        <div class="w-action-btn">
+                          <svg class="w-[14px] h-[14px] text-[#9aa4b5]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 14l2 2 4-4"/></svg>
+                          <span>Open file</span>
+                        </div>
+                        <div class="w-action-btn">
+                          <svg class="w-[14px] h-[14px] text-[#9aa4b5]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5" stroke-linecap="round"/></svg>
+                          <span>Search commands</span>
+                        </div>
+                        <div class="w-action-btn">
+                          <svg class="w-[14px] h-[14px] text-[#9aa4b5]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 12h4l2.5-6 4 12 2.5-6H21" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                          <span>Run integrity check</span>
+                        </div>
+                      </div>
+
+                      <div class="space-y-2.5 pt-1" style="transform-style: preserve-3d;">
+                        <div class="font-mono-code text-[12px] text-[#a5aebb]">Workspace signals</div>
+                        <div class="grid grid-cols-2 gap-3" style="transform-style: preserve-3d;">
+                          <div id="asm-sig-1" class="w-signal-card asm-part">
+                            <div class="flex items-center gap-2 text-[11.5px] font-medium text-[#cfd6e3]">
+                              <svg class="w-[13.5px] h-[13.5px] text-[#7ec29f]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="5"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>
+                              <span>Connection</span>
+                            </div>
+                            <div class="text-[12.5px] text-[#d5dce8] tracking-[-0.005em]">SHM · v4.0.0 · 4 μs p50 · pid 946247</div>
+                          </div>
+                          <div id="asm-sig-2" class="w-signal-card asm-part">
+                            <div class="flex items-center gap-2 text-[11.5px] font-medium text-[#cfd6e3]">
+                              <svg class="w-[13.5px] h-[13.5px] text-[#7ba4d8]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5" stroke-linecap="round"/></svg>
+                              <span>Tool index</span>
+                            </div>
+                            <div class="text-[12.5px] text-[#d5dce8] tracking-[-0.005em]">8,348 unique PATH capabilities</div>
+                          </div>
+                          <div id="asm-sig-3" class="w-signal-card asm-part">
+                            <div class="flex items-center gap-2 text-[11.5px] font-medium text-[#cfd6e3]">
+                              <svg class="w-[13.5px] h-[13.5px] text-[#98a6c4]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 20v-7m5 7V7m5 13v-4m5 4V4" stroke-linecap="round"/></svg>
+                              <span>Code intelligence</span>
+                            </div>
+                            <div class="text-[12.5px] text-[#d5dce8] tracking-[-0.005em]">wright-sde · 220 files · 8,511 symbols · 13 FFI</div>
+                          </div>
+                          <div id="asm-sig-4" class="w-signal-card asm-part">
+                            <div class="flex items-center gap-2 text-[11.5px] font-medium text-[#cfd6e3]">
+                              <svg class="w-[13.5px] h-[13.5px] text-[#cfa25e]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6l7-3z"/><circle cx="12" cy="11" r="1.5"/></svg>
+                              <span>Integrity &amp; access</span>
+                            </div>
+                            <div class="text-[12.5px] text-[#d5dce8] tracking-[-0.005em]">Air-Gapped · Agents OFF · RS(4,2) Ready</div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div class="font-mono-code text-[11.5px] text-[#a0a9b9] flex items-center gap-5 pt-1">
+                        <span><span class="text-[#d6dce6]">Ctrl+K</span> &nbsp;Commands</span>
+                        <span class="text-slate-600">·</span>
+                        <span><span class="text-[#d6dce6]">Ctrl+,</span> &nbsp;Settings</span>
+                        <span class="text-slate-600">·</span>
+                        <span>Drag a tab to split or float</span>
+                      </div>
+                    </div>
+                  </section>
+
+                  <!-- ==================== VIEW 2: CALM MACRO CODE READING ROOM (AST / FFI) ==================== -->
+                  <section id="view-code" class="absolute inset-0 bg-[#0b0e15]/96 flex opacity-0 pointer-events-none" style="transform-style: preserve-3d;">
+                    <div class="w-[232px] border-r border-white/[0.08] bg-[#0f121b] p-3.5 flex flex-col gap-2.5">
+                      <div class="flex items-center justify-between text-[10px] font-mono-code tracking-wider text-[#8e98aa]">
+                        <span>AST SYMBOLS</span>
+                        <span class="text-[#7ec29f]">8,511</span>
+                      </div>
+                      <div class="space-y-1 text-[11.5px] font-mono-code">
+                        <div class="px-2 py-1 rounded bg-white/[0.04] text-[#e5eaf2] flex justify-between"><span>▾ kernel/shm_ring.rs</span><span class="text-[#cfa25e]">RS</span></div>
+                        <div class="pl-3 space-y-1 text-[#8f99ab]">
+                          <div class="px-2 py-1 rounded flex items-center gap-2"><span class="text-[#7ec29f]">S</span> ShmRingBuffer&lt;T&gt;</div>
+                          <div class="px-2 py-1 rounded bg-white/[0.08] text-[#f3eee5] border border-white/20 flex items-center gap-2 font-medium"><span class="text-[#7ec29f]">ƒ</span> verify_rs42_parity</div>
+                          <div class="px-2 py-1 rounded flex items-center gap-2"><span class="text-[#7ba4d8]">F</span> ffi_bridge_dispatch</div>
+                          <div class="px-2 py-1 rounded flex items-center gap-2"><span class="text-[#b898e0]">λ</span> zero_copy_commit</div>
+                        </div>
+                        <div class="pt-2 px-2 py-1 text-[#8f99ab] flex justify-between"><span>▸ ffi/bridge.cpp</span><span class="text-[#7ba4d8]">C++</span></div>
+                        <div class="px-2 py-1 text-[#8f99ab] flex justify-between"><span>▸ policy/tier_a.toml</span><span class="text-[#cfa25e]">POL</span></div>
+                      </div>
+
+                      <div id="code-scope-slab" class="asm-part mt-auto rounded-lg bg-[#090c12] border border-white/[0.12] p-3 space-y-1.5">
+                        <div class="flex justify-between text-[10px] font-mono-code">
+                          <span class="text-[#8d96a8]">SHM P50 TRACE</span>
+                          <span id="live-latency-val" class="text-[#7ec29f]">3.92 μs</span>
+                        </div>
+                        <canvas id="sparkline-canvas" width="186" height="46" class="w-full h-[46px]"></canvas>
+                      </div>
+                    </div>
+
+                    <div class="flex-1 flex flex-col relative" style="transform-style: preserve-3d;">
+                      <div class="h-8 px-4 border-b border-white/[0.08] flex items-center justify-between text-[11px] font-mono-code text-[#8e98aa]">
+                        <div>wright-sde / kernel / <span class="text-[#f3eee5]">shm_ring.rs</span> › <span class="text-[#7ec29f]">verify_rs42_parity</span></div>
+                        <div class="flex items-center gap-3.5"><span class="text-[#8bc7a8]">rust-analyzer</span><span class="text-[#7ba4d8]">clangd · 13 FFI</span></div>
+                      </div>
+
+                      <div class="flex-1 p-5 font-mono-code text-[12.5px] leading-[1.88] relative overflow-hidden">
+                        <div id="code-reading-rule" class="absolute left-0 right-0 h-[34px] bg-white/[0.025] border-y border-white/[0.07] pointer-events-none"></div>
+                        <div class="grid grid-cols-[34px_1fr] gap-3 relative z-10">
+                          <div class="text-right text-[#555f72]">
+                            142<br/>143<br/>144<br/>145<br/>146<br/>147<br/>148<br/>149<br/>150<br/>151<br/>152<br/>153<br/>154<br/>155<br/>156
+                          </div>
+                          <div>
+                            <span class="syn-cm">/// Zero-copy SHM ring parity check across RS(4,2) erasure shards.</span><br/>
+                            <span class="syn-mac">#[no_mangle]</span> <span class="syn-mac">#[inline(always)]</span><br/>
+                            <span class="syn-kw">pub unsafe extern</span> <span class="syn-str">"C"</span> <span class="syn-kw">fn</span> <span class="syn-fn">verify_rs42_parity</span>(ring: *<span class="syn-kw">const</span> <span class="syn-ty">ShmRingHeader</span>) -&gt; <span class="syn-ty">VerifyStatus</span> {<br/>
+                            &nbsp;&nbsp;&nbsp;&nbsp;<span class="syn-kw">let</span> epoch = (*ring).<span class="syn-fn">load_acquire_epoch</span>();<br/>
+                            &nbsp;&nbsp;&nbsp;&nbsp;<span class="syn-kw">let</span> shards = (*ring).<span class="syn-fn">active_shards</span>();<br/>
+                            <br/>
+                            &nbsp;&nbsp;&nbsp;&nbsp;<span class="syn-cm">// Deterministic GF(2^8) syndrome — Tier-A budget (&lt; 4 μs)</span><br/>
+                            &nbsp;&nbsp;&nbsp;&nbsp;<span class="syn-kw">let</span> syndrome = <span class="syn-ty">ReedSolomon42</span>::<span class="syn-fn">compute_syndrome</span>(shards);<br/>
+                            <div class="bg-[#7ec29f]/10 -mx-2 px-2 rounded border-l border-[#7ec29f]">
+                              &nbsp;&nbsp;&nbsp;&nbsp;<span class="syn-kw">if</span> syndrome == [<span class="syn-num">0</span>, <span class="syn-num">0</span>] {
+                            </div>
+                            &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="syn-ty">Telemetry</span>::<span class="syn-fn">record_p50_ns</span>(<span class="syn-num">3_920</span>); <span class="syn-cm">// 3.92 μs</span><br/>
+                            &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span class="syn-kw">return</span> <span class="syn-ty">VerifyStatus</span>::<span class="syn-ty">VerifiedAirGapped</span> { epoch };<br/>
+                            &nbsp;&nbsp;&nbsp;&nbsp;}<br/>
+                            <br/>
+                            &nbsp;&nbsp;&nbsp;&nbsp;<span class="syn-ty">ReedSolomon42</span>::<span class="syn-fn">reconstruct_in_place</span>(shards, syndrome)<br/>
+                            }
+                          </div>
+                        </div>
+                      </div>
+
+                      <!-- Floating Architectural FFI Inspection Folio -->
+                      <div id="ffi-pop-card" class="asm-part absolute top-[128px] right-[26px] w-[408px] rounded-xl bg-[#111520]/96 border border-[#f3eee5]/20 shadow-[0_32px_80px_rgba(0,0,0,0.92)] p-4 space-y-2.5 backdrop-blur-xl z-30">
+                        <div class="flex items-center justify-between">
+                          <span class="font-mono-code text-[10px] tracking-[0.14em] text-[#a7b3c7]">CLANGD ↔ RUST-ANALYZER · FFI</span>
+                          <span class="px-2 py-0.5 rounded bg-[#162721] border border-[#2c4d40] text-[#8bc7a8] font-mono-code text-[9.5px]">ABI VERIFIED</span>
+                        </div>
+                        <div class="font-mono-code text-[11.5px] text-[#f3eee5] bg-[#080b10] rounded-lg px-3 py-2 border border-white/10">
+                          extern "C" VerifyStatus verify_rs42_parity(const ShmRingHeader*);
+                        </div>
+                        <div class="flex items-center justify-between text-[11px] font-mono-code text-[#9ca6b8]">
+                          <span>13 FFI boundaries audited</span>
+                          <span class="text-[#7ec29f]">Zero-copy · 0.00 ns</span>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <!-- ==================== VIEW 3: ATELIER CAD 3D STUDIO ==================== -->
+                  <section id="view-cad" class="absolute inset-0 bg-transparent flex opacity-0 pointer-events-none" style="transform-style: preserve-3d;">
+                    <div class="flex-1 relative overflow-hidden">
+                      <div class="absolute top-4 left-4 flex items-center gap-2">
+                        <span class="px-3 py-1 rounded-md bg-[#0e111a]/82 border border-white/15 font-mono-code text-[10.5px] text-[#e6eaf2] backdrop-blur">CAD 3D · HOROLOGICAL IMPELLER STUDY</span>
+                        <span class="px-2.5 py-1 rounded-md bg-[#162721]/85 border border-[#2c4d40] font-mono-code text-[10px] text-[#8bc7a8]">LOCAL VULKAN</span>
+                      </div>
+                      <div id="cad-exploded-tag" class="absolute bottom-5 left-5 px-3.5 py-2 rounded-lg bg-[#0d1018]/84 border border-white/15 font-mono-code text-[10.5px] text-[#d5dce8] backdrop-blur">
+                        PARAMETRIC ASSEMBLY · 18 MILLED VANES · TI-6AL-4V
+                      </div>
+                    </div>
+
+                    <div id="cad-inspector" class="asm-part w-[238px] bg-[#0f131d]/94 border-l border-white/[0.11] p-4 flex flex-col gap-3 backdrop-blur-xl">
+                      <div class="font-mono-code text-[10px] tracking-[0.18em] text-[#9aa4b6]">DIMENSION LEDGER</div>
+                      <div class="p-2.5 rounded-lg bg-white/[0.025] border border-white/10 space-y-1.5">
+                        <div class="flex justify-between text-[11px]"><span class="text-[#9aa4b6]">Shroud Ø</span><span class="font-mono-code text-[#f3eee5]">142.00 mm</span></div>
+                        <div class="h-1 rounded-full bg-white/10 overflow-hidden"><div class="h-full w-[86%] bg-[#d5dce8]"></div></div>
+                      </div>
+                      <div class="p-2.5 rounded-lg bg-white/[0.025] border border-white/10 space-y-1.5">
+                        <div class="flex justify-between text-[11px]"><span class="text-[#9aa4b6]">Vane Pitch</span><span id="cad-pitch-readout" class="font-mono-code text-[#7ec29f]">26.4°</span></div>
+                        <div class="h-1 rounded-full bg-white/10 overflow-hidden"><div class="h-full w-[72%] bg-[#7ec29f]"></div></div>
+                      </div>
+                      <div class="p-2.5 rounded-lg bg-white/[0.025] border border-white/10 space-y-1.5">
+                        <div class="flex justify-between text-[11px]"><span class="text-[#9aa4b6]">Axial Separation</span><span id="cad-split-readout" class="font-mono-code text-[#cfa25e]">0.0 mm</span></div>
+                        <div class="h-1 rounded-full bg-white/10 overflow-hidden"><div id="cad-split-bar" class="h-full w-[10%] bg-[#cfa25e]"></div></div>
+                      </div>
+                      <div class="mt-auto p-3 rounded-lg bg-[#121622] border border-white/10 font-mono-code text-[10.5px] text-[#b7c0d0] leading-relaxed">
+                        <span class="text-[#f3eee5]">SHM Direct Sync</span><br/>
+                        <span class="text-[#8e98aa]">Geometry &amp; source coupled within 4 μs. Offline.</span>
+                      </div>
+                    </div>
+                  </section>
+
+                  <!-- ==================== VIEW 4: ARCHITECTURAL SWARM & AGENTS SCHEMATIC ==================== -->
+                  <section id="view-swarm" class="absolute inset-0 bg-[#0b0e15]/96 p-6 flex flex-col justify-between opacity-0 pointer-events-none">
+                    <div class="flex items-center justify-between z-10">
+                      <div>
+                        <div class="font-mono-code text-[10px] tracking-[0.20em] text-[#96a0b3]">WRIGHT / ORCHESTRATION SCHEMATIC</div>
+                        <h2 class="font-serif-wright text-[30px] text-[#f3eee5] font-normal">Deterministic Local Topology</h2>
+                      </div>
+                      <div class="px-3 py-1 rounded-md bg-[#231d14] border border-[#5a472c] font-mono-code text-[10.5px] text-[#cfa25e]">
+                        Air-Gapped · Agents OFF
+                      </div>
+                    </div>
+                    <canvas id="swarm-canvas" width="1040" height="420" class="w-full h-[420px] rounded-lg border border-white/12 bg-[#080b11]"></canvas>
+                    <div class="flex items-center justify-between font-mono-code text-[11px] text-[#98a2b3]">
+                      <span>Local SHM Bus v4.0.0 · Zero External Sockets</span>
+                      <span class="text-[#7ec29f]">Policy Gate: Tier A Enforced</span>
+                    </div>
+                  </section>
+
+                  <!-- ==================== VIEW 5: INTEGRITY VERIFICATION LEDGER ==================== -->
+                  <section id="view-integrity" class="absolute inset-0 bg-[#0a0d14]/96 p-6 flex flex-col gap-4 opacity-0 pointer-events-none" style="transform-style: preserve-3d;">
+                    <div class="flex items-center justify-between">
+                      <div>
+                        <div class="font-mono-code text-[10px] tracking-[0.20em] text-[#96a0b3]">WRIGHT / INTEGRITY LEDGER</div>
+                        <h2 class="font-serif-wright text-[30px] text-[#f3eee5] font-normal">Air-Gapped Verification Pass</h2>
+                      </div>
+                      <div id="integrity-badge" class="px-3.5 py-1.5 rounded-md bg-[#162721] border border-[#2c4d40] font-mono-code text-[11px] text-[#8bc7a8]">
+                        Auditing workspace...
+                      </div>
+                    </div>
+
+                    <div class="grid grid-cols-3 gap-3" style="transform-style: preserve-3d;">
+                      <div id="int-card-1" class="w-card asm-part rounded-lg p-4 space-y-1 border-white/14">
+                        <div class="font-mono-code text-[10px] text-[#8d96a8]">SHM KERNEL v4.0.0</div>
+                        <div class="font-serif-wright text-[28px] text-[#f3eee5] leading-tight">3.92 <span class="text-base font-mono-code text-[#7ec29f]">μs</span></div>
+                        <div class="text-[11px] text-[#8d96a8]">pid 946247 · Zero-copy</div>
+                      </div>
+                      <div id="int-card-2" class="w-card asm-part rounded-lg p-4 space-y-1 border-white/14">
+                        <div class="font-mono-code text-[10px] text-[#8d96a8]">ERASURE PARITY</div>
+                        <div class="font-serif-wright text-[28px] text-[#f3eee5] leading-tight">RS(4,2) <span class="text-base font-mono-code text-[#7ba4d8]">Ready</span></div>
+                        <div class="text-[11px] text-[#8d96a8]">220 files · 0 faults</div>
+                      </div>
+                      <div id="int-card-3" class="w-card asm-part rounded-lg p-4 space-y-1 border-white/14">
+                        <div class="font-mono-code text-[10px] text-[#8d96a8]">ISOLATION POSTURE</div>
+                        <div class="font-serif-wright text-[28px] text-[#f3eee5] leading-tight">Tier A <span class="text-base font-mono-code text-[#cfa25e]">Sealed</span></div>
+                        <div class="text-[11px] text-[#8d96a8]">Air-Gapped · Agents OFF</div>
+                      </div>
+                    </div>
+
+                    <div class="flex-1 rounded-lg bg-[#07090e] border border-white/12 p-4 font-mono-code text-[12px] leading-[1.92] overflow-hidden">
+                      <div class="flex justify-between text-[10.5px] text-[#758094] pb-2 mb-2 border-b border-white/[0.08]">
+                        <span>wright-terminal — verify --tier-a --rs42</span>
+                        <span class="text-[#8bc7a8]">UTF-8 · Air-gapped</span>
+                      </div>
+                      <div id="terminal-lines" class="space-y-0.5 text-[#d5dce8]"></div>
+                    </div>
+                  </section>
+                </div>
+              </main>
+            </div>
+
+            <!-- BOTTOM STATUS BAR (24px — Exact Match) -->
+            <footer class="h-[24px] bg-[#0b0d13] px-3 flex items-center justify-between text-[11px] shrink-0 z-20 rounded-b-[9px]">
+              <div class="flex items-center gap-4">
+                <span class="text-[#a5aebb]">Wright MDE v4.0.0 <span class="text-[#8790a2]">(Kernel v4.0.0)</span></span>
+                <span class="text-[#7ec29f] font-medium">SHM · 4 μs</span>
+              </div>
+              <div class="flex items-center gap-4 text-[#a0a9b9]">
+                <span>Ready · UTF-8</span>
+                <span class="text-[#bfc7d6]">Air-gapped · Tier A · clangd, rust-analyzer</span>
+              </div>
+            </footer>
+          </div>
+        </div>
+
+        <!-- LAYER 3: ATELIER FLOATING SPECIMEN MONOGRAPH (Act III) -->
+        <div id="bento-3d-world">
+          <div id="bento-rig">
+            <div id="slab-1" class="specimen-slab p-5 w-[332px]" style="left: 88px; top: 108px;">
+              <div class="flex justify-between items-center mb-2">
+                <span class="font-mono-code text-[10px] tracking-[0.16em] text-[#8bc7a8]">01 · CONNECTION</span>
+                <span class="font-mono-code text-[10px] text-[#8d96a8]">SHM v4.0.0</span>
+              </div>
+              <div class="font-serif-wright text-[54px] text-[#f3eee5] leading-none tracking-tight">4.0 <span class="text-[#7ec29f] text-[26px] font-mono-code">μs</span></div>
+              <div class="font-mono-code text-[11px] text-[#9aa4b5] mt-2.5">p50 local ipc · pid 946247</div>
+            </div>
+
+            <div id="slab-2" class="specimen-slab p-5 w-[332px]" style="right: 88px; top: 108px;">
+              <div class="flex justify-between items-center mb-2">
+                <span class="font-mono-code text-[10px] tracking-[0.16em] text-[#7ba4d8]">02 · TOOL INDEX</span>
+                <span class="font-mono-code text-[10px] text-[#8d96a8]">LOCAL PATH</span>
+              </div>
+              <div id="bento-tools-num" class="font-serif-wright text-[54px] text-[#f3eee5] leading-none tracking-tight">8,348</div>
+              <div class="font-mono-code text-[11px] text-[#9aa4b5] mt-2.5">Unique PATH capabilities indexed</div>
+            </div>
+
+            <div id="slab-3" class="specimen-slab p-5 w-[352px]" style="left: 108px; bottom: 88px;">
+              <div class="flex justify-between items-center mb-2">
+                <span class="font-mono-code text-[10px] tracking-[0.16em] text-[#a9b4ca]">03 · CODE INTELLIGENCE</span>
+                <span class="font-mono-code text-[10px] text-[#8d96a8]">13 FFI</span>
+              </div>
+              <div id="bento-sym-num" class="font-serif-wright text-[48px] text-[#f3eee5] leading-none tracking-tight">8,511 <span class="text-[#8e98aa] text-[20px] italic">symbols</span></div>
+              <div class="font-mono-code text-[11px] text-[#9aa4b5] mt-2.5">wright-sde · 220 files · clangd, rust-analyzer</div>
+            </div>
+
+            <div id="slab-4" class="specimen-slab p-5 w-[352px]" style="right: 108px; bottom: 88px;">
+              <div class="flex justify-between items-center mb-2">
+                <span class="font-mono-code text-[10px] tracking-[0.16em] text-[#cfa25e]">04 · INTEGRITY &amp; ACCESS</span>
+                <span class="font-mono-code text-[10px] text-[#8d96a8]">TIER A</span>
+              </div>
+              <div class="font-serif-wright text-[46px] text-[#f3eee5] leading-none tracking-tight">RS(4,2) <span class="text-[#8bc7a8] text-[22px] italic">Ready</span></div>
+              <div class="font-mono-code text-[11px] text-[#b7c0d0] mt-2.5">Air-Gapped · Agents OFF</div>
+            </div>
+
+            <!-- CENTER HERO SHEET: CRISP CTRL+K COMMAND PALETTE -->
+            <div id="slab-cmd" class="specimen-slab w-[584px] overflow-hidden border-[#f3eee5]/28 shadow-[0_42px_110px_rgba(0,0,0,0.95)]" style="left: 50%; top: 50%;">
+              <div class="px-4 py-3.5 border-b border-white/10 flex items-center gap-3 bg-[#121621]">
+                <span class="px-2 py-0.5 rounded bg-[#f3eee5] text-[#0c0f16] font-mono-code text-[10.5px] font-semibold">Ctrl+K</span>
+                <div class="font-mono-code text-[15px] text-[#f3eee5] flex-1 flex items-center">
+                  <span id="bento-cmd-typed"></span>
+                  <span class="inline-block w-[1.5px] h-4 bg-[#f3eee5] ml-1"></span>
+                </div>
+                <span class="font-mono-code text-[10px] text-[#8bc7a8]">0.4 ms</span>
+              </div>
+              <div class="p-2.5 space-y-1.5 text-[12.5px] bg-[#0b0e16]/96">
+                <div class="px-3.5 py-2.5 rounded-lg bg-white/[0.07] border border-white/18 flex items-center justify-between text-[#f3eee5]">
+                  <div class="flex items-center gap-2.5">
+                    <span class="px-1.5 py-0.5 rounded bg-[#182334] text-[#7ba4d8] font-mono-code text-[10px]">AST</span>
+                    <span class="font-mono-code">verify_rs42_parity</span>
+                    <span class="text-[#8e98aa] text-[11px]">kernel/shm_ring.rs:144</span>
+                  </div>
+                  <span class="font-mono-code text-[10.5px] text-[#8bc7a8]">↵ Open</span>
+                </div>
+                <div class="px-3.5 py-2 rounded-lg flex items-center justify-between text-[#8e98aa]">
+                  <span>Run integrity check — Air-Gapped · RS(4,2) · Tier A</span>
+                  <span class="font-mono-code text-[10px]">Command</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- LAYER 4: SWISS 4-PANEL EDITORIAL GALLERY GRID (Act VI) -->
+        <div id="quad-montage">
+          <div id="q-1" class="quad-cell p-6 flex flex-col justify-between bg-gradient-to-br from-[#121622] to-[#080b11]">
+            <div class="flex justify-between font-mono-code text-[10px] tracking-[0.14em] text-[#8bc7a8]"><span>I · WORKSPACE</span><span>SHM · 4.0 μs</span></div>
+            <div>
+              <div class="font-serif-wright text-[34px] text-[#f3eee5] leading-tight">Make the next change count.</div>
+              <div class="font-serif-wright italic text-[14.5px] text-[#a5aebb] mt-1">A calm, precise place to read code and shape ideas.</div>
+            </div>
+          </div>
+          <div id="q-2" class="quad-cell p-6 flex flex-col justify-between bg-gradient-to-br from-[#101623] to-[#080b11]">
+            <div class="flex justify-between font-mono-code text-[10px] tracking-[0.14em] text-[#7ba4d8]"><span>II · INTELLIGENCE</span><span>8,511 SYMBOLS · 13 FFI</span></div>
+            <div class="font-mono-code text-[12px] leading-relaxed text-[#d5dce8] bg-[#070a10] p-3.5 rounded-lg border border-white/10">
+              <span class="syn-kw">pub unsafe extern</span> <span class="syn-str">"C"</span> <span class="syn-kw">fn</span> <span class="syn-fn">verify_rs42_parity</span>()<br/>
+              <span class="text-[#7ec29f]">// clangd ↔ rust-analyzer · ABI verified</span>
+            </div>
+          </div>
+          <div id="q-3" class="quad-cell p-6 flex flex-col justify-between bg-transparent">
+            <div class="flex justify-between font-mono-code text-[10px] tracking-[0.14em] text-[#cfd6e3]"><span>III · NATIVE CAD 3D</span><span>LOCAL VULKAN</span></div>
+            <div class="font-mono-code text-[11px] text-[#f3eee5] bg-[#0c1018]/82 backdrop-blur px-3 py-1.5 rounded-md w-fit border border-white/14">
+              Parametric Mesh ↔ Source · ±0.002 mm
+            </div>
+          </div>
+          <div id="q-4" class="quad-cell p-6 flex flex-col justify-between bg-gradient-to-br from-[#171410] to-[#090b10]">
+            <div class="flex justify-between font-mono-code text-[10px] tracking-[0.14em] text-[#cfa25e]"><span>IV · INTEGRITY</span><span>AIR-GAPPED · TIER A</span></div>
+            <div class="flex items-end justify-between">
+              <div class="font-serif-wright text-[44px] text-[#f3eee5] leading-none">RS(4,2)</div>
+              <span class="px-3 py-1 rounded-md bg-[#162721] border border-[#2c4d40] font-mono-code text-[10.5px] text-[#8bc7a8]">0 faults</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- LAYER 5: RS(4,2) CERAMIC PARITY TILES (Act VI) -->
+        <div id="rs42-stage">
+          <div class="font-mono-code text-[10.5px] tracking-[0.30em] text-[#96a0b3] mb-2">REED-SOLOMON ERASURE PROOF</div>
+          <div class="font-serif-wright text-[54px] text-[#f3eee5] font-normal tracking-tight mb-9">Six shards, <span class="italic text-[#cfc9be]">zero compromise.</span></div>
+          <div class="flex items-center gap-4">
+            <div id="shard-0" class="shard-tile"><span class="font-mono-code text-[10px] text-[#8d96a8]">DATA 00</span><span class="font-serif-wright text-[42px] text-[#f3eee5]">D0</span><span class="font-mono-code text-[10px] text-[#7ec29f]">Verified</span></div>
+            <div id="shard-1" class="shard-tile"><span class="font-mono-code text-[10px] text-[#8d96a8]">DATA 01</span><span class="font-serif-wright text-[42px] text-[#f3eee5]">D1</span><span class="font-mono-code text-[10px] text-[#7ec29f]">Verified</span></div>
+            <div id="shard-2" class="shard-tile"><span class="font-mono-code text-[10px] text-[#8d96a8]">DATA 02</span><span class="font-serif-wright text-[42px] text-[#f3eee5]">D2</span><span class="font-mono-code text-[10px] text-[#7ec29f]">Verified</span></div>
+            <div id="shard-3" class="shard-tile"><span class="font-mono-code text-[10px] text-[#8d96a8]">DATA 03</span><span class="font-serif-wright text-[42px] text-[#f3eee5]">D3</span><span class="font-mono-code text-[10px] text-[#7ec29f]">Verified</span></div>
+            <div class="w-[1px] h-28 bg-white/14 mx-1"></div>
+            <div id="shard-4" class="shard-tile parity"><span class="font-mono-code text-[10px] text-[#cfa25e]">PARITY 0</span><span class="font-serif-wright text-[42px] text-[#f3eee5]">P0</span><span class="font-mono-code text-[10px] text-[#cfa25e]">GF(2⁸)</span></div>
+            <div id="shard-5" class="shard-tile parity"><span class="font-mono-code text-[10px] text-[#cfa25e]">PARITY 1</span><span class="font-serif-wright text-[42px] text-[#f3eee5]">P1</span><span class="font-mono-code text-[10px] text-[#cfa25e]">GF(2⁸)</span></div>
+          </div>
+        </div>
+
+        <!-- LAYER 6: ARCHITECTURAL DRAFTING 2D OVERLAY (Hairlines, Dimension Callouts, Poised Pointer) -->
+        <canvas id="fg-fx-canvas" width="1280" height="720" class="absolute inset-0 w-full h-full pointer-events-none z-[80]"></canvas>
+
+        <!-- LAYER 7: EDITORIAL MONOGRAPH TITLE STAGE (Gallery Obsidian & Warm Parchment) -->
+        <div id="editorial-stage">
+          <div id="editorial-emblem" class="w-[46px] h-[46px] rounded-[5px] bg-[#040507] border border-white/10 flex flex-col items-center justify-center mb-6 opacity-0 shadow-xl">
+            <svg class="w-[29px] h-[29px] text-[#f0ece3]" viewBox="0 0 32 32" fill="currentColor">
+              <path d="M12.2 6.8c-1.5 0-2.6.8-3.1 1.7-.9.2-1.9.5-2.6 1 .8.4 1.6.5 2.4.5.3 1.4 1.1 2.7 2.1 3.7-2.2 1.2-3.5 3.1-3.3 5.2 2.4.9 5.5 1.1 8.4.4l.7 3.6h-2.1v1.1h6.2v-1.1h-2.1l-.4-3.7c2.4-.8 4.6-2.4 6.1-4.8-2.3.5-4.7.2-6.8-.9-1.8-1-3.1-2.8-3.6-4.7-.4-1.2-1-2-1.9-2z"/>
+            </svg>
+          </div>
+          <div id="editorial-eyebrow" class="font-mono-code text-[11px] tracking-[0.34em] uppercase mb-4"></div>
+          <div class="mask-clip">
+            <div id="editorial-headline"></div>
+          </div>
+          <div id="editorial-rule"></div>
+          <div id="editorial-sub" class="font-serif-wright italic text-[21px] mt-5"></div>
+          <div id="editorial-badges" class="flex items-center gap-3 mt-7 opacity-0">
+            <span class="px-3.5 py-1.5 rounded-md bg-[#162721]/90 border border-[#2c4d40] font-mono-code text-[11px] text-[#8bc7a8]">Wright MDE v4.0.0</span>
+            <span class="px-3.5 py-1.5 rounded-md bg-white/[0.06] border border-white/15 font-mono-code text-[11px] text-[#e6eaf2]">SHM · 4 μs</span>
+            <span class="px-3.5 py-1.5 rounded-md bg-white/[0.06] border border-white/15 font-mono-code text-[11px] text-[#e6eaf2]">Air-Gapped · Tier A</span>
+          </div>
+        </div>
+
+        <!-- LAYER 8: QUIET ATELIER FOLIO MARKS -->
+        <div id="folio-marks">
+          <div class="flex justify-between items-start">
+            <span>WRIGHT / MDE v4.0.0</span>
+            <span id="folio-top-right">SHM · 4 μs</span>
+          </div>
+          <div class="absolute bottom-0 left-0 right-0 flex justify-between items-end">
+            <span id="folio-bot-left">PLATE I — MONOGRAPH</span>
+            <span>AIR-GAPPED · TIER A</span>
+          </div>
+        </div>
+
+        <!-- LAYER 9: ARCHITECTURAL SHUTTER WIPE, OPTICAL VIGNETTE & LETTERBOX -->
+        <div id="shutter-curtain"></div>
+        <div id="vignette-layer"></div>
+        <div id="letterbox-top"></div>
+        <div id="letterbox-bottom"></div>
+      </div>
+    </div>
+
+    <!-- ==================== ATELIER TRANSPORT BAR ==================== -->
+    <div id="player-controls" class="w-full max-w-[1400px] rounded-xl bg-[#0e1119]/92 border border-white/12 px-4 py-2.5 backdrop-blur-md flex flex-col gap-2 shadow-2xl">
+      <div class="relative flex items-center">
+        <input id="timeline-scrubber" type="range" min="0" max="28.5" step="0.01" value="0" aria-label="Film timeline" />
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
+        <div class="flex items-center gap-2.5">
+          <button id="btn-play" class="px-3.5 py-1.5 rounded-lg bg-[#f3eee5] hover:bg-white text-[#0b0d13] font-medium text-xs flex items-center gap-1.5 transition shadow">
+            <svg id="icon-pause" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+            <svg id="icon-play" class="w-3.5 h-3.5 hidden" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <span id="lbl-play">Pause</span>
+          </button>
+
+          <button id="btn-replay" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-xs transition">↺ Replay</button>
+
+          <span id="time-display" class="font-mono-code text-xs text-slate-300 ml-1">00:00.0 / 00:28.5</span>
+        </div>
+
+        <div class="flex items-center gap-2 flex-wrap">
+          <button id="btn-audio" class="px-3.5 py-1.5 rounded-lg bg-[#162721] hover:bg-[#1c332b] border border-[#2c4d40] text-[#8bc7a8] font-medium text-xs flex items-center gap-1.5 transition">
+            <span id="audio-dot" class="w-2 h-2 rounded-full bg-slate-400"></span>
+            <span id="lbl-audio">Enable Atelier Score</span>
+          </button>
+
+          <button id="btn-speed" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 font-mono-code text-xs transition">1.0x</button>
+
+          <button id="btn-clean" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-xs transition">Clean Capture (H)</button>
+
+          <button id="btn-fullscreen" class="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-xs transition">⛶ Fullscreen</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // TIMING & ARCHITECTURAL EASING CURVES (112 BPM — Silky, Poised, Zero Jitter)
+    // =========================================================================
+    const DURATION = 28.5;
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const lerp = (a, b, t) => a + (b - a) * t;
+    const invLerp = (a, b, v) => clamp((v - a) / (b - a), 0, 1);
+
+    // Architectural quintic & exponential curves — decisive arrival, velvet settle
+    const easeOutQuint = t => 1 - Math.pow(1 - clamp(t, 0, 1), 5);
+    const easeOutExpo = t => t >= 1 ? 1 : (t <= 0 ? 0 : 1 - Math.pow(2, -10 * t));
+    const easeInExpo = t => t <= 0 ? 0 : (t >= 1 ? 1 : Math.pow(2, 10 * t - 10));
+    const easeInOutQuart = t => {
+      t = clamp(t, 0, 1);
+      return t < 0.5 ? 8 * t * t * t * t : 1 - Math.pow(-2 * t + 2, 4) / 2;
+    };
+    const easeOutBackSubtle = (t, s = 0.65) => {
+      t = clamp(t, 0, 1) - 1;
+      return 1 + t * t * ((s + 1) * t + s);
+    };
+
+    // =========================================================================
+    // DOM ELEMENT REGISTRY
+    // =========================================================================
+    const el = {
+      viewport: document.getElementById('viewport-frame'),
+      scaler: document.getElementById('stage-scaler'),
+      threeCanvas: document.getElementById('three-canvas'),
+      marbleCanvas: document.getElementById('marble-canvas'),
+      sparklineCanvas: document.getElementById('sparkline-canvas'),
+      swarmCanvas: document.getElementById('swarm-canvas'),
+      fgFxCanvas: document.getElementById('fg-fx-canvas'),
+
+      watermark: document.getElementById('atelier-watermark'),
+      wm1: document.getElementById('wm-1'),
+      wm2: document.getElementById('wm-2'),
+      wm3: document.getElementById('wm-3'),
+
+      wrightApp: document.getElementById('wright-app'),
+      glassGlare: document.getElementById('glass-glare'),
+
+      asmTopbar: document.getElementById('asm-topbar'),
+      asmSidebar: document.getElementById('asm-sidebar'),
+      asmHero: document.getElementById('asm-hero'),
+      asmActions: document.getElementById('asm-actions'),
+      asmSig1: document.getElementById('asm-sig-1'),
+      asmSig2: document.getElementById('asm-sig-2'),
+      asmSig3: document.getElementById('asm-sig-3'),
+      asmSig4: document.getElementById('asm-sig-4'),
+
+      views: {
+        welcome: document.getElementById('view-welcome'),
+        code: document.getElementById('view-code'),
+        cad: document.getElementById('view-cad'),
+        swarm: document.getElementById('view-swarm'),
+        integrity: document.getElementById('view-integrity')
+      },
+      tabs: {
+        terminal: document.getElementById('tab-terminal'),
+        welcome: document.getElementById('tab-welcome'),
+        agents: document.getElementById('tab-agents'),
+        swarm: document.getElementById('tab-swarm'),
+        code: document.getElementById('tab-code'),
+        cad: document.getElementById('tab-cad')
+      },
+      navs: {
+        explorer: document.getElementById('nav-explorer'),
+        ast: document.getElementById('nav-ast'),
+        cad: document.getElementById('nav-cad'),
+        swarm: document.getElementById('nav-swarm'),
+        compliance: document.getElementById('nav-compliance'),
+        terminal: document.getElementById('nav-terminal')
+      },
+
+      codeReadingRule: document.getElementById('code-reading-rule'),
+      ffiPopCard: document.getElementById('ffi-pop-card'),
+      codeScopeSlab: document.getElementById('code-scope-slab'),
+      liveLatencyVal: document.getElementById('live-latency-val'),
+
+      cadInspector: document.getElementById('cad-inspector'),
+      cadPitchReadout: document.getElementById('cad-pitch-readout'),
+      cadSplitReadout: document.getElementById('cad-split-readout'),
+      cadSplitBar: document.getElementById('cad-split-bar'),
+      cadExplodedTag: document.getElementById('cad-exploded-tag'),
+
+      intCard1: document.getElementById('int-card-1'),
+      intCard2: document.getElementById('int-card-2'),
+      intCard3: document.getElementById('int-card-3'),
+      terminalLines: document.getElementById('terminal-lines'),
+      integrityBadge: document.getElementById('integrity-badge'),
+
+      bentoWorld: document.getElementById('bento-3d-world'),
+      bentoRig: document.getElementById('bento-rig'),
+      slab1: document.getElementById('slab-1'),
+      slab2: document.getElementById('slab-2'),
+      slab3: document.getElementById('slab-3'),
+      slab4: document.getElementById('slab-4'),
+      slabCmd: document.getElementById('slab-cmd'),
+      bentoToolsNum: document.getElementById('bento-tools-num'),
+      bentoSymNum: document.getElementById('bento-sym-num'),
+      bentoCmdTyped: document.getElementById('bento-cmd-typed'),
+
+      quadMontage: document.getElementById('quad-montage'),
+      q1: document.getElementById('q-1'),
+      q2: document.getElementById('q-2'),
+      q3: document.getElementById('q-3'),
+      q4: document.getElementById('q-4'),
+
+      rs42Stage: document.getElementById('rs42-stage'),
+      shards: [0, 1, 2, 3, 4, 5].map(i => document.getElementById(`shard-${i}`)),
+
+      editorialStage: document.getElementById('editorial-stage'),
+      editorialEmblem: document.getElementById('editorial-emblem'),
+      editorialEyebrow: document.getElementById('editorial-eyebrow'),
+      editorialHeadline: document.getElementById('editorial-headline'),
+      editorialRule: document.getElementById('editorial-rule'),
+      editorialSub: document.getElementById('editorial-sub'),
+      editorialBadges: document.getElementById('editorial-badges'),
+
+      folioMarks: document.getElementById('folio-marks'),
+      folioBotLeft: document.getElementById('folio-bot-left'),
+      shutterCurtain: document.getElementById('shutter-curtain'),
+      letterboxTop: document.getElementById('letterbox-top'),
+      letterboxBottom: document.getElementById('letterbox-bottom'),
+
+      scrubber: document.getElementById('timeline-scrubber'),
+      btnPlay: document.getElementById('btn-play'),
+      iconPause: document.getElementById('icon-pause'),
+      iconPlay: document.getElementById('icon-play'),
+      lblPlay: document.getElementById('lbl-play'),
+      btnReplay: document.getElementById('btn-replay'),
+      btnAudio: document.getElementById('btn-audio'),
+      audioDot: document.getElementById('audio-dot'),
+      lblAudio: document.getElementById('lbl-audio'),
+      btnSpeed: document.getElementById('btn-speed'),
+      btnClean: document.getElementById('btn-clean'),
+      btnFullscreen: document.getElementById('btn-fullscreen'),
+      cleanExitHint: document.getElementById('clean-exit-hint'),
+      timeDisplay: document.getElementById('time-display'),
+      chapterBtns: Array.from(document.querySelectorAll('.chapter-btn'))
+    };
+
+    // =========================================================================
+    // LAYER 0: REAL THREE.JS MUSEUM-LIT HOROLOGICAL ATELIER ENGINE
+    // (Brushed Titanium, Matte Obsidian Ceramic, Warm Brass & Quiet Dust Motes)
+    // =========================================================================
+    const atelier3D = {
+      ok: false,
+      renderer: null,
+      scene: null,
+      camera: null,
+      dustMotes: null,
+      escapementGroup: null,
+      impellerGroup: null,
+      impellerParts: {},
+
+      init() {
+        if (typeof THREE === 'undefined') return;
+        try {
+          this.renderer = new THREE.WebGLRenderer({ canvas: el.threeCanvas, antialias: true, alpha: false, powerPreference: 'high-performance' });
+          this.renderer.setSize(1280, 720, false);
+          this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+          this.renderer.setClearColor(0x07090e, 1);
+
+          this.scene = new THREE.Scene();
+          this.scene.fog = new THREE.FogExp2(0x07090e, 0.036);
+
+          this.camera = new THREE.PerspectiveCamera(42, 1280 / 720, 0.1, 100);
+          this.camera.position.set(0, 0.4, 10.5);
+
+          // Museum Softbox Lighting (Warm Ivory Key, Cool Architectural Fill, Subtle Brass Rim)
+          const hemi = new THREE.HemisphereLight(0xf3eee5, 0x0b0e15, 0.85);
+          this.scene.add(hemi);
+
+          const keyLight = new THREE.DirectionalLight(0xfff7ea, 2.2);
+          keyLight.position.set(7, 11, 9);
+          this.scene.add(keyLight);
+
+          const rimCool = new THREE.DirectionalLight(0x88a9d4, 1.35);
+          rimCool.position.set(-9, 3, -5);
+          this.scene.add(rimCool);
+
+          const brassRim = new THREE.PointLight(0xcfa25e, 1.6, 26);
+          brassRim.position.set(4, -5, 6);
+          this.scene.add(brassRim);
+
+          // Shared Atelier Materials (No neon glow — pure physical metal & matte ceramic)
+          const matteCeramic = new THREE.MeshStandardMaterial({ color: 0x151923, metalness: 0.35, roughness: 0.52 });
+          const brushedTi = new THREE.MeshStandardMaterial({ color: 0xc8c3b8, metalness: 0.86, roughness: 0.28 });
+          const satinSteel = new THREE.MeshStandardMaterial({ color: 0x79879e, metalness: 0.88, roughness: 0.24 });
+          const warmBrass = new THREE.MeshStandardMaterial({ color: 0xcfa25e, metalness: 0.90, roughness: 0.22 });
+          const sageAnodized = new THREE.MeshStandardMaterial({ color: 0x5c8c73, metalness: 0.72, roughness: 0.34 });
+
+          // 1. QUIET STUDIO DUST MOTES (Drifting gently in soft gallery light)
+          const mCount = 160;
+          const pos = new Float32Array(mCount * 3);
+          for (let i = 0; i < mCount; i++) {
+            pos[i * 3] = (Math.random() - 0.5) * 20;
+            pos[i * 3 + 1] = (Math.random() - 0.5) * 12;
+            pos[i * 3 + 2] = (Math.random() - 0.5) * 14;
+          }
+          const mGeo = new THREE.BufferGeometry();
+          mGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+          const mMat = new THREE.PointsMaterial({ size: 0.045, color: 0xf3eee5, transparent: true, opacity: 0.26 });
+          this.dustMotes = new THREE.Points(mGeo, mMat);
+          this.scene.add(this.dustMotes);
+
+          // 2. SCULPTURAL HOROLOGICAL ESCAPEMENT RINGS (Cold Open & Signature Plinth)
+          this.escapementGroup = new THREE.Group();
+          const outerBezel = new THREE.Mesh(new THREE.TorusGeometry(3.2, 0.055, 24, 128), matteCeramic);
+          const midRing = new THREE.Mesh(new THREE.TorusGeometry(2.45, 0.025, 16, 128), brushedTi);
+          const innerBalance = new THREE.Mesh(new THREE.TorusGeometry(1.65, 0.018, 16, 96), warmBrass);
+          const coreDisc = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.58, 0.14, 48), matteCeramic);
+          coreDisc.rotation.x = Math.PI / 2;
+
+          // Precision watch-dial index ticks around outer bezel
+          const ticks = new THREE.Group();
+          const tickGeo = new THREE.BoxGeometry(0.025, 0.22, 0.025);
+          for (let i = 0; i < 60; i++) {
+            const a = (i / 60) * Math.PI * 2;
+            const isMajor = i % 5 === 0;
+            const tMesh = new THREE.Mesh(tickGeo, isMajor ? warmBrass : satinSteel);
+            tMesh.scale.y = isMajor ? 1.55 : 0.72;
+            tMesh.position.set(Math.cos(a) * 2.86, Math.sin(a) * 2.86, 0);
+            tMesh.rotation.z = a - Math.PI / 2;
+            ticks.add(tMesh);
+          }
+
+          this.escapementGroup.add(outerBezel, midRing, innerBalance, coreDisc, ticks);
+          this.escapementGroup.userData = { outerBezel, midRing, innerBalance, ticks };
+          this.scene.add(this.escapementGroup);
+
+          // 3. PRECISION MILLED PARAMETRIC IMPELLER (CAD 3D Exploded Study)
+          this.impellerGroup = new THREE.Group();
+
+          const hub = new THREE.Group();
+          const hubMain = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 1.04, 2.05, 48), matteCeramic);
+          const hubCollar = new THREE.Mesh(new THREE.CylinderGeometry(0.98, 0.98, 0.16, 48), warmBrass);
+          hubCollar.position.y = 0.85;
+          const hubNose = new THREE.Mesh(new THREE.ConeGeometry(0.92, 0.78, 48), brushedTi);
+          hubNose.position.y = 1.42;
+          hub.add(hubMain, hubCollar, hubNose);
+          this.impellerParts.hub = hub;
+          this.impellerGroup.add(hub);
+
+          // 18 Precision-Milled Titanium Vanes
+          const vanesRing = new THREE.Group();
+          const vaneGeo = new THREE.BoxGeometry(1.72, 0.075, 0.44);
+          for (let i = 0; i < 18; i++) {
+            const pivot = new THREE.Group();
+            pivot.rotation.y = (i / 18) * Math.PI * 2;
+            const vane = new THREE.Mesh(vaneGeo, i % 3 === 0 ? brushedTi : satinSteel);
+            vane.position.x = 1.72;
+            vane.rotation.x = 0.46;
+            pivot.add(vane);
+            vanesRing.add(pivot);
+          }
+          this.impellerParts.vanesRing = vanesRing;
+          this.impellerGroup.add(vanesRing);
+
+          // Upper & Lower Machined Shroud Rings
+          const upperShroud = new THREE.Mesh(new THREE.TorusGeometry(2.68, 0.12, 24, 96), brushedTi);
+          upperShroud.rotation.x = Math.PI / 2;
+          upperShroud.position.y = 0.56;
+          this.impellerParts.upperShroud = upperShroud;
+          this.impellerGroup.add(upperShroud);
+
+          const lowerShroud = new THREE.Mesh(new THREE.TorusGeometry(2.68, 0.13, 24, 96), matteCeramic);
+          lowerShroud.rotation.x = Math.PI / 2;
+          lowerShroud.position.y = -0.56;
+          this.impellerParts.lowerShroud = lowerShroud;
+          this.impellerGroup.add(lowerShroud);
+
+          // Delicate Machined Tolerance Caliper Ring
+          const caliperRing = new THREE.Mesh(new THREE.TorusGeometry(3.22, 0.016, 12, 120), sageAnodized);
+          caliperRing.rotation.x = Math.PI / 2;
+          this.impellerParts.caliperRing = caliperRing;
+          this.impellerGroup.add(caliperRing);
+
+          const brassBearing = new THREE.Mesh(new THREE.TorusGeometry(1.18, 0.045, 16, 64), warmBrass);
+          brassBearing.rotation.x = Math.PI / 2;
+          brassBearing.position.y = -1.05;
+          this.impellerParts.brassBearing = brassBearing;
+          this.impellerGroup.add(brassBearing);
+
+          this.impellerGroup.visible = false;
+          this.scene.add(this.impellerGroup);
+
+          this.ok = true;
+        } catch (err) {
+          console.warn('Three.js init fallback:', err);
+        }
+      },
+
+      render(t, mode, explode) {
+        if (!this.ok) return;
+
+        // Gentle studio dust drift
+        this.dustMotes.rotation.y = t * 0.018;
+        this.dustMotes.position.y = Math.sin(t * 0.25) * 0.2;
+
+        if (mode === 'escapement' || mode === 'outro') {
+          this.escapementGroup.visible = true;
+          this.impellerGroup.visible = false;
+          const u = this.escapementGroup.userData;
+          // Crisp horological stepped rotation on outer ticks + silky balance wheel oscillation
+          const stepSec = Math.floor(t * 2) * (Math.PI / 30);
+          u.ticks.rotation.z = -lerp(u.ticks.rotation.z, stepSec, 0.18);
+          u.midRing.rotation.x = Math.sin(t * 0.45) * 0.35;
+          u.midRing.rotation.y = t * 0.22;
+          u.innerBalance.rotation.y = -t * 0.35;
+          u.innerBalance.rotation.x = Math.cos(t * 0.5) * 0.4;
+
+          this.escapementGroup.position.set(0, mode === 'outro' ? -0.35 : 0, mode === 'outro' ? -2.2 : -1.0);
+          const sc = mode === 'outro' ? 1.15 : 1.05;
+          this.escapementGroup.scale.set(sc, sc, sc);
+          this.camera.position.set(Math.sin(t * 0.3) * 0.5, 0.2, 9.6);
+          this.camera.lookAt(0, 0, 0);
+        } else if (mode === 'cad' || mode === 'quad') {
+          this.escapementGroup.visible = false;
+          this.impellerGroup.visible = true;
+
+          const p = this.impellerParts;
+          // Smooth, poised rotation & axial exploded separation
+          this.impellerGroup.rotation.y = t * 0.48;
+          this.impellerGroup.rotation.x = 0.46 + Math.sin(t * 0.6) * 0.08;
+          this.impellerGroup.rotation.z = -0.14;
+
+          p.hub.position.y = explode * 1.15;
+          p.vanesRing.rotation.y = t * 0.55;
+          p.upperShroud.position.y = 0.56 + explode * 1.55;
+          p.lowerShroud.position.y = -0.56 - explode * 1.35;
+          p.brassBearing.position.y = -1.05 - explode * 1.95;
+          p.caliperRing.scale.setScalar(1 + explode * 0.14);
+
+          if (mode === 'quad') {
+            this.impellerGroup.position.set(-2.35, -1.35, -1.6);
+            this.impellerGroup.scale.setScalar(0.56);
+            this.camera.position.set(0, 0, 10.2);
+            this.camera.lookAt(0, 0, 0);
+          } else {
+            this.impellerGroup.position.set(-0.65, -0.05, 0);
+            this.impellerGroup.scale.setScalar(0.96);
+            this.camera.position.set(Math.sin(t * 0.35) * 0.65, 0.6, 8.8 - explode * 0.45);
+            this.camera.lookAt(-0.45, 0, 0);
+          }
+        } else {
+          this.escapementGroup.visible = false;
+          this.impellerGroup.visible = false;
+          this.camera.position.set(0, 0, 10);
+          this.camera.lookAt(0, 0, 0);
+        }
+
+        this.renderer.render(this.scene, this.camera);
+      }
+    };
+
+    // =========================================================================
+    // LAYER 1B: ORGANIC DARK LIQUID-INK MARBLE GENERATOR (Exact Wright Texture)
+    // =========================================================================
+    const marbleCtx = el.marbleCanvas.getContext('2d');
+    const marbleTex = document.createElement('canvas');
+    marbleTex.width = 560;
+    marbleTex.height = 310;
+
+    function buildLiquidMarbleTexture() {
+      const w = marbleTex.width, h = marbleTex.height;
+      const ctx = marbleTex.getContext('2d');
+      const img = ctx.createImageData(w, h);
+      const data = img.data;
+
+      function hash(ix, iy) {
+        const n = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
+        return n - Math.floor(n);
+      }
+      function vnoise(x, y) {
+        const ix = Math.floor(x), iy = Math.floor(y);
+        const fx = x - ix, fy = y - iy;
+        const ux = fx * fx * (3 - 2 * fx);
+        const uy = fy * fy * (3 - 2 * fy);
+        const a = hash(ix, iy), b = hash(ix + 1, iy);
+        const c = hash(ix, iy + 1), d = hash(ix + 1, iy + 1);
+        return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+      }
+      function fbm(x, y) {
+        let v = 0, amp = 0.52;
+        for (let i = 0; i < 4; i++) {
+          v += amp * vnoise(x, y);
+          x = x * 2.02 + 17.3;
+          y = y * 2.02 + 9.1;
+          amp *= 0.5;
+        }
+        return v;
+      }
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const u = (x / w) * 4.4;
+          const v = (y / h) * 2.8;
+          const qx = fbm(u + 0.4, v + 0.2);
+          const qy = fbm(u + 4.1, v + 1.9);
+          const r = fbm(u + 2.8 * qx, v + 2.8 * qy);
+          const swirl = Math.abs(Math.sin((u * 0.9 + v * 0.6 + r * 3.8) * Math.PI));
+          const vein = Math.pow(1 - swirl, 3.2);
+          const mist = Math.pow(r, 1.8);
+
+          const grain = (hash(x * 1.7, y * 1.7) - 0.5) * 5;
+          const idx = (y * w + x) * 4;
+          data[idx] = clamp(7 + mist * 26 + vein * 34 + grain, 4, 66);
+          data[idx + 1] = clamp(10 + mist * 32 + vein * 40 + grain, 6, 78);
+          data[idx + 2] = clamp(16 + mist * 44 + vein * 52 + grain, 10, 96);
+          data[idx + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    function drawMarble(t) {
+      const w = el.marbleCanvas.width, h = el.marbleCanvas.height;
+      const panX = Math.sin(t * 0.16) * 14;
+      const panY = Math.cos(t * 0.14) * 10;
+      marbleCtx.save();
+      marbleCtx.drawImage(marbleTex, -24 + panX, -18 + panY, w + 48, h + 36);
+      const vig = marbleCtx.createRadialGradient(w * 0.5, h * 0.46, 120, w * 0.5, h * 0.5, w * 0.72);
+      vig.addColorStop(0, 'rgba(8, 11, 18, 0.20)');
+      vig.addColorStop(1, 'rgba(4, 6, 11, 0.60)');
+      marbleCtx.fillStyle = vig;
+      marbleCtx.fillRect(0, 0, w, h);
+      marbleCtx.restore();
+    }
+
+    // =========================================================================
+    // SPARKLINE & ARCHITECTURAL SWARM SCHEMATIC
+    // =========================================================================
+    const sparkCtx = el.sparklineCanvas.getContext('2d');
+    function drawSparkline(t) {
+      const w = el.sparklineCanvas.width, h = el.sparklineCanvas.height;
+      sparkCtx.clearRect(0, 0, w, h);
+      // Hairline reference rule
+      sparkCtx.strokeStyle = 'rgba(255,255,255,0.08)';
+      sparkCtx.lineWidth = 1;
+      sparkCtx.beginPath();
+      sparkCtx.moveTo(0, h * 0.5);
+      sparkCtx.lineTo(w, h * 0.5);
+      sparkCtx.stroke();
+
+      sparkCtx.beginPath();
+      for (let i = 0; i <= 48; i++) {
+        const x = (i / 48) * w;
+        const y = h * (0.48 + Math.sin(t * 5.2 + i * 0.35) * 0.14 + Math.cos(t * 8.4 - i * 0.22) * 0.05);
+        if (i === 0) sparkCtx.moveTo(x, y); else sparkCtx.lineTo(x, y);
+      }
+      sparkCtx.strokeStyle = '#7ec29f';
+      sparkCtx.lineWidth = 1.5;
+      sparkCtx.stroke();
+      el.liveLatencyVal.textContent = `${(3.92 + Math.sin(t * 4.5) * 0.05).toFixed(2)} μs`;
+    }
+
+    const swarmCtx = el.swarmCanvas.getContext('2d');
+    const SWARM_NODES = [
+      { x: 520, y: 210, lbl: 'SHM BUS v4.0.0', r: 34, col: '#7ec29f' },
+      { x: 215, y: 112, lbl: 'rust-analyzer', r: 21, col: '#cfa25e' },
+      { x: 215, y: 308, lbl: 'clangd · 13 FFI', r: 21, col: '#7ba4d8' },
+      { x: 825, y: 112, lbl: 'CAD 3D Vulkan', r: 21, col: '#7ba4d8' },
+      { x: 825, y: 308, lbl: 'RS(4,2) Vault', r: 21, col: '#7ec29f' },
+      { x: 520, y: 66,  lbl: 'AGENTS · OFF', r: 17, col: '#b8767e' },
+      { x: 520, y: 354, lbl: '8,348 PATH TOOLS', r: 17, col: '#b8b1a4' }
+    ];
+    function drawSwarm(t) {
+      const w = el.swarmCanvas.width, h = el.swarmCanvas.height;
+      swarmCtx.clearRect(0, 0, w, h);
+
+      // Subtle architectural dot matrix
+      swarmCtx.fillStyle = 'rgba(243, 238, 229, 0.06)';
+      for (let x = 32; x < w; x += 36) {
+        for (let y = 24; y < h; y += 36) {
+          swarmCtx.fillRect(x, y, 1, 1);
+        }
+      }
+
+      const center = SWARM_NODES[0];
+      // Delicate concentric compass rings around SHM Bus
+      swarmCtx.strokeStyle = 'rgba(243, 238, 229, 0.07)';
+      swarmCtx.lineWidth = 1;
+      [88, 168].forEach(rad => {
+        swarmCtx.beginPath();
+        swarmCtx.arc(center.x, center.y, rad, 0, Math.PI * 2);
+        swarmCtx.stroke();
+      });
+
+      for (let i = 1; i < SWARM_NODES.length; i++) {
+        const n = SWARM_NODES[i];
+        swarmCtx.strokeStyle = i === 5 ? 'rgba(184, 118, 126, 0.35)' : 'rgba(243, 238, 229, 0.18)';
+        swarmCtx.setLineDash(i === 5 ? [4, 5] : []);
+        swarmCtx.lineWidth = 1.1;
+        swarmCtx.beginPath();
+        swarmCtx.moveTo(center.x, center.y);
+        swarmCtx.lineTo(n.x, n.y);
+        swarmCtx.stroke();
+        swarmCtx.setLineDash([]);
+
+        if (i !== 5) {
+          const p = (t * 0.95 + i * 0.19) % 1;
+          const px = lerp(center.x, n.x, p);
+          const py = lerp(center.y, n.y, p);
+          swarmCtx.fillStyle = n.col;
+          swarmCtx.beginPath();
+          swarmCtx.arc(px, py, 2.8, 0, Math.PI * 2);
+          swarmCtx.fill();
+        }
+      }
+
+      for (const n of SWARM_NODES) {
+        swarmCtx.fillStyle = '#0c0f16';
+        swarmCtx.strokeStyle = n.col;
+        swarmCtx.lineWidth = 1.4;
+        swarmCtx.beginPath();
+        swarmCtx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+        swarmCtx.fill();
+        swarmCtx.stroke();
+
+        swarmCtx.font = '500 10.5px "JetBrains Mono", monospace';
+        swarmCtx.fillStyle = '#dce1eb';
+        swarmCtx.textAlign = 'center';
+        swarmCtx.fillText(n.lbl, n.x, n.y + n.r + 18);
+      }
+      swarmCtx.textAlign = 'left';
+    }
+
+    // =========================================================================
+    // LAYER 6: ARCHITECTURAL DRAFTING OVERLAY (Crosshairs, Callouts, Poised Pointer)
+    // =========================================================================
+    const fgCtx = el.fgFxCanvas.getContext('2d');
+
+    function drawCrosshair(ctx, x, y, size, color) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x - size, y);
+      ctx.lineTo(x + size, y);
+      ctx.moveTo(x, y - size);
+      ctx.lineTo(x, y + size);
+      ctx.stroke();
+    }
+
+    function drawAtelierOverlay(t, isLightBg, cadExplode) {
+      const w = 1280, h = 720;
+      fgCtx.clearRect(0, 0, w, h);
+
+      // 1. Subtle Swiss Drafting Registration Crosshairs (Always quiet, gallery-grade)
+      const markCol = isLightBg ? 'rgba(18, 22, 32, 0.24)' : 'rgba(243, 238, 229, 0.18)';
+      drawCrosshair(fgCtx, 42, 42, 6, markCol);
+      drawCrosshair(fgCtx, w - 42, 42, 6, markCol);
+      drawCrosshair(fgCtx, 42, h - 42, 6, markCol);
+      drawCrosshair(fgCtx, w - 42, h - 42, 6, markCol);
+
+      // 2. Act III (7.50s – 11.25s): Poised Atelier Pointer + Delicate Click Ripple
+      if (t >= 8.15 && t < 11.00) {
+        const actT = t - 7.50;
+        const moveP = easeOutQuint(invLerp(0.65, 1.85, actT));
+        const cx = lerp(1040, 816, moveP);
+        const cy = lerp(575, 404, moveP);
+
+        const clickDt = t - 10.05;
+        if (clickDt >= 0 && clickDt < 0.55) {
+          const cp = easeOutExpo(clickDt / 0.55);
+          fgCtx.strokeStyle = `rgba(243, 238, 229, ${(1 - cp) * 0.65})`;
+          fgCtx.lineWidth = 1.25;
+          fgCtx.beginPath();
+          fgCtx.arc(cx, cy, 6 + cp * 42, 0, Math.PI * 2);
+          fgCtx.stroke();
+        }
+
+        const clickScale = (clickDt >= 0 && clickDt < 0.14) ? 0.86 : 1.0;
+        fgCtx.save();
+        fgCtx.translate(cx, cy);
+        fgCtx.scale(clickScale, clickScale);
+        fgCtx.beginPath();
+        fgCtx.moveTo(0, 0);
+        fgCtx.lineTo(0, 21);
+        fgCtx.lineTo(5.6, 16.2);
+        fgCtx.lineTo(10.2, 23.6);
+        fgCtx.lineTo(13.2, 21.8);
+        fgCtx.lineTo(8.5, 14.5);
+        fgCtx.lineTo(16, 14.5);
+        fgCtx.closePath();
+        fgCtx.fillStyle = '#f3eee5';
+        fgCtx.shadowColor = 'rgba(0,0,0,0.65)';
+        fgCtx.shadowBlur = 8;
+        fgCtx.fill();
+        fgCtx.strokeStyle = '#090b10';
+        fgCtx.lineWidth = 1.2;
+        fgCtx.stroke();
+        fgCtx.restore();
+      }
+
+      // 3. Act IV (11.25s – 15.00s): Clean Architectural Drafting Leader to C++ FFI Card
+      if (t >= 11.85 && t < 14.85) {
+        const env = Math.min(easeOutExpo(invLerp(11.85, 12.45, t)), 1 - invLerp(14.55, 14.85, t));
+        const x0 = 602, y0 = 264;
+        const x1 = lerp(x0, 774, env), y1 = y0;
+        fgCtx.save();
+        fgCtx.strokeStyle = `rgba(243, 238, 229, ${0.42 * env})`;
+        fgCtx.lineWidth = 1;
+        fgCtx.beginPath();
+        fgCtx.moveTo(x0, y0);
+        fgCtx.lineTo(x1, y1);
+        fgCtx.stroke();
+
+        fgCtx.fillStyle = '#f3eee5';
+        fgCtx.beginPath();
+        fgCtx.arc(x0, y0, 2.8 * env, 0, Math.PI * 2);
+        fgCtx.arc(x1, y1, 2.8 * env, 0, Math.PI * 2);
+        fgCtx.fill();
+        fgCtx.restore();
+      }
+
+      // 4. Act V (15.00s – 18.75s): Live Horological Technical Dimension Callouts on CAD 3D!
+      if (t >= 15.35 && t < 18.60) {
+        const env = Math.min(easeOutExpo(invLerp(15.35, 16.05, t)), 1 - invLerp(18.25, 18.60, t));
+        fgCtx.save();
+        fgCtx.strokeStyle = `rgba(243, 238, 229, ${0.44 * env})`;
+        fgCtx.fillStyle = `rgba(243, 238, 229, ${0.78 * env})`;
+        fgCtx.lineWidth = 1;
+        fgCtx.font = '400 10px "JetBrains Mono", monospace';
+
+        // Callout A: Upper Shroud Diameter
+        const yShroud = 258 - cadExplode * 42;
+        fgCtx.beginPath();
+        fgCtx.moveTo(465, yShroud);
+        fgCtx.lineTo(395, yShroud - 28);
+        fgCtx.lineTo(295, yShroud - 28);
+        fgCtx.stroke();
+        fgCtx.fillText('SHROUD Ø 142.00 MM', 295, yShroud - 35);
+
+        // Callout B: Vane Pitch Angle
+        fgCtx.beginPath();
+        fgCtx.moveTo(648, 344);
+        fgCtx.lineTo(714, 312);
+        fgCtx.lineTo(836, 312);
+        fgCtx.stroke();
+        fgCtx.fillText('TI-6AL-4V · 18 VANES', 718, 305);
+
+        // Callout C: Axial Separation Dimension Bar (appears as assembly opens)
+        if (cadExplode > 0.08) {
+          const ae = clamp(cadExplode * 1.4, 0, 1) * env;
+          fgCtx.strokeStyle = `rgba(207, 162, 94, ${0.65 * ae})`;
+          fgCtx.fillStyle = `rgba(207, 162, 94, ${0.9 * ae})`;
+          const bx = 342;
+          const yTop = 310 - cadExplode * 58;
+          const yBot = 408 + cadExplode * 58;
+          fgCtx.beginPath();
+          fgCtx.moveTo(bx, yTop);
+          fgCtx.lineTo(bx, yBot);
+          fgCtx.moveTo(bx - 5, yTop);
+          fgCtx.lineTo(bx + 5, yTop);
+          fgCtx.moveTo(bx - 5, yBot);
+          fgCtx.lineTo(bx + 5, yBot);
+          fgCtx.stroke();
+          fgCtx.fillText(`Δ ${(cadExplode * 48).toFixed(1)} mm`, bx - 52, (yTop + yBot) * 0.5 + 3);
+        }
+        fgCtx.restore();
+      }
+    }
+
+    // =========================================================================
+    // TERMINAL VERIFICATION LINES (ACT VII)
+    // =========================================================================
+    const VERIFY_LINES = [
+      { t: 22.65, html: `<span class="text-[#667085]">[00.001s]</span> <span class="text-[#7ba4d8]">attach</span>  SHM Kernel v4.0.0 ring buffer · pid 946247` },
+      { t: 22.90, html: `<span class="text-[#667085]">[00.004s]</span> <span class="text-[#7ec29f]">✓ pass</span>  Latency verified — <span class="text-[#f3eee5]">3.92 μs p50</span> (zero-copy)` },
+      { t: 23.15, html: `<span class="text-[#667085]">[00.015s]</span> <span class="text-[#7ec29f]">✓ pass</span>  Tool index sealed — <span class="text-[#f3eee5]">8,348 unique PATH capabilities</span>` },
+      { t: 23.40, html: `<span class="text-[#667085]">[00.036s]</span> <span class="text-[#7ec29f]">✓ pass</span>  AST graph locked — <span class="text-[#f3eee5]">220 files · 8,511 symbols · 13 FFI</span>` },
+      { t: 23.65, html: `<span class="text-[#667085]">[00.058s]</span> <span class="text-[#7ec29f]">✓ pass</span>  Reed-Solomon <span class="text-[#cfa25e]">RS(4,2)</span> parity confirmed — 0 faults` },
+      { t: 23.90, html: `<span class="text-[#667085]">[00.072s]</span> <span class="text-[#7ec29f]">✓ pass</span>  Isolation posture — <span class="text-[#f3eee5]">Air-Gapped · Tier A · Agents OFF</span>` },
+      { t: 24.22, html: `<div class="mt-2 pt-2 border-t border-white/12 text-[#8bc7a8] font-medium">All Tier-A integrity gates verified. Ready for the next change.</div>` }
+    ];
+
+    // =========================================================================
+    // ATELIER AUDIO ENGINE (112 BPM Swiss Escapement, Felt Piano & Shutter Clicks)
+    // =========================================================================
+    const atelierAudio = {
+      ready: false,
+      tickSynth: null,
+      feltPiano: null,
+      celloSub: null,
+      shutterNoise: null,
+      lastTickStep: -1,
+      triggeredCues: new Set(),
+
+      async unlock() {
+        if (this.ready || typeof Tone === 'undefined') return;
+        try {
+          await Tone.start();
+          const reverb = new Tone.Reverb({ decay: 2.6, wet: 0.32 }).toDestination();
+
+          // Warm Felt-Piano PolySynth (Triangle + Gentle Lowpass Filter)
+          const pianoFilter = new Tone.Filter(1250, 'lowpass').connect(reverb);
+          this.feltPiano = new Tone.PolySynth(Tone.Synth, {
+            oscillator: { type: 'triangle' },
+            envelope: { attack: 0.025, decay: 0.9, sustain: 0.18, release: 1.8 }
+          }).connect(pianoFilter);
+          this.feltPiano.volume.value = -10;
+
+          // Deep Acoustic Cello/Sub Resonance
+          this.celloSub = new Tone.Synth({
+            oscillator: { type: 'sine' },
+            envelope: { attack: 0.15, decay: 1.2, sustain: 0.4, release: 1.4 }
+          }).connect(reverb);
+          this.celloSub.volume.value = -12;
+
+          // Precision Horological Escapement Tick (Tiny woody metallic click)
+          const tickFilter = new Tone.Filter(3400, 'bandpass', -12).toDestination();
+          this.tickSynth = new Tone.MembraneSynth({
+            pitchDecay: 0.008,
+            octaves: 2,
+            envelope: { attack: 0.001, decay: 0.025, sustain: 0, release: 0.01 }
+          }).connect(tickFilter);
+          this.tickSynth.volume.value = -18;
+
+          // Soft Mechanical Camera Shutter Click on Transitions
+          const shutFilter = new Tone.Filter(2200, 'bandpass').toDestination();
+          this.shutterNoise = new Tone.NoiseSynth({
+            noise: { type: 'white' },
+            envelope: { attack: 0.001, decay: 0.032, sustain: 0, release: 0.01 }
+          }).connect(shutFilter);
+          this.shutterNoise.volume.value = -22;
+
+          this.ready = true;
+        } catch (err) {
+          console.warn('Atelier audio init fallback:', err);
+        }
+      },
+
+      reset() {
+        this.lastTickStep = -1;
+        this.triggeredCues.clear();
+      },
+
+      update(t) {
+        if (!this.ready || !state.audioEnabled) return;
+        const now = Tone.now();
+
+        // 112 BPM gentle mechanical escapement pulse (eighth-note horology tick)
+        const stepDur = 60 / 112 / 2;
+        const step = Math.floor(t / stepDur);
+        if (step !== this.lastTickStep && step >= 0 && t < 26.8) {
+          this.lastTickStep = step;
+          const accent = step % 4 === 0;
+          this.tickSynth.triggerAttackRelease(accent ? 'G5' : 'E5', '64n', now, accent ? 0.55 : 0.25);
+
+          // Minimalist Arpeggiated Felt-Piano Ostinato (D minor 9 / F major 7 atelier voicing)
+          const motif = ['D4', 'A4', 'E5', 'F4', 'C5', 'G4', 'A4', 'D5'];
+          if (step % 2 === 0 && t >= 3.6 && t < 25.4) {
+            const note = motif[(step / 2) % motif.length];
+            this.feltPiano.triggerAttackRelease(note, '4n', now, 0.34);
+          }
+        }
+
+        // Architectural Movement Chords & Tactile Shutter Clicks
+        const CUES = [
+          { id: 'c0',  t: 0.02, fn: () => { this.feltPiano.triggerAttackRelease(['D3', 'A3', 'E4'], '1n', now, 0.55); this.celloSub.triggerAttackRelease('D2', '2n', now); } },
+          { id: 'c1',  t: 0.95, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.feltPiano.triggerAttackRelease(['F4', 'A4'], '4n', now, 0.45); } },
+          { id: 'c2',  t: 2.00, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); } },
+          { id: 'c3',  t: 2.90, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.feltPiano.triggerAttackRelease(['A3', 'E4', 'C5'], '2n', now, 0.5); } },
+          { id: 'c4',  t: 3.75, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.celloSub.triggerAttackRelease('D2', '1n', now); this.feltPiano.triggerAttackRelease(['D3', 'F3', 'A3', 'E4'], '1n', now, 0.5); } },
+          { id: 'c5',  t: 7.50, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.celloSub.triggerAttackRelease('Bb1', '1n', now); } },
+          { id: 'c6',  t: 10.05, fn: () => { this.tickSynth.triggerAttackRelease('C6', '64n', now, 0.8); } },
+          { id: 'c7',  t: 11.25, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.celloSub.triggerAttackRelease('G1', '1n', now); this.feltPiano.triggerAttackRelease(['G3', 'D4', 'A4'], '2n', now, 0.45); } },
+          { id: 'c8',  t: 15.00, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.celloSub.triggerAttackRelease('A1', '1n', now); this.feltPiano.triggerAttackRelease(['A3', 'E4', 'G4', 'C5'], '1n', now, 0.5); } },
+          { id: 'c9',  t: 18.75, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.celloSub.triggerAttackRelease('F1', '2n', now); } },
+          { id: 'c10', t: 19.65, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); } },
+          { id: 'c11', t: 20.55, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.feltPiano.triggerAttackRelease(['C4', 'G4', 'D5'], '4n', now, 0.45); } },
+          { id: 'c12', t: 21.45, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); } },
+          { id: 'c13', t: 22.50, fn: () => { this.shutterNoise.triggerAttackRelease('32n', now); this.celloSub.triggerAttackRelease('G1', '2n', now); } },
+          { id: 'c14', t: 24.22, fn: () => { this.feltPiano.triggerAttackRelease(['D4', 'F#4', 'A4', 'E5'], '1n', now, 0.52); } },
+          { id: 'c15', t: 25.50, fn: () => { this.celloSub.triggerAttackRelease('D2', '1n', now); this.feltPiano.triggerAttackRelease(['D3', 'A3', 'E4', 'F#4'], '1n', now, 0.58); } }
+        ];
+
+        for (const c of CUES) {
+          if (t >= c.t && t < c.t + 0.14 && !this.triggeredCues.has(c.id)) {
+            this.triggeredCues.add(c.id);
+            try { c.fn(); } catch (_) {}
+          }
+        }
+      }
+    };
+
+    // =========================================================================
+    // VIEW, TAB & EDITORIAL STAGE HELPERS
+    // =========================================================================
+    function setActiveTab(key) {
+      el.tabs.code.classList.toggle('hidden', key !== 'code');
+      el.tabs.cad.classList.toggle('hidden', key !== 'cad');
+      Object.entries(el.tabs).forEach(([k, n]) => n.classList.toggle('active', k === key));
+    }
+    function setActiveNav(key) {
+      Object.entries(el.navs).forEach(([k, n]) => n.classList.toggle('active', k === key));
+    }
+    function setActiveView(key) {
+      Object.entries(el.views).forEach(([k, n]) => {
+        n.style.opacity = k === key ? '1' : '0';
+        n.style.pointerEvents = k === key ? 'auto' : 'none';
+      });
+    }
+
+    function setEditorial(opts) {
+      if (!opts || !opts.visible) {
+        el.editorialStage.style.opacity = '0';
+        el.editorialStage.style.backgroundColor = 'transparent';
+        return;
+      }
+      el.editorialStage.style.opacity = String(opts.opacity ?? 1);
+      el.editorialStage.style.backgroundColor = opts.bg ?? 'transparent';
+      el.editorialEmblem.style.opacity = opts.emblem ? '1' : '0';
+      el.editorialEmblem.style.display = opts.emblem ? 'flex' : 'none';
+      el.editorialEyebrow.textContent = opts.eyebrow ?? '';
+      el.editorialEyebrow.style.color = opts.eyeColor ?? '#9ea7b8';
+      el.editorialHeadline.innerHTML = opts.headline ?? '';
+      el.editorialHeadline.style.fontSize = `${opts.size ?? 88}px`;
+      el.editorialHeadline.style.color = opts.textColor ?? '#f3eee5';
+      el.editorialHeadline.style.letterSpacing = opts.tracking ?? '-0.025em';
+      el.editorialHeadline.style.transform = `translateY(${opts.yOff ?? 0}px) scale(${opts.scale ?? 1})`;
+      el.editorialRule.style.width = `${opts.ruleW ?? 0}px`;
+      el.editorialRule.style.backgroundColor = opts.ruleColor ?? 'rgba(243, 238, 229, 0.28)';
+      el.editorialSub.textContent = opts.sub ?? '';
+      el.editorialSub.style.color = opts.subColor ?? '#b7c0d0';
+      el.editorialBadges.style.opacity = opts.badges ? '1' : '0';
+      el.editorialBadges.style.display = opts.badges ? 'flex' : 'none';
+    }
+
+    function resetAssembly() {
+      [el.asmTopbar, el.asmSidebar, el.asmHero, el.asmActions, el.asmSig1, el.asmSig2, el.asmSig3, el.asmSig4, el.ffiPopCard, el.codeScopeSlab, el.cadInspector, el.intCard1, el.intCard2, el.intCard3]
+        .forEach(n => { n.style.transform = 'none'; n.style.opacity = '1'; });
+    }
+
+    // =========================================================================
+    // MASTER ATELIER TIMELINE DIRECTOR (28.5s · 8 POISED ARCHITECTURAL MOVEMENTS)
+    // =========================================================================
+    const SHUTTER_CUTS = [3.75, 7.50, 11.25, 15.00, 18.75, 22.50];
+
+    function renderTimeline(t) {
+      t = clamp(t, 0, DURATION);
+
+      // Gentle editorial serif watermark drift
+      el.wm1.style.transform = `translateX(${-t * 18}px)`;
+      el.wm2.style.transform = `translateX(${-120 + t * 14}px)`;
+      el.wm3.style.transform = `translateX(${-40 - t * 16}px)`;
+
+      let threeMode = 'none';
+      let threeExplode = 0;
+      let watermarkOp = 0;
+      let appOp = 1;
+      let appBgAlpha = 0.96;
+      let camScale = 1.0, camX = 0, camY = 0;
+      let rotX = 0, rotY = 0, rotZ = 0;
+      let blurPx = 0;
+      let letterboxH = 12;
+      let isLightBg = false;
+
+      // Reset secondary stages
+      el.bentoWorld.style.opacity = '0';
+      el.quadMontage.style.opacity = '0';
+      el.rs42Stage.style.opacity = '0';
+      el.marbleCanvas.style.opacity = '1';
+      el.folioMarks.style.opacity = '1';
+      el.folioMarks.style.color = 'rgba(220, 224, 232, 0.48)';
+      setEditorial({ visible: false });
+      resetAssembly();
+
+      // Architectural Shutter Wipe pulse on major movement changes (clean 0.22s curtain)
+      let shutterScale = 0;
+      let shutterOrigin = 'bottom center';
+      for (const ct of SHUTTER_CUTS) {
+        const dt = t - ct;
+        if (dt >= -0.10 && dt < 0.0) {
+          shutterScale = easeInExpo((dt + 0.10) / 0.10);
+          shutterOrigin = 'bottom center';
+        } else if (dt >= 0.0 && dt < 0.16) {
+          shutterScale = 1 - easeOutExpo(dt / 0.16);
+          shutterOrigin = 'top center';
+        }
+      }
+
+      // =======================================================================
+      // MOVEMENT I (0.00s – 3.75s): ATELIER MONOGRAPH COLD OPEN
+      // =======================================================================
+      if (t < 3.75) {
+        threeMode = 'escapement';
+        appOp = 0;
+        watermarkOp = 0.85;
+        letterboxH = 38;
+        el.folioBotLeft.textContent = 'PLATE I — MONOGRAPH';
+
+        if (t < 0.95) {
+          const p = easeOutQuint(invLerp(0.02, 0.65, t));
+          setEditorial({
+            visible: true,
+            emblem: true,
+            eyebrow: 'WRIGHT  /  DEVELOPMENT WORKSPACE',
+            headline: 'Wright <span class="italic text-[#cfc8bc]">MDE</span>',
+            size: 112,
+            yOff: lerp(72, 0, p),
+            ruleW: lerp(0, 120, p),
+            textColor: '#f3eee5',
+            eyeColor: '#a6afbf',
+            bg: 'rgba(7, 9, 14, 0.42)'
+          });
+        } else if (t < 2.00) {
+          // Gallery Warm Parchment Plate — Horological Odometer
+          isLightBg = true;
+          el.folioMarks.style.color = 'rgba(18, 22, 32, 0.52)';
+          const p = easeOutExpo(invLerp(0.95, 1.48, t));
+          const odo = lerp(24.0, 4.0, easeOutExpo(invLerp(0.95, 1.62, t))).toFixed(1);
+          setEditorial({
+            visible: true,
+            eyebrow: 'SHARED MEMORY IPC · DETERMINISTIC P50',
+            headline: `${odo} <span class="italic">μs</span>`,
+            sub: 'Zero-copy local bus — Kernel v4.0.0',
+            size: 148,
+            yOff: lerp(54, 0, p),
+            ruleW: lerp(0, 140, p),
+            ruleColor: 'rgba(18, 22, 32, 0.22)',
+            bg: '#f1ece3',
+            textColor: '#10141d',
+            eyeColor: '#3a5c4b',
+            subColor: '#4c5464'
+          });
+        } else if (t < 2.90) {
+          // Obsidian Index Plate — Crisp Dual Spec
+          const p = easeOutExpo(invLerp(2.00, 2.45, t));
+          setEditorial({
+            visible: true,
+            eyebrow: '8,348 PATH CAPABILITIES  ·  8,511 SYMBOLS  ·  13 FFI',
+            headline: 'Read. Shape. <span class="italic text-[#8bc7a8]">Verify.</span>',
+            size: 92,
+            yOff: lerp(56, 0, p),
+            ruleW: lerp(0, 160, p),
+            bg: 'rgba(8, 10, 15, 0.88)',
+            textColor: '#f3eee5',
+            eyeColor: '#98a3b6'
+          });
+        } else {
+          // Warm Stone Authority Plate
+          isLightBg = true;
+          el.folioMarks.style.color = 'rgba(18, 22, 32, 0.52)';
+          const p = easeOutExpo(invLerp(2.90, 3.45, t));
+          setEditorial({
+            visible: true,
+            eyebrow: 'TIER A  ·  RS(4,2) READY  ·  AGENTS OFF',
+            headline: 'Air-gapped <span class="italic">by design.</span>',
+            size: 98,
+            yOff: lerp(48, 0, p),
+            ruleW: lerp(0, 110, p),
+            ruleColor: 'rgba(18, 22, 32, 0.22)',
+            bg: '#e8e2d7',
+            textColor: '#11151f',
+            eyeColor: '#2d5744'
+          });
+        }
+      }
+
+      // =======================================================================
+      // MOVEMENT II (3.75s – 7.50s): THE WORKBENCH — HOROLOGICAL UNFOLDING
+      // =======================================================================
+      else if (t < 7.50) {
+        drawMarble(t);
+        setActiveView('welcome');
+        setActiveTab('welcome');
+        setActiveNav('');
+        watermarkOp = 0.32;
+        letterboxH = 0; // Full 1:1 edge-to-edge clarity of the actual system
+        el.folioBotLeft.textContent = 'PLATE II — DEVELOPMENT WORKSPACE';
+
+        const actT = t - 3.75;
+        const pCam = easeOutQuint(invLerp(0.0, 1.65, actT));
+        // Graceful architectural glide settling dead-flat at 0.965 scale
+        camScale = lerp(1.16, 0.965, pCam);
+        rotX = lerp(14, 1.2, pCam);
+        rotY = lerp(-12, 2.2, easeInOutQuart(invLerp(0, 3.75, actT)));
+
+        const pTop = easeOutQuint(invLerp(0.05, 0.72, actT));
+        const pSide = easeOutQuint(invLerp(0.14, 0.84, actT));
+        const pHero = easeOutQuint(invLerp(0.24, 0.98, actT));
+        const pAct = easeOutQuint(invLerp(0.42, 1.12, actT));
+        const pS1 = easeOutQuint(invLerp(0.55, 1.18, actT));
+        const pS2 = easeOutQuint(invLerp(0.68, 1.30, actT));
+        const pS3 = easeOutQuint(invLerp(0.80, 1.42, actT));
+        const pS4 = easeOutQuint(invLerp(0.92, 1.54, actT));
+
+        el.asmTopbar.style.transform = `translate3d(0, ${lerp(-52, 0, pTop)}px, ${lerp(40, 0, pTop)}px)`;
+        el.asmTopbar.style.opacity = String(clamp(pTop * 1.6, 0, 1));
+        el.asmSidebar.style.transform = `translate3d(${lerp(-90, 0, pSide)}px, 0, ${lerp(35, 0, pSide)}px)`;
+        el.asmSidebar.style.opacity = String(clamp(pSide * 1.6, 0, 1));
+        el.asmHero.style.transform = `translate3d(0, ${lerp(32, 0, pHero)}px, ${lerp(45, 0, pHero)}px)`;
+        el.asmHero.style.opacity = String(clamp(pHero * 1.4, 0, 1));
+        el.asmActions.style.transform = `translate3d(0, ${lerp(28, 0, pAct)}px, ${lerp(28, 0, pAct)}px)`;
+        el.asmActions.style.opacity = String(clamp(pAct * 1.5, 0, 1));
+
+        el.asmSig1.style.transform = `translate3d(0, ${lerp(32, 0, pS1)}px, ${lerp(48, 0, pS1)}px)`;
+        el.asmSig1.style.opacity = String(clamp(pS1 * 1.5, 0, 1));
+        el.asmSig2.style.transform = `translate3d(0, ${lerp(32, 0, pS2)}px, ${lerp(48, 0, pS2)}px)`;
+        el.asmSig2.style.opacity = String(clamp(pS2 * 1.5, 0, 1));
+        el.asmSig3.style.transform = `translate3d(0, ${lerp(32, 0, pS3)}px, ${lerp(48, 0, pS3)}px)`;
+        el.asmSig3.style.opacity = String(clamp(pS3 * 1.5, 0, 1));
+        el.asmSig4.style.transform = `translate3d(0, ${lerp(32, 0, pS4)}px, ${lerp(48, 0, pS4)}px)`;
+        el.asmSig4.style.opacity = String(clamp(pS4 * 1.5, 0, 1));
+      }
+
+      // =======================================================================
+      // MOVEMENT III (7.50s – 11.25s): FLOATING SPECIMEN MONOGRAPH & CTRL+K
+      // =======================================================================
+      else if (t < 11.25) {
+        drawMarble(t);
+        appOp = 0.22;
+        camScale = 0.88;
+        rotX = 14;
+        rotY = -6;
+        blurPx = 5.5;
+        watermarkOp = 0.72;
+        el.bentoWorld.style.opacity = '1';
+        el.folioBotLeft.textContent = 'PLATE III — SIGNALS & COMMANDS';
+        letterboxH = 16;
+
+        const actT = t - 7.50;
+        const pExp = easeOutQuint(invLerp(0.0, 0.95, actT));
+        const pDive = easeInExpo(invLerp(3.25, 3.75, actT));
+
+        const rigRotX = lerp(12, 4, pExp);
+        const rigRotY = lerp(-12, 8, easeInOutQuart(invLerp(0, 3.4, actT)));
+        const rigZ = lerp(-140, 0, pExp) + pDive * 360;
+        el.bentoRig.style.transform = `translateZ(${rigZ.toFixed(1)}px) rotateX(${rigRotX.toFixed(2)}deg) rotateY(${rigRotY.toFixed(2)}deg)`;
+
+        el.slab1.style.transform = `translate3d(${lerp(90, 0, pExp)}px, ${lerp(45, 0, pExp)}px, ${lerp(-60, 40, pExp)}px) rotateY(6deg)`;
+        el.slab2.style.transform = `translate3d(${lerp(-90, 0, pExp)}px, ${lerp(45, 0, pExp)}px, ${lerp(-60, 52, pExp)}px) rotateY(-6deg)`;
+        el.slab3.style.transform = `translate3d(${lerp(90, 0, pExp)}px, ${lerp(-45, 0, pExp)}px, ${lerp(-60, 58, pExp)}px) rotateY(5deg)`;
+        el.slab4.style.transform = `translate3d(${lerp(-90, 0, pExp)}px, ${lerp(-45, 0, pExp)}px, ${lerp(-60, 44, pExp)}px) rotateY(-5deg)`;
+
+        el.bentoToolsNum.textContent = Math.floor(lerp(4200, 8348, easeOutExpo(invLerp(0.08, 1.15, actT)))).toLocaleString();
+        el.bentoSymNum.innerHTML = `${Math.floor(lerp(4100, 8511, easeOutExpo(invLerp(0.12, 1.25, actT)))).toLocaleString()} <span class="text-[#8e98aa] text-[20px] italic">symbols</span>`;
+
+        const pCmd = easeOutQuint(invLerp(0.24, 1.02, actT));
+        el.slabCmd.style.opacity = String(clamp(pCmd * 1.4, 0, 1));
+        el.slabCmd.style.transform = `translate(-50%, -50%) translateZ(${(pCmd * 135).toFixed(1)}px) scale(${(0.88 + pCmd * 0.13).toFixed(3)})`;
+
+        const q = 'verify_rs42_parity';
+        el.bentoCmdTyped.textContent = q.slice(0, Math.floor(invLerp(0.75, 2.25, actT) * q.length));
+      }
+
+      // =======================================================================
+      // MOVEMENT IV (11.25s – 15.00s): MACRO CODE READING ROOM (AST / FFI)
+      // =======================================================================
+      else if (t < 15.00) {
+        drawSparkline(t);
+        setActiveView('code');
+        setActiveTab('code');
+        setActiveNav('ast');
+        watermarkOp = 0.20;
+        el.folioBotLeft.textContent = 'PLATE IV — AST & FFI BRIDGE';
+        letterboxH = 18;
+
+        const actT = t - 11.25;
+        const pIn = easeOutQuint(invLerp(0, 0.9, actT));
+        // Silky architectural cinema dolly across the code
+        camScale = lerp(1.38, 1.15, pIn);
+        camX = lerp(42, -38, easeInOutQuart(invLerp(0, 3.75, actT)));
+        camY = lerp(-18, 14, pIn);
+        rotX = lerp(13, 6.5, pIn);
+        rotY = lerp(-14, 7.5, easeInOutQuart(invLerp(0, 3.75, actT)));
+
+        el.codeReadingRule.style.top = `${116 + Math.sin(actT * 1.1) * 58}px`;
+
+        const ffiP = easeOutQuint(invLerp(0.55, 1.35, actT));
+        el.ffiPopCard.style.opacity = String(clamp(ffiP * 1.4, 0, 1));
+        el.ffiPopCard.style.transform = `translate3d(0, ${lerp(24, 0, ffiP)}px, ${(ffiP * 85).toFixed(1)}px)`;
+        el.codeScopeSlab.style.transform = `translateZ(${(pIn * 36).toFixed(1)}px)`;
+      }
+
+      // =======================================================================
+      // MOVEMENT V (15.00s – 18.75s): NATIVE CAD 3D — EXPLODED HOROLOGICAL STUDY
+      // =======================================================================
+      else if (t < 18.75) {
+        threeMode = 'cad';
+        setActiveView('cad');
+        setActiveTab('cad');
+        setActiveNav('cad');
+        appBgAlpha = 0.24;
+        el.marbleCanvas.style.opacity = '0';
+        el.folioBotLeft.textContent = 'PLATE V — PARAMETRIC CAD 3D';
+        letterboxH = 18;
+
+        const actT = t - 15.00;
+        const pIn = easeOutQuint(invLerp(0, 0.85, actT));
+        threeExplode = easeInOutQuart(invLerp(0.75, 2.05, actT)) * (1 - easeInOutQuart(invLerp(3.15, 3.75, actT)));
+
+        camScale = lerp(1.12, 0.98, pIn);
+        rotX = lerp(-6, 4.5, pIn);
+        rotY = lerp(11, -8, easeInOutQuart(invLerp(0, 3.75, actT)));
+
+        el.cadInspector.style.transform = `translateZ(${(pIn * 44).toFixed(1)}px)`;
+        el.cadPitchReadout.textContent = `${(26.4 + Math.sin(t * 1.4) * 2.2).toFixed(1)}°`;
+        el.cadSplitReadout.textContent = `${(threeExplode * 48.0).toFixed(1)} mm`;
+        el.cadSplitBar.style.width = `${clamp(10 + threeExplode * 86, 10, 96)}%`;
+        el.cadExplodedTag.style.borderColor = threeExplode > 0.25 ? 'rgba(207, 162, 94, 0.55)' : 'rgba(255, 255, 255, 0.15)';
+      }
+
+      // =======================================================================
+      // MOVEMENT VI (18.75s – 22.50s): ARCHITECTURAL DIPTYCHS & QUARTET
+      // =======================================================================
+      else if (t < 22.50) {
+        letterboxH = 14;
+        el.folioBotLeft.textContent = 'PLATE VI — UNIFIED ARCHITECTURE';
+
+        if (t < 19.65) {
+          // 1. Calm Orchestration Schematic
+          drawSwarm(t);
+          setActiveView('swarm');
+          setActiveTab('swarm');
+          setActiveNav('swarm');
+          const p = easeOutQuint(invLerp(18.75, 19.35, t));
+          camScale = lerp(1.08, 0.98, p);
+          rotX = lerp(8, 2, p);
+          rotY = lerp(-7, 4, invLerp(18.75, 19.65, t));
+        } else if (t < 20.10) {
+          // 2. Crisp Gallery Parchment Index Card
+          appOp = 0;
+          isLightBg = true;
+          el.folioMarks.style.color = 'rgba(18, 22, 32, 0.52)';
+          const p = easeOutExpo(invLerp(19.65, 19.95, t));
+          setEditorial({
+            visible: true,
+            eyebrow: 'WRIGHT-SDE REPOSITORY',
+            headline: '220 <span class="italic">files.</span>',
+            size: 132,
+            yOff: lerp(38, 0, p),
+            ruleW: 96,
+            ruleColor: 'rgba(18, 22, 32, 0.22)',
+            bg: '#f1ece3',
+            textColor: '#10141d',
+            eyeColor: '#525b6c'
+          });
+        } else if (t < 20.55) {
+          // 3. Crisp Obsidian Index Card
+          appOp = 0;
+          watermarkOp = 0.45;
+          const p = easeOutExpo(invLerp(20.10, 20.40, t));
+          setEditorial({
+            visible: true,
+            eyebrow: 'LOCAL DETERMINISTIC EXECUTION',
+            headline: 'Zero <span class="italic text-[#8bc7a8]">cloud.</span>',
+            size: 132,
+            yOff: lerp(38, 0, p),
+            ruleW: 96,
+            bg: '#080a0f',
+            textColor: '#f3eee5',
+            eyeColor: '#98a3b6'
+          });
+        } else if (t < 21.45) {
+          // 4. Swiss 4-Panel Editorial Grid
+          appOp = 0;
+          threeMode = 'quad';
+          threeExplode = 0.48;
+          el.quadMontage.style.opacity = '1';
+          const p = easeOutQuint(invLerp(20.55, 21.15, t));
+          el.q1.style.transform = `translate3d(${lerp(-42, 0, p)}px, ${lerp(-24, 0, p)}px, 0)`;
+          el.q2.style.transform = `translate3d(${lerp(42, 0, p)}px, ${lerp(-24, 0, p)}px, 0)`;
+          el.q3.style.transform = `translate3d(${lerp(-42, 0, p)}px, ${lerp(24, 0, p)}px, 0)`;
+          el.q4.style.transform = `translate3d(${lerp(42, 0, p)}px, ${lerp(24, 0, p)}px, 0)`;
+        } else {
+          // 5. RS(4,2) Ceramic Parity Proof (Sequential Domino Wave)
+          appOp = 0;
+          el.rs42Stage.style.opacity = '1';
+          const st = t - 21.45;
+          el.shards.forEach((sh, i) => {
+            const hitT = i * 0.11;
+            const locked = st >= hitT;
+            sh.classList.toggle('locked', locked);
+            const p = locked ? easeOutBackSubtle(invLerp(hitT, hitT + 0.30, st)) : 0;
+            sh.style.transform = `translateY(${lerp(28, 0, p)}px) scale(${lerp(0.94, 1.0, p)})`;
+          });
+        }
+      }
+
+      // =======================================================================
+      // MOVEMENT VII (22.50s – 25.50s): VERIFICATION LEDGER & TIER A SEAL
+      // =======================================================================
+      else if (t < 25.50) {
+        setActiveView('integrity');
+        setActiveTab('terminal');
+        setActiveNav('compliance');
+        el.folioBotLeft.textContent = 'PLATE VII — TIER A LEDGER';
+        letterboxH = 14;
+
+        const actT = t - 22.50;
+        const pIn = easeOutQuint(invLerp(0, 0.75, actT));
+        camScale = lerp(1.08, 0.975, pIn);
+        rotX = lerp(9, 1.5, pIn);
+        rotY = lerp(-7, 2.0, easeInOutQuart(invLerp(0, 3.0, actT)));
+
+        let html = '';
+        for (const line of VERIFY_LINES) {
+          if (t >= line.t) html += `<div>${line.html}</div>`;
+        }
+        if (el.terminalLines.dataset.last !== html) {
+          el.terminalLines.innerHTML = html;
+          el.terminalLines.dataset.last = html;
+        }
+
+        const p1 = easeOutQuint(invLerp(22.90, 23.35, t));
+        const p2 = easeOutQuint(invLerp(23.65, 24.10, t));
+        const p3 = easeOutQuint(invLerp(23.90, 24.35, t));
+        el.intCard1.style.transform = `translateZ(${(p1 * 34).toFixed(1)}px)`;
+        el.intCard2.style.transform = `translateZ(${(p2 * 34).toFixed(1)}px)`;
+        el.intCard3.style.transform = `translateZ(${(p3 * 34).toFixed(1)}px)`;
+
+        const done = t >= 24.22;
+        el.integrityBadge.textContent = done ? '✓ Tier A · Verified' : 'Auditing workspace...';
+      }
+
+      // =======================================================================
+      // MOVEMENT VIII (25.50s – 28.50s): ATELIER SIGNATURE LOCKUP
+      // =======================================================================
+      else {
+        threeMode = 'outro';
+        drawMarble(t);
+        setActiveView('welcome');
+        setActiveTab('welcome');
+        setActiveNav('');
+        watermarkOp = 0.45;
+        el.folioBotLeft.textContent = 'PLATE VIII — WRIGHT MDE';
+
+        const actT = t - 25.50;
+        const p = easeOutQuint(invLerp(0, 1.45, actT));
+        letterboxH = lerp(14, 42, p);
+
+        camScale = lerp(0.975, 0.76, p);
+        rotX = lerp(1.5, 19, p);
+        rotY = lerp(2.0, -10, p);
+        appOp = lerp(1, 0.24, p);
+        blurPx = p * 3.5;
+
+        const pTxt = easeOutQuint(invLerp(0.18, 1.35, actT));
+        setEditorial({
+          visible: true,
+          emblem: true,
+          eyebrow: 'WRIGHT  /  DEVELOPMENT WORKSPACE',
+          headline: 'Make the next change count.',
+          sub: 'A calm, precise place to read code, shape ideas, and verify each step.',
+          badges: true,
+          size: 68,
+          yOff: lerp(36, 0, pTxt),
+          ruleW: lerp(0, 140, pTxt),
+          eyeColor: '#b7c0d0',
+          subColor: '#cfd5e0',
+          bg: `rgba(7, 9, 14, ${lerp(0.14, 0.62, p)})`
+        });
+      }
+
+      // Render Real Three.js Horological Studio & Architectural Drafting 2D Overlay
+      atelier3D.render(t, threeMode, threeExplode);
+      drawAtelierOverlay(t, isLightBg, threeExplode);
+
+      // Apply Master Transforms (Zero camera shake — pure poised motion)
+      el.watermark.style.opacity = String(watermarkOp.toFixed(3));
+      el.wrightApp.style.background = `rgba(14, 17, 25, ${appBgAlpha})`;
+      el.wrightApp.style.opacity = String(clamp(appOp, 0, 1));
+      el.wrightApp.style.filter = blurPx > 0.2 ? `blur(${blurPx.toFixed(1)}px)` : 'none';
+      el.wrightApp.style.transform = `translate3d(${camX.toFixed(1)}px, ${camY.toFixed(1)}px, 0) scale(${camScale.toFixed(4)}) rotateX(${rotX.toFixed(2)}deg) rotateY(${rotY.toFixed(2)}deg) rotateZ(${rotZ.toFixed(2)}deg)`;
+
+      // Warm slow atelier reading-lamp specular sweep
+      el.glassGlare.style.transform = `translateX(${(((t * 165) % 2400) - 1200).toFixed(0)}px)`;
+      el.glassGlare.style.opacity = appOp > 0.35 ? '0.9' : '0';
+
+      // Architectural Shutter Curtain & Cinema Letterbox
+      el.shutterCurtain.style.transformOrigin = shutterOrigin;
+      el.shutterCurtain.style.transform = `scaleY(${shutterScale.toFixed(4)})`;
+      el.letterboxTop.style.height = `${letterboxH}px`;
+      el.letterboxBottom.style.height = `${letterboxH}px`;
+
+      // Sync Player Controls & Active Movement Button
+      el.scrubber.value = t.toFixed(2);
+      const mins = Math.floor(t / 60);
+      const secs = (t % 60).toFixed(1).padStart(4, '0');
+      el.timeDisplay.textContent = `${String(mins).padStart(2, '0')}:${secs} / 00:${DURATION.toFixed(1)}`;
+
+      const bounds = [0, 3.75, 7.50, 11.25, 15.00, 18.75, 22.50, 25.50, 99];
+      el.chapterBtns.forEach((btn, idx) => {
+        const active = t >= bounds[idx] && t < bounds[idx + 1];
+        btn.classList.toggle('bg-[#162721]', active);
+        btn.classList.toggle('border-[#2c4d40]', active);
+        btn.classList.toggle('text-[#8bc7a8]', active);
+      });
+    }
+
+    // =========================================================================
+    // PLAYBACK LOOP, RESPONSIVE STAGE SCALER & CONTROLS
+    // =========================================================================
+    const state = {
+      playing: true,
+      time: 0,
+      speed: 1.0,
+      audioEnabled: false,
+      lastTs: null
+    };
+
+    function updatePlayUI() {
+      el.iconPause.classList.toggle('hidden', !state.playing);
+      el.iconPlay.classList.toggle('hidden', state.playing);
+      el.lblPlay.textContent = state.playing ? 'Pause' : 'Play';
+    }
+
+    function fitStage() {
+      const rect = el.viewport.getBoundingClientRect();
+      const s = Math.min(rect.width / 1280, rect.height / 720);
+      el.scaler.style.transform = `translate(-50%, -50%) scale(${s})`;
+    }
+
+    function tick(ts) {
+      if (state.lastTs === null) state.lastTs = ts;
+      const dt = Math.min((ts - state.lastTs) / 1000, 0.08);
+      state.lastTs = ts;
+
+      if (state.playing) {
+        state.time += dt * state.speed;
+        if (state.time >= DURATION) {
+          state.time = 0;
+          atelierAudio.reset();
+        }
+        atelierAudio.update(state.time);
+      }
+
+      renderTimeline(state.time);
+      requestAnimationFrame(tick);
+    }
+
+    // Interactive Transport Listeners
+    el.btnPlay.addEventListener('click', () => {
+      state.playing = !state.playing;
+      updatePlayUI();
+    });
+
+    el.btnReplay.addEventListener('click', () => {
+      state.time = 0;
+      state.playing = true;
+      atelierAudio.reset();
+      updatePlayUI();
+      renderTimeline(0);
+    });
+
+    el.scrubber.addEventListener('input', (e) => {
+      state.time = parseFloat(e.target.value);
+      atelierAudio.reset();
+      renderTimeline(state.time);
+    });
+
+    el.chapterBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.time = parseFloat(btn.dataset.jump);
+        state.playing = true;
+        atelierAudio.reset();
+        updatePlayUI();
+        renderTimeline(state.time);
+      });
+    });
+
+    el.btnAudio.addEventListener('click', async () => {
+      await atelierAudio.unlock();
+      state.audioEnabled = !state.audioEnabled;
+      el.audioDot.className = state.audioEnabled
+        ? 'w-2 h-2 rounded-full bg-[#7ec29f] shadow-[0_0_8px_#7ec29f]'
+        : 'w-2 h-2 rounded-full bg-slate-400';
+      el.lblAudio.textContent = state.audioEnabled ? 'Atelier Score: ON' : 'Enable Atelier Score';
+    });
+
+    const SPEEDS = [1.0, 1.25, 0.75, 0.5];
+    let speedIdx = 0;
+    el.btnSpeed.addEventListener('click', () => {
+      speedIdx = (speedIdx + 1) % SPEEDS.length;
+      state.speed = SPEEDS[speedIdx];
+      el.btnSpeed.textContent = `${state.speed.toFixed(state.speed === 1 ? 1 : 2)}x`;
+    });
+
+    function toggleCleanMode() {
+      document.body.classList.toggle('clean-mode');
+      setTimeout(fitStage, 40);
+    }
+    el.btnClean.addEventListener('click', toggleCleanMode);
+    el.cleanExitHint.addEventListener('click', toggleCleanMode);
+
+    el.btnFullscreen.addEventListener('click', async () => {
+      // Gracefully fall back to Clean Capture mode if the host iframe restricts native Fullscreen
+      if (!document.fullscreenEnabled || !document.documentElement.requestFullscreen) {
+        toggleCleanMode();
+        return;
+      }
+
+      try {
+        if (!document.fullscreenElement) {
+          await document.documentElement.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch (_) {
+        // Fallback when fullscreen permission is denied inside a sandboxed preview frame
+        toggleCleanMode();
+      }
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        state.playing = !state.playing;
+        updatePlayUI();
+      } else if (e.key.toLowerCase() === 'h') {
+        toggleCleanMode();
+      } else if (e.key.toLowerCase() === 'r') {
+        state.time = 0;
+        atelierAudio.reset();
+      }
+    });
+
+    window.addEventListener('resize', fitStage);
+    document.addEventListener('fullscreenchange', () => setTimeout(fitStage, 60));
+
+    // Boot Organic Liquid Marble, Horological Three.js & Animation Loop on Load
+    window.onload = function () {
+      buildLiquidMarbleTexture();
+      atelier3D.init();
+      fitStage();
+      renderTimeline(0);
+      requestAnimationFrame(tick);
+    };
+  </script>
+</body>
+</html>

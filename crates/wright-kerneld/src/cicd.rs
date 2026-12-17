@@ -32,7 +32,7 @@ use crate::supervisor::{JobState, JobSupervisor};
 use crate::vcs::{blake3_hash_parts, blake3_hex};
 use crate::wire::MsgValue;
 use crate::workspace_scan::{
-    ScanLimits, is_unbounded_workspace_root, resolve_confined_existing_or_target, scan_workspace,
+    ScanLimits, is_unbounded_workspace_root, resolve_confined_ci_path, scan_workspace,
 };
 use crate::wright_bus::{BusTopic, WrightBus};
 
@@ -1025,7 +1025,7 @@ pub fn load_ci_spec(workspace_root: &Path, spec_rel: Option<&str>) -> Result<CiS
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(".wright/ci.json");
-    let (clean_rel, spec_abs) = resolve_confined_existing_or_target(&canon_root, rel)
+    let (clean_rel, spec_abs) = resolve_confined_ci_path(&canon_root, rel)
         .map_err(|e| CiError::new("POLICY_BLOCKED", e))?;
 
     if !spec_abs.exists() {
@@ -1058,7 +1058,7 @@ pub fn load_ci_spec(workspace_root: &Path, spec_rel: Option<&str>) -> Result<CiS
         .unwrap_or(".wright/releases")
         .to_string();
     // Validate deploy dir is confined inside workspace.
-    let _ = resolve_confined_existing_or_target(&canon_root, &default_deploy_dir)
+    let _ = resolve_confined_ci_path(&canon_root, &default_deploy_dir)
         .map_err(|e| CiError::new("POLICY_BLOCKED", format!("invalid default_deploy_dir: {e}")))?;
 
     let raw_stages = val
@@ -1120,7 +1120,7 @@ pub fn load_ci_spec(workspace_root: &Path, spec_rel: Option<&str>) -> Result<CiS
             .filter(|s| !s.trim().is_empty())
             .map(str::to_string);
         if let Some(ref cr) = cwd_rel {
-            let _ = resolve_confined_existing_or_target(&canon_root, cr)
+            let _ = resolve_confined_ci_path(&canon_root, cr)
                 .map_err(|e| CiError::new("POLICY_BLOCKED", format!("stage '{id}' cwd_rel: {e}")))?;
         }
         let timeout_secs = stv
@@ -1149,7 +1149,7 @@ pub fn load_ci_spec(workspace_root: &Path, spec_rel: Option<&str>) -> Result<CiS
             })
             .unwrap_or_default();
         for art in &artifacts {
-            let _ = resolve_confined_existing_or_target(&canon_root, art).map_err(|e| {
+            let _ = resolve_confined_ci_path(&canon_root, art).map_err(|e| {
                 CiError::new("POLICY_BLOCKED", format!("stage '{id}' artifact '{art}': {e}"))
             })?;
         }
@@ -3295,7 +3295,7 @@ fn execute_package_stage(
 
     let mut records = Vec::new();
     for raw_art in &artifact_paths {
-        let (clean_rel, abs_art) = resolve_confined_existing_or_target(canon_root, raw_art)
+        let (clean_rel, abs_art) = resolve_confined_ci_path(canon_root, raw_art)
             .map_err(|e| CiError::new("POLICY_BLOCKED", e))?;
         let meta = fs::symlink_metadata(&abs_art).map_err(|_| {
             CiError::new("NOT_FOUND", format!("declared artifact missing: '{clean_rel}'"))
@@ -3611,7 +3611,7 @@ fn execute_deploy_local_stage(
     artifacts: &[CiArtifactRecord],
 ) -> Result<(String, String), CiError> {
     validate_ci_run_id(run_id)?;
-    let (_, deploy_abs) = resolve_confined_existing_or_target(canon_root, &spec.default_deploy_dir)
+    let (_, deploy_abs) = resolve_confined_ci_path(canon_root, &spec.default_deploy_dir)
         .map_err(|e| CiError::new("POLICY_BLOCKED", e))?;
     fs::create_dir_all(&deploy_abs)
         .map_err(|e| CiError::new("IO_ERROR", format!("create deploy dir failed: {e}")))?;
@@ -5256,7 +5256,7 @@ fn run_single_stage(
         }
         CiPhase::Build | CiPhase::Lint | CiPhase::Test => {
             let cwd = if let Some(ref rel) = stage.cwd_rel {
-                match resolve_confined_existing_or_target(canon_root, rel) {
+                match resolve_confined_ci_path(canon_root, rel) {
                     Ok((_, p)) => p,
                     Err(e) => {
                         let mut snap = handle.snapshot.lock().unwrap_or_else(|e| e.into_inner());

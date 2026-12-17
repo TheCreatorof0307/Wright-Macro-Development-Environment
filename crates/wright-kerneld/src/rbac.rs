@@ -1570,6 +1570,7 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "rde_principal_list"
         | "rde_principal_revoke"
         | "vcs_reanchor"
+        | "workspace_provision"
         | "ecc_scrub"
         | "watch_workspace"
         | "watch_path"
@@ -1814,6 +1815,7 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "mde_federation_list"
         | "mde_policy_status"
         | "mde_policy_list"
+        | "frontier_status"
         | "creative_status"
         | "creative_media_list"
         | "creative_project_list"
@@ -2326,6 +2328,15 @@ impl RbacBroker {
 
     fn attach_principals_db_locked(&self, path: &Path, allow_create: bool) -> Result<usize, RbacError> {
         let result = self.attach_principals_db_inner(path, allow_create);
+        if result.is_err() {
+            // Remember the expected path even when explicit provisioning is still
+            // missing, so a later out-of-band enrollment can be hydrated without
+            // a process restart. Runtime attach never creates the database.
+            let mut slot = self.lock_or_recover(&self.principals_db_path);
+            if slot.is_none() {
+                *slot = Some(path.to_path_buf());
+            }
+        }
         self.set_principals_registry_error(result.as_ref().err().cloned());
         result
     }
@@ -2477,15 +2488,18 @@ impl RbacBroker {
 
     fn ensure_principals_ready_locked(&self) -> Result<PathBuf, RbacError> {
         self.ensure_initialized()?;
-        if let Some(err) = self.principals_unavailable_error() {
-            return Err(err);
-        }
         let maybe_db = self.lock_or_recover(&self.principals_db_path).clone();
         let Some(path) = maybe_db else {
+            if let Some(err) = self.principals_unavailable_error() {
+                return Err(err);
+            }
             return Err(Self::principal_registry_err(
                 "principals database not attached; explicit provisioning required",
             ));
         };
+        // Re-attach on every authentication/revocation transition so an
+        // out-of-band CLI enrollment or revocation is hydrated and verified.
+        // allow_create=false keeps runtime fail-closed on a missing database.
         self.attach_principals_db_locked(&path, false)?;
         Ok(path)
     }

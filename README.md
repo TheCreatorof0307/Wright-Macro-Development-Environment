@@ -14,9 +14,10 @@ state, a Qt6 operator surface (`wright-ui`) renders it, and a Python
 toolbox performs field work - all behind one audit model. Everything it
 does is recorded; nothing it does is silently best-effort.
 
-The daemon alone is 116,000 lines of Rust across 61 modules; the operator
-UI is 49,000 lines of C++20/Qt6; the session toolbox is 27,000 lines of
-Python. Every layer is real code with real tests, verified by the same
+Verified inventory (2026-12-18): the daemon is 75 Rust modules
+(~143,300 code lines) plus native C shims; the operator UI is ~82,100
+code lines of C++20/Qt6; the session toolbox is ~17,900 code lines of
+Python. Every layer is real code with real tests, checked by the same
 gate a release must pass.
 
 ## The Atelier
@@ -28,6 +29,24 @@ every step locally. Actual captures from the current UI:
 | Welcome + live telemetry | Real-repo split editors |
 |---|---|
 | ![Wright welcome workspace with live kernel telemetry](assets/screenshots/atelier-welcome-telemetry.png) | ![Wright split editors over the kerneld workspace](assets/screenshots/atelier-split-editors.png) |
+
+### Official Video
+
+[![Wright MDE — official film poster](assets/video/wright-flight-poster.jpg)](assets/video/Wright-Flight.mp4)
+
+**Wright-Flight.mp4** — the official Wright MDE film: 32 seconds, 1920x1080
+at 60 fps, H.264/AAC (~40 MiB). Click the poster or open
+[`assets/video/Wright-Flight.mp4`](assets/video/Wright-Flight.mp4) to watch.
+
+### Atelier Motion Film
+
+The featured GitHub trailer is the **Atelier Motion Film**:
+[`docs/atelier-motion-film.html`](docs/atelier-motion-film.html). Open it in
+a browser for the 112 BPM, eight-scene walkthrough of the monograph,
+workbench, signals, reading surface, CAD 3D horological study, diptychs,
+integrity ledger, and isolation signature. It is a standalone presentation
+artifact (Three.js + Tone.js + Tailwind via CDN); the product itself remains
+fully local and air-gap capable.
 
 ## The journey: SDE → RDE → MDE
 
@@ -160,7 +179,7 @@ honest.
 
 ## `wright-kerneld` module map (verified inventory)
 
-61 modules (plus the nested `vcs::bridge` and the inline `wire` codec), grouped by the job they do. Every one is compiled into the
+75 modules (plus the nested `vcs::bridge` and the inline `wire` codec), grouped by the job they do. Every one is compiled into the
 daemon (`lib.rs` declares them all).
 
 - **Governance & policy:** `mde_policy.rs` (compliance proofs; rule
@@ -237,8 +256,102 @@ daemon (`lib.rs` declares them all).
   `oss_audit_sentinel.rs` (anti-hallucination source auditor with a
   tamper-evident receipt chain), `oss_wros_v2.rs` (signed handoff wire
   image, ML-DSA-65 packer and structural verifier).
+- **Frontier studios & assurance:** `creative_suite.rs` (media
+  ingest, timeline projects, edits, renders, audio/image processing and
+  sealed render receipts), `cad_core.rs` (authenticated CAD documents,
+  primitives, CSG booleans, transforms, mesh import/export, measurement and
+  mesh hashing), `compliance.rs` (compliance status/evidence-pack state),
+  `frontier_crypto_policy.rs` (CNSA 2.0 / CSfC suite policy, CBOM,
+  negotiation), `frontier_mils_policy.rs` (lattice MAC, IEC 62443, ARINC
+  653, covert barriers, data diodes, RTB), `frontier_ddil_maia.rs` (BPv7
+  /BPSec/EAT/CRDT/MAIA/WCET/precision/AIR/RTL/capability validators),
+  `frontier_audit_assurance.rs` (evidence chain, PMU/RAPL, Lyapunov,
+  attestation gate, zeroization, CIP-010/015, DO-178C, supply-chain),
+  `frontier_cddrm.rs` (catastrophe discovery/recovery state machines and
+  tabletop diagnostics), `frontier_cdr.rs` (legacy CDR compatibility core),
+  `rapid_governance.rs` (thermal/memory/queue/latency hysteresis and
+  circuit-breaker plan ticks), plus `agent_providers.rs` (provider registry
+  and encrypted credential vault).
 - **Wire format:** `wire` (inside `lib.rs`): the framed message codec
   (`MsgValue` maps/arrays/scalars) shared by daemon, CLI and UI.
+
+## Frontier studios and assurance cores
+
+### Creative Studio (P4)
+
+`ui/src/wright_creative_panel.cpp` + `crates/wright-kerneld/src/creative_suite.rs`.
+
+- Media ingest with content-addressed asset metadata (ffprobe/ffmpeg),
+  bounded metadata inspection, and explicit `creative_media_*` RPCs.
+- Multi-track timeline editing (`creative_project_*`): video/audio tracks,
+  add/move/split/delete clips, ripple delete, clip fades, opacity, volume,
+  filter selection (`none`, `grayscale`, `sepia`, `invert`, `blur`), undo/redo.
+- Audio tab: waveform peaks derivation, trim/fade/normalize processing and
+  output playback.
+- Image tab: source preview and deterministic effects (`grayscale`, `sepia`,
+  `invert`, `blur`, `resize`) with bounded dimensions.
+- Render tab: preview/draft/final presets, sealed render receipts, and
+  hash/size/on-disk verification through `creative_render_verify`.
+
+### 3D CAD Studio (P4)
+
+`ui/src/wright_cad_panel.cpp` + `crates/wright-kerneld/src/cad_core.rs`.
+
+- Authenticated CAD documents (`cad_doc_create/load/save/list`) with
+  snapshot hashes and sequence numbers.
+- Primitive creation: box, cylinder, cone, sphere, torus with validated
+  parameter schemas.
+- CSG booleans: union, difference, intersection with bounded triangle caps.
+- Rigid transforms (translate / rotate / scale), body rename/delete/color,
+  mesh import (OBJ / STL / PLY / OFF), export (STL / OBJ / PLY), and
+  document measurements (`cad_doc_measure`).
+- Native `Mesh3DSurface` preview with orbit, wireframe, orthographic, and
+  grid controls; no external renderer required.
+
+### Frontier Assurance panel
+
+`ui/src/wright_frontier_panel.{hpp,cpp}` calls the kernel
+`frontier_status` RPC and runs the native C++ governance controllers. The
+panel has a CDDRM tabletop scenario selector and displays a full structured
+report for all six Frontier cores:
+
+| Core | Source | Live checks exposed |
+|---|---|---|
+| Crypto agility / CNSA 2.0 / CSfC | `frontier_crypto_policy.rs` | 27-suite registry (`SuiteId`), CNSA 2.0 approval counts, CBOM generation, honest current-stack gaps; POST/PCT, key/signature-size, dual-layer and negotiation validators remain available in the module |
+| MILS / critical infrastructure | `frontier_mils_policy.rs` | BLP+Biba lattice MAC sample, IEC 62443 SL-4 zone/conduit validation, ARINC 653 schedule validation, covert-channel barrier validation, unidirectional data-diode validation, RTB cross-domain guard |
+| DDIL / MAIA | `frontier_ddil_maia.rs` | BPv7 bundle, BPSec targets, EAT claims, custody/revocation epochs, CRDT delta, MAIA extension header, WCET bound, precision/overflow, conservation law, AIR/STARK descriptor, RTL lowering tag, capability/non-interference |
+| Audit assurance / safety / supply chain | `frontier_audit_assurance.rs` | Evidence-chain callback verification, PMU/RAPL hardware gate, Lyapunov infinity-norm contraction, hardware attestation gate (TPM/DRTM/IOMMU/PCRs), zeroization plan, dual-rail consistency, constant-time evidence, CIP-010 config lock, CIP-015 behavior baseline, DO-178C traceability, MC/DC coverage, <5 µs WCET gate, in-toto/SLSA, TUF root, DDC build, reproducible build, formal/fuzz evidence |
+| CDDRM | `frontier_cddrm.rs` | Tabletop scenarios (`nominal`, `thermal`, `memory`, `storage`, `storage_corruption`, `journal`, `workspace`, `security`, `kernel_crash`, `sensor_unavailable`, `sensor_dropped`) producing assessment class/severity/phase, RTO/RPO budgets, recovery plan summary/steps, and deterministic diagnostics count |
+| Rapid resource governance | `rapid_governance.rs` + `ui/src/wright_resource_governor.*`, `wright_test_time_scaling.*` | Rust governor tick plan/checksum and lane cap, plus native C++ RRG lane admission decisions, pressure snapshot hysteresis/circuit breaker, and TTS frame-pressure scale/budget/afford checks |
+
+Hardware-gated controls (TPM/DRTM/IOMMU/PCR evidence, PMU counters, CNSA
+2.0 production ceremonies, RRG/TTS physical enforcement, full CDDRM sealed
+journal/break-glass persistence) are reported honestly as gated/pending
+rather than self-certified. The legacy `frontier_cdr.rs` core remains
+compiled and tested in the library for compatibility.
+
+### OpenCode ACP panel
+
+`ui/src/wright_opencode_panel.cpp` launches the local `opencode acp`
+JSON-RPC agent directly over stdio (no credentials read or stored by the
+panel). It negotiates `initialize`/`session/new`, streams
+`session/update` text and tool events, exposes model/mode config options,
+and queues `session/request_permission` requests for explicit operator
+approval. The GUI resolves `opencode` from `PATH` first and falls back to
+the user install at `~/.opencode/bin/opencode`, prepending its directory
+to the child process `PATH` so systemd-launched desktop sessions work.
+
+### Workspace and isolated-kernel provisioning
+
+New workspaces are provisioned explicitly through the `workspace_provision`
+RPC (Tier 3), which initializes the MDE policy store, VCS anchor root,
+Maia IR, artifacts, CI/CD, flight recorder, federation, twin, modalities,
+super-system, fleet, policy matrix, scheduled tasks, sync mesh, creative
+and CAD stores. The UI invokes this when opening a workspace whose
+`.wright-mde-policy.initialized` marker is absent. Isolated test/capture
+kernels also explicitly run `wright-kerneld --provision-audit-log` before
+startup; the default workstation audit journal is provisioned once and
+then continuously head-anchored by the running kernel.
 
 ## Operator surfaces
 
@@ -254,11 +367,17 @@ Global flags: `--socket <path>`, `--json`. Commands:
 | `premise check --path <file> --before <file> --after <file>` | Validate a patch against the premise rules |
 | `enroll-principal --actor-id --role --tier` | Enroll an actor principal (local, signed) |
 | `revoke-principal --principal-id` | Revoke an actor principal through the daemon |
+| `compliance status --workspace <dir>` | Evaluate compliance controls and audit head (exit codes distinguish FAIL / NOT_CONFIGURED) |
+| `compliance evidence-pack --workspace <dir> --confirm` | Produce a bounded evidence-pack artifact |
+| `pq-sign --input <file> --domain <domain> [--key-dir <dir>]` | ML-DSA-65 sign an artifact with detached envelope output |
+| `pq-verify --input <file> --domain <domain> --root <hex> --signature <hex> --public-pem <file>` | Fail-closed ML-DSA-65 signature verification |
 | `help` / `--help` | Usage |
 
 Daemon flags (no subcommand): `--index-only`, `--reindex`, `--once`,
 `--socket <path>`, `--db <path>`, `--shm <name>`, `--ci-run <workspace>
-[--spec <id>] [--deploy]`.
+[--spec <id>] [--deploy]`, `--provision-workspace <dir>`,
+`--provision-audit-log`, `--provision-machine-anchor`,
+`--migrate-legacy-audit-log`.
 
 ### Environment
 
@@ -269,6 +388,22 @@ Daemon flags (no subcommand): `--index-only`, `--reindex`, `--once`,
 | `WRIGHT_SDE_DB_PATH` | Overrides the capability database path |
 | `WRIGHT_SDE_PREMISE_PATH` | Overrides the premise-rules path |
 | `WRIGHT_SESSION_TOKEN` | Session authentication token for privileged RPCs |
+
+### Operator UI (Qt6)
+
+`wright-ui` is a single native Qt6 Widgets application with a collapsible
+Atelier rail and dockable BSP workspace:
+
+- **Workspace:** Explorer, AST Symbols, Search, Git, Debug, editor surfaces
+  (code, Markdown, HTML sandbox, PDF, Image, SVG, JSON/TOML/CSV data,
+  ELF64 binary, 3D mesh), terminal/PTY, inspector, system probe.
+- **Delivery:** CI/CD pipeline studio, sealed Artifacts plane, Policy-as-Data
+  overrides, Tools capability inventory, OSS mission deck.
+- **Windows:** OpenCode (ACP), Creative Studio, 3D CAD Studio, Frontier
+  Assurance, Agents (provider vault chat), Swarm deck, Compliance, Settings.
+- **View/Chrome:** liquid-glass palette and bundled backdrops/fonts,
+  command palette, layout presets, and live status telemetry (SHM transport,
+  IPC latency, FFI count, air-gap and tier state).
 
 ## Agent chat and the credential vault
 
@@ -351,7 +486,9 @@ compile time and fails with the exact missing package:
 | `lld` | - | Linker (`.cargo/config.toml` passes `-fuse-ld=lld`) |
 
 The Qt6 UI additionally needs CMake >= 3.24, Ninja or Make, and Qt6
->= 6.12 (Core, Gui, Widgets, Network, Sql; Svg and Pdf optional).
+>= 6.12 (Core, Gui, Widgets, Network, Sql; Svg, Pdf, and Multimedia /
+MultimediaWidgets are optional - when Multimedia is present, OpenCode/Creative
+QMime preview transport is enabled via `WRIGHT_HAS_QT_MULTIMEDIA`).
 
 ## Build
 
@@ -410,23 +547,28 @@ runs CodeQL analysis for actions, C/C++, Python and Rust.
 
 `VERSION` carries the release line (`4.1.0`) and is enforced against the
 workspace manifest, the crate manifest and `CMakeLists.txt` by the gate's
-first stage. Deployment artifacts are tracked by SHA-256 manifests;
-`scripts/build_release.py` produces the deterministic release tarball
-(tracked + untracked-but-not-ignored files, runtime state excluded) and
-`scripts/verify_release.py` checks the bundle against its manifest.
+first stage. `scripts/build_release.py` produces a deterministic tarball
+(tracked + untracked-but-not-ignored files, runtime state excluded) with
+`SHA256SUMS`, a Cargo.lock SBOM, commit/toolchain provenance, and detached
+ML-DSA-65 signatures via `wright-kerneld pq-sign`. `scripts/verify_release.py
+--require-signature` verifies the bundle, and
+`scripts/reproducibility_check.py` compares two independent builds.
 
 ## Repository layout
 
 ```text
-crates/wright-kerneld/   Rust daemon (61 modules, module map above)
-ui/                      Qt6 C++ operator interface
+crates/wright-kerneld/   Rust daemon (75 modules, module map above)
+ui/                      Qt6 C++20 operator interface (studios + Frontier panel)
 oss-session/             Python session tools + pytest suites + launchers
-scripts/                 CI gate, release build and verification
-assets/                  Brand marks
+scripts/                 CI gate, release build/signing and verification
+assets/                  Brand marks, backdrops, fonts, screenshots
+contracts/               C ABI contracts (crypto, MILS, DDIL/MAIA, audit, CDDRM)
+docs/                    Frontier docs, catastrophe program, Atelier Motion Film
+tests/catastrophe/       Permanent catastrophe regression seeds and harnesses
 include/ data/           Shared headers, premise rules, grammar manifests
-.github/                 CI/CD workflows
+.github/                 CI/CD workflows and release automation
 Cargo.toml Cargo.lock     Rust workspace
-CMakeLists.txt           UI build
+CMakeLists.txt           UI build (Qt6 Widgets/Sql/Svg/Pdf/Multimedia)
 VERSION                  Release line
 ```
 

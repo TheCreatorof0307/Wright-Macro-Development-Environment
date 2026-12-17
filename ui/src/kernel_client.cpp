@@ -2886,6 +2886,21 @@ ExecCapabilityResult WrightKernelClient::execCapability(
 
 // --- M6 WrightVCS Core & Bridge ---
 
+WorkspaceProvisionResult WrightKernelClient::provisionWorkspace(
+    const QString& workspaceRoot,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("workspace_provision")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot)},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<WorkspaceProvisionResult>(
+        resp, err, "workspace_provision", [](const MsgMap& m, WorkspaceProvisionResult& res) {
+            res.workspaceRoot = asQString(mapFind(m, QStringLiteral("workspace_root")));
+        });
+}
+
 VcsInitResult WrightKernelClient::vcsInit(const QString& repoRoot, int timeoutMs) {
     QString err;
     const MsgValue req(MsgMap{

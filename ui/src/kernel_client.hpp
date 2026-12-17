@@ -206,6 +206,12 @@ struct VcsOperation {
     int64_t timestampNs{0};
 };
 
+struct WorkspaceProvisionResult {
+    bool ok{false};
+    QString workspaceRoot;
+    QString error;
+};
+
 struct VcsInitResult {
     bool ok{false};
     VcsOperation op;
@@ -1265,6 +1271,11 @@ public:
         const QString& cwd = {},
         const QString& confirmToken = {},
         int timeoutMs = 30000);
+
+    // Explicit workspace store provisioning (MDE policy, VCS anchors, sealed stores)
+    [[nodiscard]] WorkspaceProvisionResult provisionWorkspace(
+        const QString& workspaceRoot,
+        int timeoutMs = 60000);
 
     // M6 WrightVCS Core & Bridge (9 RPCs)
     [[nodiscard]] VcsInitResult vcsInit(const QString& repoRoot, int timeoutMs = 10000);
