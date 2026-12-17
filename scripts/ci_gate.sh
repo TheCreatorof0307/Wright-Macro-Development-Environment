@@ -114,13 +114,14 @@ git_dirty() {
 }
 
 aggregate_summary() { # reads "test result:" lines on stdin
-    local passed failed ignored targets
-    passed="$(grep -oE '[0-9]+ passed' | awk '{s += $1} END {print s + 0}')"
-    failed="$(grep -oE '[0-9]+ failed' | awk '{s += $1} END {print s + 0}')"
-    ignored="$(grep -oE '[0-9]+ ignored' | awk '{s += $1} END {print s + 0}')"
-    targets="$(grep -c '^test result:' || true)"
+    local input passed failed ignored targets
+    input="$(cat)"
+    passed="$(printf '%s\n' "$input" | grep -oE '[0-9]+ passed' | awk '{s += $1} END {print s + 0}' || true)"
+    failed="$(printf '%s\n' "$input" | grep -oE '[0-9]+ failed' | awk '{s += $1} END {print s + 0}' || true)"
+    ignored="$(printf '%s\n' "$input" | grep -oE '[0-9]+ ignored' | awk '{s += $1} END {print s + 0}' || true)"
+    targets="$(printf '%s\n' "$input" | grep -c '^test result:' || true)"
     printf '%s passed; %s failed; %s ignored across %s test target(s)' \
-        "$passed" "$failed" "$ignored" "${targets:-0}"
+        "${passed:-0}" "${failed:-0}" "${ignored:-0}" "${targets:-0}"
 }
 
 say "Wright SDE Frontier CI Gate"
