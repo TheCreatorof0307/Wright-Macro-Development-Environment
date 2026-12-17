@@ -26,7 +26,10 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QPainter>
+#include <QLinearGradient>
+#include <QPainterPath>
 #include <QPixmap>
+#include <QRadialGradient>
 #include <QPixmapCache>
 #include <QScreen>
 #include <QScrollArea>
@@ -104,6 +107,138 @@ QString inferLanguageLabel(const QString& path) {
     if (ext == QStringLiteral("md")) return QStringLiteral("Markdown");
     return ext.isEmpty() ? QStringLiteral("Text") : ext.toUpper();
 }
+
+/// Painted liquid backdrop for the atelier glass chrome: a dark obsidian
+/// field with soft teal/violet/brass glows and flowing ribbons. It is drawn
+/// by the main window behind every translucent surface, so the glass layers
+/// composite over something with depth instead of flat black. Cached by the
+/// caller per window size; regeneration happens only on resize.
+QPixmap makeAtelierBackdrop(const QSize& logicalSize) {
+    const int w = std::max(1, logicalSize.width());
+    const int h = std::max(1, logicalSize.height());
+    QPixmap pixmap(w, h);
+    pixmap.fill(QColor(4, 6, 10));
+
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    QLinearGradient base(0, 0, 0, h);
+    base.setColorAt(0.0, QColor(6, 9, 15));
+    base.setColorAt(0.5, QColor(8, 12, 19));
+    base.setColorAt(1.0, QColor(3, 4, 8));
+    painter.fillRect(0, 0, w, h, base);
+
+    const auto glow = [&painter, w, h](qreal fx, qreal fy, qreal fr, const QColor& color) {
+        const QPointF center(fx * w, fy * h);
+        const qreal radius = fr * std::max(w, h);
+        QRadialGradient grad(center, radius);
+        grad.setColorAt(0.0, color);
+        QColor transparent = color;
+        transparent.setAlpha(0);
+        grad.setColorAt(1.0, transparent);
+        painter.fillRect(0, 0, w, h, grad);
+    };
+    glow(0.82, 0.08, 0.55, QColor(45, 212, 191, 120));   // teal, top right
+    glow(0.10, 0.92, 0.52, QColor(167, 139, 250, 110));  // violet, bottom left
+    glow(0.46, 0.52, 0.40, QColor(201, 162, 39, 60));    // brass, center
+    glow(0.24, 0.14, 0.30, QColor(56, 189, 248, 75));    // cyan, top left
+
+    // Flowing dispersion ribbons with a thin specular streak.
+    const auto ribbon = [&painter, w, h](qreal y0, qreal bend, int alpha) {
+        QPainterPath path;
+        path.moveTo(-0.05 * w, y0 * h);
+        path.cubicTo(0.30 * w, (y0 - bend) * h, 0.55 * w, (y0 + bend) * h, 1.05 * w, (y0 - bend * 0.6) * h);
+        QLinearGradient grad(0, 0, w, 0);
+        grad.setColorAt(0.0, QColor(56, 189, 248, alpha));
+        grad.setColorAt(0.5, QColor(167, 139, 250, alpha));
+        grad.setColorAt(1.0, QColor(201, 162, 39, alpha));
+        const qreal width = std::max(10.0, 0.045 * h);
+        QPen pen(QBrush(grad), 0);
+        pen.setWidthF(width);
+        pen.setCapStyle(Qt::RoundCap);
+        painter.setPen(pen);
+        painter.setBrush(Qt::NoBrush);
+        painter.drawPath(path);
+
+        QPen streak(QColor(255, 255, 255, 34));
+        streak.setWidthF(std::max(1.5, width * 0.16));
+        streak.setCapStyle(Qt::RoundCap);
+        painter.setPen(streak);
+        QPainterPath highlight = path;
+        highlight.translate(0, -width * 0.28);
+        painter.drawPath(highlight);
+    };
+    ribbon(0.20, 0.10, 205);
+    ribbon(0.46, 0.13, 170);
+    ribbon(0.74, 0.09, 190);
+
+    painter.end();
+    return pixmap;
+}
+
+/// Full-window sibling painted behind the shell. A plain parent paintEvent
+/// never runs underneath layout children, so the backdrop must be its own
+/// widget at the bottom of the z-order for translucent chrome to composite
+/// over it.
+class AtelierBackdropWidget final : public QWidget {
+public:
+    explicit AtelierBackdropWidget(QWidget* parent = nullptr) : QWidget(parent) {
+        setObjectName(QStringLiteral("AtelierBackdrop"));
+        setAutoFillBackground(false);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override {
+        if (!wright::settings::Store::instance().boolValue(
+                QStringLiteral("appearance.atelierGlass"))) {
+            return;
+        }
+        ensureCache();
+        QPainter painter(this);
+        painter.setClipRect(event->rect());
+        if (!cache_.isNull()) {
+            painter.drawPixmap(0, 0, cache_);
+        } else {
+            painter.fillRect(event->rect(), QColor(5, 7, 10));
+        }
+    }
+
+private:
+    void ensureCache() {
+        const QSize logical = size();
+        const qreal dpr = devicePixelRatioF();
+        if (!cache_.isNull() && cacheSize_ == logical && qAbs(cacheDpr_ - dpr) < 0.01) {
+            return;
+        }
+        cache_ = makeAtelierBackdrop(logical);
+        cache_.setDevicePixelRatio(dpr);
+        cacheSize_ = logical;
+        cacheDpr_ = dpr;
+    }
+
+    QPixmap cache_;
+    QSize cacheSize_;
+    qreal cacheDpr_{0.0};
+};
+
+/// Central root that keeps the backdrop covering the window behind the
+/// layout-managed shell (command header, rail, dock host).
+class AtelierRootHost final : public QWidget {
+public:
+    explicit AtelierRootHost(QWidget* parent = nullptr)
+        : QWidget(parent), backdrop_(new AtelierBackdropWidget(this)) {}
+
+protected:
+    void resizeEvent(QResizeEvent* event) override {
+        QWidget::resizeEvent(event);
+        backdrop_->setGeometry(rect());
+        backdrop_->lower();
+    }
+
+private:
+    AtelierBackdropWidget* backdrop_{nullptr};
+};
 
 }  // namespace
 
@@ -2255,7 +2390,7 @@ WrightMainWindow::WrightMainWindow(
         resize(1360, 820);
     }
 
-    auto* rootHost = new QWidget(this);
+    auto* rootHost = new AtelierRootHost(this);
     auto* rootLayout = new QVBoxLayout(rootHost);
     rootLayout->setContentsMargins(0, 0, 0, 0);
     rootLayout->setSpacing(0);
@@ -2618,7 +2753,9 @@ WrightMainWindow::WrightMainWindow(
                     wright::theme::refreshMetrics();
                     applyApplicationStyleSheet();
                 } else if (key == QLatin1String("appearance.atelierGlass")) {
+                    QApplication::setPalette(wright::theme::buildDarkPalette(value.toBool()));
                     applyApplicationStyleSheet();
+                    update();
                 } else if (key == QLatin1String("editor.atelierCommentFont")) {
                     for (auto* view : findChildren<MmapCodeView*>(QString(), Qt::FindChildrenRecursively)) {
                         view->refreshSyntaxHighlighting();
@@ -10587,7 +10724,8 @@ int main(int argc, char** argv) {
     if (auto* fusion = QStyleFactory::create(QStringLiteral("Fusion"))) {
         QApplication::setStyle(fusion);
     }
-    app.setPalette(wright::theme::buildDarkPalette());
+    app.setPalette(wright::theme::buildDarkPalette(
+        wright::settings::Store::instance().boolValue(QStringLiteral("appearance.atelierGlass"))));
     // Atelier typefaces bundled as Qt resources (OFL). Registration failure
     // is harmless: the requested families fall back to system fonts.
     for (const auto& face : {QStringLiteral(":/fonts/IBMPlexSans-Variable.ttf"),

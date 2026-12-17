@@ -64,11 +64,20 @@ inline QFont monoFont(int pt = 10, bool tabular = true) {
     return f;
 }
 
-inline QPalette buildDarkPalette() {
+inline QPalette buildDarkPalette(bool atelierGlass = false) {
     QPalette pal;
-    const QColor bgChrome(tokens::kBgChrome);
-    const QColor bgEditor(tokens::kBgEditor);
-    const QColor bgElevated(tokens::kBgElevated);
+    QColor bgChrome(tokens::kBgChrome);
+    QColor bgEditor(tokens::kBgEditor);
+    QColor bgElevated(tokens::kBgElevated);
+    if (atelierGlass) {
+        // Scroll viewports and tab panes paint the Window/Base palette roles
+        // directly, ignoring stylesheet translucency. Alpha in the palette
+        // is what lets the painted liquid backdrop show through every panel
+        // surface instead of a flat opaque fill.
+        bgChrome.setAlpha(70);
+        bgEditor.setAlpha(85);
+        bgElevated.setAlpha(110);
+    }
     const QColor textPrimary(tokens::kTextPrimary);
     const QColor textMuted(tokens::kTextMuted);
     const QColor textDim(tokens::kTextDim);
@@ -568,7 +577,7 @@ QMainWindow, QDialog {
     color: #E8E6DF;
 }
 QMenuBar {
-    background: rgba(10, 13, 18, 0.88);
+    background: rgba(10, 13, 18, 0.55);
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
     color: #E8E6DF;
 }
@@ -582,20 +591,28 @@ QMenu {
     border-top: 1px solid rgba(255, 255, 255, 0.16);
     color: #E8E6DF;
 }
+QFrame#CommandHeader {
+    background: rgba(10, 13, 18, 0.52);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+QFrame#ActivityRail {
+    background: rgba(8, 11, 16, 0.52);
+    border-right: 1px solid rgba(255, 255, 255, 0.07);
+}
 QFrame#DockTabGroup {
-    background: rgba(13, 17, 24, 0.72);
+    background: rgba(13, 17, 24, 0.34);
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-top: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 8px;
 }
 QFrame#DockHeaderBar {
-    background: rgba(18, 23, 31, 0.66);
+    background: rgba(18, 23, 31, 0.50);
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
     border-top-left-radius: 8px;
     border-top-right-radius: 8px;
 }
 QFrame#DockTabButton[active="true"] {
-    background: rgba(24, 30, 40, 0.85);
+    background: rgba(24, 30, 40, 0.62);
     border-bottom: 2px solid qlineargradient(
         x1: 0, y1: 0, x2: 1, y2: 0,
         stop: 0 #38BDF8, stop: 0.5 #A78BFA, stop: 1 #C9A227);
@@ -605,7 +622,7 @@ QFrame#DockTabButton:focus {
     border: 1px solid rgba(201, 162, 39, 0.65);
 }
 QStatusBar {
-    background: rgba(10, 13, 18, 0.85);
+    background: rgba(10, 13, 18, 0.55);
     border-top: 1px solid rgba(255, 255, 255, 0.08);
     color: #C9CDD2;
 }
@@ -636,6 +653,35 @@ QLabel#WelcomeTitle, QLabel#WelcomeSubtitle {
 }
 QLabel#WelcomeSubtitle {
     font-style: italic;
+}
+/* Panel surfaces stay transparent: the dock group tint is the single glass
+   layer, so the painted backdrop carries through. Widgets with their own
+   inline stylesheets (the code editor) keep their solid readability surface. */
+QTreeView, QTreeWidget, QListView, QListWidget,
+QTableView, QTableWidget, QPlainTextEdit, QTextEdit {
+    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+QHeaderView::section {
+    background: rgba(16, 21, 29, 0.62);
+}
+QScrollArea, QAbstractScrollArea {
+    background: transparent;
+}
+/* Scroll viewports otherwise paint the opaque palette base over everything,
+   which would hide the backdrop behind every panel. */
+QWidget#qt_scrollarea_viewport {
+    background: transparent;
+}
+QTabWidget::pane {
+    background: transparent;
+    border: none;
+}
+QSplitter::handle {
+    background: rgba(255, 255, 255, 0.05);
+}
+QSplitter::handle:hover {
+    background: rgba(201, 162, 39, 0.45);
 }
 )QSS");
 }

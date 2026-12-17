@@ -615,6 +615,8 @@ int DockTabGroup::addPanel(const DockPanel& panel, bool activate) {
         // than its dock is clipped with no way to reach the hidden controls.
         auto* scroll = new QScrollArea(this);
         scroll->setObjectName(QStringLiteral("DockPanelScroll"));
+        scroll->setAutoFillBackground(false);
+        scroll->viewport()->setAutoFillBackground(false);
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
         scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
