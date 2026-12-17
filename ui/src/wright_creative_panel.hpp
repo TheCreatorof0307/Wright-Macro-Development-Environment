@@ -200,7 +200,7 @@ private:
     void notify(const QString& message, bool isError, bool success = false);
 
     void importMedia();
-    void previewSelectedAsset(bool autoplay);
+    void previewSelectedAsset(bool autoplay = true);
     void addSelectedAssetToTimeline();
     void addTrack(const QString& kind);
     void splitSelectedClip();

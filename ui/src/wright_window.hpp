@@ -10,6 +10,8 @@
 #include "wright_oss_panel.hpp"
 #include "wright_agent_chat_panel.hpp"
 #include "wright_opencode_panel.hpp"
+#include "wright_creative_panel.hpp"
+#include "wright_cad_panel.hpp"
 #include "wright_swarm_panel.hpp"
 
 #include "kernel_client.hpp"
@@ -374,6 +376,8 @@ public:
     [[nodiscard]] QPushButton* ossButton() const { return ossBtn_; }
     [[nodiscard]] QPushButton* agentsButton() const { return agentsBtn_; }
     [[nodiscard]] QPushButton* openCodeButton() const { return openCodeBtn_; }
+    [[nodiscard]] QPushButton* creativeButton() const { return creativeBtn_; }
+    [[nodiscard]] QPushButton* cadButton() const { return cadBtn_; }
     [[nodiscard]] QPushButton* swarmButton() const { return swarmBtn_; }
     [[nodiscard]] QPushButton* complianceButton() const { return complianceBtn_; }
     [[nodiscard]] QPushButton* settingsButton() const { return settingsBtn_; }
@@ -398,6 +402,8 @@ private:
     QPushButton* ossBtn_{nullptr};
     QPushButton* agentsBtn_{nullptr};
     QPushButton* openCodeBtn_{nullptr};
+    QPushButton* creativeBtn_{nullptr};
+    QPushButton* cadBtn_{nullptr};
     QPushButton* swarmBtn_{nullptr};
     QPushButton* complianceBtn_{nullptr};
     QPushButton* settingsBtn_{nullptr};
@@ -1330,6 +1336,8 @@ public:
     [[nodiscard]] QString daemonStderrExcerpt() const { return daemonStderrTail_; }
     void showSettingsDialog();
     void showOpenCodeWindow();
+    void showCreativeWindow();
+    void showCadWindow();
     void openUtilityWindow(const QString& windowId);
 
     // M23 v2.3.0 Zero-Poll eventfd Vertical Control Bus Lifecycle & F18 Inspection
@@ -1417,6 +1425,10 @@ private:
     QPointer<QDialog> settingsDialog_;
     QPointer<QDialog> openCodeDialog_;
     QPointer<wright::agents::WrightOpenCodePanel> openCodePanel_;
+    QPointer<QDialog> creativeDialog_;
+    QPointer<QDialog> cadDialog_;
+    QPointer<wright::creative::WrightCreativePanel> creativePanel_;
+    QPointer<wright::cad::WrightCadPanel> cadPanel_;
     dock::DockWorkspaceHost* dockHost_{nullptr};
     QFrame* bannerFrame_{nullptr};
     QLabel* bannerLabel_{nullptr};

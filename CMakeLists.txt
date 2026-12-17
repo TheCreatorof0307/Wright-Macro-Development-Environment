@@ -20,6 +20,7 @@ set(WRIGHT_HARDENING_FLAGS
 find_package(Qt6 6.12 REQUIRED COMPONENTS Core Gui Widgets Network Sql)
 find_package(Qt6 6.12 QUIET COMPONENTS Svg)
 find_package(Qt6 6.12 QUIET COMPONENTS Pdf)
+find_package(Qt6 6.12 QUIET COMPONENTS Multimedia MultimediaWidgets)
 find_package(ZLIB REQUIRED)
 find_path(BLAKE3_INCLUDE_DIR NAMES blake3.h REQUIRED)
 find_library(BLAKE3_LIBRARY NAMES blake3 REQUIRED)
@@ -110,6 +111,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_agent_chat_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_opencode_panel.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_opencode_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_creative_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_creative_panel.hpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cad_panel.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_cad_panel.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_metrics.hpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/wright_settings.hpp"
@@ -132,6 +137,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
     target_compile_definitions(wright-ui PRIVATE
         WRIGHT_HAS_QT_SVG=$<BOOL:${Qt6Svg_FOUND}>
         WRIGHT_HAS_QT_PDF=$<BOOL:${Qt6Pdf_FOUND}>
+        WRIGHT_HAS_QT_MULTIMEDIA=$<BOOL:${Qt6Multimedia_FOUND}>
         WRIGHT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     target_link_libraries(wright-ui PRIVATE
@@ -152,6 +158,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui/src/main.cpp")
         message(STATUS "Wright SDE: WRIGHT_HAS_QT_PDF=1 (Qt6::Pdf enabled)")
     else()
         message(STATUS "Wright SDE: WRIGHT_HAS_QT_PDF=0 (pdftoppm/structural fallback)")
+    endif()
+    if(Qt6Multimedia_FOUND AND Qt6MultimediaWidgets_FOUND)
+        target_link_libraries(wright-ui PRIVATE Qt6::Multimedia Qt6::MultimediaWidgets)
+        message(STATUS "Wright SDE: WRIGHT_HAS_QT_MULTIMEDIA=1 (Qt6 Multimedia preview enabled)")
+    else()
+        message(STATUS "Wright SDE: WRIGHT_HAS_QT_MULTIMEDIA=0 (static preview fallback)")
     endif()
     if(WRIGHT_ENABLE_AGENTS)
         target_link_libraries(wright-ui PRIVATE ${CMAKE_DL_LIBS})
