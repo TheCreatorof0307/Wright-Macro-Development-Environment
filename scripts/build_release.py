@@ -143,6 +143,8 @@ def cross_check_version(root: Path, version: str) -> None:
     ws_version = workspace.get("workspace", {}).get("package", {}).get("version")
     crate_toml = root / "crates" / "wright-kerneld" / "Cargo.toml"
     crate_version = tomllib.loads(crate_toml.read_text(encoding="utf-8"))["package"]["version"]
+    if isinstance(crate_version, dict) and crate_version.get("workspace") is True:
+        crate_version = ws_version
     cmake_text = (root / "CMakeLists.txt").read_text(encoding="utf-8")
     match = re.search(r"^project\(wright_sde VERSION ([0-9][0-9.]*)", cmake_text, re.MULTILINE)
     cmake_version = match.group(1) if match else None
