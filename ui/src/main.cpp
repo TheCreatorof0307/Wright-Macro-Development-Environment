@@ -2409,6 +2409,7 @@ WrightMainWindow::WrightMainWindow(
     static std::atomic<uint64_t> sWindowSeq{1};
     windowId_ = QStringLiteral("win_%1").arg(sWindowSeq.fetch_add(1, std::memory_order_relaxed));
     setWindowTitle(QStringLiteral("Wright MDE v4.0.0"));
+    qApp->installEventFilter(this);
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
         const QRect avail = screen->availableGeometry();
@@ -2767,6 +2768,45 @@ WrightMainWindow::WrightMainWindow(
     layoutMenu->addSeparator();
     layoutMenu->addAction(QStringLiteral("Reset Default Layout"), this, &WrightMainWindow::resetLayout);
 
+    // Collapsible chrome: menu bar, activity rail, status bar. State lives in
+    // settings (Layout & Docking) so toggles persist and stay in sync with the
+    // Settings surface; the settings handler below applies visibility live.
+    {
+        auto& store = wright::settings::Store::instance();
+        auto* menuBarAct = viewMenu->addAction(QStringLiteral("Menu Bar"));
+        menuBarAct->setObjectName(QStringLiteral("viewMenuBarAct"));
+        menuBarAct->setCheckable(true);
+        menuBarAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+M")));
+        menuBarAct->setChecked(store.boolValue(QStringLiteral("layout.menuBarVisible")));
+        connect(menuBarAct, &QAction::toggled, &store, [&store](bool on) {
+            store.setValue(QStringLiteral("layout.menuBarVisible"), on);
+        });
+
+        auto* railAct = viewMenu->addAction(QStringLiteral("Activity Rail"));
+        railAct->setObjectName(QStringLiteral("viewActivityRailAct"));
+        railAct->setCheckable(true);
+        railAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+R")));
+        railAct->setChecked(store.boolValue(QStringLiteral("layout.activityRailVisible")));
+        connect(railAct, &QAction::toggled, &store, [&store](bool on) {
+            store.setValue(QStringLiteral("layout.activityRailVisible"), on);
+        });
+
+        auto* statusBarAct = viewMenu->addAction(QStringLiteral("Status Bar"));
+        statusBarAct->setObjectName(QStringLiteral("viewStatusBarAct"));
+        statusBarAct->setCheckable(true);
+        statusBarAct->setChecked(store.boolValue(QStringLiteral("layout.statusBarVisible")));
+        connect(statusBarAct, &QAction::toggled, &store, [&store](bool on) {
+            store.setValue(QStringLiteral("layout.statusBarVisible"), on);
+        });
+
+        menuBar()->setVisible(store.boolValue(QStringLiteral("layout.menuBarVisible")));
+        if (activityRail_) {
+            activityRail_->setVisible(store.boolValue(QStringLiteral("layout.activityRailVisible")));
+        }
+        statusBar()->setVisible(store.boolValue(QStringLiteral("layout.statusBarVisible")));
+        viewMenu->addSeparator();
+    }
+
     auto* settingsAct = viewMenu->addAction(QStringLiteral("Settings..."));
     settingsAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
     connect(settingsAct, &QAction::triggered, this, [this]() {
@@ -2811,6 +2851,26 @@ WrightMainWindow::WrightMainWindow(
                            key == QLatin1String("editor.lineHeightPct")) {
                     for (auto* view : findChildren<MmapCodeView*>(QString(), Qt::FindChildrenRecursively)) {
                         view->applyEditorSettings();
+                    }
+                } else if (key == QLatin1String("layout.menuBarVisible")) {
+                    menuBar()->setVisible(value.toBool());
+                    if (auto* act = findChild<QAction*>(QStringLiteral("viewMenuBarAct"))) {
+                        const QSignalBlocker guard(act);
+                        act->setChecked(value.toBool());
+                    }
+                } else if (key == QLatin1String("layout.activityRailVisible")) {
+                    if (activityRail_) {
+                        activityRail_->setVisible(value.toBool());
+                    }
+                    if (auto* act = findChild<QAction*>(QStringLiteral("viewActivityRailAct"))) {
+                        const QSignalBlocker guard(act);
+                        act->setChecked(value.toBool());
+                    }
+                } else if (key == QLatin1String("layout.statusBarVisible")) {
+                    statusBar()->setVisible(value.toBool());
+                    if (auto* act = findChild<QAction*>(QStringLiteral("viewStatusBarAct"))) {
+                        const QSignalBlocker guard(act);
+                        act->setChecked(value.toBool());
                     }
                 }
             });
@@ -3332,6 +3392,41 @@ void WrightMainWindow::resetStallWatchdog() {
 }
 
 bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
+    // Terminal-focus pass-through: when the terminal grid has focus, Ctrl/Meta
+    // chords belong to the program running inside it (e.g. Ctrl+B backgrounds
+    // a process in OpenCode), not to Wright's global shortcuts. Accepting the
+    // ShortcutOverride stops QAction/QShortcut matching so the KeyPress falls
+    // through to the terminal widget. Reserved chords stay with Wright.
+    if (event && event->type() == QEvent::ShortcutOverride) {
+        auto* keyEvent = static_cast<QKeyEvent*>(event);
+        const Qt::KeyboardModifiers mods = keyEvent->modifiers();
+        if ((mods & (Qt::ControlModifier | Qt::MetaModifier)) != Qt::NoModifier &&
+            wright::settings::Store::instance().boolValue(
+                QStringLiteral("shortcuts.terminalPassThrough"))) {
+            bool terminalFocused = false;
+            for (QWidget* w = QApplication::focusWidget(); w && !terminalFocused; w = w->parentWidget()) {
+                terminalFocused = qobject_cast<wright::term::WrightTerminalWidget*>(w) != nullptr;
+            }
+            if (terminalFocused) {
+                const QString chord =
+                    QKeySequence(keyEvent->key() | int(mods)).toString();
+                const QStringList reserved = wright::settings::Store::instance()
+                                                 .stringValue(QStringLiteral("shortcuts.reservedChords"))
+                                                 .split(QLatin1Char(','), Qt::SkipEmptyParts);
+                bool isReserved = false;
+                for (const QString& token : reserved) {
+                    if (QKeySequence(token.trimmed()).toString() == chord) {
+                        isReserved = true;
+                        break;
+                    }
+                }
+                if (!isReserved) {
+                    event->accept();
+                    return true;
+                }
+            }
+        }
+    }
     if (event && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonRelease)) {
         auto* me = static_cast<QMouseEvent*>(event);
         if (me->button() == Qt::BackButton || me->button() == Qt::ForwardButton) {

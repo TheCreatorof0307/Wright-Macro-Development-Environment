@@ -8,6 +8,7 @@
 #include <QFont>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeySequence>
 #include <QStandardPaths>
 #include <QUrl>
 
@@ -224,6 +225,37 @@ Store::Store() {
         true));
 
     defs_.push_back(boolDef(
+        QStringLiteral("shortcuts.terminalPassThrough"), QStringLiteral("Keyboard & Shortcuts"),
+        QStringLiteral("Pass Ctrl/Meta chords to the terminal program"),
+        QStringLiteral("When the terminal has focus, Ctrl/Meta chords go to the program "
+                       "running inside it (e.g. Ctrl+B backgrounds a process in OpenCode) "
+                       "instead of triggering Wright shortcuts. Reserved chords below "
+                       "always stay with Wright."),
+        true));
+    defs_.push_back(stringDef(
+        QStringLiteral("shortcuts.reservedChords"), QStringLiteral("Keyboard & Shortcuts"),
+        QStringLiteral("Reserved chords (comma-separated)"),
+        QStringLiteral("Chords Wright keeps even with terminal focus: Ctrl+K palette, "
+                       "Ctrl+, Settings, Ctrl+S verified save. Edit to add/remove."),
+        QStringLiteral("Ctrl+K,Ctrl+,,Ctrl+S"), 1));
+
+    defs_.push_back(boolDef(
+        QStringLiteral("layout.menuBarVisible"), QStringLiteral("Layout & Docking"),
+        QStringLiteral("Show menu bar"),
+        QStringLiteral("Collapse the top menu bar entirely for a chrome-free workspace. "
+                       "Toggle live from View > Menu Bar (Ctrl+Alt+M)."),
+        true));
+    defs_.push_back(boolDef(
+        QStringLiteral("layout.activityRailVisible"), QStringLiteral("Layout & Docking"),
+        QStringLiteral("Show activity rail"),
+        QStringLiteral("Collapse the left icon rail. Toggle live from View > Activity Rail."),
+        true));
+    defs_.push_back(boolDef(
+        QStringLiteral("layout.statusBarVisible"), QStringLiteral("Layout & Docking"),
+        QStringLiteral("Show status bar"),
+        QStringLiteral("Collapse the bottom status bar. Toggle live from View > Status Bar."),
+        true));
+    defs_.push_back(boolDef(
         QStringLiteral("layout.persistenceEnabled"), QStringLiteral("Layout & Docking"),
         QStringLiteral("Restore and save dock layout"),
         QStringLiteral("Restore the previous dock layout at startup and save changes "
@@ -339,6 +371,15 @@ bool Store::validate(const QString& key, const QVariant& v, QString& reason) con
         if (!def->choices.contains(v.toString())) {
             reason = QStringLiteral("value is not one of the allowed choices");
             return false;
+        }
+    } else if (def->kind == Kind::String && key == QLatin1String("shortcuts.reservedChords")) {
+        const QStringList tokens = v.toString().split(QLatin1Char(','), Qt::KeepEmptyParts);
+        for (const QString& token : tokens) {
+            const QString trimmed = token.trimmed();
+            if (trimmed.isEmpty() || QKeySequence(trimmed).isEmpty()) {
+                reason = QStringLiteral("every comma-separated chord must be a valid shortcut (e.g. Ctrl+K)");
+                return false;
+            }
         }
     } else if (def->kind == Kind::String && key.endsWith(QStringLiteral(".baseUrl"))) {
         const QString text = v.toString().trimmed();

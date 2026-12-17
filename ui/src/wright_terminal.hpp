@@ -5,6 +5,7 @@
 #include <QFont>
 #include <QPoint>
 #include <QString>
+#include <QTimer>
 #include <QWidget>
 
 #include <array>
@@ -95,6 +96,11 @@ private:
     };
 
     void updateMetrics();
+    /// Coalesce PTY chunk paints: parsing stays immediate (programs in the
+    /// PTY are never throttled), but repaint requests within one frame
+    /// collapse into a single paint (~8 ms trailing edge, timer only runs
+    /// while dirty - never periodic).
+    void schedulePaint();
     void resizeGrid(uint16_t newCols, uint16_t newRows);
     void processCodePoint(char32_t cp);
     void putChar(char32_t cp);
@@ -179,6 +185,8 @@ private:
     std::pair<int, int> selEnd_{0, 0};
     QElapsedTimer lastDoubleClickTimer_;
     QPoint lastDoubleClickPos_;
+    QTimer paintTimer_;
+    bool paintDirty_{false};
 };
 
 }  // namespace wright::term

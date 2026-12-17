@@ -63,6 +63,14 @@ WrightTerminalWidget::WrightTerminalWidget(QWidget* parent)
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_OpaquePaintEvent);
     setMouseTracking(true);
+    paintTimer_.setSingleShot(true);
+    paintTimer_.setInterval(8);
+    connect(&paintTimer_, &QTimer::timeout, this, [this]() {
+        if (paintDirty_) {
+            paintDirty_ = false;
+            update();
+        }
+    });
 
     font_ = QFont(QStringLiteral("JetBrains Mono"), fontPt_);
     font_.setStyleHint(QFont::Monospace);
@@ -188,7 +196,14 @@ void WrightTerminalWidget::feedRawBytes(const QByteArray& bytes) {
     if (scrollOffset_ > 0 && !altScreen_) {
         scrollOffset_ = std::min<int>(scrollOffset_, static_cast<int>(scrollback_.size()));
     }
-    update();
+    schedulePaint();
+}
+
+void WrightTerminalWidget::schedulePaint() {
+    paintDirty_ = true;
+    if (!paintTimer_.isActive()) {
+        paintTimer_.start();
+    }
 }
 
 void WrightTerminalWidget::processCodePoint(char32_t cp) {
@@ -930,20 +945,59 @@ void WrightTerminalWidget::sendMouseSequence(
     }
 }
 
-void WrightTerminalWidget::paintEvent(QPaintEvent*) {
+void WrightTerminalWidget::paintEvent(QPaintEvent* event) {
     QPainter p(this);
-    p.fillRect(rect(), defaultBg_);
-    int curFontVariant = 0;
-    p.setFont(fontVariants_[0]);
+    const QRect damage = event->rect();
+    p.fillRect(damage, defaultBg_);
 
     const auto& grid = activeGrid();
     const int totalHist = altScreen_ ? 0 : static_cast<int>(scrollback_.size());
     const int startAbs = std::max(0, totalHist - scrollOffset_);
 
-    for (int visR = 0; visR < static_cast<int>(rows_); ++visR) {
-        const int absR = startAbs + visR;
+    // Damage ranges in visible-row / column space, so partial repaints only
+    // visit the cells Qt actually asked for.
+    const int visRow0 = std::clamp(static_cast<int>(std::floor((damage.top() - 4.0) / cellH_)),
+                                   0, static_cast<int>(rows_) - 1);
+    const int visRow1 = std::clamp(static_cast<int>(std::floor((damage.bottom() - 4.0) / cellH_)),
+                                   0, static_cast<int>(rows_) - 1);
+    const int col0 = std::clamp(static_cast<int>(std::floor((damage.left() - 6.0) / cellW_)),
+                                0, static_cast<int>(cols_) - 1);
+    const int col1 = std::clamp(static_cast<int>(std::floor((damage.right() - 6.0) / cellW_)),
+                                0, static_cast<int>(cols_) - 1);
+
+    // Run-length painting: maximal sequences of equal (fg,bg,variant) style
+    // become one fillRect + one shaped drawText instead of one shaped call
+    // per glyph. drawText count drops from O(cells) to O(runs).
+    QString runText;
+    runText.reserve(static_cast<int>(cols_));
+    QColor runFg;
+    QColor runBg;
+    int runVariant = -1;
+    int runStartCol = 0;
+    bool runHasText = false;
+    const auto flushRun = [&](int visR, int endColExclusive) {
+        if (runVariant < 0 || endColExclusive <= runStartCol) {
+            return;
+        }
         const double y = 4.0 + visR * cellH_;
-        for (int c = 0; c < static_cast<int>(cols_); ++c) {
+        const double x0 = 6.0 + runStartCol * cellW_;
+        if (runBg != defaultBg_) {
+            p.fillRect(QRectF(x0, y, (endColExclusive - runStartCol) * cellW_ + 0.5, cellH_), runBg);
+        }
+        if (runHasText) {
+            p.setFont(fontVariants_[static_cast<std::size_t>(runVariant)]);
+            p.setPen(runFg);
+            p.drawText(QPointF(x0, y + ascent_), runText);
+        }
+        runText.clear();
+        runHasText = false;
+    };
+
+    for (int visR = visRow0; visR <= visRow1; ++visR) {
+        const int absR = startAbs + visR;
+        runVariant = -1;
+        runText.clear();
+        for (int c = col0; c <= col1; ++c) {
             TermCell cell;
             if (absR < totalHist) {
                 const auto& hrow = scrollback_[static_cast<std::size_t>(absR)];
@@ -967,35 +1021,42 @@ void WrightTerminalWidget::paintEvent(QPaintEvent*) {
                 bg = QColor(0x1E, 0x3A, 0x5F);
                 fg = QColor(0xF8, 0xFA, 0xFC);
             }
+            const int variant = ((cell.attrs & AttrBold) != 0 ? 1 : 0)
+                              | ((cell.attrs & AttrItalic) != 0 ? 2 : 0)
+                              | ((cell.attrs & AttrUnderline) != 0 ? 4 : 0);
 
-            const double x = 6.0 + c * cellW_;
-            const QRectF cellRect(x, y, cellW_ + 0.5, cellH_);
-            if (bg != defaultBg_) {
-                p.fillRect(cellRect, bg);
+            if (variant != runVariant || fg != runFg || bg != runBg) {
+                flushRun(visR, c);
+                runVariant = variant;
+                runFg = fg;
+                runBg = bg;
+                runStartCol = c;
+            }
+            if (cell.ch < 0x10000) {
+                runText.append(QChar(static_cast<uint16_t>(cell.ch)));
+            } else {
+                const char32_t v = cell.ch - 0x10000;
+                runText.append(QChar(static_cast<uint16_t>(0xD800 + (v >> 10))));
+                runText.append(QChar(static_cast<uint16_t>(0xDC00 + (v & 0x3FF))));
             }
             if (cell.ch != U' ') {
-                const int variant = ((cell.attrs & AttrBold) != 0 ? 1 : 0)
-                                  | ((cell.attrs & AttrItalic) != 0 ? 2 : 0)
-                                  | ((cell.attrs & AttrUnderline) != 0 ? 4 : 0);
-                if (variant != curFontVariant) {
-                    p.setFont(fontVariants_[static_cast<std::size_t>(variant)]);
-                    curFontVariant = variant;
-                }
-                p.setPen(fg);
-                p.drawText(QPointF(x, y + ascent_), QString::fromUcs4(&cell.ch, 1));
+                runHasText = true;
             }
         }
+        flushRun(visR, col1 + 1);
     }
 
     if (cursorVisible_ && scrollOffset_ == 0) {
         const double cx = 6.0 + curCol_ * cellW_;
         const double cy = 4.0 + curRow_ * cellH_;
         const QRectF cr(cx, cy, cellW_, cellH_);
-        if (hasFocus()) {
-            p.fillRect(cr, QColor(0x38, 0xBD, 0xF8, 160));
-        } else {
-            p.setPen(QColor(0x38, 0xBD, 0xF8, 180));
-            p.drawRect(cr);
+        if (cr.intersects(damage)) {
+            if (hasFocus()) {
+                p.fillRect(cr, QColor(0x38, 0xBD, 0xF8, 160));
+            } else {
+                p.setPen(QColor(0x38, 0xBD, 0xF8, 180));
+                p.drawRect(cr);
+            }
         }
     }
 }
@@ -1318,6 +1379,8 @@ void WrightTerminalWidget::wheelEvent(QWheelEvent* event) {
 }
 
 void WrightTerminalWidget::resizeEvent(QResizeEvent* event) {
+    paintTimer_.stop();
+    paintDirty_ = false;
     QWidget::resizeEvent(event);
     const uint16_t nc = static_cast<uint16_t>(std::max(20, static_cast<int>((width() - 12.0) / cellW_)));
     const uint16_t nr = static_cast<uint16_t>(std::max(4, static_cast<int>((height() - 8.0) / cellH_)));
