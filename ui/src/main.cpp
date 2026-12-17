@@ -2222,8 +2222,6 @@ ActivityRail::ActivityRail(QWidget* parent)
 
     agentsBtn_ = makeRailBtn(icons::IconId::CommentDiscussion, QStringLiteral("Agents"), QStringLiteral("Open Agent Chat in its own window"), false);
     openCodeBtn_ = makeRailBtn(icons::IconId::SynthesisSpark, QStringLiteral("OpenCode"), QStringLiteral("Open the local OpenCode ACP agent in its own window"), false);
-    creativeBtn_ = makeRailBtn(icons::IconId::ImageMedia, QStringLiteral("Creative"), QStringLiteral("Open Creative Studio (video · audio · image)"), false);
-    cadBtn_ = makeRailBtn(icons::IconId::MeshCube3d, QStringLiteral("CAD 3D"), QStringLiteral("Open the full 3D CAD workspace"), false);
     swarmBtn_ = makeRailBtn(icons::IconId::SwarmDeck, QStringLiteral("Swarm"), QStringLiteral("Open the Frontier Swarm deck in its own window"), false);
     complianceBtn_ = makeRailBtn(icons::IconId::Lock, QStringLiteral("Compliance"), QStringLiteral("Open Compliance controls and evidence in its own window"), false);
     settingsBtn_ = makeRailBtn(icons::IconId::SettingsGear, QStringLiteral("Settings"), QStringLiteral("Open Settings (Ctrl+,)"), false);
@@ -2248,8 +2246,6 @@ ActivityRail::ActivityRail(QWidget* parent)
     col->addWidget(ossBtn_);
     col->addWidget(makeSection(QStringLiteral("WINDOWS")));
     col->addWidget(openCodeBtn_);
-    col->addWidget(creativeBtn_);
-    col->addWidget(cadBtn_);
     col->addWidget(agentsBtn_);
     col->addWidget(swarmBtn_);
     col->addWidget(complianceBtn_);
@@ -2272,8 +2268,6 @@ ActivityRail::ActivityRail(QWidget* parent)
     connect(ossBtn_, &QPushButton::clicked, this, [this]() { emit leftTabClicked(9); });
     connect(agentsBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("agents")); });
     connect(openCodeBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("opencode")); });
-    connect(creativeBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("creative")); });
-    connect(cadBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("cad")); });
     connect(swarmBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("swarm")); });
     connect(complianceBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("compliance")); });
     connect(settingsBtn_, &QPushButton::clicked, this, [this]() { emit utilityWindowRequested(QStringLiteral("settings")); });
@@ -3429,14 +3423,6 @@ WrightMainWindow::WrightMainWindow(
     openCodeAct->setObjectName(QStringLiteral("viewOpenCodeAct"));
     openCodeAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+O")));
     connect(openCodeAct, &QAction::triggered, this, &WrightMainWindow::showOpenCodeWindow);
-    auto* creativeAct = viewMenu->addAction(QStringLiteral("Creative Studio (Video · Audio · Image)..."));
-    creativeAct->setObjectName(QStringLiteral("viewCreativeStudioAct"));
-    creativeAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+V")));
-    connect(creativeAct, &QAction::triggered, this, &WrightMainWindow::showCreativeWindow);
-    auto* cadAct = viewMenu->addAction(QStringLiteral("3D CAD Studio..."));
-    cadAct->setObjectName(QStringLiteral("viewCadStudioAct"));
-    cadAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+C")));
-    connect(cadAct, &QAction::triggered, this, &WrightMainWindow::showCadWindow);
     // Live application of settings that affect the whole shell.
     connect(&wright::settings::Store::instance(), &wright::settings::Store::changed, this,
             [this](const QString& key, const QVariant& value) {
@@ -6112,12 +6098,6 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     if (openCodePanel_) {
         openCodePanel_->setWorkspaceRoot(workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_);
     }
-    if (creativePanel_) {
-        creativePanel_->setWorkspaceRoot(workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_);
-    }
-    if (cadPanel_) {
-        cadPanel_->setWorkspaceRoot(workspaceRoot_);
-    }
     if (compliancePanel_) {
         compliancePanel_->setWorkspaceRoot(workspaceRoot_);
     }
@@ -7478,72 +7458,6 @@ void WrightMainWindow::showOpenCodeWindow() {
     openCodeDialog_->activateWindow();
 }
 
-void WrightMainWindow::showCreativeWindow() {
-    const QString currentWorkspace =
-        workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_;
-    if (creativeDialog_ && creativeDialog_->isVisible()) {
-        if (creativePanel_) creativePanel_->setWorkspaceRoot(currentWorkspace);
-        creativeDialog_->show();
-        creativeDialog_->raise();
-        creativeDialog_->activateWindow();
-        return;
-    }
-    if (!creativeDialog_) {
-        auto* dialog = new QDialog(this);
-        creativeDialog_ = dialog;
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
-        dialog->setWindowTitle(QStringLiteral("Wright MDE - Creative Studio"));
-        dialog->resize(1320, 820);
-        auto* layout = new QVBoxLayout(dialog);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(0);
-        creativePanel_ = new wright::creative::WrightCreativePanel(&client_, dialog);
-        creativePanel_->setWorkspaceRoot(currentWorkspace);
-        connect(creativePanel_, &wright::creative::WrightCreativePanel::statusMessage, this,
-                [this](const QString& msg, bool err) {
-                    if (err) showBanner(QStringLiteral("Creative: %1").arg(msg), true);
-                    statusBar()->showMessage(QStringLiteral("Creative: %1").arg(msg), 5000);
-                });
-        layout->addWidget(creativePanel_);
-    }
-    creativeDialog_->show();
-    creativeDialog_->raise();
-    creativeDialog_->activateWindow();
-}
-
-void WrightMainWindow::showCadWindow() {
-    const QString currentWorkspace =
-        workspaceRoot_.isEmpty() ? QDir::currentPath() : workspaceRoot_;
-    if (cadDialog_ && cadDialog_->isVisible()) {
-        if (cadPanel_) cadPanel_->setWorkspaceRoot(currentWorkspace);
-        cadDialog_->show();
-        cadDialog_->raise();
-        cadDialog_->activateWindow();
-        return;
-    }
-    if (!cadDialog_) {
-        auto* dialog = new QDialog(this);
-        cadDialog_ = dialog;
-        dialog->setAttribute(Qt::WA_DeleteOnClose);
-        dialog->setWindowTitle(QStringLiteral("Wright MDE - 3D CAD Studio"));
-        dialog->resize(1360, 840);
-        auto* layout = new QVBoxLayout(dialog);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(0);
-        cadPanel_ = new wright::cad::WrightCadPanel(&client_, dialog);
-        cadPanel_->setWorkspaceRoot(currentWorkspace);
-        connect(cadPanel_, &wright::cad::WrightCadPanel::statusMessage, this,
-                [this](const QString& msg, bool err) {
-                    if (err) showBanner(QStringLiteral("CAD: %1").arg(msg), true);
-                    statusBar()->showMessage(QStringLiteral("CAD: %1").arg(msg), 5000);
-                });
-        layout->addWidget(cadPanel_);
-    }
-    cadDialog_->show();
-    cadDialog_->raise();
-    cadDialog_->activateWindow();
-}
-
 void WrightMainWindow::openUtilityWindow(const QString& windowId) {
     if (windowId == QLatin1String("settings")) {
         showSettingsDialog();
@@ -7551,14 +7465,6 @@ void WrightMainWindow::openUtilityWindow(const QString& windowId) {
     }
     if (windowId == QLatin1String("opencode")) {
         showOpenCodeWindow();
-        return;
-    }
-    if (windowId == QLatin1String("creative")) {
-        showCreativeWindow();
-        return;
-    }
-    if (windowId == QLatin1String("cad")) {
-        showCadWindow();
         return;
     }
     QString panelId;
@@ -12152,8 +12058,6 @@ int main(int argc, char** argv) {
     int explicitKernelPid = -1;
     QString captureLayoutPath;
     QString captureSettingsPath;
-    QString captureCreativePath;
-    QString captureCadPath;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
@@ -12163,10 +12067,6 @@ int main(int argc, char** argv) {
             captureLayoutPath = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--capture-settings") == 0 && i + 1 < argc) {
             captureSettingsPath = QString::fromLocal8Bit(argv[++i]);
-        } else if (std::strcmp(argv[i], "--capture-creative") == 0 && i + 1 < argc) {
-            captureCreativePath = QString::fromLocal8Bit(argv[++i]);
-        } else if (std::strcmp(argv[i], "--capture-cad") == 0 && i + 1 < argc) {
-            captureCadPath = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--workspace") == 0 && i + 1 < argc) {
             workspaceRoot = QString::fromLocal8Bit(argv[++i]);
         } else if (std::strcmp(argv[i], "--open") == 0 && i + 1 < argc) {
@@ -12212,57 +12112,6 @@ int main(int argc, char** argv) {
     }
     wright::ui::WrightMainWindow win(socketPath, workspaceRoot);
     if (smokeTest) smoke_test_helpers::smokeMemTrace("after-ctor");
-    if (!captureCreativePath.isEmpty() || !captureCadPath.isEmpty()) {
-        win.resize(1366, 768);
-        win.show();
-        if (!win.ensureKernelConnected(true)) {
-            std::cerr << "capture-studio: kernel connect/auto-spawn failed: "
-                      << win.kernelClient().lastError().toStdString() << "\n";
-            win.stopOwnedDaemon();
-            return 1;
-        }
-        const auto captureDialog = [&](const QString& titleFragment, const QString& path) -> bool {
-            QDialog* target = nullptr;
-            for (QWidget* w : QApplication::topLevelWidgets()) {
-                if (auto* dlg = qobject_cast<QDialog*>(w)) {
-                    if (dlg->windowTitle().contains(titleFragment) && dlg->isVisible()) {
-                        target = dlg;
-                        break;
-                    }
-                }
-            }
-            if (!target) {
-                std::cerr << "capture-studio: dialog not found for " << titleFragment.toStdString() << "\n";
-                return false;
-            }
-            for (int i = 0; i < 60; ++i) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 40);
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
-            }
-            const bool saved = target->grab().save(path, "PNG");
-            std::cerr << "capture-studio: saved=" << saved << " title="
-                      << target->windowTitle().toStdString() << " size="
-                      << target->width() << "x" << target->height() << " path="
-                      << path.toStdString() << "\n";
-            return saved;
-        };
-        if (!captureCreativePath.isEmpty()) {
-            win.showCreativeWindow();
-            if (!captureDialog(QStringLiteral("Creative Studio"), captureCreativePath)) {
-                win.stopOwnedDaemon();
-                return 1;
-            }
-        }
-        if (!captureCadPath.isEmpty()) {
-            win.showCadWindow();
-            if (!captureDialog(QStringLiteral("3D CAD Studio"), captureCadPath)) {
-                win.stopOwnedDaemon();
-                return 1;
-            }
-        }
-        win.stopOwnedDaemon();
-        return 0;
-    }
     if (!captureSettingsPath.isEmpty()) {
         // Debug aid: render the Settings surface offscreen for visual review.
         QDialog dialog;
