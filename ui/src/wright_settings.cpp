@@ -86,6 +86,13 @@ Store::Store() {
                        "accents and an iridescent active-tab underline. Disable for the "
                        "classic solid chrome."),
         true));
+    defs_.push_back(intDef(
+        QStringLiteral("appearance.glassOpacityPct"), QStringLiteral("Appearance"),
+        QStringLiteral("Glass strength (%)"),
+        QStringLiteral("How solid the liquid-glass surfaces are: drives palette surface "
+                       "alpha, dock tint, and backdrop ribbon/glow intensity together. "
+                       "0 = clearest glass, 100 = most solid."),
+        60, 0, 100));
     defs_.push_back(boolDef(
         QStringLiteral("editor.atelierCommentFont"), QStringLiteral("Editor"),
         QStringLiteral("Atelier italic comment face"),

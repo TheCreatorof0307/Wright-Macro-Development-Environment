@@ -85,7 +85,8 @@ void applyApplicationStyleSheet() {
     }
     QString qss = theme::buildArchitecturalQss();
     if (wright::settings::Store::instance().boolValue(QStringLiteral("appearance.atelierGlass"))) {
-        qss += theme::buildAtelierGlassQss();
+        qss += theme::buildAtelierGlassQss(
+            wright::settings::Store::instance().intValue(QStringLiteral("appearance.glassOpacityPct")));
     }
     qApp->setStyleSheet(qss);
 }
@@ -113,7 +114,7 @@ QString inferLanguageLabel(const QString& path) {
 /// by the main window behind every translucent surface, so the glass layers
 /// composite over something with depth instead of flat black. Cached by the
 /// caller per window size; regeneration happens only on resize.
-QPixmap makeAtelierBackdrop(const QSize& logicalSize) {
+QPixmap makeAtelierBackdrop(const QSize& logicalSize, int intensityPct = 100) {
     const int w = std::max(1, logicalSize.width());
     const int h = std::max(1, logicalSize.height());
     QPixmap pixmap(w, h);
@@ -128,11 +129,15 @@ QPixmap makeAtelierBackdrop(const QSize& logicalSize) {
     base.setColorAt(1.0, QColor(3, 4, 8));
     painter.fillRect(0, 0, w, h, base);
 
-    const auto glow = [&painter, w, h](qreal fx, qreal fy, qreal fr, const QColor& color) {
+    // Glass strength 60% is the tuned default look; map it to full intensity.
+    const int effPct = std::min(200, intensityPct * 5 / 3);
+    const auto glow = [&painter, w, h, effPct](qreal fx, qreal fy, qreal fr, const QColor& color) {
         const QPointF center(fx * w, fy * h);
         const qreal radius = fr * std::max(w, h);
+        QColor scaled = color;
+        scaled.setAlpha(std::min(255, color.alpha() * effPct / 100));
         QRadialGradient grad(center, radius);
-        grad.setColorAt(0.0, color);
+        grad.setColorAt(0.0, scaled);
         QColor transparent = color;
         transparent.setAlpha(0);
         grad.setColorAt(1.0, transparent);
@@ -144,14 +149,15 @@ QPixmap makeAtelierBackdrop(const QSize& logicalSize) {
     glow(0.24, 0.14, 0.30, QColor(56, 189, 248, 75));    // cyan, top left
 
     // Flowing dispersion ribbons with a thin specular streak.
-    const auto ribbon = [&painter, w, h](qreal y0, qreal bend, int alpha) {
+    const auto ribbon = [&painter, w, h, effPct](qreal y0, qreal bend, int alpha) {
+        const int scaledAlpha = std::min(255, alpha * effPct / 100);
         QPainterPath path;
         path.moveTo(-0.05 * w, y0 * h);
         path.cubicTo(0.30 * w, (y0 - bend) * h, 0.55 * w, (y0 + bend) * h, 1.05 * w, (y0 - bend * 0.6) * h);
         QLinearGradient grad(0, 0, w, 0);
-        grad.setColorAt(0.0, QColor(56, 189, 248, alpha));
-        grad.setColorAt(0.5, QColor(167, 139, 250, alpha));
-        grad.setColorAt(1.0, QColor(201, 162, 39, alpha));
+        grad.setColorAt(0.0, QColor(56, 189, 248, scaledAlpha));
+        grad.setColorAt(0.5, QColor(167, 139, 250, scaledAlpha));
+        grad.setColorAt(1.0, QColor(201, 162, 39, scaledAlpha));
         const qreal width = std::max(10.0, 0.045 * h);
         QPen pen(QBrush(grad), 0);
         pen.setWidthF(width);
@@ -160,7 +166,7 @@ QPixmap makeAtelierBackdrop(const QSize& logicalSize) {
         painter.setBrush(Qt::NoBrush);
         painter.drawPath(path);
 
-        QPen streak(QColor(255, 255, 255, 34));
+        QPen streak(QColor(255, 255, 255, std::min(255, std::max(0, 34 * effPct / 100))));
         streak.setWidthF(std::max(1.5, width * 0.16));
         streak.setCapStyle(Qt::RoundCap);
         painter.setPen(streak);
@@ -208,18 +214,23 @@ private:
     void ensureCache() {
         const QSize logical = size();
         const qreal dpr = devicePixelRatioF();
-        if (!cache_.isNull() && cacheSize_ == logical && qAbs(cacheDpr_ - dpr) < 0.01) {
+        const int intensity =
+            wright::settings::Store::instance().intValue(QStringLiteral("appearance.glassOpacityPct"));
+        if (!cache_.isNull() && cacheSize_ == logical && qAbs(cacheDpr_ - dpr) < 0.01 &&
+            cacheIntensity_ == intensity) {
             return;
         }
-        cache_ = makeAtelierBackdrop(logical);
+        cache_ = makeAtelierBackdrop(logical, intensity);
         cache_.setDevicePixelRatio(dpr);
         cacheSize_ = logical;
         cacheDpr_ = dpr;
+        cacheIntensity_ = intensity;
     }
 
     QPixmap cache_;
     QSize cacheSize_;
     qreal cacheDpr_{0.0};
+    int cacheIntensity_{-1};
 };
 
 /// Central root that keeps the backdrop covering the window behind the
@@ -2778,7 +2789,17 @@ WrightMainWindow::WrightMainWindow(
                     wright::theme::refreshMetrics();
                     applyApplicationStyleSheet();
                 } else if (key == QLatin1String("appearance.atelierGlass")) {
-                    QApplication::setPalette(wright::theme::buildDarkPalette(value.toBool()));
+                    QApplication::setPalette(wright::theme::buildDarkPalette(
+                        value.toBool(),
+                        wright::settings::Store::instance().intValue(
+                            QStringLiteral("appearance.glassOpacityPct"))));
+                    applyApplicationStyleSheet();
+                    update();
+                } else if (key == QLatin1String("appearance.glassOpacityPct")) {
+                    QApplication::setPalette(wright::theme::buildDarkPalette(
+                        wright::settings::Store::instance().boolValue(
+                            QStringLiteral("appearance.atelierGlass")),
+                        value.toInt()));
                     applyApplicationStyleSheet();
                     update();
                 } else if (key == QLatin1String("editor.atelierCommentFont")) {
@@ -10756,7 +10777,8 @@ int main(int argc, char** argv) {
         QApplication::setStyle(fusion);
     }
     app.setPalette(wright::theme::buildDarkPalette(
-        wright::settings::Store::instance().boolValue(QStringLiteral("appearance.atelierGlass"))));
+        wright::settings::Store::instance().boolValue(QStringLiteral("appearance.atelierGlass")),
+        wright::settings::Store::instance().intValue(QStringLiteral("appearance.glassOpacityPct"))));
     // Atelier typefaces bundled as Qt resources (OFL). Registration failure
     // is harmless: the requested families fall back to system fonts.
     for (const auto& face : {QStringLiteral(":/fonts/IBMPlexSans-Variable.ttf"),

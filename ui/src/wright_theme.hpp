@@ -5,6 +5,7 @@
 #include <QColor>
 #include <QFont>
 #include <QPalette>
+#include <QRegularExpression>
 #include <QString>
 
 namespace wright::theme {
@@ -64,7 +65,7 @@ inline QFont monoFont(int pt = 10, bool tabular = true) {
     return f;
 }
 
-inline QPalette buildDarkPalette(bool atelierGlass = false) {
+inline QPalette buildDarkPalette(bool atelierGlass = false, int glassOpacityPct = 60) {
     QPalette pal;
     QColor bgChrome(tokens::kBgChrome);
     QColor bgEditor(tokens::kBgEditor);
@@ -74,9 +75,10 @@ inline QPalette buildDarkPalette(bool atelierGlass = false) {
         // directly, ignoring stylesheet translucency. Alpha in the palette
         // is what lets the painted liquid backdrop show through every panel
         // surface instead of a flat opaque fill.
-        bgChrome.setAlpha(70);
-        bgEditor.setAlpha(85);
-        bgElevated.setAlpha(110);
+        const int pct = glassOpacityPct < 0 ? 0 : (glassOpacityPct > 100 ? 100 : glassOpacityPct);
+        bgChrome.setAlpha(pct * 70 / 60);
+        bgEditor.setAlpha(pct * 85 / 60);
+        bgElevated.setAlpha(pct * 110 / 60);
     }
     const QColor textPrimary(tokens::kTextPrimary);
     const QColor textMuted(tokens::kTextMuted);
@@ -569,8 +571,10 @@ QLabel#StatusSegment {
 /// specular borders, a single brass accent, and the iridescent dispersion
 /// reserved for active states only. Appended AFTER the base stylesheet so it
 /// wins on the selectors it redefines; disabling the setting simply drops it.
-inline QString buildAtelierGlassQss() {
-    return QStringLiteral(R"QSS(
+inline QString buildAtelierGlassQss(int glassOpacityPct = 60) {
+    const double pct = glassOpacityPct < 0 ? 0.0 : (glassOpacityPct > 100 ? 100.0 : glassOpacityPct);
+    const double groupAlpha = 0.15 + (pct / 100.0) * 0.35;
+    QString qss = QStringLiteral(R"QSS(
 /* Atelier / liquid glass overlay */
 QMainWindow, QDialog {
     background: #05070A;
@@ -600,7 +604,7 @@ QFrame#ActivityRail {
     border-right: 1px solid rgba(255, 255, 255, 0.07);
 }
 QFrame#DockTabGroup {
-    background: rgba(13, 17, 24, 0.34);
+    background: rgba(13, 17, 24, @GROUP_ALPHA@);
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-top: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 8px;
@@ -684,6 +688,8 @@ QSplitter::handle:hover {
     background: rgba(201, 162, 39, 0.45);
 }
 )QSS");
+    return qss.replace(QRegularExpression(QStringLiteral("@GROUP_ALPHA@")),
+                       QString::number(groupAlpha, 'f', 2));
 }
 
 }  // namespace wright::theme
