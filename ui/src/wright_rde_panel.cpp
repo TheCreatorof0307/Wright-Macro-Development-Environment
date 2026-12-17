@@ -6,13 +6,17 @@
 #include <QColor>
 #include <QComboBox>
 #include <QDialog>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSocketNotifier>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStringList>
 #include <QTableWidget>
@@ -78,6 +82,52 @@ void showRowInspectorDialog(QWidget* parent, const QString& title, const QString
     lay->addLayout(row);
     QObject::connect(copyBtn, &QPushButton::clicked, &dlg, [body]() { copyTextToClipboard(body); });
     QObject::connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    dlg.exec();
+}
+
+/// One-time principal-secret modal: the secret exists only in this dialog (and the
+/// caller's transient result) — it is never written to settings, logs, or the status line.
+void showOneTimePrincipalSecretDialog(QWidget* parent, const QString& principalId,
+                                      const QString& actorId, const QString& keyFingerprint,
+                                      const QString& secret) {
+    QDialog dlg(parent);
+    dlg.setWindowTitle(QStringLiteral("Principal Secret (Shown Once)"));
+    dlg.resize(620, 280);
+    auto* lay = new QVBoxLayout(&dlg);
+    lay->setSpacing(8);
+    auto* warn = new QLabel(
+        QStringLiteral("Copy this principal secret now. It is shown exactly once and cannot be "
+                       "recovered after this dialog closes. Treat it like a password."),
+        &dlg);
+    warn->setWordWrap(true);
+    warn->setTextFormat(Qt::PlainText);
+    warn->setStyleSheet(QStringLiteral("color: #FBBF24; font-size: 11px; font-weight: 600;"));
+    lay->addWidget(warn);
+    auto* meta = new QLabel(
+        QStringLiteral("Principal: %1\nActor: %2\nKey Fingerprint: %3")
+            .arg(principalId, actorId, keyFingerprint),
+        &dlg);
+    meta->setTextFormat(Qt::PlainText);
+    meta->setStyleSheet(QStringLiteral(
+        "QLabel { background: #0A0E14; color: #E2E8F0; border: 1px solid #283548; "
+        "font-family: 'JetBrains Mono', monospace; font-size: 11px; padding: 6px; }"));
+    lay->addWidget(meta);
+    auto* secretEdit = new QLineEdit(secret, &dlg);
+    secretEdit->setReadOnly(true);
+    secretEdit->setStyleSheet(QStringLiteral(
+        "QLineEdit { background: #0A0E14; color: #FBBF24; border: 1px solid #283548; "
+        "font-family: 'JetBrains Mono', monospace; font-size: 12px; padding: 6px; }"));
+    lay->addWidget(secretEdit);
+    auto* row = new QHBoxLayout();
+    auto* copyBtn = new QPushButton(QStringLiteral("Copy Secret"), &dlg);
+    auto* closeBtn = new QPushButton(QStringLiteral("Close"), &dlg);
+    row->addWidget(copyBtn);
+    row->addStretch(1);
+    row->addWidget(closeBtn);
+    lay->addLayout(row);
+    QObject::connect(copyBtn, &QPushButton::clicked, &dlg, [secret]() { copyTextToClipboard(secret); });
+    QObject::connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    secretEdit->selectAll();
     dlg.exec();
 }
 }  // namespace
@@ -182,6 +232,65 @@ void RdeSessionsPanel::buildUi() {
     connect(spawnNmiBtn, &QPushButton::clicked, this, &RdeSessionsPanel::spawnNmiProposer);
     connect(testEscBtn, &QPushButton::clicked, this, &RdeSessionsPanel::testEscalation);
     connect(revokeBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::revokeSelected);
+
+    // Enrolled principals (out-of-band identities; safe public infos only — never secrets)
+    auto* principalsHdr = new QLabel(QStringLiteral("Enrolled Principals"), sessionsPage);
+    principalsHdr->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px; font-weight: 600;"));
+    sessionsLay->addWidget(principalsHdr);
+    principalsTable_ = new QTableWidget(0, 7, sessionsPage);
+    principalsTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("Principal"), QStringLiteral("Actor"), QStringLiteral("Role"),
+         QStringLiteral("Tier"), QStringLiteral("State"), QStringLiteral("Key Fingerprint"),
+         QStringLiteral("Created")});
+    principalsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    principalsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    principalsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    principalsTable_->setContextMenuPolicy(Qt::CustomContextMenu);
+    principalsTable_->verticalHeader()->setVisible(false);
+    principalsTable_->horizontalHeader()->setStretchLastSection(true);
+    sessionsLay->addWidget(principalsTable_, 1);
+    connect(principalsTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
+        const QModelIndex idx = principalsTable_->indexAt(pos);
+        QMenu menu(this);
+        if (idx.isValid()) {
+            const int row = idx.row();
+            principalsTable_->selectRow(row);
+            principalsTable_->setCurrentCell(row, idx.column());
+            const QString principalId = cellFullValue(principalsTable_, row, 0);
+            const QString actorId = cellFullValue(principalsTable_, row, 1);
+            const QString cellVal = cellFullValue(principalsTable_, row, idx.column());
+            const QString rowDetails = formatRowDetails(principalsTable_, row);
+            menu.addAction(QStringLiteral("Copy Full Principal ID"), this, [this, principalId]() {
+                copyTextToClipboard(principalId);
+                emit statusMessage(QStringLiteral("Copied Principal ID: %1").arg(principalId.left(16)), false);
+            });
+            menu.addAction(QStringLiteral("Copy Actor ID"), this, [actorId]() { copyTextToClipboard(actorId); });
+            if (!cellVal.isEmpty()) {
+                menu.addAction(QStringLiteral("Copy Cell Value"), this, [cellVal]() { copyTextToClipboard(cellVal); });
+            }
+            menu.addAction(QStringLiteral("Copy Row Summary"), this, [rowDetails]() { copyTextToClipboard(rowDetails); });
+            menu.addAction(QStringLiteral("Inspect Principal..."), this, [this, rowDetails]() {
+                showRowInspectorDialog(this, QStringLiteral("Enrolled Principal Inspector"), rowDetails);
+            });
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("Revoke Principal (T3)"), this, &RdeSessionsPanel::revokeSelectedPrincipal);
+            menu.addSeparator();
+        }
+        menu.addAction(QStringLiteral("Refresh Principals"), this, [this]() { populatePrincipals(); });
+        menu.exec(principalsTable_->viewport()->mapToGlobal(pos));
+    });
+    auto* principalOps = new QHBoxLayout();
+    enrollPrincipalBtn_ = new QPushButton(QStringLiteral("Enroll Principal"), sessionsPage);
+    revokePrincipalBtn_ = new QPushButton(QStringLiteral("Revoke Principal"), sessionsPage);
+    auto* refreshPrincipalsBtn = new QPushButton(QStringLiteral("Refresh Principals"), sessionsPage);
+    principalOps->addWidget(enrollPrincipalBtn_);
+    principalOps->addWidget(revokePrincipalBtn_);
+    principalOps->addWidget(refreshPrincipalsBtn);
+    principalOps->addStretch(1);
+    sessionsLay->addLayout(principalOps);
+    connect(enrollPrincipalBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::enrollPrincipal);
+    connect(revokePrincipalBtn_, &QPushButton::clicked, this, &RdeSessionsPanel::revokeSelectedPrincipal);
+    connect(refreshPrincipalsBtn, &QPushButton::clicked, this, [this]() { populatePrincipals(); });
     tabs_->addTab(sessionsPage, QStringLiteral("Sessions"));
 
     // 2. SHM Arena (16 Slots)
@@ -876,6 +985,7 @@ QString RdeSessionsPanel::selectedQuorumProposalId() const {
 
 void RdeSessionsPanel::refresh() {
     populateSessions();
+    populatePrincipals();
     populateSlots();
     populateAudit();
     populateSuperKernel(true);
@@ -1252,6 +1362,45 @@ void RdeSessionsPanel::populateSessions() {
     }
 }
 
+QString RdeSessionsPanel::selectedPrincipalId() const {
+    if (!principalsTable_) return {};
+    const int r = principalsTable_->currentRow();
+    if (r < 0) return {};
+    return cellFullValue(principalsTable_, r, 0);
+}
+
+int RdeSessionsPanel::principalRowCount() const {
+    return principalsTable_ ? principalsTable_->rowCount() : 0;
+}
+
+void RdeSessionsPanel::populatePrincipals() {
+    if (!client_ || !principalsTable_) return;
+    const auto res = client_->rdePrincipalList();
+    if (!res.ok) {
+        emit statusMessage(
+            res.error.isEmpty() ? QStringLiteral("Principal list failed") : res.error, true);
+        return;
+    }
+    principalsTable_->setRowCount(res.principals.size());
+    for (int r = 0; r < res.principals.size(); ++r) {
+        const auto& p = res.principals.at(r);
+        auto set = [&](int col, const QString& t) { principalsTable_->setItem(r, col, new QTableWidgetItem(t)); };
+        auto* pidItem = new QTableWidgetItem(p.principalId);
+        pidItem->setData(Qt::UserRole, p.principalId);
+        pidItem->setToolTip(p.principalId);
+        principalsTable_->setItem(r, 0, pidItem);
+        set(1, p.actorId);
+        set(2, p.role);
+        set(3, QStringLiteral("Tier%1").arg(p.tier));
+        set(4, p.revoked ? QStringLiteral("REVOKED") : QStringLiteral("ACTIVE"));
+        auto* fpItem = new QTableWidgetItem(p.keyFingerprint.left(16));
+        fpItem->setData(Qt::UserRole, p.keyFingerprint);
+        fpItem->setToolTip(p.keyFingerprint);
+        principalsTable_->setItem(r, 5, fpItem);
+        set(6, QString::number(p.createdEpochMs));
+    }
+}
+
 void RdeSessionsPanel::populateSlots() {
     if (!client_) return;
     uint32_t capacity = 0, active = 0;
@@ -1352,6 +1501,132 @@ void RdeSessionsPanel::revokeSelected() {
         emit statusMessage(QStringLiteral("Revoked %1").arg(sid.left(12)), false);
     }
     refresh();
+}
+
+void RdeSessionsPanel::enrollPrincipal() {
+    if (!client_) return;
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("Enroll Principal"));
+    dlg.resize(520, 240);
+    auto* lay = new QVBoxLayout(&dlg);
+    auto* form = new QFormLayout();
+    auto* actorEdit = new QLineEdit(&dlg);
+    actorEdit->setPlaceholderText(QStringLiteral("actor identifier (e.g. verifier-1)"));
+    auto* roleCombo = new QComboBox(&dlg);
+    roleCombo->addItems({QStringLiteral("HumanOperator"), QStringLiteral("VerifierNode"),
+                         QStringLiteral("NmiWorker"), QStringLiteral("ReadOnlyObserver")});
+    auto* tierSpin = new QSpinBox(&dlg);
+    tierSpin->setRange(0, 3);
+    tierSpin->setValue(0);
+    tierSpin->setPrefix(QStringLiteral("Tier "));
+    // Kernel caps tiers per role (rbac.rs `ActorRole::max_tier`); mirror the cap in the dialog.
+    auto applyRoleTierCap = [tierSpin](const QString& role) {
+        int cap = 0;
+        if (role == QStringLiteral("HumanOperator")) {
+            cap = 3;
+        } else if (role == QStringLiteral("VerifierNode")) {
+            cap = 2;
+        } else if (role == QStringLiteral("NmiWorker")) {
+            cap = 1;
+        }
+        tierSpin->setMaximum(cap);
+        if (tierSpin->value() > cap) tierSpin->setValue(cap);
+    };
+    applyRoleTierCap(roleCombo->currentText());
+    connect(roleCombo, &QComboBox::currentTextChanged, &dlg, applyRoleTierCap);
+    form->addRow(QStringLiteral("Actor ID"), actorEdit);
+    form->addRow(QStringLiteral("Role"), roleCombo);
+    form->addRow(QStringLiteral("Tier (0..3)"), tierSpin);
+    lay->addLayout(form);
+    auto* hint = new QLabel(
+        QStringLiteral("Requires a live Tier 3 HumanOperator session (T3). The kernel caps the "
+                       "tier per role; the one-time principal secret is shown exactly once after enrollment."),
+        &dlg);
+    hint->setWordWrap(true);
+    hint->setTextFormat(Qt::PlainText);
+    hint->setStyleSheet(QStringLiteral("color: #94a3b8; font-size: 11px;"));
+    lay->addWidget(hint);
+    lay->addStretch(1);
+    auto* row = new QHBoxLayout();
+    auto* cancelBtn = new QPushButton(QStringLiteral("Cancel"), &dlg);
+    auto* enrollBtn = new QPushButton(QStringLiteral("Enroll"), &dlg);
+    row->addStretch(1);
+    row->addWidget(cancelBtn);
+    row->addWidget(enrollBtn);
+    lay->addLayout(row);
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(enrollBtn, &QPushButton::clicked, &dlg, [this, &dlg, actorEdit]() {
+        if (actorEdit->text().trimmed().isEmpty()) {
+            emit statusMessage(QStringLiteral("Actor ID is required to enroll a principal"), true);
+            actorEdit->setFocus();
+            return;
+        }
+        dlg.accept();
+    });
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const QString actorId = actorEdit->text().trimmed();
+    const QString role = roleCombo->currentText();
+    const auto tier = static_cast<uint8_t>(tierSpin->value());
+    auto res = client_->rdePrincipalEnroll(actorId, role, tier);
+    if (!res.ok) {
+        emit statusMessage(
+            res.error.isEmpty() ? QStringLiteral("Enroll principal failed") : res.error, true);
+        populatePrincipals();
+        return;
+    }
+    // One-time secret: shown exactly once in a modal; never persisted to settings or logs.
+    QString secret = res.principalSecret;
+    showOneTimePrincipalSecretDialog(this, res.principalId, res.actorId, res.keyFingerprint, secret);
+    secret.clear();
+    res.principalSecret.clear();
+    emit statusMessage(
+        QStringLiteral("Enrolled principal %1 for actor '%2' (%3, Tier%4)")
+            .arg(res.principalId, res.actorId, res.role)
+            .arg(res.tier),
+        false);
+    populatePrincipals();
+}
+
+void RdeSessionsPanel::revokeSelectedPrincipal() {
+    if (!client_) return;
+    const QString principalId = selectedPrincipalId();
+    if (principalId.isEmpty()) {
+        emit statusMessage(QStringLiteral("Select an enrolled principal row to revoke"), true);
+        return;
+    }
+    QString actorId;
+    if (principalsTable_) {
+        if (auto* it = principalsTable_->item(principalsTable_->currentRow(), 1)) {
+            actorId = it->text();
+        }
+    }
+    const auto answer = QMessageBox::question(
+        this,
+        QStringLiteral("Revoke Principal"),
+        QStringLiteral("Revoke enrolled principal '%1' (actor '%2')?\n\n"
+                       "This is a T3 action: the principal is permanently revoked and every live "
+                       "session bound to it is terminated immediately.")
+            .arg(principalId, actorId),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (answer != QMessageBox::Yes) return;
+    const auto res = client_->rdePrincipalRevoke(
+        principalId, QStringLiteral("operator revocation via RDE panel"));
+    if (!res.ok) {
+        emit statusMessage(
+            res.error.isEmpty() ? QStringLiteral("Revoke principal failed") : res.error, true);
+        populatePrincipals();
+        return;
+    }
+    emit statusMessage(
+        QStringLiteral("Revoked principal %1 (%2 live session(s) terminated)")
+            .arg(principalId)
+            .arg(res.revokedSessions),
+        false);
+    populatePrincipals();
+    populateSessions();
 }
 
 void RdeSessionsPanel::refreshMissionControl() {

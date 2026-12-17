@@ -1500,6 +1500,89 @@ bool WrightKernelClient::rdePrincipalAuth(const QString& principalSecret, const 
     return !out.sessionToken.isEmpty();
 }
 
+WrightKernelClient::RdePrincipalEnrollResult WrightKernelClient::rdePrincipalEnroll(
+    const QString& actorId,
+    const QString& role,
+    uint8_t tier,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("rde_principal_enroll")},
+        {MsgValue::fromStr("params"),
+         MsgValue(MsgMap{
+             {MsgValue::fromStr("actor_id"), MsgValue(actorId)},
+             {MsgValue::fromStr("role"), MsgValue(role)},
+             {MsgValue::fromStr("tier"), MsgValue(static_cast<uint64_t>(tier))},
+         })},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<RdePrincipalEnrollResult>(
+        resp, err, "rde_principal_enroll",
+        [](const MsgMap& m, RdePrincipalEnrollResult& res) {
+            res.principalId = asQString(mapFind(m, QStringLiteral("principal_id")));
+            res.actorId = asQString(mapFind(m, QStringLiteral("actor_id")));
+            res.role = asQString(mapFind(m, QStringLiteral("role")));
+            res.tier = static_cast<uint8_t>(asUint(mapFind(m, QStringLiteral("tier"))));
+            res.keyFingerprint = asQString(mapFind(m, QStringLiteral("key_fingerprint")));
+            res.principalSecret = asQString(mapFind(m, QStringLiteral("principal_secret")));
+            res.revoked = asBool(mapFind(m, QStringLiteral("revoked")));
+            res.createdEpochMs = asUint(mapFind(m, QStringLiteral("created_epoch_ms")));
+        });
+}
+
+WrightKernelClient::RdePrincipalListResult WrightKernelClient::rdePrincipalList(int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("rde_principal_list")},
+        {MsgValue::fromStr("params"), MsgValue(MsgMap{})},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<RdePrincipalListResult>(
+        resp, err, "rde_principal_list",
+        [](const MsgMap& m, RdePrincipalListResult& res) {
+            if (const auto* arrV = mapFind(m, QStringLiteral("principals"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&arrV->data)) {
+                    res.principals.reserve(static_cast<int>(arr->size()));
+                    for (const auto& item : *arr) {
+                        if (const auto* pm = std::get_if<MsgMap>(&item.data)) {
+                            RdePrincipalInfo p;
+                            p.principalId = asQString(mapFind(*pm, QStringLiteral("principal_id")));
+                            p.actorId = asQString(mapFind(*pm, QStringLiteral("actor_id")));
+                            p.role = asQString(mapFind(*pm, QStringLiteral("role")));
+                            p.tier = static_cast<uint8_t>(asUint(mapFind(*pm, QStringLiteral("tier"))));
+                            p.keyFingerprint = asQString(mapFind(*pm, QStringLiteral("key_fingerprint")));
+                            p.revoked = asBool(mapFind(*pm, QStringLiteral("revoked")));
+                            p.createdEpochMs = asUint(mapFind(*pm, QStringLiteral("created_epoch_ms")));
+                            res.principals.append(std::move(p));
+                        }
+                    }
+                }
+            }
+        });
+}
+
+WrightKernelClient::RdePrincipalRevokeResult WrightKernelClient::rdePrincipalRevoke(
+    const QString& principalId,
+    const QString& reason,
+    int timeoutMs) {
+    QString err;
+    const MsgValue req(MsgMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("rde_principal_revoke")},
+        {MsgValue::fromStr("params"),
+         MsgValue(MsgMap{
+             {MsgValue::fromStr("principal_id"), MsgValue(principalId)},
+             {MsgValue::fromStr("reason"), MsgValue(reason)},
+         })},
+    });
+    const auto resp = callRpc(req, timeoutMs, err);
+    return parseRpcResponse<RdePrincipalRevokeResult>(
+        resp, err, "rde_principal_revoke",
+        [](const MsgMap& m, RdePrincipalRevokeResult& res) {
+            res.principalId = asQString(mapFind(m, QStringLiteral("principal_id")));
+            res.revokedSessions = asUint(mapFind(m, QStringLiteral("revoked_sessions")));
+        });
+}
+
 bool WrightKernelClient::attachShmSlot(uint16_t slotId, const QString& sessionToken, int timeoutMs) {
     QString err;
     int shmFd = -1;

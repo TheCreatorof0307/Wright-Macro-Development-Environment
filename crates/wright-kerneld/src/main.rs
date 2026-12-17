@@ -2388,6 +2388,101 @@ fn dispatch_rpc(
                 }
             }
         }
+        "rde_principal_enroll" => {
+            // Defense-in-depth beyond the Tier3 `check()` gate: require a live verified
+            // Tier 3 HumanOperator session (mirrors `require_human_t3` in oss_fleet.rs).
+            let Some(_verified) = state
+                .shared
+                .rbac
+                .resolve_verified_actor(session_token)
+                .filter(|a| a.role == ActorRole::HumanOperator && a.tier == RdeTier::Tier3Commit)
+            else {
+                state.shared.emit_policy_blocked_for_token(
+                    session_token,
+                    "rde_principal_enroll",
+                    "verified Tier 3 HumanOperator session required for rde_principal_enroll",
+                );
+                let ns = t0.elapsed().as_nanos() as u64;
+                return policy_blocked_response(
+                    "POLICY_BLOCKED: verified Tier 3 HumanOperator session required for rde_principal_enroll",
+                    ns,
+                );
+            };
+            let Some(actor_id) = as_str(map_get(params, "actor_id"))
+                .or_else(|| as_str(map_get(params, "actor")))
+                .filter(|s| !s.is_empty())
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'actor_id'", ns), ns);
+            };
+            let Some(role) = as_str(map_get(params, "role")).filter(|s| !s.is_empty()) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'role'", ns), ns);
+            };
+            let Some(tier_level) = as_u64(map_get(params, "tier"))
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|t| *t <= 3)
+            else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing or invalid 'tier' (must be 0..=3)", ns), ns);
+            };
+            match state.shared.rbac.enroll_principal(actor_id, role, tier_level) {
+                Ok((info, secret)) => {
+                    // Audit the enrollment WITHOUT the one-time secret (secret is never logged).
+                    state.shared.rbac.record_audit_event(
+                        session_token,
+                        "rde_principal_enroll",
+                        &format!(
+                            "enrolled principal {} actor '{}' role {} tier {}",
+                            info.principal_id,
+                            info.actor_id,
+                            info.role.as_str(),
+                            info.tier.level()
+                        ),
+                    );
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("principal_id".into()), MsgValue::Str(info.principal_id)),
+                        (MsgValue::Str("actor_id".into()), MsgValue::Str(info.actor_id)),
+                        (MsgValue::Str("role".into()), MsgValue::Str(info.role.as_str().to_string())),
+                        (MsgValue::Str("tier".into()), MsgValue::Uint(u64::from(info.tier.level()))),
+                        (MsgValue::Str("key_fingerprint".into()), MsgValue::Str(info.key_fingerprint)),
+                        (MsgValue::Str("principal_secret".into()), MsgValue::Str(secret)),
+                        (MsgValue::Str("revoked".into()), MsgValue::Bool(info.revoked)),
+                        (MsgValue::Str("created_epoch_ms".into()), MsgValue::Uint(info.created_epoch_ms)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(format!("enroll_principal failed: {e}"), ns), ns);
+                }
+            }
+        }
+        "rde_principal_list" => {
+            // Tier3-gated via `required_tier_strict` (same ceiling as `agent_provider_get_credential`):
+            // the listing exposes only safe public principal infos, never token hashes or signing keys.
+            let arr: Vec<MsgValue> = state
+                .shared
+                .rbac
+                .list_principals()
+                .into_iter()
+                .map(|p| {
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("principal_id".into()), MsgValue::Str(p.principal_id)),
+                        (MsgValue::Str("actor_id".into()), MsgValue::Str(p.actor_id)),
+                        (MsgValue::Str("role".into()), MsgValue::Str(p.role.as_str().to_string())),
+                        (MsgValue::Str("tier".into()), MsgValue::Uint(u64::from(p.tier.level()))),
+                        (MsgValue::Str("key_fingerprint".into()), MsgValue::Str(p.key_fingerprint)),
+                        (MsgValue::Str("revoked".into()), MsgValue::Bool(p.revoked)),
+                        (MsgValue::Str("created_epoch_ms".into()), MsgValue::Uint(p.created_epoch_ms)),
+                    ])
+                })
+                .collect();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("principals".into()), MsgValue::Array(arr)),
+            ])
+        }
         "rde_list_sessions" => {
             let (caller_sid, caller_root, _, _, caller_tier) =
                 state.shared.caller_identity(session_token);

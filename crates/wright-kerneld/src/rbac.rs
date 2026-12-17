@@ -385,6 +385,8 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "ring1_inject_test_panic"
         | "quorum_commit"
         | "quorum_abort_committing"
+        | "rde_principal_enroll"
+        | "rde_principal_list"
         | "rde_principal_revoke"
         | "vcs_reanchor"
         | "ecc_scrub"
@@ -883,6 +885,32 @@ impl RbacBroker {
             },
         );
         Ok((info, principal_secret))
+    }
+
+    /// Returns the safe public infos of every enrolled principal (including revoked ones,
+    /// flagged via `revoked`), sorted by creation time then principal id. Secret material
+    /// (`token_hash`, `signing_key`) is never included: only the `EnrolledPrincipal` view
+    /// is cloned out. When a principals DB is attached the registry is first re-hydrated
+    /// from disk (mirroring `authenticate_principal`) so principals enrolled out-of-band
+    /// via the CLI while the daemon is live are visible; a hydration failure falls back
+    /// to the in-memory registry rather than failing the listing closed to empty.
+    pub fn list_principals(&self) -> Vec<EnrolledPrincipal> {
+        let _pl_guard = self.lock_or_recover(&self.principal_lifecycle_lock);
+        let maybe_db = self.lock_or_recover(&self.principals_db_path).clone();
+        if let Some(ref p) = maybe_db {
+            let _ = self.attach_principals_db_locked(p);
+        }
+        let mut out: Vec<EnrolledPrincipal> = self
+            .lock_or_recover(&self.enrolled_principals)
+            .values()
+            .map(|s| s.info.clone())
+            .collect();
+        out.sort_by(|a, b| {
+            a.created_epoch_ms
+                .cmp(&b.created_epoch_ms)
+                .then_with(|| a.principal_id.cmp(&b.principal_id))
+        });
+        out
     }
 
     /// Authenticates an out-of-band enrolled principal using its bearer `principal_secret` and

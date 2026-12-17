@@ -1066,12 +1066,43 @@ public:
         QString method; QString decision; QString entryHash; QString detail;
     };
     struct ShellProfile { QString id; QString label; QString path; bool isDefault{false}; };
+    /// Safe public view of an enrolled principal (mirrors `EnrolledPrincipal` in rbac.rs).
+    /// Never carries secret material: no token hash, signing key, or bearer secret fields exist here.
+    struct RdePrincipalInfo {
+        QString principalId; QString actorId; QString role;
+        uint8_t tier{0}; bool revoked{false}; uint64_t createdEpochMs{0};
+        QString keyFingerprint;
+    };
+    struct RdePrincipalEnrollResult {
+        bool ok{false}; QString principalId; QString actorId; QString role;
+        uint8_t tier{0}; QString keyFingerprint;
+        /// One-time bearer secret returned exactly once by `rde_principal_enroll` (mirrors the
+        /// CLI `principal_secret` field). Callers must display it once and never persist or log it.
+        QString principalSecret;
+        uint64_t createdEpochMs{0}; bool revoked{false}; QString error;
+    };
+    struct RdePrincipalListResult {
+        bool ok{false}; QList<RdePrincipalInfo> principals; QString error;
+    };
+    struct RdePrincipalRevokeResult {
+        bool ok{false}; QString principalId; uint64_t revokedSessions{0}; QString error;
+    };
 
     bool rdeSessionOpen(const QString& actorId, const QString& role, uint8_t requestedTier,
                         const QString& label, bool requestShm, RdeSession& out, QString& err,
                         int timeoutMs = 10000, bool attachSlotToSelf = true);
     bool rdePrincipalAuth(const QString& principalSecret, const QString& label,
                           RdeSession& out, QString& err, int timeoutMs = 5000);
+    /// Enrolled-principal management (all Tier3-gated on the kernel; enroll additionally
+    /// requires a live Tier-3 HumanOperator session). The enroll result's `principalSecret`
+    /// is a one-time bearer secret: show it once, never persist or log it.
+    [[nodiscard]] RdePrincipalEnrollResult rdePrincipalEnroll(
+        const QString& actorId, const QString& role, uint8_t tier, int timeoutMs = 5000);
+    [[nodiscard]] RdePrincipalListResult rdePrincipalList(int timeoutMs = 5000);
+    [[nodiscard]] RdePrincipalRevokeResult rdePrincipalRevoke(
+        const QString& principalId,
+        const QString& reason = QStringLiteral("operator revocation"),
+        int timeoutMs = 5000);
     bool rdeSessionClose(const QString& sessionId, int timeoutMs = 5000);
     bool rdeSessionRevoke(const QString& sessionId, int timeoutMs = 5000);
     QList<RdeSession> rdeListSessions(int timeoutMs = 5000);

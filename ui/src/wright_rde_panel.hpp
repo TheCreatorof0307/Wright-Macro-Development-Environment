@@ -52,6 +52,9 @@ public:
     [[nodiscard]] int quorumRowCount() const;
     [[nodiscard]] int swarmDagRowCount() const;
     bool selectQuorumProposal(const QString& proposalId);
+    [[nodiscard]] int principalRowCount() const;
+    [[nodiscard]] QPushButton* enrollPrincipalButton() const { return enrollPrincipalBtn_; }
+    [[nodiscard]] QPushButton* revokePrincipalButton() const { return revokePrincipalBtn_; }
     [[nodiscard]] QPushButton* approveQuorumButton() const { return approveQuorumBtn_; }
     [[nodiscard]] QPushButton* vetoQuorumButton() const { return vetoQuorumBtn_; }
     [[nodiscard]] QPushButton* commitQuorumButton() const { return commitQuorumBtn_; }
@@ -64,6 +67,8 @@ public slots:
     void spawnNmiProposer();     // [Spawn NMI Proposer (T1)]
     void testEscalation();       // [Test Escalation] -> POLICY_BLOCKED
     void revokeSelected();       // [Revoke Selected]
+    void enrollPrincipal();      // [Enroll Principal] (T3 HumanOperator; one-time secret shown once)
+    void revokeSelectedPrincipal(); // [Revoke Principal] (T3, QMessageBox-confirmed)
     void approveSelectedQuorum(); // [Approve (T3)]
     void vetoSelectedQuorum();    // [Veto / Reject]
     void commitSelectedQuorum();  // [Commit Quorum]
@@ -83,6 +88,8 @@ private slots:
 private:
     void buildUi();
     void populateSessions();
+    void populatePrincipals();
+    [[nodiscard]] QString selectedPrincipalId() const;
     void populateSlots();
     void populateAudit();
     void populateSuperKernel(bool pollBus);
@@ -104,6 +111,9 @@ private:
     QTableWidget* slotsTable_{nullptr};
     QTableWidget* auditTable_{nullptr};
     QPushButton* revokeBtn_{nullptr};
+    QTableWidget* principalsTable_{nullptr};
+    QPushButton* enrollPrincipalBtn_{nullptr};
+    QPushButton* revokePrincipalBtn_{nullptr};
 
     // M23 4th Sub-Tab: Super Kernel & Swarm
     QLabel* superKernelSummaryLabel_{nullptr};
