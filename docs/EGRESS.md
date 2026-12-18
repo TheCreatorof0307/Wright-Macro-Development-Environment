@@ -1,28 +1,48 @@
 # Egress Inventory (docs/EGRESS.md)
 
-Status: **STUB — P0 identity slice (2026-12-18)**. The machine-generated
-inventory of every connect/provider call site is a P2 deliverable and is not
-claimed complete here.
+Status: **P0 hardening update (2026-12-18)**. This file records the outbound
+call-site families verified by repository source inspection. A fully
+machine-generated inventory and the offline acceptance suite
+(`scripts/offline_acceptance.sh`) remain a P2 deliverable and are not claimed
+complete here.
 
 ## Rules
 
 - Telemetry, analytics, update checks, and crash reporting: **none by default**.
-- Local control plane: Unix-domain socket (and sealed anonymous memfd SHM)
-  on loopback, RBAC-tier checked at dispatch; no external network.
-- Every outbound dial-out must be explicit and operator-configured, and must
-  be classified here as **default-off**, **on-demand**, or **loopback-only**
-  with its required RBAC tier and audit event before merge.
+- Local control plane: Unix-domain socket plus sealed anonymous memfd SHM
+  under the operator's runtime directory, with peer-credential checks; no
+  external network.
+- Every outbound dial-out must be explicit and operator-configured, and must be
+  classified here as **default-off**, **on-demand**, or **loopback-only** with
+  its required RBAC tier and audit event before merge.
 - Adding or changing a `connect`/provider call site requires updating this
-  file and the P2 offline acceptance suite (`scripts/offline_acceptance.sh`,
-  planned) that asserts zero non-loopback egress by default.
+  file. Do not add silent background egress.
+- The MCP bridge and autoconfig scripts do not open network sockets
+  themselves and never read, print, or log credentials or tokens.
 
-## Known call-site families (to be machine-inventoried in P2)
+## Verified call-site families
 
-| Surface | Classification | Required tier | Audit event | Notes |
+| Surface | Classification | Required authority / consent | Audit event | Notes |
 |---|---|---|---|---|
-| Operator-configured agent provider chat (`ui/src/wright_agent_chat_panel.cpp`, kernel provider/vault RPCs) | on-demand / default-off | Tier 2 unlock, Tier 3 credential changes | kernel RBAC/vault audit | HTTPS only after operator sends a chat request; credentials stay in the encrypted vault |
-| Mesh TLS 1.3 peering (`crates/wright-kerneld/src/pq_trust.rs`, `mesh_tls.rs`) | on-demand / explicit opt-in | Tier 3 commit | mesh/audit journal | Peer-configured; ML-DSA-65 + BLAKE3 pinning |
-| Local daemon control (UDS + sealed SHM, `ui/src/kernel_client.cpp`, `crates/wright-kerneld/src/main.rs`) | loopback-only | per RPC `required_tier_strict` | RBAC audit chain | No network; peer credentials checked |
+| Local daemon control (`crates/wright-kerneld/src/main.rs`, `ui/src/kernel_client.cpp`, `scripts/wright_mcp_server.py`) | loopback-only | per-RPC `required_tier_strict`; bridge mints scoped session from `0600` token file | kernel RBAC audit chain; MCP denials in `~/.local/state/wright-sde/mcp-policy-denials.jsonl` | UDS socket + sealed SHM; peer UID checked; no network |
+| Operator-configured agent provider chat (`ui/src/wright_agent_chat_panel.cpp`, `crates/wright-kerneld/src/agent_providers.rs`) | on-demand / default-off | Tier 2 chat unlock; Tier 3 credential changes; credentials stay in the encrypted vault | kernel vault/RBAC audit | Outbound HTTPS only after the operator sends a chat request; plain HTTP requires loopback; default base URLs are the selected provider's API endpoint or local Ollama/llama-server |
+| Mesh TLS 1.3 peering (`crates/wright-kerneld/src/pq_trust.rs`, `crates/wright-kerneld/src/mesh_tls.rs`) | on-demand / explicit opt-in | Tier 3 commit; peer-configured keys | mesh/audit journal | X25519MLKEM768 + ML-DSA-65 pinning; disabled in air-gapped state |
+| Kernel loopback service probes (`oss_live_fabric.rs`, `oss_telemetry_bridge.rs`, `oss_compute_mesh.rs`, `oss_tensa_immune.rs`, `oss_konektika_native.rs`, `registry.rs`) | loopback-only | per-RPC RBAC tier | kernel audit chain | Connect only to operator/runtime-configured loopback endpoints (telemetry bridge, NII services, BOUND registry); bounded connect timeouts |
+| Python session probes (`oss-session/wright_oss_*_probe.py`, `wright_oss_paradigm_bench.py`, `wright_oss_paradigm_demo.py`) | on-demand / loopback-only | operator invokes the script with an explicit host/port | script output / operator session | `urllib.request` calls target the validated loopback base URL supplied by the operator; no background calls |
+| MCP stdio bridge (`scripts/wright_mcp_server.py`) | loopback-only | scoped session (`readonly` default; `worker`/`elevated` opt-in); workspace allowlist; command policy | kernel audit chain + policy denial JSONL | Stdio JSON-RPC only; no direct network. `worker`/`elevated` can spawn local commands only via explicit tools; shell requires `WRIGHT_MCP_ALLOW_SHELL=1` and network/privileged/destructive commands are blocked. OS-level egress sandboxing for arbitrary allowed commands is not claimed |
+| MCP autoconfig (`scripts/wright_mcp_autoconfig.py`) | on-demand / explicit consent | interactive `y` or `--yes`; `--quiet`/default is plan-only | `~/.local/share/wright-sde/mcp-autoconfig.log` | Invokes installed agent CLIs (`opencode`, `claude`, `codex`, `gemini mcp ...`) locally; performs no direct network I/O |
+| Release build/sign/verify (`scripts/build_release.py`, `scripts/verify_release.py`, `scripts/reproducibility_check.py`) | offline | operator invocation | release artifacts / provenance | Local files and `wright-kerneld pq-sign`/`pq-verify`; no update check |
+| UI HTML preview (`ui/src/wright_surfaces.cpp`) | offline | none (air-gapped renderer) | blocked-reference count in surface | Strips active markup, event handlers, dangerous URIs and remote loads; QTextBrowser does not execute scripts |
+| Workspace backup/restore (`scripts/wright_backup.py`) | offline | operator invocation | archive manifest + per-file SHA-256 | Reads local files; optional OpenSSL encryption via local subprocess; no network |
 
-P0 adds no new dial-outs (release signing/verification CLI is offline and
-uses local files only).
+## Known gaps (not claimed solved)
+
+- `scripts/offline_acceptance.sh` does not exist yet; no automated network
+  namespace test currently asserts zero default egress across the whole UI.
+- A machine-generated call-site inventory is still pending. The table above is
+  maintained by inspection and should be regenerated/verified in CI.
+- Allowed shell/worker commands are governed by command policy, not an OS
+  network namespace or seccomp filter; defense in depth for spawned processes
+  is still future work.
+- Agent CLIs invoked by autoconfig may have their own update/network behavior
+  when run; Wright only invokes their local `mcp` subcommands after consent.

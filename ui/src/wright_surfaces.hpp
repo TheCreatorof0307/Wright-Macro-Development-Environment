@@ -283,6 +283,7 @@ public:
     [[nodiscard]] uint64_t blockedExternalCount() const { return preview_->blockedExternalRefs(); }
     [[nodiscard]] int domTagCount() const { return domTagCount_; }
     [[nodiscard]] QString securityPillText() const { return blockedPill_->text(); }
+    [[nodiscard]] QString renderedPlainText() const { return preview_->toPlainText(); }
 
     [[nodiscard]] bool isEditable() const override { return true; }
     [[nodiscard]] bool isDirty() const override { return dirty_; }

@@ -58,7 +58,11 @@ pub const HARD_EXCLUDED_EXACT_FILES: &[&str] = &[
 
 pub const HARD_EXCLUDED_SECRET_EXTS: &[&str] = &[".pem", ".key", ".p12", ".pfx"];
 
-/// Blocks unbounded system/home roots (`/`, `$HOME`, `/dev`, `/proc`, `/sys`, `/run`).
+/// Blocks unbounded or sensitive system/home roots: `/`, virtual filesystems
+/// (`/dev`, `/proc`, `/sys`, `/run` and descendants), top-level system roots
+/// (`/etc`, `/usr`, `/boot`, `/var`, `/root`, `/home`, `/tmp`, `/opt`, `/srv`,
+/// `/mnt`, `/media`), `$HOME` itself, and sensitive dotfiles subtrees under
+/// `$HOME` (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.config`, `.docker`).
 pub fn is_unbounded_workspace_root(canon: &Path) -> bool {
     if canon == Path::new("/") {
         return true;
@@ -70,17 +74,77 @@ pub fn is_unbounded_workspace_root(canon: &Path) -> bool {
         || canon == Path::new("/sys")
         || canon.starts_with("/sys/")
         || canon == Path::new("/run")
+        || canon.starts_with("/run/")
     {
         return true;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let home_p = PathBuf::from(home);
-        let canon_home = fs::canonicalize(&home_p).unwrap_or(home_p);
-        if canon == canon_home {
+    for top in [
+        "/etc", "/usr", "/boot", "/var", "/root", "/home", "/tmp",
+        "/opt", "/srv", "/mnt", "/media", "/bin", "/sbin", "/lib", "/lib64",
+    ] {
+        if canon == Path::new(top) {
             return true;
         }
     }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            let home_p = PathBuf::from(home);
+            let canon_home = fs::canonicalize(&home_p).unwrap_or(home_p);
+            if canon == canon_home {
+                return true;
+            }
+            for sub in [".ssh", ".gnupg", ".aws", ".kube", ".config", ".docker"] {
+                let candidate = canon_home.join(sub);
+                let canon_sub = fs::canonicalize(&candidate).unwrap_or(candidate);
+                if canon == canon_sub || canon.starts_with(&canon_sub) {
+                    return true;
+                }
+            }
+        }
+    }
     false
+}
+
+#[cfg(test)]
+mod unbounded_root_tests {
+    use super::is_unbounded_workspace_root;
+    use std::path::Path;
+
+    #[test]
+    fn blocks_unbounded_and_sensitive_roots() {
+        for p in [
+            "/", "/dev", "/dev/shm", "/proc", "/sys/fs", "/run/user/1000",
+            "/etc", "/usr", "/boot", "/var", "/root", "/home", "/tmp",
+            "/opt", "/srv", "/mnt", "/media",
+        ] {
+            assert!(is_unbounded_workspace_root(Path::new(p)), "expected unbounded: {p}");
+        }
+    }
+
+    #[test]
+    fn allows_bounded_child_workspaces() {
+        for p in [
+            "/home/someone/projects/app",
+            "/tmp/opencode/workspace-1",
+            "/mnt/kira1/build/project",
+            "/var/tmp/workspace-a",
+        ] {
+            assert!(!is_unbounded_workspace_root(Path::new(p)), "expected bounded: {p}");
+        }
+    }
+
+    #[test]
+    fn blocks_home_and_sensitive_home_subtrees() {
+        let Ok(home) = std::env::var("HOME") else { return };
+        if home.trim().is_empty() {
+            return;
+        }
+        assert!(is_unbounded_workspace_root(Path::new(&home)));
+        assert!(is_unbounded_workspace_root(&Path::new(&home).join(".ssh")));
+        assert!(is_unbounded_workspace_root(&Path::new(&home).join(".ssh/keys")));
+        assert!(is_unbounded_workspace_root(&Path::new(&home).join(".aws/credentials-store")));
+        assert!(!is_unbounded_workspace_root(&Path::new(&home).join("projects/example")));
+    }
 }
 
 pub fn is_hard_excluded_dir_name(name: &str) -> bool {

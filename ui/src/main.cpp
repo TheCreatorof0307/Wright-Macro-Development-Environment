@@ -8286,7 +8286,10 @@ int runUniversalSurfacesGate(const QString& socketPath) {
         "<!DOCTYPE html><html><body>"
         "<h2>Wright Air-Gapped Preview</h2>"
         "<p>Local HTML DOM sanitized without Chromium.</p>"
-        "<img src=\"https://127.0.0.1:9/leak.png\" alt=\"blocked\"/>"
+        "<script>document.body.textContent='PWNED_SCRIPT';</script>"
+        "<a href=\"javascript:alert(1)\" onclick=\"alert(2)\">unsafe link</a>"
+        "<iframe src=\"https://127.0.0.1:9/frame\"></iframe>"
+        "<img src=\"https://127.0.0.1:9/leak.png\" onerror=\"alert(3)\" alt=\"blocked\"/>"
         "</body></html>\n");
 
     writeM17File(sb.root / "docs" / "brief.pdf", buildValidTwoPagePdf());
@@ -8539,6 +8542,15 @@ int runUniversalSurfacesGate(const QString& socketPath) {
         std::cerr << "FAIL F12-Html: Air-gapped external blocker did not increment ("
                   << (htmlSurf ? htmlSurf->blockedExternalCount() : 0) << ")\n";
         return 1;
+    }
+    {
+        const QString rendered = htmlSurf->renderedPlainText();
+        if (rendered.contains(QStringLiteral("PWNED_SCRIPT")) ||
+            rendered.contains(QStringLiteral("alert(")) ||
+            !rendered.contains(QStringLiteral("Wright Air-Gapped Preview"))) {
+            std::cerr << "FAIL F12-Html: active script/event markup survived sanitization\n";
+            return 1;
+        }
     }
 
     if (!mustOpen(QStringLiteral("docs/brief.pdf"), false)) return 1;
@@ -12598,8 +12610,10 @@ int main(int argc, char** argv) {
         return rc;
     }
 
-    // Auto-attach the Wright Super-Agent MCP bridge to any MCP-capable agent
-    // CLI present in this environment (OpenCode, Claude Code, Codex, Gemini).
+    // Offer the Wright Super-Agent MCP bridge plan to local MCP-capable agent
+    // CLIs (OpenCode, Claude Code, Codex, Gemini). The autoconfig script is
+    // consent-gated: `--quiet` is plan-only (logs consent-required, mutates
+    // nothing); registration requires an interactive `y` or explicit `--yes`.
     // Runs only on normal operator UI launch; never during smoke/captures.
     if (!qEnvironmentVariableIsSet("WRIGHT_DISABLE_MCP_AUTOCONFIG")) {
         const QString scriptPath = QStringLiteral(WRIGHT_SOURCE_DIR "/scripts/wright_mcp_autoconfig.py");

@@ -1234,20 +1234,106 @@ void HtmlSurface::renderHtml() {
     domTagCount_ = tags;
     domSummaryLbl_->setText(QStringLiteral("%1 DOM tags").arg(domTagCount_));
 
-    // Strip active script/iframe tags (air-gapped static sandbox: never execute JS)
-    static const QRegularExpression scriptRe(
-        QStringLiteral("<script\\b[^>]*>.*?</script>"),
-        QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
-    static const QRegularExpression iframeRe(
-        QStringLiteral("<iframe\\b[^>]*>.*?</iframe>"),
-        QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
-    if (scriptRe.match(html).hasMatch()) {
-        preview_->recordBlockedExternalRef(QUrl(QStringLiteral("blocked://script-tag")));
-        html.remove(scriptRe);
+    // Air-gapped static sandbox sanitizer (allowlist-oriented, fail closed):
+    // remove active/remote-capable elements, event handlers, dangerous URI
+    // schemes, remote src/href values, CSS url()/@import loads, and form
+    // controls before QTextDocument parses the markup. QTextBrowser does not
+    // execute scripts, but stripping active markup keeps the preview inert
+    // even if the rendered HTML is copied or opened elsewhere.
+    auto recordBlocked = [this](const QString& kind) {
+        preview_->recordBlockedExternalRef(QUrl(QStringLiteral("blocked://") + kind));
+    };
+    auto stripMatches = [&recordBlocked](QString& text, const QRegularExpression& re, const QString& kind) {
+        QString out;
+        int last = 0;
+        int removed = 0;
+        auto it = re.globalMatch(text);
+        while (it.hasNext()) {
+            const auto m = it.next();
+            out += text.mid(last, m.capturedStart() - last);
+            last = m.capturedEnd();
+            ++removed;
+        }
+        if (removed > 0) {
+            out += text.mid(last);
+            text = out;
+            for (int i = 0; i < removed; ++i) recordBlocked(kind);
+        }
+    };
+
+    static const auto pairedDangerousTags = [] {
+        std::vector<std::pair<QString, QRegularExpression>> res;
+        for (const char* tag : {"script", "iframe", "object", "embed", "applet",
+                                "frameset", "svg", "style"}) {
+            const QString t = QString::fromLatin1(tag);
+            res.emplace_back(t, QRegularExpression(
+                QStringLiteral("<\\s*%1\\b[^>]*>.*?</\\s*%1\\s*>").arg(t),
+                QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption));
+        }
+        return res;
+    }();
+    for (const auto& [tag, re] : pairedDangerousTags) {
+        stripMatches(html, re, tag == QStringLiteral("script") ? QStringLiteral("script-tag")
+                                                               : (tag == QStringLiteral("iframe") ? QStringLiteral("iframe-tag")
+                                                                                                 : QStringLiteral("active-tag")));
     }
-    if (iframeRe.match(html).hasMatch()) {
-        preview_->recordBlockedExternalRef(QUrl(QStringLiteral("blocked://iframe-tag")));
-        html.remove(iframeRe);
+    static const QRegularExpression voidActiveTagRe(
+        QStringLiteral("<\\s*(?:meta|link|base|frame|input|button|textarea|select|option)\\b[^>]*/?>"),
+        QRegularExpression::CaseInsensitiveOption);
+    stripMatches(html, voidActiveTagRe, QStringLiteral("active-tag"));
+    static const QRegularExpression leftoverActiveTagRe(
+        QStringLiteral("<\\s*/?\\s*(?:script|iframe|object|embed|applet|frame|frameset|svg|style)\\b[^>]*>"),
+        QRegularExpression::CaseInsensitiveOption);
+    stripMatches(html, leftoverActiveTagRe, QStringLiteral("active-tag"));
+    static const QRegularExpression eventHandlerRe(
+        QStringLiteral("\\s+on[a-z][a-z0-9_-]*\\s*=\\s*(?:\"[^\"]*\"|'[^']*'|[^\\s>]+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    stripMatches(html, eventHandlerRe, QStringLiteral("event-handler"));
+    static const QRegularExpression unsafeStyleAttrRe(
+        QStringLiteral("\\s+style\\s*=\\s*(?:\"[^\"]*(?:url\\s*\\(|expression\\s*\\(|@import)[^\"]*\"|'[^']*(?:url\\s*\\(|expression\\s*\\(|@import)[^']*')"),
+        QRegularExpression::CaseInsensitiveOption);
+    stripMatches(html, unsafeStyleAttrRe, QStringLiteral("style-load"));
+
+    static const QRegularExpression uriAttrRe(
+        QStringLiteral("\\b(href|src|action|formaction|xlink:href|poster|data|background|srcset)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))"),
+        QRegularExpression::CaseInsensitiveOption);
+    struct RemovalSpan {
+        int start;
+        int len;
+        QString kind;
+    };
+    std::vector<RemovalSpan> uriRemovals;
+    {
+        auto it = uriAttrRe.globalMatch(html);
+        while (it.hasNext()) {
+            const auto m = it.next();
+            QString value = m.captured(2);
+            if (value.isEmpty()) value = m.captured(3);
+            if (value.isEmpty()) value = m.captured(4);
+            const QString trimmed = value.trimmed().toLower();
+            const bool dangerous =
+                trimmed.startsWith(QStringLiteral("javascript:")) ||
+                trimmed.startsWith(QStringLiteral("vbscript:")) ||
+                trimmed.startsWith(QStringLiteral("data:")) ||
+                trimmed.startsWith(QStringLiteral("file:")) ||
+                trimmed.startsWith(QStringLiteral("http:")) ||
+                trimmed.startsWith(QStringLiteral("https:")) ||
+                trimmed.startsWith(QStringLiteral("ftp:")) ||
+                trimmed.startsWith(QStringLiteral("ws:")) ||
+                trimmed.startsWith(QStringLiteral("wss:")) ||
+                trimmed.startsWith(QStringLiteral("//")) ||
+                trimmed.startsWith(QStringLiteral("mailto:"));
+            if (dangerous) {
+                uriRemovals.push_back({static_cast<int>(m.capturedStart()), static_cast<int>(m.capturedLength()),
+                                       QStringLiteral("uri-attr")});
+            }
+        }
+    }
+    std::sort(uriRemovals.begin(), uriRemovals.end(),
+              [](const RemovalSpan& a, const RemovalSpan& b) { return a.start > b.start; });
+    for (const auto& span : uriRemovals) {
+        html.remove(span.start, span.len);
+        recordBlocked(span.kind);
     }
 
     preview_->setHtml(html);

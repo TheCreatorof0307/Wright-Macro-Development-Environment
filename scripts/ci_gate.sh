@@ -5,6 +5,9 @@
 # Stages (full mode):
 #   version      VERSION == workspace Cargo.toml == crate Cargo.toml == CMake
 #                + scripts/version_stage.py selftest (all four sources)
+#   safety       python3 -m unittest discover -s tests/safety -v
+#                (MCP bridge profiles/allowlist/redaction/denial log, autoconfig
+#                 consent + hash pinning, backup/verify/restore)
 #   rust-tests   cargo test --workspace -j 2   (no automatic retry)
 #   clippy       cargo clippy --workspace --all-targets -j 2
 #                (warnings are fatal only if the repo defines a clippy policy)
@@ -12,8 +15,8 @@
 #   dogfood      wright-kerneld --ci-run <workspace>, if the .wright/ci.json
 #                spec is runnable in this environment
 #
-# --fast runs only the version stage and the Rust test suite (the longest
-# stages - clippy, Qt UI smoke and the dogfood DAG - are skipped).
+# --fast runs the version, safety, and Rust test stages (the longest stages -
+# clippy, Qt UI smoke and the dogfood DAG - are skipped).
 #
 # Receipts: ~/.local/share/wright-sde/ci_receipts/<UTC>.log (verbatim) and
 #           ~/.local/share/wright-sde/ci_receipts/<UTC>.json (summary).
@@ -35,7 +38,7 @@ usage() {
     cat <<'EOF'
 usage: scripts/ci_gate.sh [--fast] [--online] [--no-retry]
 
-  --fast      run version + Rust tests only (skip clippy, Qt UI smoke, dogfood)
+  --fast      run version + safety tests + Rust tests only (skip clippy, Qt UI smoke, dogfood)
   --online    allow cargo network access (default: offline gate)
   --no-retry  never retry a failed cargo test run (default; kept for compatibility)
 
@@ -210,6 +213,30 @@ rust_deps_missing() {
         fi
     done
     printf '%s' "$missing"
+}
+
+# -----------------------------------------------------------------------------
+# Stage: safety regression suite (offline, stdlib-only Python)
+# -----------------------------------------------------------------------------
+stage_safety() {
+    local start=$SECONDS
+    banner "STAGE safety: python3 -m unittest discover -s tests/safety -v"
+    if [[ ! -d "$ROOT/tests/safety" ]]; then
+        say "SKIP safety (tests/safety not present)"
+        add_stage safety SKIP null "$((SECONDS - start))" "tests/safety directory missing"
+        return
+    fi
+    run_logged 300 python3 -m unittest discover -s tests/safety -v
+    local rc=$RC
+    if ((rc == 0)); then
+        local ran
+        ran="$(grep -E '^Ran [0-9]+ tests?' "$LOG" | tail -n1 || true)"
+        say "PASS safety (${ran:-tests passed})"
+        add_stage safety PASS 0 "$((SECONDS - start))" "${ran:-tests passed}"
+    else
+        say "FAIL safety (exit $rc)"
+        add_stage safety FAIL "$rc" "$((SECONDS - start))" "safety unittest suite failed"
+    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -460,6 +487,7 @@ stage_dogfood() {
 # Run
 # -----------------------------------------------------------------------------
 stage_version
+stage_safety
 stage_tests
 stage_clippy
 stage_smoke

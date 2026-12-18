@@ -6,13 +6,15 @@
 
 <p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0</p>
 
-Wright Macro Development Environment (MDE) v4.1.0 is the sovereign
-development, operations and cognition environment of the Mallard Company
-stack. It is not an editor with plugins bolted on: it is a governed system
-in which a long-running Rust daemon (`wright-kerneld`) owns policy and
-state, a Qt6 operator surface (`wright-ui`) renders it, and a Python
-toolbox performs field work - all behind one audit model. Everything it
-does is recorded; nothing it does is silently best-effort.
+Wright Macro Development Environment (MDE) v4.1.0 is a local-first
+development, operations and cognition environment: a long-running Rust
+daemon (`wright-kerneld`) owns policy and state, a Qt6 operator surface
+(`wright-ui`) renders it, and a Python toolbox performs field work - all
+behind one policy and audit model. The daemon's control plane is a local
+Unix-domain socket with peer-credential checks; mutating RPCs are
+policy-checked, tier-gated and appended to a local keyed audit chain.
+`docs/EGRESS.md` inventories outbound paths; telemetry, analytics, update
+checks and crash reporting are off by default.
 
 Verified inventory (2026-12-18): the daemon is 75 Rust modules
 (~143,300 code lines) plus native C shims; the operator UI is ~82,100
@@ -395,28 +397,33 @@ approval. The GUI resolves `opencode` from `PATH` first and falls back to
 the user install at `~/.opencode/bin/opencode`, prepending its directory
 to the child process `PATH` so systemd-launched desktop sessions work.
 
-### Wright Super-Agent MCP bridge (auto-attach to local agents)
+### Wright Super-Agent MCP bridge (consent-gated local agent attach)
 
-Wright automatically turns any MCP-capable agent in the environment into a
-Wright Super Agent by attaching its full local tool surface over stdio MCP:
+Wright exposes its local tool surface to MCP-capable agents over stdio:
 
 - `scripts/wright_mcp_server.py` — stdlib-only MCP server exposing **284 tools**:
-  all 271 allowlisted Wright kernel RPCs (workspace confinement/CRUD,
+  all 270 allowlisted Wright kernel RPCs (workspace confinement/CRUD,
   AST/semantic graph, VCS/Git, terminal/job supervisor, debugger, CI/CD,
   artifacts, policy, compliance, agent/swarm/quorum/RDE flows, hierarchical
   Mega-Swarm delegation, Creative NLE, CAD 3D, Frontier assurance and
-  telemetry) as `wright_<method>` tools, plus
-  ergonomic aliases (`wright_set_workspace`, `wright_read_file`,
-  `wright_write_file`, `wright_update_file`, `wright_search_workspace`,
-  `wright_run_command`, `wright_health`, `wright_rpc`,
-  `wright_list_rpc_methods`, `wright_super_agent_guide`) and MCP server
-  instructions that teach agents the local workflow.
+  telemetry) as `wright_<method>` tools, plus 14 ergonomic tools
+  (`wright_set_workspace`, `wright_read_file`, `wright_write_file`,
+  `wright_update_file`, `wright_search_workspace`, `wright_run_command`,
+  `wright_health`, `wright_rpc`, `wright_bridge_status`,
+  `wright_list_rpc_methods`, `wright_super_agent_guide`, and aliases) and
+  MCP server instructions that teach agents the local workflow.
 - `scripts/wright_mcp_autoconfig.py` — detects installed agent CLIs and
-  registers the bridge through each agent's own CLI (OpenCode `mcp add
-  --global`, Claude Code, Codex, Gemini); the Wright UI runs it automatically
-  on normal launch. The local OpenCode harness is verified attached:
+  **only with explicit consent** registers the bridge through each agent's
+  own CLI (OpenCode `mcp add --global`, Claude Code, Codex, Gemini). Without
+  `--yes` or an interactive `y`, it prints/logs the plan and changes nothing.
+  The Wright UI invokes it in plan-only (`--quiet`) mode on normal launch and
+  never mutates agent configuration silently. Registration records the server
+  script path, its SHA-256, the command and the default `readonly` profile in
+  `~/.local/share/wright-sde/mcp-autoconfig.json` (`0600`);
+  `python3 scripts/wright_mcp_autoconfig.py --check` reports hash drift and
+  current attachment state. The local OpenCode harness is verified attached:
   `✓ wright-super-agent connected` (`opencode mcp list`), and the MCP
-  namespace is live in-session with 277 tools.
+  namespace is live in-session with 284 tools.
 - **Hierarchical Mega-Swarm delegation:** `mega_swarm_create` (bounded run
   with `max_depth` and `max_workers`), `mega_swarm_delegate` (recursive
   subtask creation with role, mission, disjoint `file_scope`, dependencies),
@@ -424,12 +431,43 @@ Wright Super Agent by attaching its full local tool surface over stdio MCP:
   `mega_swarm_list`, and `mega_swarm_cancel`. A Frontier Agent creates and
   delegates; delegates can delegate further subagents up to the run depth and
   worker ceilings; completed children bubble their parent task back to
-  `PENDING` for synthesis; claims are deterministic (shallowest ready task
-  first) and every transition is audited.
-- Security: the server reads `<socket>.token` in memory only (0600, own UID,
-  never logged or returned), omits credential-vault/principal/kill-switch/test
-  RPCs from its allowlist, and all calls remain subject to kernel RBAC,
-  workspace confinement, premise gates, and local audit journaling.
+  `PENDING` for synthesis; claims are deterministic (depth-first nested
+  branches, task-id tie-break) and every transition is audited.
+- **Security posture (hardened):**
+  - `WRIGHT_MCP_PROFILE` selects the least-privilege session the bridge mints:
+    `readonly` (default; `ReadOnlyObserver`, Tier 0), `worker` (`VerifierNode`,
+    Tier 2), or `elevated` (`HumanOperator`, Tier 3). Invalid profiles fail
+    closed at startup.
+  - The bridge never sends the bootstrap operator token on RPCs. It reads
+    `<socket>.token` in memory (regular file, own UID, `0600`), exchanges it
+    for a scoped revocable kernel session via `rde_session_open`, then
+    discards it; `rde_session_open` is not in the tool allowlist. Alternatively
+    set `WRIGHT_MCP_TOKEN_FILE` to a pre-minted `0600` session token file.
+  - The default `readonly` profile gates even generic `wright_rpc` to **115
+    read-only inspection methods** (kernel RBAC remains the final authority
+    for every profile).
+  - Workspace roots are confined to the startup workspace plus explicit
+    `WRIGHT_MCP_WORKSPACE_ALLOWLIST` entries; unbounded/system/sensitive
+    roots (`/`, `/proc`, `/sys`, `$HOME`, `~/.ssh`, `~/.gnupg`, `~/.aws`,
+    `~/.kube`, `~/.docker`, top-level system directories) are rejected in the
+    bridge and in the kernel `workspace_scan` check. When the bridge starts
+    outside a bounded workspace, `wright_set_workspace` must select an
+    allowlisted directory before workspace tools run.
+  - Command policy rejects destructive, privileged, network, and shell-wrapper
+    executables and force-push; shell execution is off unless
+    `WRIGHT_MCP_ALLOW_SHELL=1` is explicitly set.
+  - File, search, graph, artifact, and event outputs carry a
+    `content_trust: "untrusted-workspace-data"` provenance marker. Tokens and
+    secret-like values are redacted from responses and denial logs. Policy
+    denials append redacted JSONL receipts to
+    `~/.local/state/wright-sde/mcp-policy-denials.jsonl` (override with
+    `WRIGHT_MCP_DENIAL_LOG`).
+  - Credential-vault, principal-enrollment, kill-switch and test RPCs are
+    excluded from the allowlist; all calls remain subject to kernel RBAC,
+    workspace confinement, premise gates and the local audit journal.
+  - `tests/safety/` contains the regression suite (`test_mcp_bridge_security`,
+    `test_autoconfig_consent`, `test_backup`); run with
+    `python3 -m unittest discover -s tests/safety -v`.
 
 ### Workspace and isolated-kernel provisioning
 
@@ -489,8 +527,9 @@ Daemon flags (no subcommand): `--index-only`, `--reindex`, `--once`,
 Atelier rail and dockable BSP workspace:
 
 - **Workspace:** Explorer, AST Symbols, Search, Git, Debug, editor surfaces
-  (code, Markdown, HTML sandbox, PDF, Image, SVG, JSON/TOML/CSV data,
-  ELF64 binary, 3D mesh), terminal/PTY, inspector, system probe.
+  (code, Markdown, sanitized offline HTML sandbox, PDF, Image, SVG,
+  JSON/TOML/CSV data, ELF64 binary, 3D mesh), terminal/PTY, inspector,
+  system probe.
 - **Delivery:** CI/CD pipeline studio, sealed Artifacts plane, Policy-as-Data
   overrides, Tools capability inventory, OSS mission deck.
 - **Windows:** OpenCode (ACP), Creative Studio, 3D CAD Studio, Frontier
@@ -552,17 +591,60 @@ entries), `smoke_nested_wayland.sh`, `verify_oss_session.sh`, plus
 
 ## Security model
 
-- **Post-quantum by default:** ML-DSA-65 signatures and X25519MLKEM768 key
-  exchange on the wire; BLAKE3 for content addressing and chain hashes.
+- **Scoped cryptography:** ML-DSA-65 detached signatures for release artifacts
+  and audit checkpoints, X25519MLKEM768 + ML-DSA-65 on opt-in mesh TLS 1.3
+  peering, and BLAKE3 for content addressing and chain hashes. This is not a
+  claim that every subsystem or stored file is post-quantum encrypted.
 - **Fail-closed gates:** the sovereignty gate and preflight audit reject
-  before work starts; secret-bearing data is blocked at the feeder.
-- **Audit trail:** hash-chained event history; no cloud telemetry.
-- **Least privilege at the boundary:** local sockets under the
-  operator's runtime directory, peer-credential checks on control
-  planes, capability masks on VM payloads.
+  before work starts; secret-bearing data is blocked at the workspace feeder;
+  workspace roots must be bounded (home/system roots and sensitive
+  dot-directories are rejected).
+- **Audit trail:** keyed hash-chained audit journal with local witness and
+  rollback detection; no cloud telemetry, analytics, update checks or crash
+  reporting by default (`docs/EGRESS.md`).
+- **Least privilege at the boundary:** local Unix-domain sockets under the
+  operator's runtime directory, peer-credential checks on control planes,
+  `0600` token files, encrypted credential vault, capability masks on VM
+  payloads.
 - **Tiered authority:** RBAC actor roles map onto four capability tiers;
-  unauthenticated requests are denied by default, and every allow/deny is
-  appended to the keyed audit chain.
+  unauthenticated requests are denied by default, and allow/deny decisions
+  are appended to the keyed audit chain. `docs/RBAC-MATRIX.md` lists the
+  local role matrix, tool-tier examples, MCP bridge profiles, and the
+  hosted account controls that are planned but not yet implemented.
+- **Agent surface:** the MCP bridge defaults to a `readonly` profile, mints
+  scoped sessions instead of using the bootstrap token, restricts executable
+  commands, confines workspace roots, marks workspace content as untrusted
+  data, and logs policy denials. Consent is required before autoconfig edits
+  any agent CLI configuration.
+- **Rich content:** the HTML preview surface strips active elements
+  (`script`, `iframe`, `object`, `embed`, `svg`, `style`, form controls),
+  event-handler attributes, dangerous URI schemes (`javascript:`, `data:`,
+  `file:`, remote `http(s):`) and CSS `url()`/`@import` loads before
+  rendering in an air-gapped `QTextBrowser`.
+
+### Backup, verify, and restore
+
+`scripts/wright_backup.py` is a stdlib-only whole-workspace data-safety
+utility:
+
+```bash
+python3 scripts/wright_backup.py create  --workspace ~/project --out /path/backup.tar.gz
+python3 scripts/wright_backup.py verify  --archive /path/backup.tar.gz
+python3 scripts/wright_backup.py restore --archive /path/backup.tar.gz --into /empty/restore-target
+```
+
+- Writes an integrity-manifested archive with per-file SHA-256 hashes and a
+  format version (`wright-workspace-backup/v1`).
+- Uses SQLite's online backup API for consistent `.db`/`.sqlite` snapshots
+  (never raw copies of live WAL/SHM files).
+- Excludes secret-bearing paths (`.env*`, `.secrets*`, credentials, keys,
+  token files, `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker` stores), VCS/cache
+  directories, symlinks and non-regular files by default.
+- Optional client-side encryption with OpenSSL AES-256-CBC/PBKDF2 via
+  `--passphrase-env VAR` (no passphrase on the command line; never stored).
+- `verify` checks the manifest, every file hash and archive safety; `restore`
+  refuses a non-empty target and publishes only after full verification.
+- Safety regression tests live in `tests/safety/test_backup.py`.
 
 ## System dependencies
 
@@ -654,7 +736,7 @@ ML-DSA-65 signatures via `wright-kerneld pq-sign`. `scripts/verify_release.py
 crates/wright-kerneld/   Rust daemon (75 modules, module map above)
 ui/                      Qt6 C++20 operator interface (studios + Frontier panel)
 oss-session/             Python session tools + pytest suites + launchers
-scripts/                 CI gate, release build/signing, MCP Super-Agent bridge + autoconfig
+scripts/                 CI gate, release build/signing, MCP bridge/autoconfig, backup/restore
 assets/                  Brand marks, backdrops, fonts, screenshots
 contracts/               C ABI contracts (crypto, MILS, DDIL/MAIA, audit, CDDRM)
 docs/                    Frontier docs, catastrophe program, Atelier Motion Film
