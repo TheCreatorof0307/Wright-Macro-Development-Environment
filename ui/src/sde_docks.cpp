@@ -982,6 +982,9 @@ void WorkspacePanel::lockColumnGeometry() {
     treeView_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     treeView_->header()->setSectionResizeMode(1, QHeaderView::Fixed);
     treeView_->setColumnWidth(1, 56);
+    // Keep the Name column readable: with Kind fixed at 56 px a narrower
+    // explorer leaves Name collapsed below 140 px.
+    treeView_->setMinimumWidth(240);
 }
 
 void WorkspacePanel::setWorkspaceRoot(const QString& root) {
