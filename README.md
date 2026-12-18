@@ -342,6 +342,14 @@ daemon (`lib.rs` declares them all).
 - **Drag and drop:** files or folders dropped on the main window or the CAD
   Studio import directly - mesh formats and mesh asset directories into the
   active CAD document, everything else into the editor viewport.
+- **World physics (`simulate`):** deterministic fixed-timestep integration
+  (semi-implicit Euler, the same force -> velocity -> contact -> position
+  order Manta uses) with gravity levels (`earth`, `moon`, `mars`,
+  `jupiter`, `zero`, or a custom mm/s^2 vector), an optional ground plane
+  with restitution and friction, and mass derived from mesh volume x
+  density. The op returns an `op_report` receipt (contacts, energy drift,
+  max energy gain, max speed) and fails closed if any step adds energy
+  beyond the ground-penetration correction budget.
 - **Efficiency & world envelope:** up to 512 bodies, 200,000 triangles,
   300,000 vertices, 2 MB document manifests, and 128-instance patterns per
   document; exports merge selected bodies in one linear pass; CAD Studio

@@ -2794,17 +2794,206 @@ fn apply_world_plan_json(
     Ok(added)
 }
 
+// ============================================================================
+// Deterministic world simulation (translation-only rigid bodies)
+// ============================================================================
+
+const MAX_SIM_STEPS: u32 = 100_000;
+const MAX_SIM_DT_MS: u32 = 1000;
+const DEFAULT_DENSITY_KG_M3: f64 = 1000.0;
+const MAX_GRAVITY_MM_S2: f64 = 1_000_000.0;
+
+/// Gravity presets in mm/s^2 along -Z (1 g = 9810 mm/s^2).
+fn gravity_preset(name: &str) -> Option<f64> {
+    match name {
+        "zero" => Some(0.0),
+        "moon" => Some(1620.0),
+        "mars" => Some(3720.0),
+        "earth" => Some(9810.0),
+        "jupiter" => Some(24790.0),
+        _ => None,
+    }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+struct SimBody {
+    mesh: CadMesh,
+    mass_kg: f64,
+    base_pos: [f64; 3],
+    pos: [f64; 3],
+    vel: [f64; 3],
+    bounds_min: [f64; 3],
+}
+
+fn sim_energy(body: &SimBody, gravity: [f64; 3]) -> f64 {
+    0.5 * body.mass_kg * dot3(body.vel, body.vel)
+        - body.mass_kg * dot3(gravity, body.pos)
+}
+
+/// Integrates every body with semi-implicit Euler (the same force -> velocity
+/// -> contact -> position order Manta uses), bakes the final translation into
+/// the body meshes, and returns a JSON report.
+#[allow(clippy::too_many_arguments)]
+fn simulate_bodies(
+    root: &Path,
+    doc: &mut CadDocument,
+    gravity: [f64; 3],
+    dt_ms: u32,
+    steps: u32,
+    ground_z: Option<f64>,
+    restitution: f64,
+    friction: f64,
+    density_kg_m3: f64,
+) -> Result<String, CadError> {
+    if doc.bodies.is_empty() {
+        return Err(CadError::new(
+            "INVALID_ARGUMENT",
+            "simulate requires at least one body",
+        ));
+    }
+    let dt = f64::from(dt_ms) / 1000.0;
+    let mut sim: Vec<SimBody> = Vec::with_capacity(doc.bodies.len());
+    for body in &doc.bodies {
+        let mesh = load_mesh(root, &body.mesh_hash)?;
+        let volume_mm3 = mesh.volume();
+        if !volume_mm3.is_finite() || volume_mm3 <= 0.0 {
+            return Err(CadError::new(
+                "INVALID_ARGUMENT",
+                format!("body '{}' has no computable volume for simulation", body.body_id),
+            ));
+        }
+        let mass_kg = (density_kg_m3 * volume_mm3 / 1.0e9).max(1.0e-12);
+        let pos = mesh
+            .centroid()
+            .ok_or_else(|| CadError::new("INVALID_ARGUMENT", "body mesh has no centroid"))?;
+        let bounds = mesh
+            .bounds()
+            .ok_or_else(|| CadError::new("INVALID_ARGUMENT", "body mesh has no bounds"))?;
+        sim.push(SimBody {
+            mesh,
+            mass_kg,
+            base_pos: pos,
+            pos,
+            vel: [0.0; 3],
+            bounds_min: bounds.min,
+        });
+    }
+    let energy_initial: f64 = sim.iter().map(|b| sim_energy(b, gravity)).sum();
+    let mut correction_budget: f64 = 0.0;
+    let mut contacts: u64 = 0;
+    let mut max_drift_rel: f64 = 0.0;
+    let mut max_gain_rel: f64 = 0.0;
+    let mut prev_energy: f64 = energy_initial;
+    let mut max_speed: f64 = 0.0;
+    for _ in 0..steps {
+        for body in &mut sim {
+            for k in 0..3 {
+                body.vel[k] += gravity[k] * dt;
+            }
+            for k in 0..3 {
+                body.pos[k] += body.vel[k] * dt;
+            }
+            if let Some(ground) = ground_z {
+                let min_z = body.bounds_min[2] + (body.pos[2] - body.base_pos[2]);
+                if min_z < ground && body.vel[2] < 0.0 {
+                    let push = ground - min_z;
+                    body.pos[2] += push;
+                    body.vel[2] = -body.vel[2] * restitution;
+                    let keep = (1.0 - friction).clamp(0.0, 1.0);
+                    body.vel[0] *= keep;
+                    body.vel[1] *= keep;
+                    correction_budget += body.mass_kg * gravity[2].abs() * push;
+                    contacts += 1;
+                }
+            }
+        }
+        let energy: f64 = sim.iter().map(|b| sim_energy(b, gravity)).sum();
+        let denom = energy_initial.abs().max(1.0);
+        max_drift_rel = max_drift_rel.max(((energy - energy_initial) / denom).abs());
+        let gain = energy - prev_energy;
+        if gain > 0.0 {
+            max_gain_rel = max_gain_rel.max(gain / prev_energy.abs().max(1.0));
+        }
+        prev_energy = energy;
+        // Invariant: only ground penetration corrections may add energy;
+        // restitution <= 1 and friction >= 0 can only remove it.
+        if !energy.is_finite()
+            || energy > energy_initial + correction_budget + denom * 1.0e-9
+        {
+            return Err(CadError::new(
+                "INTEGRITY_ERROR",
+                format!(
+                    "simulation violated the energy invariant (energy={energy}, initial={energy_initial}, correction_budget={correction_budget})"
+                ),
+            ));
+        }
+        for body in &sim {
+            if !body.pos.iter().all(|v| v.is_finite())
+                || !body.vel.iter().all(|v| v.is_finite())
+            {
+                return Err(CadError::new(
+                    "INTEGRITY_ERROR",
+                    "simulation produced a non-finite state",
+                ));
+            }
+            max_speed = max_speed.max(dot3(body.vel, body.vel).sqrt());
+        }
+    }
+    let energy_final: f64 = sim.iter().map(|b| sim_energy(b, gravity)).sum();
+    let mut moved = 0usize;
+    for (body, state) in doc.bodies.iter_mut().zip(sim.iter()) {
+        let delta = [
+            state.pos[0] - state.base_pos[0],
+            state.pos[1] - state.base_pos[1],
+            state.pos[2] - state.base_pos[2],
+        ];
+        if delta == [0.0, 0.0, 0.0] {
+            continue;
+        }
+        let mat = Mat4::translate(delta[0], delta[1], delta[2]);
+        let mesh = state.mesh.transformed(&mat)?;
+        let hash = store_mesh(root, &mesh)?;
+        body.mesh_hash = hash;
+        body.vertex_count = mesh.vertex_count() as u32;
+        body.triangle_count = mesh.triangle_count() as u32;
+        body.validate("simulate")?;
+        moved += 1;
+    }
+    Ok(format!(
+        "{{\"steps\":{steps},\"dt_ms\":{dt_ms},\"gravity_mm_s2\":[{},{},{}],\"bodies\":{},\"moved_bodies\":{moved},\"contacts\":{contacts},\"energy_initial\":{energy_initial},\"energy_final\":{energy_final},\"max_energy_drift_rel\":{max_drift_rel},\"max_energy_gain_rel\":{max_gain_rel},\"max_speed_mm_s\":{max_speed}}}",
+        gravity[0],
+        gravity[1],
+        gravity[2],
+        sim.len()
+    ))
+}
+
 pub fn apply_cad_op(
     workspace_root: &Path,
     doc_id: &str,
     op_json: &str,
 ) -> Result<(CadDocument, String, u64), CadError> {
+    let (doc, hash, seq, _report) = apply_cad_op_report(workspace_root, doc_id, op_json)?;
+    Ok((doc, hash, seq))
+}
+
+/// Same as [`apply_cad_op`], plus an optional JSON report for ops that
+/// produce one (currently `simulate`).
+pub fn apply_cad_op_report(
+    workspace_root: &Path,
+    doc_id: &str,
+    op_json: &str,
+) -> Result<(CadDocument, String, u64, Option<String>), CadError> {
     let root = verify_workspace_root(workspace_root)?;
     let (mut doc, _head, _seq) = load_cad_snapshot(&root, doc_id)?;
     let parsed = parse_json(op_json)?;
     let fields = json_obj(&parsed, "cad_op")?;
     let op = j_str(field(fields, "op", "cad_op")?, "cad_op.op")?.to_owned();
     validate_required_name(&op, "op")?;
+    let mut op_report: Option<String> = None;
     match op.as_str() {
         "generate_world" => {
             for (k, _) in fields {
@@ -3316,6 +3505,122 @@ pub fn apply_cad_op(
             validate_required_name(&name, "name")?;
             doc.name = name;
         }
+        "simulate" => {
+            for (k, _) in fields {
+                if ![
+                    "op",
+                    "gravity",
+                    "gravity_level",
+                    "dt_ms",
+                    "steps",
+                    "ground_z",
+                    "restitution",
+                    "friction",
+                    "density_kg_m3",
+                ]
+                .contains(&k.as_str())
+                {
+                    return Err(CadError::new(
+                        "INVALID_ARGUMENT",
+                        format!("cad_op: unknown field `{k}`"),
+                    ));
+                }
+            }
+            let find = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+            let gravity = match (find("gravity"), find("gravity_level")) {
+                (Some(_), Some(_)) => {
+                    return Err(CadError::new(
+                        "INVALID_ARGUMENT",
+                        "specify gravity or gravity_level, not both",
+                    ))
+                }
+                (Some(v), None) => {
+                    let arr = json_f64_array(v, 3, "gravity")?;
+                    [arr[0], arr[1], arr[2]]
+                }
+                (None, Some(v)) => {
+                    let level = j_str(v, "gravity_level")?;
+                    let g = gravity_preset(level).ok_or_else(|| {
+                        CadError::new(
+                            "INVALID_ARGUMENT",
+                            format!(
+                                "unknown gravity_level `{level}` (expected earth|moon|mars|jupiter|zero)"
+                            ),
+                        )
+                    })?;
+                    [0.0, 0.0, -g]
+                }
+                (None, None) => [0.0, 0.0, -9810.0],
+            };
+            if dot3(gravity, gravity).sqrt() > MAX_GRAVITY_MM_S2 {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    format!("gravity magnitude must be <= {MAX_GRAVITY_MM_S2} mm/s^2"),
+                ));
+            }
+            let dt_ms = match find("dt_ms") {
+                Some(v) => j_u32(v, "dt_ms")?,
+                None => 16,
+            };
+            if dt_ms == 0 || dt_ms > MAX_SIM_DT_MS {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    format!("dt_ms must be 1..={MAX_SIM_DT_MS}"),
+                ));
+            }
+            let steps = match find("steps") {
+                Some(v) => j_u32(v, "steps")?,
+                None => 60,
+            };
+            if steps == 0 || steps > MAX_SIM_STEPS {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    format!("steps must be 1..={MAX_SIM_STEPS}"),
+                ));
+            }
+            let ground_z = match find("ground_z") {
+                Some(v) => Some(json_number(v, "ground_z")?),
+                None => None,
+            };
+            let restitution = match find("restitution") {
+                Some(v) => json_number(v, "restitution")?,
+                None => 0.0,
+            };
+            if !(0.0..=1.0).contains(&restitution) {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    "restitution must be 0..=1",
+                ));
+            }
+            let friction = match find("friction") {
+                Some(v) => json_number(v, "friction")?,
+                None => 0.2,
+            };
+            if !(0.0..=1.0).contains(&friction) {
+                return Err(CadError::new("INVALID_ARGUMENT", "friction must be 0..=1"));
+            }
+            let density = match find("density_kg_m3") {
+                Some(v) => json_number(v, "density_kg_m3")?,
+                None => DEFAULT_DENSITY_KG_M3,
+            };
+            if !(density > 0.0) || density > 1.0e6 {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    "density_kg_m3 must be in (0, 1000000]",
+                ));
+            }
+            op_report = Some(simulate_bodies(
+                &root,
+                &mut doc,
+                gravity,
+                dt_ms,
+                steps,
+                ground_z,
+                restitution,
+                friction,
+                density,
+            )?);
+        }
         other => {
             return Err(CadError::new(
                 "INVALID_ARGUMENT",
@@ -3329,7 +3634,8 @@ pub fn apply_cad_op(
         .max(doc.updated_epoch_ms.saturating_add(1))
         .max(doc.created_epoch_ms);
     doc.validate()?;
-    commit_cad_snapshot(&root, &doc)
+    let (doc, hash, seq) = commit_cad_snapshot(&root, &doc)?;
+    Ok((doc, hash, seq, op_report))
 }
 
 // ============================================================================
@@ -4103,6 +4409,7 @@ pub fn cad_status(workspace_root: &Path) -> Result<CadStatus, CadError> {
             "add_extrude".into(),
             "add_revolve".into(),
             "import_mesh".into(),
+            "simulate".into(),
             "transform_body".into(),
             "duplicate_body".into(),
             "mirror_body".into(),
@@ -4519,6 +4826,177 @@ mod tests {
         fs::write(dir.join("second.stl"), b"solid x\nendsolid x\n").expect("write stl");
         let err = import_mesh_file(&root, &dir, None).expect_err("ambiguous dir");
         assert_eq!(err.code, "INVALID_ARGUMENT", "{err}");
+    }
+
+    #[test]
+    fn simulate_gravity_levels_ground_contact_and_invariants() {
+        let root = scratch();
+        initialize_cad_store(&root).expect("provision");
+        let (doc, _, _) = create_cad_document(&root, "Physics").expect("create");
+        let id = doc.doc_id.clone();
+        apply_cad_op(
+            &root,
+            &id,
+            r#"{"op":"add_primitive","shape":"box","name":"Faller","params":{"size_x":1000.0,"size_y":1000.0,"size_z":1000.0}}"#,
+        )
+        .expect("box");
+        apply_cad_op(
+            &root,
+            &id,
+            r#"{"op":"transform_body","body_id":"body-0001","translate":[0.0,0.0,5500.0]}"#,
+        )
+        .expect("lift");
+
+        let (_, _, _, report) = apply_cad_op_report(
+            &root,
+            &id,
+            r#"{"op":"simulate","gravity_level":"earth","dt_ms":1,"steps":1000}"#,
+        )
+        .expect("free fall");
+        let report = report.expect("simulate report");
+        let (doc2, _, _) = load_cad_snapshot(&root, &id).expect("load");
+        let mesh = load_mesh(&root, &doc2.bodies[0].mesh_hash).expect("mesh");
+        let drop = 5500.0 - mesh.bounds().unwrap().center()[2];
+        // Analytic drop after 1 s: 0.5 * 9810 = 4905 mm; semi-implicit Euler
+        // overshoots by 0.5 * a * dt * t = ~4.9 mm.
+        assert!((drop - 4905.0).abs() < 20.0, "drop {drop} report {report}");
+        let free_fall_drift: f64 = report
+            .split("\"max_energy_drift_rel\":")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(free_fall_drift < 0.01, "free-fall drift {free_fall_drift}");
+
+        let (_, _, _, report) = apply_cad_op_report(
+            &root,
+            &id,
+            r#"{"op":"simulate","gravity_level":"earth","dt_ms":1,"steps":3000,"ground_z":0.0,"restitution":0.0,"friction":0.5}"#,
+        )
+        .expect("ground contact");
+        let report = report.expect("ground report");
+        let (doc3, _, _) = load_cad_snapshot(&root, &id).expect("load");
+        let mesh = load_mesh(&root, &doc3.bodies[0].mesh_hash).expect("mesh");
+        let bounds = mesh.bounds().unwrap();
+        assert!(
+            bounds.min[2].abs() < 1.0,
+            "resting bottom {} report {report}",
+            bounds.min[2]
+        );
+        let contacts: u64 = report
+            .split("\"contacts\":")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(contacts > 0, "{report}");
+        let gain: f64 = report
+            .split("\"max_energy_gain_rel\":")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(gain < 0.05, "energy gain {gain} report {report}");
+        let final_energy: f64 = report
+            .split("\"energy_final\":")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let initial_energy: f64 = report
+            .split("\"energy_initial\":")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            final_energy <= initial_energy,
+            "contact must not add energy: {final_energy} > {initial_energy}"
+        );
+    }
+
+    #[test]
+    fn simulate_gravity_levels_scale_and_reject_invalid_parameters() {
+        let root = scratch();
+        initialize_cad_store(&root).expect("provision");
+        let drop_for = |level: &str| -> f64 {
+            let (doc, _, _) = create_cad_document(&root, level).expect("create");
+            let id = doc.doc_id;
+            apply_cad_op(
+                &root,
+                &id,
+                r#"{"op":"add_primitive","shape":"box","name":"B","params":{"size_x":10.0,"size_y":10.0,"size_z":10.0}}"#,
+            )
+            .expect("box");
+            apply_cad_op(
+                &root,
+                &id,
+                r#"{"op":"transform_body","body_id":"body-0001","translate":[0.0,0.0,1000.0]}"#,
+            )
+            .expect("lift");
+            apply_cad_op(
+                &root,
+                &id,
+                &format!(
+                    r#"{{"op":"simulate","gravity_level":"{level}","dt_ms":10,"steps":100}}"#
+                ),
+            )
+            .expect("simulate");
+            let (doc2, _, _) = load_cad_snapshot(&root, &id).expect("load");
+            let mesh = load_mesh(&root, &doc2.bodies[0].mesh_hash).expect("mesh");
+            1000.0 - mesh.bounds().unwrap().center()[2]
+        };
+        let earth = drop_for("earth");
+        let moon = drop_for("moon");
+        assert!(earth > moon, "earth {earth} moon {moon}");
+        assert!(
+            (moon / earth - 1620.0 / 9810.0).abs() < 0.01,
+            "ratio {}",
+            moon / earth
+        );
+
+        let (doc, _, _) = create_cad_document(&root, "Zero").expect("create");
+        let id = doc.doc_id;
+        apply_cad_op(
+            &root,
+            &id,
+            r#"{"op":"add_primitive","shape":"box","name":"B","params":{"size_x":10.0,"size_y":10.0,"size_z":10.0}}"#,
+        )
+        .expect("box");
+        let (_, _, _, report) =
+            apply_cad_op_report(&root, &id, r#"{"op":"simulate","gravity_level":"zero","steps":100}"#)
+                .expect("zero gravity");
+        let report = report.expect("report");
+        assert!(report.contains("\"moved_bodies\":0"), "{report}");
+
+        for bad in [
+            r#"{"op":"simulate","gravity_level":"pluto"}"#,
+            r#"{"op":"simulate","gravity":[0,0,-9810],"gravity_level":"earth"}"#,
+            r#"{"op":"simulate","steps":0}"#,
+            r#"{"op":"simulate","dt_ms":0}"#,
+            r#"{"op":"simulate","restitution":1.5}"#,
+            r#"{"op":"simulate","friction":-0.1}"#,
+            r#"{"op":"simulate","density_kg_m3":0}"#,
+            r#"{"op":"simulate","warp":true}"#,
+        ] {
+            let err = apply_cad_op(&root, &id, bad).expect_err(bad);
+            assert_eq!(err.code, "INVALID_ARGUMENT", "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -17019,8 +17019,19 @@ fn dispatch_rpc_inner(
                     ns,
                 );
             };
-            match cad_core::apply_cad_op(Path::new(ws), doc_id, op_json) {
-                Ok((doc, hash, seq)) => cad_doc_msg(&doc, &hash, seq),
+            match cad_core::apply_cad_op_report(Path::new(ws), doc_id, op_json) {
+                Ok((doc, hash, seq, report)) => {
+                    let mut response = cad_doc_msg(&doc, &hash, seq);
+                    if let Some(report) = report
+                        && let MsgValue::Map(ref mut entries) = response
+                    {
+                        entries.push((
+                            MsgValue::Str("op_report".into()),
+                            MsgValue::Str(report),
+                        ));
+                    }
+                    response
+                }
                 Err(e) => {
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (domain_error_response(e.code, e.message, ns), ns);
