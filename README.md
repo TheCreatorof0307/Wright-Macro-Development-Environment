@@ -364,8 +364,12 @@ super-system, fleet, policy matrix, scheduled tasks, sync mesh, creative
 and CAD stores. The UI invokes this when opening a workspace whose
 `.wright-mde-policy.initialized` marker is absent. Isolated test/capture
 kernels also explicitly run `wright-kerneld --provision-audit-log` before
-startup; the default workstation audit journal is provisioned once and
-then continuously head-anchored by the running kernel.
+startup; the default workstation audit journal lives in the persistent
+per-user XDG state directory (`~/.local/state/wright-sde/audit-journal.jsonl`)
+and is provisioned once, then continuously head-anchored by the running
+kernel. Keeping it out of `/run/user/...` tmpfs makes the production daemon
+survive reboots while explicit/isolated test sockets keep socket-adjacent
+journals.
 
 ## Operator surfaces
 

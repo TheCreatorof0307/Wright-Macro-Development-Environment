@@ -17931,7 +17931,35 @@ fn bootstrap_token_path(sock_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Persistent operator audit journal location. Stored under XDG state (not the
+/// tmpfs runtime directory) so a reboot does not erase the journal while its
+/// external monotonic witness survives in `rbac-state/`.
+fn default_audit_journal_path() -> PathBuf {
+    if let Ok(xdg) = env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("wright-sde/audit-journal.jsonl");
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local/state/wright-sde/audit-journal.jsonl");
+    }
+    // SAFETY: `geteuid` is always safe.
+    let uid = unsafe { libc::geteuid() };
+    env::temp_dir()
+        .join(format!("wright-sde-state-{uid}"))
+        .join("audit-journal.jsonl")
+}
+
 fn bootstrap_audit_log_path(sock_path: &Path) -> PathBuf {
+    // Production default socket uses the persistent per-user state directory.
+    // Explicit/isolated sockets (tests, temporary daemons) keep their journal
+    // adjacent to the socket so sandboxes remain self-contained.
+    if sock_path == default_socket_path() {
+        return default_audit_journal_path();
+    }
     let mut os = sock_path.as_os_str().to_os_string();
     os.push(".audit.jsonl");
     PathBuf::from(os)
