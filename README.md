@@ -181,7 +181,7 @@ honest.
 
 ## `wright-kerneld` module map (verified inventory)
 
-75 modules (plus the nested `vcs::bridge` and the inline `wire` codec), grouped by the job they do. Every one is compiled into the
+76 modules (plus the nested `vcs::bridge` and the inline `wire` codec), grouped by the job they do. Every one is compiled into the
 daemon (`lib.rs` declares them all).
 
 - **Governance & policy:** `mde_policy.rs` (compliance proofs; rule
@@ -234,7 +234,9 @@ daemon (`lib.rs` declares them all).
   `maia_ir.rs` (Maia compiler, disassembler and symbol/contract graph),
   `crud.rs` (transactional workspace CRUD with OCC and trash restore),
   `cicd.rs` (air-gapped CI/CD DAG executor), `integrity.rs` (ECC scrub,
-  air-gap probes, type enforcement).
+  air-gap probes, type enforcement), `workspace_objects.rs` (unified local
+  notes/tasks/projects object model with wiki links, backlinks, tags,
+  comments, unified search and integrity-checked Markdown+JSON export/import).
 - **Operator model & environment:** `oss_adaptive_env.rs` (sovereign
   operator model and evolving desktop environment), `oss_ecosystem.rs`
   (ecosystem intelligence aggregator), `oss_fleet.rs` (fleet + live
@@ -401,8 +403,8 @@ to the child process `PATH` so systemd-launched desktop sessions work.
 
 Wright exposes its local tool surface to MCP-capable agents over stdio:
 
-- `scripts/wright_mcp_server.py` — stdlib-only MCP server exposing **284 tools**:
-  all 270 allowlisted Wright kernel RPCs (workspace confinement/CRUD,
+- `scripts/wright_mcp_server.py` — stdlib-only MCP server exposing **297 tools**:
+  all 283 allowlisted Wright kernel RPCs (workspace confinement/CRUD,
   AST/semantic graph, VCS/Git, terminal/job supervisor, debugger, CI/CD,
   artifacts, policy, compliance, agent/swarm/quorum/RDE flows, hierarchical
   Mega-Swarm delegation, Creative NLE, CAD 3D, Frontier assurance and
@@ -423,7 +425,7 @@ Wright exposes its local tool surface to MCP-capable agents over stdio:
   `python3 scripts/wright_mcp_autoconfig.py --check` reports hash drift and
   current attachment state. The local OpenCode harness is verified attached:
   `✓ wright-super-agent connected` (`opencode mcp list`), and the MCP
-  namespace is live in-session with 284 tools.
+  namespace is live in-session with 297 tools.
 - **Hierarchical Mega-Swarm delegation:** `mega_swarm_create` (bounded run
   with `max_depth` and `max_workers`), `mega_swarm_delegate` (recursive
   subtask creation with role, mission, disjoint `file_scope`, dependencies),
@@ -443,7 +445,7 @@ Wright exposes its local tool surface to MCP-capable agents over stdio:
     for a scoped revocable kernel session via `rde_session_open`, then
     discards it; `rde_session_open` is not in the tool allowlist. Alternatively
     set `WRIGHT_MCP_TOKEN_FILE` to a pre-minted `0600` session token file.
-  - The default `readonly` profile gates even generic `wright_rpc` to **115
+  - The default `readonly` profile gates even generic `wright_rpc` to **121
     read-only inspection methods** (kernel RBAC remains the final authority
     for every profile).
   - Workspace roots are confined to the startup workspace plus explicit

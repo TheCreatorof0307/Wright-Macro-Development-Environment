@@ -24,7 +24,7 @@ This monograph synthesizes five public-source research dossiers commissioned on 
 3. **What must still be built before claiming a complete public account product?** A unified notes/tasks/objects model with import/export, unified search, live collaboration, hosted identity with tenant isolation, org RBAC, passkeys/MFA, SSO/SCIM, exportable central audit logs, privacy data-subject workflows, OS packaging, signed update metadata, accessibility conformance, and a machine-checked offline egress acceptance suite. None of these are hidden behind language in this paper; each is listed with its acceptance criterion.
 
 > [!success] Hardened in this pass, with receipts
-> - Default MCP bridge profile `readonly` (`ReadOnlyObserver`, Tier 0); generic `wright_rpc` limited to 115 read-only methods; 270 allowlisted RPCs and 284 tools overall; `rde_session_open` excluded from agent tools.
+> - Default MCP bridge profile `readonly` (`ReadOnlyObserver`, Tier 0); generic `wright_rpc` limited to 121 read-only methods; 283 allowlisted RPCs and 297 tools overall; `rde_session_open` excluded from agent tools.
 > - Workspace allowlist and bounded roots enforced in both `scripts/wright_mcp_server.py` and `crates/wright-kerneld/src/workspace_scan.rs`; denied operations produce redacted JSONL receipts at `~/.local/state/wright-sde/mcp-policy-denials.jsonl`.
 > - Consent-gated, hash-pinned MCP autoconfiguration: default and UI `--quiet` runs are plan-only; registration requires interactive `y` or `--yes`; `--check` fails closed on server hash drift.
 > - `scripts/wright_backup.py create|verify|restore` with per-file SHA-256 manifest, SQLite online snapshots, secret-path exclusions, optional OpenSSL AES-256-CBC/PBKDF2 encryption, tamper detection, and non-empty restore refusal.
@@ -59,7 +59,7 @@ Every substantive statement in this monograph is separated into four tiers:
 | `wright-kerneld` | Rust daemon, 75 modules (README inventory: ~143,300 code lines) plus native C shims; owns policy, state, audit, CRUD, VCS, build/CI, jobs, terminals, debugger, swarm, and Frontier assurance |
 | `wright-ui` | Qt6 C++20 operator surface (README inventory: ~82,100 code lines): editor, Markdown, sanitized HTML sandbox, PDF, image, SVG, JSON/TOML/CSV, ELF64, 3D mesh, terminal, Git, debug, CAD, creative, agent chat, settings |
 | `oss-session` | Python session toolbox (~17,900 code lines) and probe scripts; operator-invoked, loopback probes only |
-| MCP bridge | `scripts/wright_mcp_server.py`: stdlib-only stdio server, 270 allowlisted kernel RPCs + 14 ergonomic tools = 284 tools; `readonly`, `worker`, and `elevated` profiles |
+| MCP bridge | `scripts/wright_mcp_server.py`: stdlib-only stdio server, 283 allowlisted kernel RPCs + 14 ergonomic tools = 297 tools; `readonly`, `worker`, and `elevated` profiles |
 | Safety suite | `tests/safety/`: 23 unittest cases covering bridge policy, autoconfig consent/pinning, and backup/restore |
 | CI gate | `scripts/ci_gate.sh`: version, safety, Rust tests, clippy, Qt UI smoke harness, and dogfood stages with JSON/verbatim receipts |
 
@@ -78,7 +78,7 @@ Every substantive statement in this monograph is separated into four tiers:
 | 7 | Developer-grade code workflow | VS Code, JetBrains, Cursor, and OpenCode compete on editor + language intelligence + terminal + Git + debug + agents [R28][R30][R31][R32] | **Strength:** multi-cursor editor, LSP mux, VT100 terminal, Git hunk staging/blame, GDB/MI3, syntax/AST graph |
 | 8 | Portability and open formats | Notion warns a full workspace export can take up to 30 hours and cannot be re-uploaded to recreate a workspace; GDPR Article 20 expects machine-readable portability [R4][R47] | Git export/import, Markdown/HTML/CSV/PDF reading, deterministic releases; **missing** rich importers and full-workspace export manifest |
 | 9 | Enterprise identity, audit, and governance | SSO, SCIM, audit logs, residency, and DLP are consistently top-tier add-ons [R2][R15][R24][R39]; Okta found 91% use agents while only 10% have mature agent governance [R45] | **Local strength:** deny-by-default RBAC, scoped sessions, keyed audit chain, encrypted vault; **missing** hosted SSO/SCIM/org RBAC/export |
-| 10 | Extensibility via API, plugins, and MCP | 34.4% of surveyed agent users report MCP use; major suites advertise MCP [R2][R15][R18][R23][R24][R40] | **Strength:** 284-tool MCP bridge plus sandboxed C-ABI synthesis plugins; now hardened with profiles, allowlist, consent, and redaction |
+| 10 | Extensibility via API, plugins, and MCP | 34.4% of surveyed agent users report MCP use; major suites advertise MCP [R2][R15][R18][R23][R24][R40] | **Strength:** 297-tool MCP bridge plus sandboxed C-ABI synthesis plugins; now hardened with profiles, allowlist, consent, and redaction |
 | 11 | Cross-device continuity | Cloud suites all offer mobile or web capture; desktop-only tools lose quick-capture and approval moments [R2][R14][R15][R18][R22][R39] | **Missing** mobile/web companion and consumer-grade multi-device sync UX |
 | 12 | Low onboarding friction and sensible defaults | ClickUp reviews cite steep learning curves, setup time, and clutter; Notion can feel over-complex for simple notes [R7][R19][R20] | Welcome surface and workspaces exist; **missing** guided setup, templates, sample workspace, plain-language provisioning states |
 | 13 | Human-in-the-loop agent control | 70% of agent users report time savings, but only 17% see team collaboration gains; trust depends on scoped permissions, approvals, receipts, and rollback [R40] | **Strength:** tiered RBAC, audit chain, session profiles; now default-readonly MCP, workspace allowlist, command policy, denial log; approval UX still basic |
@@ -194,13 +194,13 @@ A detailed capability matrix, including selected RPC examples and planned hosted
 
 ### 5.2 Least-privilege MCP agent profiles
 
-Agent access is mediated by `scripts/wright_mcp_server.py` on top of kernel RBAC. It exposes 284 tools: 270 allowlisted kernel RPCs plus 14 ergonomic/alias tools. Profiles are selected by `WRIGHT_MCP_PROFILE`; unset means `readonly`, and an invalid value exits with code 2 rather than falling back.
+Agent access is mediated by `scripts/wright_mcp_server.py` on top of kernel RBAC. It exposes 297 tools: 283 allowlisted kernel RPCs plus 14 ergonomic/alias tools. Profiles are selected by `WRIGHT_MCP_PROFILE`; unset means `readonly`, and an invalid value exits with code 2 rather than falling back.
 
 | Profile | Minted role and tier | Generic `wright_rpc` | Typical use |
 |---|---|---|---|
-| `readonly` (default) | `ReadOnlyObserver`, Tier 0 | Limited to 115 read-only inspection methods | Safe default for attached coding agents that read, search, inspect, and propose |
+| `readonly` (default) | `ReadOnlyObserver`, Tier 0 | Limited to 121 read-only inspection methods | Safe default for attached coding agents that read, search, inspect, and propose |
 | `worker` | `VerifierNode`, Tier 2 | Allowlisted RPCs subject to Tier 0-2 kernel checks | Bounded execution and verification workflows explicitly opted into by the operator |
-| `elevated` | `HumanOperator`, Tier 3 | Full 270-RPC allowlist subject to kernel RBAC | Human-supervised automation where the operator deliberately grants write authority |
+| `elevated` | `HumanOperator`, Tier 3 | Full 283-RPC allowlist subject to kernel RBAC | Human-supervised automation where the operator deliberately grants write authority |
 
 Security properties verified in code and safety tests:
 

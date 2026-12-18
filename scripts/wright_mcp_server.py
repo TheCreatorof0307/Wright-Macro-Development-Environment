@@ -4,7 +4,8 @@
 Exposes the Wright kernel RPC surface to any MCP-capable agent in the local
 environment. Allowlisted RPCs (workspace, CRUD, semantic graph, VCS, Git,
 terminal/jobs, debugger, CI/CD, artifacts, policy, compliance, agents, swarm,
-mega-swarm, RDE, creative NLE, CAD 3D, Frontier assurance) are available as
+mega-swarm, RDE, creative NLE, CAD 3D, workspace objects, Frontier
+assurance) are available as
 generated `wright_<method>` MCP tools, plus ergonomic aliases and a generic
 `wright_rpc` escape hatch.
 
@@ -338,6 +339,19 @@ ALLOWED_METHODS = [
     "watch_path",
     "watch_workspace",
     "workspace_customizations_discover",
+    "workspace_object_archive",
+    "workspace_object_backlinks",
+    "workspace_object_comment_add",
+    "workspace_object_comment_list",
+    "workspace_object_create",
+    "workspace_object_get",
+    "workspace_object_link",
+    "workspace_object_list",
+    "workspace_object_update",
+    "workspace_objects_export",
+    "workspace_objects_import",
+    "workspace_objects_search",
+    "workspace_objects_status",
     "workspace_provision",
     "workspace_replace_quarantine",
     "workspace_search"
@@ -877,7 +891,8 @@ def _object_schema(props: dict[str, Any], required: list[str] | None = None) -> 
 _GUIDE_TEXT = (
     "You are connected to the Wright MDE Super-Agent bridge. Wright exposes its local kernel "
     "workspace, AST/semantic graph, VCS/Git, terminal/job supervisor, CI/CD, artifacts, policy, "
-    "compliance, Frontier assurance, Creative NLE and CAD 3D tools as MCP tools. Use "
+    "compliance, Frontier assurance, Creative NLE, CAD 3D and workspace object (notes/tasks/projects "
+    "with wiki links, backlinks and Markdown+JSON export/import) tools as MCP tools. Use "
     "wright_set_workspace to open/provision a workspace, wright_read_file/wright_update_file for "
     "premise-gated source edits, wright_search_workspace/wright_search_capabilities to find local "
     "code and PATH tools, wright_run_command or wright_shell_spawn/wright_job_* for bounded shell "
@@ -1072,6 +1087,19 @@ for _name, _props, _req in [
     ("wright_frontier_status", {"scenario": {"type": "string"}}, []),
     ("wright_creative_status", {}, []),
     ("wright_cad_status", {}, []),
+    ("wright_workspace_objects_status", {"workspace_root": {"type": "string"}}, ["workspace_root"]),
+    ("wright_workspace_object_get", {"workspace_root": {"type": "string"}, "id": {"type": "string"}}, ["workspace_root", "id"]),
+    ("wright_workspace_object_list", {"workspace_root": {"type": "string"}, "kind": {"type": "string"}, "status": {"type": "string"}, "tag": {"type": "string"}, "project_id": {"type": "string"}, "include_archived": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}, ["workspace_root"]),
+    ("wright_workspace_objects_search", {"workspace_root": {"type": "string"}, "query": {"type": "string"}, "kind": {"type": "string"}, "status": {"type": "string"}, "tag": {"type": "string"}, "project_id": {"type": "string"}, "include_archived": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}, ["workspace_root", "query"]),
+    ("wright_workspace_object_backlinks", {"workspace_root": {"type": "string"}, "id": {"type": "string"}, "include_archived": {"type": "boolean"}}, ["workspace_root", "id"]),
+    ("wright_workspace_object_comment_list", {"workspace_root": {"type": "string"}, "id": {"type": "string"}, "limit": {"type": "integer"}}, ["workspace_root", "id"]),
+    ("wright_workspace_object_create", {"workspace_root": {"type": "string"}, "id": {"type": "string"}, "kind": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}, "status": {"type": "string"}, "priority": {"type": "integer"}, "due_date": {"type": "string"}, "project_id": {"type": "string"}, "assignee": {"type": "string"}, "properties_json": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}}, ["workspace_root", "kind", "title"]),
+    ("wright_workspace_object_update", {"workspace_root": {"type": "string"}, "id": {"type": "string"}, "title": {"type": "string"}, "body": {"type": "string"}, "status": {"type": "string"}, "priority": {"type": "integer"}, "due_date": {"type": "string"}, "project_id": {"type": "string"}, "assignee": {"type": "string"}, "properties_json": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "expected_revision": {"type": "integer"}}, ["workspace_root", "id"]),
+    ("wright_workspace_object_archive", {"workspace_root": {"type": "string"}, "id": {"type": "string"}, "restore": {"type": "boolean"}}, ["workspace_root", "id"]),
+    ("wright_workspace_object_link", {"workspace_root": {"type": "string"}, "src_id": {"type": "string"}, "dst_kind": {"type": "string"}, "dst_target": {"type": "string"}, "line": {"type": "integer"}, "label": {"type": "string"}}, ["workspace_root", "src_id", "dst_kind", "dst_target"]),
+    ("wright_workspace_object_comment_add", {"workspace_root": {"type": "string"}, "id": {"type": "string"}, "author": {"type": "string"}, "body": {"type": "string"}}, ["workspace_root", "id", "body"]),
+    ("wright_workspace_objects_export", {"workspace_root": {"type": "string"}, "dest_dir": {"type": "string"}, "overwrite": {"type": "boolean"}}, ["workspace_root", "dest_dir"]),
+    ("wright_workspace_objects_import", {"workspace_root": {"type": "string"}, "src_dir": {"type": "string"}, "overwrite": {"type": "boolean"}}, ["workspace_root", "src_dir"]),
     ("wright_compliance_status", {"workspace_root": {"type": "string"}}, []),
     ("wright_cicd_load_spec", {"workspace_root": {"type": "string"}, "spec_rel": {"type": "string"}}, []),
     ("wright_cicd_run_start", {"workspace_root": {"type": "string"}, "spec_rel": {"type": "string"}, "deploy": {"type": "boolean"}}, []),
@@ -1145,6 +1173,9 @@ TOOL_NAMES = {t["name"] for t in TOOLS}
 _UNTRUSTED_CONTENT_METHODS = {
     "crud_read", "open_buffer", "workspace_search", "workspace_graph_search",
     "artifact_get", "artifact_list", "bus_poll_events",
+    "workspace_objects_status", "workspace_object_get", "workspace_object_list",
+    "workspace_objects_search", "workspace_object_backlinks",
+    "workspace_object_comment_list",
 }
 
 # Methods a default `readonly` (ReadOnlyObserver, Tier 0) MCP session may call.
@@ -1184,6 +1215,9 @@ _READONLY_RPC_METHODS = {
     "mde_twin_list", "mde_twin_simulate", "mde_federation_list",
     "creative_status", "creative_media_list", "creative_project_list",
     "creative_project_load", "creative_render_list", "creative_render_verify",
+    "workspace_objects_status", "workspace_object_get", "workspace_object_list",
+    "workspace_objects_search", "workspace_object_backlinks",
+    "workspace_object_comment_list",
     "cad_status", "cad_doc_list", "cad_doc_load", "cad_doc_measure",
     "oss_target_list", "oss_telemetry_bridge_snapshot", "oss_ecosystem_snapshot",
     "oss_live_fabric_snapshot", "oss_nls_live_synthesize", "oss_sys_telemetry_snapshot",

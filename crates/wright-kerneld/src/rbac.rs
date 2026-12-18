@@ -1571,6 +1571,7 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "rde_principal_revoke"
         | "vcs_reanchor"
         | "workspace_provision"
+        | "workspace_objects_import"
         | "ecc_scrub"
         | "watch_workspace"
         | "watch_path"
@@ -1662,7 +1663,13 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "cad_doc_create"
         | "cad_doc_save"
         | "cad_doc_apply"
-        | "cad_doc_export" => Some(RdeTier::Tier2Execute),
+        | "cad_doc_export"
+        | "workspace_object_create"
+        | "workspace_object_update"
+        | "workspace_object_archive"
+        | "workspace_object_link"
+        | "workspace_object_comment_add"
+        | "workspace_objects_export" => Some(RdeTier::Tier2Execute),
 
         // Tier 1: propose into quarantine, ephemeral buffer edits / swarm overlays,
         // premise verification, and quorum proposals/attestations.
@@ -1825,6 +1832,12 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "frontier_status"
         | "creative_status"
         | "creative_media_list"
+        | "workspace_objects_status"
+        | "workspace_object_get"
+        | "workspace_object_list"
+        | "workspace_objects_search"
+        | "workspace_object_backlinks"
+        | "workspace_object_comment_list"
         | "creative_project_list"
         | "creative_project_load"
         | "creative_render_list"

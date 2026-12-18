@@ -45,7 +45,7 @@ prefer anonymity.
   denied; every allow/deny decision is appended to the keyed audit chain.
 - **Scoped agent MCP bridge:** `scripts/wright_mcp_server.py` defaults to the
   `readonly` profile (`ReadOnlyObserver`, Tier 0), mints a revocable session via
-  `rde_session_open` instead of replaying the bootstrap token, gates 115
+  `rde_session_open` instead of replaying the bootstrap token, gates 121
   read-only RPCs under the readonly profile, restricts workspace roots to an
   allowlist (rejecting `/`, system directories, `$HOME` and sensitive
   dot-directories), blocks destructive/privileged/network/shell-wrapper

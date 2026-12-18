@@ -54,9 +54,9 @@ profiles on top of kernel RBAC (kernel RBAC remains the final authority).
 
 | Profile (`WRIGHT_MCP_PROFILE`) | Minted role / tier | Default? | Capability scope |
 |---|---|---|---|
-| `readonly` | `ReadOnlyObserver` / Tier 0 | **Yes** | All 284 bridge tools except generic `wright_rpc` is limited to the 115 read-only RPC allowlist; mutating aliases and command execution blocked; denials logged |
+| `readonly` | `ReadOnlyObserver` / Tier 0 | **Yes** | All 297 bridge tools except generic `wright_rpc` is limited to the 121 read-only RPC allowlist; mutating aliases and command execution blocked; denials logged |
 | `worker` | `VerifierNode` / Tier 2 | No (explicit opt-in) | Allows Tier 0–2 RPCs compatible with verifier role; session-minting/mutation of secrets/principals remains kernel-denied |
-| `elevated` | `HumanOperator` / Tier 3 | No (explicit opt-in) | Full allowlisted RPC surface (270 kernel RPCs, excluding `rde_session_open`, vault/principal bootstrap, kill-switch and test RPCs) under kernel RBAC |
+| `elevated` | `HumanOperator` / Tier 3 | No (explicit opt-in) | Full allowlisted RPC surface (283 kernel RPCs, excluding `rde_session_open`, vault/principal bootstrap, kill-switch and test RPCs) under kernel RBAC |
 
 Bridge invariants verified by `tests/safety/test_mcp_bridge_security.py`:
 

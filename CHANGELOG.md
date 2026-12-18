@@ -5,6 +5,7 @@ Versions follow the SDE -> RDE -> MDE lineage; the newest section is on top.
 
 ## Unreleased
 
+- `workspace_objects` kernel engine and 13 MCP RPCs: unified local notes/tasks/projects object model (stable IDs, tags, wiki links, backlinks, comments, unified LIKE search) with BLAKE3-manifested Markdown+JSON+attachment export and transactional, conflict-checked, idempotent import; store is provisioned only via `workspace_provision`, WAL + `synchronous=FULL`, workspace-confined file links, and a 1,000-object round-trip test preserving 100% of links
 - Preserve remote initial commit as ancestor (tree superseded by MDE)
 - detailed README (architecture, kerneld module map, session tools, security model, build/test/run)
 - license: MIT

@@ -71,6 +71,7 @@ pub mod sync_mesh;
 pub mod synthesis;
 pub mod vcs;
 pub mod workspace_customizations;
+pub mod workspace_objects;
 pub mod workspace_scan;
 pub mod wright_bus;
 

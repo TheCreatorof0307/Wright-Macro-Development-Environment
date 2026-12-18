@@ -129,6 +129,7 @@ use wright_kerneld::wright_bus::{BusEnvelope, BusTopic, WrightBus};
 use wright_kerneld::agent_providers;
 use wright_kerneld::cad_core;
 use wright_kerneld::creative_suite;
+use wright_kerneld::workspace_objects;
 use wright_kerneld::{
     DEFAULT_PREMISE_CONF, PremiseRule, extract_patch_before_after, load_or_init_premise_rules,
     validate_patch_with_rules,
@@ -2206,6 +2207,246 @@ fn creative_status_msg(s: &creative_suite::CreativeSuiteStatus) -> MsgValue {
     ])
 }
 
+fn opt_str_msg(v: Option<&str>) -> MsgValue {
+    match v {
+        Some(s) => MsgValue::Str(s.to_string()),
+        None => MsgValue::Nil,
+    }
+}
+
+fn opt_u64_msg(v: Option<u64>) -> MsgValue {
+    match v {
+        Some(n) => MsgValue::Uint(n),
+        None => MsgValue::Nil,
+    }
+}
+
+fn str_array_msg(items: &[String]) -> MsgValue {
+    MsgValue::Array(items.iter().cloned().map(MsgValue::Str).collect())
+}
+
+fn workspace_object_link_msg(l: &workspace_objects::ObjectLink) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("src_id".into()), MsgValue::Str(l.src_id.clone())),
+        (MsgValue::Str("dst_kind".into()), MsgValue::Str(l.dst_kind.clone())),
+        (MsgValue::Str("dst_target".into()), MsgValue::Str(l.dst_target.clone())),
+        (MsgValue::Str("line".into()), MsgValue::Uint(u64::from(l.line))),
+        (MsgValue::Str("label".into()), opt_str_msg(l.label.as_deref())),
+        (MsgValue::Str("origin".into()), MsgValue::Str(l.origin.clone())),
+        (MsgValue::Str("resolved".into()), MsgValue::Bool(l.resolved)),
+        (MsgValue::Str("resolved_id".into()), opt_str_msg(l.resolved_id.as_deref())),
+    ])
+}
+
+fn workspace_object_msg(o: &workspace_objects::WorkspaceObject) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("id".into()), MsgValue::Str(o.id.clone())),
+        (MsgValue::Str("kind".into()), MsgValue::Str(o.kind.clone())),
+        (MsgValue::Str("title".into()), MsgValue::Str(o.title.clone())),
+        (MsgValue::Str("body".into()), MsgValue::Str(o.body.clone())),
+        (MsgValue::Str("status".into()), MsgValue::Str(o.status.clone())),
+        (MsgValue::Str("priority".into()), MsgValue::Uint(u64::from(o.priority))),
+        (MsgValue::Str("due_date".into()), opt_str_msg(o.due_date.as_deref())),
+        (MsgValue::Str("project_id".into()), opt_str_msg(o.project_id.as_deref())),
+        (MsgValue::Str("assignee".into()), opt_str_msg(o.assignee.as_deref())),
+        (MsgValue::Str("properties_json".into()), MsgValue::Str(o.properties_json.clone())),
+        (MsgValue::Str("tags".into()), str_array_msg(&o.tags)),
+        (
+            MsgValue::Str("links".into()),
+            MsgValue::Array(o.links.iter().map(workspace_object_link_msg).collect()),
+        ),
+        (MsgValue::Str("created_ms".into()), MsgValue::Uint(o.created_ms)),
+        (MsgValue::Str("updated_ms".into()), MsgValue::Uint(o.updated_ms)),
+        (MsgValue::Str("revision".into()), MsgValue::Uint(o.revision)),
+        (MsgValue::Str("archived".into()), MsgValue::Bool(o.archived)),
+        (MsgValue::Str("archived_ms".into()), opt_u64_msg(o.archived_ms)),
+    ])
+}
+
+fn workspace_object_summary_msg(s: &workspace_objects::ObjectSummary) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("id".into()), MsgValue::Str(s.id.clone())),
+        (MsgValue::Str("kind".into()), MsgValue::Str(s.kind.clone())),
+        (MsgValue::Str("title".into()), MsgValue::Str(s.title.clone())),
+        (MsgValue::Str("status".into()), MsgValue::Str(s.status.clone())),
+        (MsgValue::Str("priority".into()), MsgValue::Uint(u64::from(s.priority))),
+        (MsgValue::Str("due_date".into()), opt_str_msg(s.due_date.as_deref())),
+        (MsgValue::Str("project_id".into()), opt_str_msg(s.project_id.as_deref())),
+        (MsgValue::Str("assignee".into()), opt_str_msg(s.assignee.as_deref())),
+        (MsgValue::Str("tags".into()), str_array_msg(&s.tags)),
+        (MsgValue::Str("archived".into()), MsgValue::Bool(s.archived)),
+        (MsgValue::Str("created_ms".into()), MsgValue::Uint(s.created_ms)),
+        (MsgValue::Str("updated_ms".into()), MsgValue::Uint(s.updated_ms)),
+        (MsgValue::Str("revision".into()), MsgValue::Uint(s.revision)),
+        (MsgValue::Str("body_bytes".into()), MsgValue::Uint(s.body_bytes)),
+        (MsgValue::Str("link_count".into()), MsgValue::Uint(s.link_count)),
+        (MsgValue::Str("comment_count".into()), MsgValue::Uint(s.comment_count)),
+        (MsgValue::Str("snippet".into()), opt_str_msg(s.snippet.as_deref())),
+    ])
+}
+
+fn workspace_object_list_msg(p: &workspace_objects::ObjectListPage) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("total".into()), MsgValue::Uint(p.total)),
+        (
+            MsgValue::Str("objects".into()),
+            MsgValue::Array(p.objects.iter().map(workspace_object_summary_msg).collect()),
+        ),
+    ])
+}
+
+fn workspace_object_comment_msg(c: &workspace_objects::ObjectComment) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("comment_id".into()), MsgValue::Str(c.comment_id.clone())),
+        (MsgValue::Str("object_id".into()), MsgValue::Str(c.object_id.clone())),
+        (MsgValue::Str("author".into()), MsgValue::Str(c.author.clone())),
+        (MsgValue::Str("body".into()), MsgValue::Str(c.body.clone())),
+        (MsgValue::Str("created_ms".into()), MsgValue::Uint(c.created_ms)),
+    ])
+}
+
+fn workspace_object_backlink_msg(b: &workspace_objects::Backlink) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("src_id".into()), MsgValue::Str(b.src_id.clone())),
+        (MsgValue::Str("src_kind".into()), MsgValue::Str(b.src_kind.clone())),
+        (MsgValue::Str("src_title".into()), MsgValue::Str(b.src_title.clone())),
+        (MsgValue::Str("dst_kind".into()), MsgValue::Str(b.dst_kind.clone())),
+        (MsgValue::Str("dst_target".into()), MsgValue::Str(b.dst_target.clone())),
+        (MsgValue::Str("line".into()), MsgValue::Uint(u64::from(b.line))),
+        (MsgValue::Str("label".into()), opt_str_msg(b.label.as_deref())),
+        (MsgValue::Str("origin".into()), MsgValue::Str(b.origin.clone())),
+    ])
+}
+
+fn workspace_object_backlinks_msg(b: &workspace_objects::BacklinksResult) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("object_id".into()), MsgValue::Str(b.object_id.clone())),
+        (MsgValue::Str("title".into()), MsgValue::Str(b.title.clone())),
+        (
+            MsgValue::Str("incoming".into()),
+            MsgValue::Array(b.incoming.iter().map(workspace_object_backlink_msg).collect()),
+        ),
+        (
+            MsgValue::Str("outgoing".into()),
+            MsgValue::Array(b.outgoing.iter().map(workspace_object_link_msg).collect()),
+        ),
+        (
+            MsgValue::Str("broken".into()),
+            MsgValue::Array(b.broken.iter().map(workspace_object_link_msg).collect()),
+        ),
+        (MsgValue::Str("truncated".into()), MsgValue::Bool(b.truncated)),
+    ])
+}
+
+fn workspace_objects_status_msg(s: &workspace_objects::WorkspaceObjectsStatus) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("schema_version".into()), MsgValue::Uint(u64::from(s.schema_version))),
+        (MsgValue::Str("workspace_id".into()), MsgValue::Str(s.workspace_id.clone())),
+        (MsgValue::Str("object_count".into()), MsgValue::Uint(s.object_count)),
+        (MsgValue::Str("active_count".into()), MsgValue::Uint(s.active_count)),
+        (MsgValue::Str("archived_count".into()), MsgValue::Uint(s.archived_count)),
+        (
+            MsgValue::Str("counts_by_kind".into()),
+            MsgValue::Map(
+                s.counts_by_kind
+                    .iter()
+                    .map(|(k, v)| (MsgValue::Str(k.clone()), MsgValue::Uint(*v)))
+                    .collect(),
+            ),
+        ),
+        (MsgValue::Str("tag_count".into()), MsgValue::Uint(s.tag_count)),
+        (MsgValue::Str("link_count".into()), MsgValue::Uint(s.link_count)),
+        (MsgValue::Str("comment_count".into()), MsgValue::Uint(s.comment_count)),
+        (MsgValue::Str("broken_link_count".into()), MsgValue::Uint(s.broken_link_count)),
+        (
+            MsgValue::Str("broken_links".into()),
+            MsgValue::Array(s.broken_links.iter().map(workspace_object_link_msg).collect()),
+        ),
+    ])
+}
+
+fn workspace_objects_export_msg(r: &workspace_objects::ExportReport) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("export_dir".into()), MsgValue::Str(r.export_dir.clone())),
+        (MsgValue::Str("object_count".into()), MsgValue::Uint(r.object_count as u64)),
+        (MsgValue::Str("markdown_files".into()), MsgValue::Uint(r.markdown_files as u64)),
+        (MsgValue::Str("attachment_count".into()), MsgValue::Uint(r.attachment_count as u64)),
+        (MsgValue::Str("link_count".into()), MsgValue::Uint(r.link_count as u64)),
+        (MsgValue::Str("objects_blake3".into()), MsgValue::Str(r.objects_blake3.clone())),
+        (MsgValue::Str("manifest_blake3".into()), MsgValue::Str(r.manifest_blake3.clone())),
+    ])
+}
+
+fn workspace_objects_import_msg(r: &workspace_objects::ImportReport) -> MsgValue {
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (MsgValue::Str("import_dir".into()), MsgValue::Str(r.import_dir.clone())),
+        (MsgValue::Str("source_objects".into()), MsgValue::Uint(r.source_objects as u64)),
+        (MsgValue::Str("imported_count".into()), MsgValue::Uint(r.imported_count as u64)),
+        (MsgValue::Str("overwritten_count".into()), MsgValue::Uint(r.overwritten_count as u64)),
+        (MsgValue::Str("skipped_count".into()), MsgValue::Uint(r.skipped_count as u64)),
+        (MsgValue::Str("object_count".into()), MsgValue::Uint(r.object_count)),
+        (MsgValue::Str("tag_count".into()), MsgValue::Uint(r.tag_count)),
+        (MsgValue::Str("link_count".into()), MsgValue::Uint(r.link_count)),
+        (MsgValue::Str("comment_count".into()), MsgValue::Uint(r.comment_count)),
+        (MsgValue::Str("links_expected".into()), MsgValue::Uint(r.links_expected as u64)),
+        (MsgValue::Str("links_preserved".into()), MsgValue::Uint(r.links_preserved as u64)),
+        (
+            MsgValue::Str("link_preservation_pct".into()),
+            MsgValue::Str(r.link_preservation_pct.clone()),
+        ),
+        (
+            MsgValue::Str("markdown_files_verified".into()),
+            MsgValue::Uint(r.markdown_files_verified as u64),
+        ),
+        (
+            MsgValue::Str("attachments_verified".into()),
+            MsgValue::Uint(r.attachments_verified as u64),
+        ),
+    ])
+}
+
+fn parse_opt_string_array_param(
+    params: &[(MsgValue, MsgValue)],
+    key: &str,
+) -> Result<Option<Vec<String>>, String> {
+    match map_get(params, key) {
+        None | Some(MsgValue::Nil) => Ok(None),
+        Some(value) => parse_string_array_param(Some(value), key).map(Some),
+    }
+}
+
+fn parse_bool_param(
+    params: &[(MsgValue, MsgValue)],
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match map_get(params, key) {
+        None | Some(MsgValue::Nil) => Ok(default),
+        Some(MsgValue::Bool(b)) => Ok(*b),
+        _ => Err(format!("'{key}' must be a boolean")),
+    }
+}
+
+fn parse_workspace_object_list_query(
+    params: &[(MsgValue, MsgValue)],
+) -> Result<workspace_objects::ListQuery, String> {
+    Ok(workspace_objects::ListQuery {
+        kind: as_str(map_get(params, "kind")).map(|s| s.to_string()),
+        status: as_str(map_get(params, "status")).map(|s| s.to_string()),
+        tag: as_str(map_get(params, "tag")).map(|s| s.to_string()),
+        project_id: as_str(map_get(params, "project_id")).map(|s| s.to_string()),
+        include_archived: parse_bool_param(params, "include_archived", false)?,
+        limit: parse_opt_u32_param(params, "limit", 0)?,
+        offset: parse_opt_u32_param(params, "offset", 0)?,
+    })
+}
+
 fn cad_doc_msg(doc: &cad_core::CadDocument, hash: &str, seq: u64) -> MsgValue {
     MsgValue::Map(vec![
         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -2804,6 +3045,9 @@ const MUTATING_RPC_AUDIT_ALLOWLIST: &[&str] = &[
     "creative_media_ingest", "creative_media_derive", "creative_project_create", "creative_project_save",
     "creative_project_apply", "creative_project_render", "creative_image_effect", "creative_audio_process",
     "cad_doc_create", "cad_doc_save", "cad_doc_apply", "cad_doc_export",
+    "workspace_object_create", "workspace_object_update", "workspace_object_archive",
+    "workspace_object_link", "workspace_object_comment_add", "workspace_objects_export",
+    "workspace_objects_import",
     "mega_swarm_create", "mega_swarm_delegate", "mega_swarm_claim", "mega_swarm_complete",
     "mega_swarm_cancel",
 ];
@@ -2842,6 +3086,9 @@ const KILL_SWITCH_BLOCKED_METHODS: &[&str] = &[
     "creative_media_ingest", "creative_media_derive", "creative_project_create", "creative_project_save",
     "creative_project_apply", "creative_project_render", "creative_image_effect", "creative_audio_process",
     "cad_doc_create", "cad_doc_save", "cad_doc_apply", "cad_doc_export",
+    "workspace_object_create", "workspace_object_update", "workspace_object_archive",
+    "workspace_object_link", "workspace_object_comment_add", "workspace_objects_export",
+    "workspace_objects_import",
 ];
 
 fn rpc_workspace_root(params: &[(MsgValue, MsgValue)], state: &KernelWorkerState) -> Option<PathBuf> {
@@ -15681,6 +15928,365 @@ fn dispatch_rpc_inner(
             let scenario = as_str(map_get(params, "scenario")).unwrap_or("nominal");
             frontier_status_response(scenario)
         }
+        "workspace_objects_status" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            match workspace_objects::workspace_objects_status(Path::new(ws)) {
+                Ok(s) => workspace_objects_status_msg(&s),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_get" => {
+            let (Some(ws), Some(id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root' or 'id'", ns), ns);
+            };
+            match workspace_objects::get_object(Path::new(ws), id) {
+                Ok(o) => workspace_object_msg(&o),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_list" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let query = match parse_workspace_object_list_query(params) {
+                Ok(q) => q,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match workspace_objects::list_objects(Path::new(ws), query) {
+                Ok(page) => workspace_object_list_msg(&page),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_objects_search" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let text = as_str(map_get(params, "query"))
+                .or_else(|| as_str(map_get(params, "text")))
+                .unwrap_or("");
+            let query = match parse_workspace_object_list_query(params) {
+                Ok(q) => q,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match workspace_objects::search_objects(Path::new(ws), text, query) {
+                Ok(page) => workspace_object_list_msg(&page),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_backlinks" => {
+            let (Some(ws), Some(id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root' or 'id'", ns), ns);
+            };
+            let include_archived = match parse_bool_param(params, "include_archived", false) {
+                Ok(b) => b,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match workspace_objects::backlinks(Path::new(ws), id, include_archived) {
+                Ok(b) => workspace_object_backlinks_msg(&b),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_comment_list" => {
+            let (Some(ws), Some(id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root' or 'id'", ns), ns);
+            };
+            let limit = match parse_opt_u32_param(params, "limit", 200) {
+                Ok(n) => n,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match workspace_objects::list_comments(Path::new(ws), id, Some(limit)) {
+                Ok(comments) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (
+                        MsgValue::Str("comments".into()),
+                        MsgValue::Array(
+                            comments.iter().map(workspace_object_comment_msg).collect(),
+                        ),
+                    ),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_create" => {
+            let (Some(ws), Some(kind), Some(title)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "kind")),
+                as_str(map_get(params, "title")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root', 'kind' or 'title'", ns), ns);
+            };
+            let tags = match parse_string_array_param(map_get(params, "tags"), "tags") {
+                Ok(v) => v,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            let priority = match map_get(params, "priority") {
+                None | Some(MsgValue::Nil) => None,
+                Some(v) => match as_u64(Some(v)) {
+                    Some(n) if n <= 5 => Some(n as u8),
+                    _ => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("'priority' must be an integer 0..=5", ns), ns);
+                    }
+                },
+            };
+            let input = workspace_objects::CreateObjectInput {
+                id: as_str(map_get(params, "id")).map(|s| s.to_string()),
+                kind: kind.to_string(),
+                title: title.to_string(),
+                body: as_str(map_get(params, "body")).unwrap_or("").to_string(),
+                status: as_str(map_get(params, "status")).map(|s| s.to_string()),
+                priority,
+                due_date: as_str(map_get(params, "due_date")).map(|s| s.to_string()),
+                project_id: as_str(map_get(params, "project_id")).map(|s| s.to_string()),
+                assignee: as_str(map_get(params, "assignee")).map(|s| s.to_string()),
+                properties_json: as_str(map_get(params, "properties_json")).map(|s| s.to_string()),
+                tags,
+            };
+            match workspace_objects::create_object(Path::new(ws), input) {
+                Ok(o) => workspace_object_msg(&o),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_update" => {
+            let (Some(ws), Some(id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root' or 'id'", ns), ns);
+            };
+            let tags = match parse_opt_string_array_param(params, "tags") {
+                Ok(v) => v,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            let priority = match map_get(params, "priority") {
+                None | Some(MsgValue::Nil) => None,
+                Some(v) => match as_u64(Some(v)) {
+                    Some(n) if n <= 5 => Some(n as u8),
+                    _ => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("'priority' must be an integer 0..=5", ns), ns);
+                    }
+                },
+            };
+            let expected_revision = match map_get(params, "expected_revision") {
+                None | Some(MsgValue::Nil) => None,
+                Some(v) => match as_u64(Some(v)) {
+                    Some(n) => Some(n),
+                    None => {
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        return (err_response("'expected_revision' must be an unsigned integer", ns), ns);
+                    }
+                },
+            };
+            let input = workspace_objects::UpdateObjectInput {
+                id: id.to_string(),
+                title: as_str(map_get(params, "title")).map(|s| s.to_string()),
+                body: as_str(map_get(params, "body")).map(|s| s.to_string()),
+                status: as_str(map_get(params, "status")).map(|s| s.to_string()),
+                priority,
+                due_date: as_str(map_get(params, "due_date")).map(|s| s.to_string()),
+                project_id: as_str(map_get(params, "project_id")).map(|s| s.to_string()),
+                assignee: as_str(map_get(params, "assignee")).map(|s| s.to_string()),
+                properties_json: as_str(map_get(params, "properties_json")).map(|s| s.to_string()),
+                tags,
+                expected_revision,
+            };
+            match workspace_objects::update_object(Path::new(ws), input) {
+                Ok(o) => workspace_object_msg(&o),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_archive" => {
+            let (Some(ws), Some(id)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "id")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root' or 'id'", ns), ns);
+            };
+            let restore = match parse_bool_param(params, "restore", false) {
+                Ok(b) => b,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match workspace_objects::archive_object(Path::new(ws), id, restore) {
+                Ok(o) => workspace_object_msg(&o),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_link" => {
+            let (Some(ws), Some(src_id), Some(dst_kind), Some(dst_target)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "src_id")),
+                as_str(map_get(params, "dst_kind")),
+                as_str(map_get(params, "dst_target")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response(
+                        "missing 'workspace_root', 'src_id', 'dst_kind' or 'dst_target'",
+                        ns,
+                    ),
+                    ns,
+                );
+            };
+            let line = match parse_opt_u32_param(params, "line", 0) {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match workspace_objects::add_link(
+                Path::new(ws),
+                src_id,
+                dst_kind,
+                dst_target,
+                line,
+                as_str(map_get(params, "label")),
+            ) {
+                Ok(o) => workspace_object_msg(&o),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_object_comment_add" => {
+            let (Some(ws), Some(id), Some(body)) = (
+                as_str(map_get(params, "workspace_root")),
+                as_str(map_get(params, "id")),
+                as_str(map_get(params, "body")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root', 'id' or 'body'", ns), ns);
+            };
+            let author = as_str(map_get(params, "author")).unwrap_or("operator");
+            match workspace_objects::add_comment(Path::new(ws), id, author, body) {
+                Ok(c) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("comment".into()), workspace_object_comment_msg(&c)),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_objects_export" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(dest_dir) = as_str(map_get(params, "dest_dir")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'dest_dir'", ns), ns);
+            };
+            let overwrite = match parse_bool_param(params, "overwrite", false) {
+                Ok(b) => b,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match workspace_objects::export_objects(Path::new(ws), dest_dir, overwrite) {
+                Ok(r) => workspace_objects_export_msg(&r),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
+        "workspace_objects_import" => {
+            let Some(ws) = as_str(map_get(params, "workspace_root")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'workspace_root'", ns), ns);
+            };
+            let Some(src_dir) = as_str(map_get(params, "src_dir")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'src_dir'", ns), ns);
+            };
+            let overwrite = match parse_bool_param(params, "overwrite", false) {
+                Ok(b) => b,
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(e, ns), ns);
+                }
+            };
+            match workspace_objects::import_objects(Path::new(ws), src_dir, overwrite) {
+                Ok(r) => workspace_objects_import_msg(&r),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (domain_error_response(e.code, e.message, ns), ns);
+                }
+            }
+        }
         "creative_status" => {
             let Some(ws) = as_str(map_get(params, "workspace_root")) else {
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -18683,6 +19289,8 @@ fn provision_workspace_stores(workspace_root: &Path) -> Result<(), String> {
         .map_err(|e| format!("initialize_creative_suite_store: {e}"))?;
     wright_kerneld::cad_core::initialize_cad_store(&canon)
         .map_err(|e| format!("initialize_cad_store: {e}"))?;
+    wright_kerneld::workspace_objects::provision_workspace_objects_store(&canon)
+        .map_err(|e| format!("provision_workspace_objects_store: {e}"))?;
     Ok(())
 }
 
@@ -26859,6 +27467,280 @@ print("H4_ALL_CHECKS_PASSED")
         assert_eq!(map_get(&em, "ok"), Some(&MsgValue::Bool(true)), "{em:?}");
         let exp_path = as_str(map_get(&em, "output_path")).expect("export output_path");
         assert!(Path::new(exp_path).is_file(), "CAD export missing: {exp_path}");
+
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("server join");
+    }
+
+    #[test]
+    fn test_p4_workspace_objects_rpc_roundtrip() {
+        assert_eq!(
+            wright_kerneld::rbac::required_tier_strict("workspace_objects_status"),
+            Some(RdeTier::Tier0Observe)
+        );
+        assert_eq!(
+            wright_kerneld::rbac::required_tier_strict("workspace_object_create"),
+            Some(RdeTier::Tier2Execute)
+        );
+        assert_eq!(
+            wright_kerneld::rbac::required_tier_strict("workspace_objects_import"),
+            Some(RdeTier::Tier3Commit)
+        );
+
+        let sb = H21Sandbox::new("p4_ws_objects");
+        let (sock, shared, stop, handle) = spawn_h21_server(&sb, "p4_ws_objects");
+        let ws_str = sb.root.to_string_lossy().into_owned();
+        let tok = shared.rbac.bootstrap_operator_token();
+        let mut client = UnixStream::connect(&sock).expect("connect kernel");
+
+        let call = |cli: &mut UnixStream, mut fields: Vec<(MsgValue, MsgValue)>| -> MsgValue {
+            fields.push((
+                MsgValue::Str("session_token".into()),
+                MsgValue::Str(tok.clone()),
+            ));
+            let MsgValue::Map(m) = rpc_call(cli, &MsgValue::Map(fields)) else {
+                panic!("expected map RPC response");
+            };
+            MsgValue::Map(m)
+        };
+        let ws_field = || (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone()));
+
+        let status = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_objects_status".into())),
+                ws_field(),
+            ],
+        );
+        let MsgValue::Map(st) = status else { panic!("status map") };
+        assert_eq!(map_get(&st, "ok"), Some(&MsgValue::Bool(true)), "{st:?}");
+        assert_eq!(as_u64(map_get(&st, "object_count")), Some(0));
+        assert_eq!(as_u64(map_get(&st, "schema_version")), Some(1));
+
+        fs::write(sb.root.join("linked.md"), "linked file\n").unwrap();
+
+        let project = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_create".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("project_rpc".into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("project".into())),
+                (MsgValue::Str("title".into()), MsgValue::Str("RPC Project".into())),
+            ],
+        );
+        let MsgValue::Map(pm) = project else { panic!("project map") };
+        assert_eq!(map_get(&pm, "ok"), Some(&MsgValue::Bool(true)), "{pm:?}");
+        assert_eq!(as_str(map_get(&pm, "status")), Some("active"));
+
+        let task = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_create".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("task_rpc".into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("task".into())),
+                (MsgValue::Str("title".into()), MsgValue::Str("RPC Task".into())),
+                (MsgValue::Str("project_id".into()), MsgValue::Str("project_rpc".into())),
+                (MsgValue::Str("priority".into()), MsgValue::Uint(2)),
+            ],
+        );
+        let MsgValue::Map(tm) = task else { panic!("task map") };
+        assert_eq!(map_get(&tm, "ok"), Some(&MsgValue::Bool(true)), "{tm:?}");
+        assert_eq!(as_str(map_get(&tm, "status")), Some("todo"));
+
+        let note = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_create".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("note_rpc".into())),
+                (MsgValue::Str("kind".into()), MsgValue::Str("note".into())),
+                (MsgValue::Str("title".into()), MsgValue::Str("RPC Note".into())),
+                (
+                    MsgValue::Str("body".into()),
+                    MsgValue::Str("Links to [[task_rpc]] and [[ghost_rpc]].".into()),
+                ),
+                (
+                    MsgValue::Str("tags".into()),
+                    MsgValue::Array(vec![
+                        MsgValue::Str("Rpc".into()),
+                        MsgValue::Str("rpc".into()),
+                    ]),
+                ),
+            ],
+        );
+        let MsgValue::Map(nm) = note else { panic!("note map") };
+        assert_eq!(map_get(&nm, "ok"), Some(&MsgValue::Bool(true)), "{nm:?}");
+        assert_eq!(as_u64(map_get(&nm, "revision")), Some(1));
+        let MsgValue::Array(tags) = map_get(&nm, "tags").expect("tags") else {
+            panic!("tags array");
+        };
+        assert_eq!(tags, &vec![MsgValue::Str("rpc".into())]);
+        let MsgValue::Array(note_links) = map_get(&nm, "links").expect("links") else {
+            panic!("links array");
+        };
+        assert_eq!(note_links.len(), 2);
+
+        let linked = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_link".into())),
+                ws_field(),
+                (MsgValue::Str("src_id".into()), MsgValue::Str("note_rpc".into())),
+                (MsgValue::Str("dst_kind".into()), MsgValue::Str("file".into())),
+                (MsgValue::Str("dst_target".into()), MsgValue::Str("linked.md".into())),
+                (MsgValue::Str("line".into()), MsgValue::Uint(3)),
+            ],
+        );
+        let MsgValue::Map(lm) = linked else { panic!("link map") };
+        assert_eq!(map_get(&lm, "ok"), Some(&MsgValue::Bool(true)), "{lm:?}");
+        assert_eq!(as_u64(map_get(&lm, "revision")), Some(2));
+
+        let back = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_backlinks".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("task_rpc".into())),
+            ],
+        );
+        let MsgValue::Map(bm) = back else { panic!("backlinks map") };
+        assert_eq!(map_get(&bm, "ok"), Some(&MsgValue::Bool(true)), "{bm:?}");
+        let MsgValue::Array(incoming) = map_get(&bm, "incoming").expect("incoming") else {
+            panic!("incoming array");
+        };
+        assert_eq!(incoming.len(), 1);
+
+        let comment = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_comment_add".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("note_rpc".into())),
+                (MsgValue::Str("author".into()), MsgValue::Str("M".into())),
+                (MsgValue::Str("body".into()), MsgValue::Str("RPC comment".into())),
+            ],
+        );
+        let MsgValue::Map(cm) = comment else { panic!("comment map") };
+        assert_eq!(map_get(&cm, "ok"), Some(&MsgValue::Bool(true)), "{cm:?}");
+        let comments = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_comment_list".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("note_rpc".into())),
+            ],
+        );
+        let MsgValue::Map(clm) = comments else { panic!("comment list map") };
+        let MsgValue::Array(comment_items) = map_get(&clm, "comments").expect("comments") else {
+            panic!("comments array");
+        };
+        assert_eq!(comment_items.len(), 1);
+
+        let updated = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_update".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("note_rpc".into())),
+                (MsgValue::Str("title".into()), MsgValue::Str("RPC Note Renamed".into())),
+                (MsgValue::Str("expected_revision".into()), MsgValue::Uint(2)),
+            ],
+        );
+        let MsgValue::Map(um) = updated else { panic!("update map") };
+        assert_eq!(map_get(&um, "ok"), Some(&MsgValue::Bool(true)), "{um:?}");
+        assert_eq!(as_str(map_get(&um, "title")), Some("RPC Note Renamed"));
+        assert_eq!(as_u64(map_get(&um, "revision")), Some(3));
+
+        let stale = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_update".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("note_rpc".into())),
+                (MsgValue::Str("title".into()), MsgValue::Str("Stale".into())),
+                (MsgValue::Str("expected_revision".into()), MsgValue::Uint(1)),
+            ],
+        );
+        let MsgValue::Map(sm) = stale else { panic!("stale map") };
+        assert_eq!(map_get(&sm, "ok"), Some(&MsgValue::Bool(false)), "{sm:?}");
+        assert_eq!(as_str(map_get(&sm, "code")), Some("CONFLICT"));
+
+        let listed = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_list".into())),
+                ws_field(),
+                (MsgValue::Str("kind".into()), MsgValue::Str("task".into())),
+            ],
+        );
+        let MsgValue::Map(lsm) = listed else { panic!("list map") };
+        assert_eq!(as_u64(map_get(&lsm, "total")), Some(1));
+
+        let searched = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_objects_search".into())),
+                ws_field(),
+                (MsgValue::Str("query".into()), MsgValue::Str("renamed".into())),
+            ],
+        );
+        let MsgValue::Map(srm) = searched else { panic!("search map") };
+        assert_eq!(as_u64(map_get(&srm, "total")), Some(1));
+
+        let exported = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_objects_export".into())),
+                ws_field(),
+                (MsgValue::Str("dest_dir".into()), MsgValue::Str("exports/rpc".into())),
+            ],
+        );
+        let MsgValue::Map(em) = exported else { panic!("export map") };
+        assert_eq!(map_get(&em, "ok"), Some(&MsgValue::Bool(true)), "{em:?}");
+        assert_eq!(as_u64(map_get(&em, "object_count")), Some(3));
+        let manifest_hash = as_str(map_get(&em, "manifest_blake3")).expect("manifest hash").to_string();
+        assert_eq!(manifest_hash.len(), 64);
+        assert!(sb.root.join("exports/rpc/manifest.json").is_file());
+
+        let reimported = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_objects_import".into())),
+                ws_field(),
+                (MsgValue::Str("src_dir".into()), MsgValue::Str("exports/rpc".into())),
+                (MsgValue::Str("overwrite".into()), MsgValue::Bool(true)),
+            ],
+        );
+        let MsgValue::Map(im) = reimported else { panic!("import map") };
+        assert_eq!(map_get(&im, "ok"), Some(&MsgValue::Bool(true)), "{im:?}");
+        assert_eq!(as_u64(map_get(&im, "skipped_count")), Some(3));
+        assert_eq!(as_str(map_get(&im, "link_preservation_pct")), Some("100.00"));
+
+        let archived = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_archive".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("task_rpc".into())),
+            ],
+        );
+        let MsgValue::Map(am) = archived else { panic!("archive map") };
+        assert_eq!(map_get(&am, "archived"), Some(&MsgValue::Bool(true)), "{am:?}");
+
+        let restored = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("workspace_object_archive".into())),
+                ws_field(),
+                (MsgValue::Str("id".into()), MsgValue::Str("task_rpc".into())),
+                (MsgValue::Str("restore".into()), MsgValue::Bool(true)),
+            ],
+        );
+        let MsgValue::Map(rm) = restored else { panic!("restore map") };
+        assert_eq!(map_get(&rm, "archived"), Some(&MsgValue::Bool(false)), "{rm:?}");
 
         drop(client);
         stop.store(true, Ordering::SeqCst);
