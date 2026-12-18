@@ -1,7 +1,7 @@
 """End-to-end verification suite for the hardened Manta-Ray gateway and the
 governance-clean MCP control plane.
 
-Covered contracts (all verified against the live sources/binaries on PolyARCH):
+Covered contracts (all verified against the live sources/binaries):
 
 1. Governance cleanliness of ``manta_ctl_mcp.py`` and ``headless_sim.py``:
    no ``sqlite3`` import, no ``model.db`` write path, no ``stage_level``

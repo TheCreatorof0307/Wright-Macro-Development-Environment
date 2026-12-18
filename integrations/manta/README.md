@@ -38,7 +38,7 @@ python3 manta/wright_world.py --seed 42 --rooms 8 --size-m 80
 ```
 
 The Wright kernel uses the bridge through `WRIGHT_MANTA_BRIDGE`; point it at
-this copy to use the integrated engine:
+this tree to use the integrated engine:
 
 ```bash
 export WRIGHT_MANTA_BRIDGE="$PWD/integrations/manta/wright_world.py"
@@ -50,7 +50,7 @@ in `go/`.
 
 ## Verification
 
-Built and tested inside this copy on 2026-12-19 (PolyARCH, CPU-only, `-j 2`):
+Built and tested in this tree on 2026-12-19 (CPU-only, `-j 2`):
 
 - **Python:** `python3 -m pytest -q` -> `31 passed` (world generation, physics,
   cognition, gateway/MCP end-to-end, shared-library dependency checks).
@@ -77,6 +77,5 @@ configuration.
 ## License
 
 The source tree carried no LICENSE file. Manta-Ray is M's work and M
-explicitly chose to publish this integrated copy in the public Wright MDE
-repository. The repository is MIT-licensed; M should confirm the final
+explicitly chose to publish Manta-Ray in the public Wright MDE repository. The repository is MIT-licensed; M should confirm the final
 license text for this integration before distribution.
