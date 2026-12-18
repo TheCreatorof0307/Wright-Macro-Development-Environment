@@ -1,37 +1,32 @@
-# Manta-Ray World Model & Game Engine (integrated copy)
+# Manta-Ray World Model & Game Engine
 
-This directory is a **copy** of Manta-Ray integrated into Wright MDE. The
-original source tree on M's machine is never edited from here; all work
-happens on this copy.
+Manta-Ray is the world model and game engine integrated into Wright MDE at
+`integrations/manta/`. It carries the Python core, the Rust `ray` crate, the C
+renderer/audio/compositor, Fortran numerics and manifold kernels, the Go
+gateway, the Julia physics engine and the `wright_world.py` CAD bridge.
 
-- Copied: 2026-12-18, source tree of Manta-Ray (world model, physics, ECS,
-  renderer, game engine).
-- Included: Python core (`core/`, `physics/`, `ecs/`, `engine/`, `cognitive/`,
+- Python core: `core/`, `physics/`, `ecs/`, `engine/`, `cognitive/`,
   `scoring/`, `perception/`, `npc/`, `navigation/`, `control/`, `ai/`,
-  `input/`, `security/`, `world/`), the Rust `ray` crate, C renderer/audio/
-  compositor sources, Fortran numerics/manifold sources, Go gateway sources,
-  Julia physics engine (`julia/src/MantaPhysics.jl`), tests and the
-  `wright_world.py` CAD bridge.
-- Excluded: `__pycache__`, `*.pyc`, `.pytest_cache`, `.ruff_cache`,
-  `*.egg-info`, `manta_sim.log`, Fortran `.mod` files, `build/` outputs
-  (shared objects) and the compiled `go/manta-gateway` binary. Rebuild those
-  locally with `Makefile`.
+  `input/`, `security/`, `world/`.
+- Compiled layers: Rust (`rust/`, `ray/`), C (`c/`), Fortran (`fortran/`),
+  Go (`go/`), Julia (`julia/`).
+- Build outputs (`c/build`, `fortran/build`, `go/manta-gateway`, Rust
+  `target/`) are git-ignored and rebuilt locally with `Makefile`.
 
-## Changes made to the copy
+## Integration notes
 
-- Author metadata normalized to `M` (`__init__.py`, `ray/Cargo.toml`).
-- Hard-coded private paths replaced with relative or environment-driven
-  defaults: `go/daemon.sh` (`MANTA_GW_BIN`), `manta_ctl_mcp.py`,
-  `test_phase0.py`, `__main__.py`, and `cognitive/mcp_client.py`
-  (`MANTA_MCP_SERVER`).
-- The optional Rust RAY binding warning now goes to stderr instead of
-  stdout, so `wright_world.py` emits clean JSON.
-- All references to the underlying proprietary model were neutralized to
-  "undisclosed proprietary model" as M directed. Identifiers were renamed
-  consistently (`ModelCognitiveState`, `ModelLightingEvents`, `MANTA_GO_URL`,
-  `model_db`, ...), and the private storage/soul bridges are optional
-  fallbacks configured by environment (`MANTA_MODEL_DB`, `MANTA_MCP_SERVER`)
-  or module import; they are inert when unset.
+- Author metadata is `M`.
+- Language-specific paths are relative or environment-driven: `go/daemon.sh`
+  (`MANTA_GW_BIN`), `manta_ctl_mcp.py`, `test_phase0.py`, `__main__.py`, and
+  `cognitive/mcp_client.py` (`MANTA_MCP_SERVER`).
+- The optional Rust RAY binding warning goes to stderr, so
+  `wright_world.py` emits clean JSON.
+- References to the underlying proprietary model are neutralized to
+  "undisclosed proprietary model". Identifiers are consistent
+  (`ModelCognitiveState`, `ModelLightingEvents`, `MANTA_GO_URL`, `model_db`,
+  ...), and the storage/soul bridges are optional fallbacks configured by
+  environment (`MANTA_MODEL_DB`, `MANTA_MCP_SERVER`) or module import; they
+  are inert when unset.
 
 ## Using it
 
@@ -75,9 +70,9 @@ Wright Cargo workspace. Build outputs are git-ignored.
 
 The kernel's CAD `generate_world` op resolves the bridge in this order:
 `WRIGHT_MANTA_BRIDGE` (explicit override), then
-`<workspace>/integrations/manta/wright_world.py` (this copy), then the legacy
-private checkout. Running Wright with the repository as the workspace uses the
-integrated engine with no extra configuration.
+`<workspace>/integrations/manta/wright_world.py`. Running Wright with the
+repository as the workspace uses the integrated engine with no extra
+configuration.
 
 ## License
 

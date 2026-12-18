@@ -2700,21 +2700,11 @@ fn manta_world_bridge_path(workspace_root: &Path) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    // Prefer the Manta-Ray copy integrated into the workspace itself.
-    let integrated = workspace_root
+    // The Manta-Ray engine integrated into the workspace itself.
+    workspace_root
         .join("integrations")
         .join("manta")
-        .join("wright_world.py");
-    if integrated.is_file() {
-        return integrated;
-    }
-    match std::env::var_os("HOME") {
-        Some(home) => PathBuf::from(home)
-            .join("konektika-unified")
-            .join("manta")
-            .join("wright_world.py"),
-        None => integrated,
-    }
+        .join("wright_world.py")
 }
 
 fn apply_world_plan_json(
