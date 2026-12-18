@@ -1,0 +1,44 @@
+[package]
+name = "manta-ray"
+version = "1.0.0"
+edition = "2021"
+description = "RAY: Sovereign Search & Indexing Engine for Konektika"
+license = "SLF-1.0"
+authors = ["M"]
+
+[dependencies]
+uuid = { version = "1.10", features = ["v4", "v5", "serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+lru = "0.12"
+memmap2 = "0.9"
+chrono = { version = "0.4", features = ["serde"] }
+crc32fast = "1.4"
+rand = "0.8"
+parking_lot = "0.12"
+rayon = { version = "1.10", optional = true }
+pyo3 = { version = "0.22", optional = true, features = ["extension-module"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"], optional = true }
+
+# HNSW for production vector search
+hnsw = { version = "0.11", optional = true }
+
+[dev-dependencies]
+
+[features]
+default = ["mmap", "lru-cache"]
+mmap = []
+lru-cache = []
+python = ["pyo3"]
+julia = []
+minimal = []
+
+[lib]
+name = "manta_ray"
+path = "src/lib.rs"
+crate-type = ["lib", "cdylib"]
+
+[[bin]]
+name = "rayd"
+path = "src/main.rs"

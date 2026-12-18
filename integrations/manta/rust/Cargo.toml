@@ -1,0 +1,14 @@
+[package]
+name = "manta-ecs"
+version = "0.1.0"
+edition = "2021"
+description = "MANTA ECS — Archetype-based Entity Component System (Rust core)"
+
+[lib]
+name = "manta_ecs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"

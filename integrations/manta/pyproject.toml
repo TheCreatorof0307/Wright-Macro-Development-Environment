@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "manta"
+version = "0.2.0"
+description = "MANTA — The Real World Perception/Gaming Engine for Konektika"
+requires-python = ">=3.10"
+dependencies = [
+    "julia>=0.6.2",
+]
+
+[tool.setuptools.package-dir]
+"" = "."
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["manta", "manta.*"]
