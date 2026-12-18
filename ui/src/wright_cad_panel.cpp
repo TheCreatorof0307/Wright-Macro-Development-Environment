@@ -2,11 +2,17 @@
 
 #include "wright_surfaces.hpp"
 
+#include <QCheckBox>
+#include <QColor>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -14,11 +20,15 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QSpinBox>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QStyle>
 #include <QTableWidget>
 #include <QTableWidgetItem>
@@ -32,6 +42,8 @@
 namespace wright::cad {
 
 namespace {
+
+constexpr int kMaxHistory = 32;
 
 const wright::ipc::MsgValue* mapGet(const wright::ipc::MsgMap& map, const char* key)
 {
@@ -91,26 +103,88 @@ QStringList stringArray(const wright::ipc::MsgValue* value)
     return out;
 }
 
-bool parseVec3(const QLineEdit* edit, QJsonArray& out)
+QDoubleSpinBox* makeDimSpin(QWidget* parent, double min, double max, double value, int decimals = 2)
 {
-    if (!edit) return false;
-    const QStringList parts = edit->text().split(QLatin1Char(','), Qt::SkipEmptyParts);
-    if (parts.size() != 3) return false;
-    out = QJsonArray();
-    for (const QString& part : parts) {
-        bool ok = false;
-        const double v = part.trimmed().toDouble(&ok);
-        if (!ok) return false;
-        out.append(v);
+    auto* spin = new QDoubleSpinBox(parent);
+    spin->setRange(min, max);
+    spin->setDecimals(decimals);
+    spin->setValue(value);
+    spin->setSingleStep(decimals >= 3 ? 1.0 : 0.5);
+    spin->setKeyboardTracking(false);
+    spin->setAccelerated(true);
+    return spin;
+}
+
+QSpinBox* makeIntSpin(QWidget* parent, int min, int max, int value)
+{
+    auto* spin = new QSpinBox(parent);
+    spin->setRange(min, max);
+    spin->setValue(value);
+    spin->setKeyboardTracking(false);
+    spin->setAccelerated(true);
+    return spin;
+}
+
+QJsonArray vec3FromSpins(QDoubleSpinBox* const spins[3], double fallback)
+{
+    QJsonArray out;
+    for (int i = 0; i < 3; ++i) {
+        out.append(spins[i] ? spins[i]->value() : fallback);
     }
+    return out;
+}
+
+bool readPointsTable(QTableWidget* table, QJsonArray& points, QString& error)
+{
+    if (!table) {
+        error = QStringLiteral("points table unavailable");
+        return false;
+    }
+    QJsonArray out;
+    for (int row = 0; row < table->rowCount(); ++row) {
+        const QTableWidgetItem* a = table->item(row, 0);
+        const QTableWidgetItem* b = table->item(row, 1);
+        const QString sa = a ? a->text().trimmed() : QString();
+        const QString sb = b ? b->text().trimmed() : QString();
+        if (sa.isEmpty() && sb.isEmpty()) continue;
+        bool oka = false;
+        bool okb = false;
+        const double va = sa.toDouble(&oka);
+        const double vb = sb.toDouble(&okb);
+        if (!oka || !okb) {
+            error = QStringLiteral("profile row %1 must contain two numbers").arg(row + 1);
+            return false;
+        }
+        QJsonArray pair;
+        pair.append(va);
+        pair.append(vb);
+        out.append(pair);
+    }
+    if (out.isEmpty()) {
+        error = QStringLiteral("add at least one point row");
+        return false;
+    }
+    points = out;
     return true;
 }
 
-const char* kParamsBox = R"({"size_x":20,"size_y":20,"size_z":10})";
-const char* kParamsCylinder = R"({"radius":8,"height":20,"segments":24})";
-const char* kParamsCone = R"({"radius":8,"height":20,"segments":24})";
-const char* kParamsSphere = R"({"radius":8,"lat_segments":12,"lon_segments":16})";
-const char* kParamsTorus = R"({"major_radius":10,"minor_radius":3,"major_segments":24,"minor_segments":12})";
+void populatePointsTable(QTableWidget* table,
+                         const QStringList& headers,
+                         const std::vector<std::pair<double, double>>& rows)
+{
+    if (!table) return;
+    table->setColumnCount(2);
+    table->setHorizontalHeaderLabels(headers);
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table->verticalHeader()->setVisible(false);
+    table->setMinimumHeight(104);
+    table->setMaximumHeight(138);
+    table->setRowCount(static_cast<int>(rows.size()));
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        table->setItem(r, 0, new QTableWidgetItem(QString::number(rows[static_cast<std::size_t>(r)].first, 'g', 8)));
+        table->setItem(r, 1, new QTableWidgetItem(QString::number(rows[static_cast<std::size_t>(r)].second, 'g', 8)));
+    }
+}
 
 }  // namespace
 
@@ -144,6 +218,11 @@ int WrightCadPanel::activeTabIndex() const
     if (!docsTable_) return 0;
     const int row = docsTable_->currentRow();
     return row < 0 ? 0 : row;
+}
+
+QString WrightCadPanel::currentBodyId() const
+{
+    return transformBodyCombo_ ? transformBodyCombo_->currentData().toString() : QString();
 }
 
 void WrightCadPanel::buildUi()
@@ -183,12 +262,22 @@ void WrightCadPanel::buildUi()
     loadDocBtn_->setObjectName(QStringLiteral("CadLoadBtn"));
     saveDocBtn_ = new QPushButton(QStringLiteral("Save Snapshot"), header);
     saveDocBtn_->setObjectName(QStringLiteral("CadSaveBtn"));
+    undoBtn_ = new QPushButton(QStringLiteral("Undo"), header);
+    undoBtn_->setObjectName(QStringLiteral("CadUndoBtn"));
+    undoBtn_->setToolTip(QStringLiteral("Undo last CAD operation (Ctrl+Z)"));
+    undoBtn_->setShortcut(QKeySequence::Undo);
+    redoBtn_ = new QPushButton(QStringLiteral("Redo"), header);
+    redoBtn_->setObjectName(QStringLiteral("CadRedoBtn"));
+    redoBtn_->setToolTip(QStringLiteral("Redo last undone CAD operation (Ctrl+Shift+Z)"));
+    redoBtn_->setShortcut(QKeySequence::Redo);
     measureBtn_ = new QPushButton(QStringLiteral("Measure"), header);
     measureBtn_->setObjectName(QStringLiteral("CadMeasureBtn"));
     actionRow->addWidget(refreshBtn_);
     actionRow->addWidget(newDocBtn_);
     actionRow->addWidget(loadDocBtn_);
     actionRow->addWidget(saveDocBtn_);
+    actionRow->addWidget(undoBtn_);
+    actionRow->addWidget(redoBtn_);
     actionRow->addWidget(measureBtn_);
     actionRow->addStretch(1);
     toolSummaryLabel_ = new QLabel(header);
@@ -216,14 +305,25 @@ void WrightCadPanel::buildUi()
     auto* splitter = new QSplitter(Qt::Horizontal, this);
     splitter->setObjectName(QStringLiteral("CadSplitter"));
 
-    auto* left = new QFrame(splitter);
+    auto* leftScroll = new QScrollArea(splitter);
+    leftScroll->setObjectName(QStringLiteral("CadLeftScroll"));
+    leftScroll->setWidgetResizable(true);
+    leftScroll->setFrameShape(QFrame::NoFrame);
+    leftScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    auto* left = new QFrame(leftScroll);
     left->setObjectName(QStringLiteral("CadLeftPane"));
     auto* leftLayout = new QVBoxLayout(left);
     leftLayout->setContentsMargins(10, 10, 10, 10);
-    leftLayout->setSpacing(8);
+    leftLayout->setSpacing(7);
 
-    auto* docsCaption = new QLabel(QStringLiteral("DOCUMENTS"), left);
-    docsCaption->setObjectName(QStringLiteral("CadSectionLabel"));
+    auto makeSectionLabel = [left](const QString& text, const QString& name) {
+        auto* label = new QLabel(text, left);
+        label->setObjectName(name);
+        return label;
+    };
+
+    auto* docsCaption = makeSectionLabel(QStringLiteral("DOCUMENTS"), QStringLiteral("CadSectionLabel"));
     leftLayout->addWidget(docsCaption);
     docsTable_ = new QTableWidget(left);
     docsTable_->setObjectName(QStringLiteral("CadDocsTable"));
@@ -239,8 +339,9 @@ void WrightCadPanel::buildUi()
     docsTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     docsTable_->setSelectionMode(QAbstractItemView::SingleSelection);
     docsTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    docsTable_->setMinimumHeight(120);
-    leftLayout->addWidget(docsTable_, 1);
+    docsTable_->setMinimumHeight(96);
+    docsTable_->setMaximumHeight(160);
+    leftLayout->addWidget(docsTable_);
 
     docMetaLabel_ = new QLabel(QStringLiteral("No document loaded"), left);
     docMetaLabel_->setObjectName(QStringLiteral("CadDocMeta"));
@@ -248,45 +349,179 @@ void WrightCadPanel::buildUi()
     docMetaLabel_->setTextFormat(Qt::PlainText);
     leftLayout->addWidget(docMetaLabel_);
 
-    auto* primCaption = new QLabel(QStringLiteral("PRIMITIVE"), left);
-    primCaption->setObjectName(QStringLiteral("CadSectionLabel"));
-    leftLayout->addWidget(primCaption);
+    auto* docRenameRow = new QHBoxLayout();
+    docRenameRow->setSpacing(6);
+    docNameEdit_ = new QLineEdit(left);
+    docNameEdit_->setObjectName(QStringLiteral("CadDocNameEdit"));
+    docNameEdit_->setPlaceholderText(QStringLiteral("Document name"));
+    renameDocBtn_ = new QPushButton(QStringLiteral("Rename Doc"), left);
+    renameDocBtn_->setObjectName(QStringLiteral("CadRenameDocBtn"));
+    docRenameRow->addWidget(docNameEdit_, 1);
+    docRenameRow->addWidget(renameDocBtn_);
+    leftLayout->addLayout(docRenameRow);
+
+    leftLayout->addWidget(makeSectionLabel(QStringLiteral("CREATE SHAPE"), QStringLiteral("CadSectionLabel")));
     auto* primRow = new QHBoxLayout();
     primRow->setSpacing(6);
     shapeCombo_ = new QComboBox(left);
     shapeCombo_->setObjectName(QStringLiteral("CadShapeCombo"));
-    shapeCombo_->addItems({
-        QStringLiteral("box"), QStringLiteral("cylinder"), QStringLiteral("cone"),
-        QStringLiteral("sphere"), QStringLiteral("torus"),
-    });
+    shapeCombo_->setMinimumWidth(104);
     nameEdit_ = new QLineEdit(left);
     nameEdit_->setObjectName(QStringLiteral("CadNameEdit"));
     nameEdit_->setPlaceholderText(QStringLiteral("Name"));
     colorEdit_ = new QLineEdit(left);
     colorEdit_->setObjectName(QStringLiteral("CadColorEdit"));
     colorEdit_->setText(QStringLiteral("#5aa9e6"));
-    colorEdit_->setMaximumWidth(96);
-    primRow->addWidget(shapeCombo_);
-    primRow->addWidget(nameEdit_, 1);
-    primRow->addWidget(colorEdit_);
+    colorEdit_->setMaximumWidth(86);
+    pickPrimitiveColorBtn_ = new QPushButton(QStringLiteral("Pick"), left);
+    pickPrimitiveColorBtn_->setObjectName(QStringLiteral("CadPickColorBtn"));
+    primRow->addWidget(shapeCombo_, 2);
+    primRow->addWidget(nameEdit_, 3);
+    primRow->addWidget(colorEdit_, 2);
+    primRow->addWidget(pickPrimitiveColorBtn_);
     leftLayout->addLayout(primRow);
-    paramsEdit_ = new QLineEdit(left);
-    paramsEdit_->setObjectName(QStringLiteral("CadParamsEdit"));
-    paramsEdit_->setToolTip(QStringLiteral("Primitive parameters (JSON object)"));
-    leftLayout->addWidget(paramsEdit_);
-    addPrimitiveBtn_ = new QPushButton(QStringLiteral("Add Primitive"), left);
+
+    paramsStack_ = new QStackedWidget(left);
+    paramsStack_->setObjectName(QStringLiteral("CadParamsStack"));
+
+    auto addParamPage = [this, left](const QString& shape) {
+        auto* page = new QWidget(left);
+        page->setObjectName(QStringLiteral("CadParams_%1").arg(shape));
+        auto* form = new QFormLayout(page);
+        form->setContentsMargins(0, 2, 0, 2);
+        form->setHorizontalSpacing(8);
+        form->setVerticalSpacing(4);
+        form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        paramsStack_->addWidget(page);
+        paramPages_.insert(shape, page);
+        return form;
+    };
+    auto addDimRow = [this](QFormLayout* form, const QString& shape, const QString& key,
+                            const QString& label, double min, double max, double value,
+                            int decimals = 2) {
+        auto* spin = makeDimSpin(form->parentWidget(), min, max, value, decimals);
+        spin->setObjectName(QStringLiteral("CadDim_%1_%2").arg(shape, key));
+        form->addRow(label, spin);
+        dimInputs_.insert(shape + QLatin1Char('.') + key, spin);
+    };
+    auto addIntRow = [this](QFormLayout* form, const QString& shape, const QString& key,
+                            const QString& label, int min, int max, int value) {
+        auto* spin = makeIntSpin(form->parentWidget(), min, max, value);
+        spin->setObjectName(QStringLiteral("CadInt_%1_%2").arg(shape, key));
+        form->addRow(label, spin);
+        intInputs_.insert(shape + QLatin1Char('.') + key, spin);
+    };
+    auto addTableButtons = [](QFormLayout* form, QTableWidget* table, const QString& aLabel,
+                              const QString& bLabel) {
+        auto* row = new QHBoxLayout();
+        row->setSpacing(6);
+        auto* add = new QPushButton(QStringLiteral("Add Row"), form->parentWidget());
+        auto* del = new QPushButton(QStringLiteral("Remove Row"), form->parentWidget());
+        row->addWidget(add);
+        row->addWidget(del);
+        row->addStretch(1);
+        form->addRow(row);
+        QObject::connect(add, &QPushButton::clicked, table, [table, aLabel, bLabel]() {
+            const int r = table->rowCount();
+            table->insertRow(r);
+            table->setItem(r, 0, new QTableWidgetItem(aLabel));
+            table->setItem(r, 1, new QTableWidgetItem(bLabel));
+        });
+        QObject::connect(del, &QPushButton::clicked, table, [table]() {
+            const int r = table->currentRow();
+            if (r >= 0) table->removeRow(r);
+        });
+    };
+
+    {
+        auto* f = addParamPage(QStringLiteral("box"));
+        addDimRow(f, QStringLiteral("box"), QStringLiteral("size_x"), QStringLiteral("Size X (mm)"), 0.01, 100000.0, 20.0);
+        addDimRow(f, QStringLiteral("box"), QStringLiteral("size_y"), QStringLiteral("Size Y (mm)"), 0.01, 100000.0, 20.0);
+        addDimRow(f, QStringLiteral("box"), QStringLiteral("size_z"), QStringLiteral("Size Z (mm)"), 0.01, 100000.0, 10.0);
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("cylinder"));
+        addDimRow(f, QStringLiteral("cylinder"), QStringLiteral("radius"), QStringLiteral("Radius (mm)"), 0.01, 100000.0, 8.0);
+        addDimRow(f, QStringLiteral("cylinder"), QStringLiteral("height"), QStringLiteral("Height (mm)"), 0.01, 100000.0, 20.0);
+        addIntRow(f, QStringLiteral("cylinder"), QStringLiteral("segments"), QStringLiteral("Segments"), 3, 256, 24);
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("cone"));
+        addDimRow(f, QStringLiteral("cone"), QStringLiteral("radius"), QStringLiteral("Radius (mm)"), 0.01, 100000.0, 8.0);
+        addDimRow(f, QStringLiteral("cone"), QStringLiteral("height"), QStringLiteral("Height (mm)"), 0.01, 100000.0, 20.0);
+        addIntRow(f, QStringLiteral("cone"), QStringLiteral("segments"), QStringLiteral("Segments"), 3, 256, 24);
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("sphere"));
+        addDimRow(f, QStringLiteral("sphere"), QStringLiteral("radius"), QStringLiteral("Radius (mm)"), 0.01, 100000.0, 8.0);
+        addIntRow(f, QStringLiteral("sphere"), QStringLiteral("lat_segments"), QStringLiteral("Lat segments"), 2, 128, 12);
+        addIntRow(f, QStringLiteral("sphere"), QStringLiteral("lon_segments"), QStringLiteral("Lon segments"), 3, 256, 16);
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("torus"));
+        addDimRow(f, QStringLiteral("torus"), QStringLiteral("major_radius"), QStringLiteral("Major radius (mm)"), 0.01, 100000.0, 10.0);
+        addDimRow(f, QStringLiteral("torus"), QStringLiteral("minor_radius"), QStringLiteral("Minor radius (mm)"), 0.01, 100000.0, 3.0);
+        addIntRow(f, QStringLiteral("torus"), QStringLiteral("major_segments"), QStringLiteral("Major segments"), 3, 256, 24);
+        addIntRow(f, QStringLiteral("torus"), QStringLiteral("minor_segments"), QStringLiteral("Minor segments"), 3, 128, 12);
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("wedge"));
+        addDimRow(f, QStringLiteral("wedge"), QStringLiteral("size_x"), QStringLiteral("Size X (mm)"), 0.01, 100000.0, 20.0);
+        addDimRow(f, QStringLiteral("wedge"), QStringLiteral("size_y"), QStringLiteral("Size Y (mm)"), 0.01, 100000.0, 20.0);
+        addDimRow(f, QStringLiteral("wedge"), QStringLiteral("size_z"), QStringLiteral("Size Z (mm)"), 0.01, 100000.0, 10.0);
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("tube"));
+        addDimRow(f, QStringLiteral("tube"), QStringLiteral("outer_radius"), QStringLiteral("Outer radius (mm)"), 0.01, 100000.0, 10.0);
+        addDimRow(f, QStringLiteral("tube"), QStringLiteral("inner_radius"), QStringLiteral("Inner radius (mm)"), 0.01, 100000.0, 6.0);
+        addDimRow(f, QStringLiteral("tube"), QStringLiteral("height"), QStringLiteral("Height (mm)"), 0.01, 100000.0, 20.0);
+        addIntRow(f, QStringLiteral("tube"), QStringLiteral("segments"), QStringLiteral("Segments"), 3, 256, 24);
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("capsule"));
+        addDimRow(f, QStringLiteral("capsule"), QStringLiteral("radius"), QStringLiteral("Radius (mm)"), 0.01, 100000.0, 6.0);
+        addDimRow(f, QStringLiteral("capsule"), QStringLiteral("height"), QStringLiteral("Cylinder height (mm)"), 0.01, 100000.0, 20.0);
+        addIntRow(f, QStringLiteral("capsule"), QStringLiteral("segments"), QStringLiteral("Segments"), 3, 256, 32);
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("extrude"));
+        addDimRow(f, QStringLiteral("extrude"), QStringLiteral("height"), QStringLiteral("Height (mm)"), 0.01, 100000.0, 10.0);
+        extrudePointsTable_ = new QTableWidget(f->parentWidget());
+        extrudePointsTable_->setObjectName(QStringLiteral("CadExtrudePoints"));
+        populatePointsTable(
+            extrudePointsTable_,
+            {QStringLiteral("X (mm)"), QStringLiteral("Y (mm)")},
+            {{0.0, 0.0}, {40.0, 0.0}, {40.0, 10.0}, {10.0, 10.0}, {10.0, 30.0}, {0.0, 30.0}});
+        f->addRow(QStringLiteral("Polygon (simple)"), extrudePointsTable_);
+        addTableButtons(f, extrudePointsTable_, QStringLiteral("0"), QStringLiteral("0"));
+    }
+    {
+        auto* f = addParamPage(QStringLiteral("revolve"));
+        addIntRow(f, QStringLiteral("revolve"), QStringLiteral("segments"), QStringLiteral("Segments"), 3, 256, 48);
+        revolveProfileTable_ = new QTableWidget(f->parentWidget());
+        revolveProfileTable_->setObjectName(QStringLiteral("CadRevolveProfile"));
+        populatePointsTable(
+            revolveProfileTable_,
+            {QStringLiteral("Radius (mm)"), QStringLiteral("Z (mm)")},
+            {{0.0, 0.0}, {10.0, 0.0}, {10.0, 20.0}, {0.0, 20.0}});
+        f->addRow(QStringLiteral("Profile (r,z)"), revolveProfileTable_);
+        addTableButtons(f, revolveProfileTable_, QStringLiteral("0"), QStringLiteral("0"));
+    }
+    leftLayout->addWidget(paramsStack_);
+
+    addPrimitiveBtn_ = new QPushButton(QStringLiteral("Add Shape to Document"), left);
     addPrimitiveBtn_->setObjectName(QStringLiteral("CadAddPrimitiveBtn"));
     leftLayout->addWidget(addPrimitiveBtn_);
 
-    auto* boolCaption = new QLabel(QStringLiteral("BOOLEAN / BODY"), left);
-    boolCaption->setObjectName(QStringLiteral("CadSectionLabel"));
-    leftLayout->addWidget(boolCaption);
+    leftLayout->addWidget(makeSectionLabel(QStringLiteral("BOOLEAN / CSG"), QStringLiteral("CadSectionLabel")));
     auto* boolRow = new QHBoxLayout();
     boolRow->setSpacing(6);
     targetBodyCombo_ = new QComboBox(left);
     targetBodyCombo_->setObjectName(QStringLiteral("CadTargetBody"));
+    targetBodyCombo_->setToolTip(QStringLiteral("Target body"));
     toolBodyCombo_ = new QComboBox(left);
     toolBodyCombo_->setObjectName(QStringLiteral("CadToolBody"));
+    toolBodyCombo_->setToolTip(QStringLiteral("Tool body"));
     booleanCombo_ = new QComboBox(left);
     booleanCombo_->setObjectName(QStringLiteral("CadBooleanCombo"));
     booleanCombo_->addItems({
@@ -298,50 +533,138 @@ void WrightCadPanel::buildUi()
     leftLayout->addLayout(boolRow);
     auto* boolBtns = new QHBoxLayout();
     boolBtns->setSpacing(6);
+    booleanKeepToolCheck_ = new QCheckBox(QStringLiteral("Keep tool body"), left);
+    booleanKeepToolCheck_->setObjectName(QStringLiteral("CadKeepToolCheck"));
     applyBooleanBtn_ = new QPushButton(QStringLiteral("Apply Boolean"), left);
     applyBooleanBtn_->setObjectName(QStringLiteral("CadApplyBooleanBtn"));
-    deleteBodyBtn_ = new QPushButton(QStringLiteral("Delete Target"), left);
-    deleteBodyBtn_->setObjectName(QStringLiteral("CadDeleteBodyBtn"));
+    boolBtns->addWidget(booleanKeepToolCheck_);
+    boolBtns->addStretch(1);
     boolBtns->addWidget(applyBooleanBtn_);
-    boolBtns->addWidget(deleteBodyBtn_);
     leftLayout->addLayout(boolBtns);
 
-    auto* transCaption = new QLabel(QStringLiteral("TRANSFORM"), left);
-    transCaption->setObjectName(QStringLiteral("CadSectionLabel"));
-    leftLayout->addWidget(transCaption);
-    auto* transRow = new QHBoxLayout();
-    transRow->setSpacing(6);
+    leftLayout->addWidget(makeSectionLabel(QStringLiteral("BODY / TRANSFORM"), QStringLiteral("CadSectionLabel")));
+    auto* bodyRow = new QHBoxLayout();
+    bodyRow->setSpacing(6);
     transformBodyCombo_ = new QComboBox(left);
     transformBodyCombo_->setObjectName(QStringLiteral("CadTransformBody"));
-    translateEdit_ = new QLineEdit(left);
-    translateEdit_->setObjectName(QStringLiteral("CadTranslateEdit"));
-    translateEdit_->setText(QStringLiteral("0,0,0"));
-    translateEdit_->setToolTip(QStringLiteral("Translate x,y,z (mm)"));
-    rotateEdit_ = new QLineEdit(left);
-    rotateEdit_->setObjectName(QStringLiteral("CadRotateEdit"));
-    rotateEdit_->setText(QStringLiteral("0,0,0"));
-    rotateEdit_->setToolTip(QStringLiteral("Rotate x,y,z (degrees)"));
-    scaleEdit_ = new QLineEdit(left);
-    scaleEdit_->setObjectName(QStringLiteral("CadScaleEdit"));
-    scaleEdit_->setText(QStringLiteral("1,1,1"));
-    scaleEdit_->setToolTip(QStringLiteral("Scale x,y,z"));
-    transRow->addWidget(transformBodyCombo_, 1);
-    transRow->addWidget(translateEdit_);
-    transRow->addWidget(rotateEdit_);
-    transRow->addWidget(scaleEdit_);
-    leftLayout->addLayout(transRow);
+    transformBodyCombo_->setToolTip(QStringLiteral("Selected body for edit, transform, mirror and pattern"));
+    duplicateBodyBtn_ = new QPushButton(QStringLiteral("Duplicate"), left);
+    duplicateBodyBtn_->setObjectName(QStringLiteral("CadDuplicateBodyBtn"));
+    deleteBodyBtn_ = new QPushButton(QStringLiteral("Delete"), left);
+    deleteBodyBtn_->setObjectName(QStringLiteral("CadDeleteBodyBtn"));
+    bodyRow->addWidget(transformBodyCombo_, 1);
+    bodyRow->addWidget(duplicateBodyBtn_);
+    bodyRow->addWidget(deleteBodyBtn_);
+    leftLayout->addLayout(bodyRow);
+
+    auto* renameBodyRow = new QHBoxLayout();
+    renameBodyRow->setSpacing(6);
+    bodyNameEdit_ = new QLineEdit(left);
+    bodyNameEdit_->setObjectName(QStringLiteral("CadBodyNameEdit"));
+    bodyNameEdit_->setPlaceholderText(QStringLiteral("Body name"));
+    renameBodyBtn_ = new QPushButton(QStringLiteral("Rename Body"), left);
+    renameBodyBtn_->setObjectName(QStringLiteral("CadRenameBodyBtn"));
+    renameBodyRow->addWidget(bodyNameEdit_, 1);
+    renameBodyRow->addWidget(renameBodyBtn_);
+    leftLayout->addLayout(renameBodyRow);
+
+    auto* bodyColorRow = new QHBoxLayout();
+    bodyColorRow->setSpacing(6);
+    bodyColorEdit_ = new QLineEdit(left);
+    bodyColorEdit_->setObjectName(QStringLiteral("CadBodyColorEdit"));
+    bodyColorEdit_->setPlaceholderText(QStringLiteral("#rrggbb"));
+    bodyColorEdit_->setMaximumWidth(110);
+    pickBodyColorBtn_ = new QPushButton(QStringLiteral("Pick"), left);
+    pickBodyColorBtn_->setObjectName(QStringLiteral("CadPickBodyColorBtn"));
+    setBodyColorBtn_ = new QPushButton(QStringLiteral("Set Color"), left);
+    setBodyColorBtn_->setObjectName(QStringLiteral("CadSetBodyColorBtn"));
+    bodyColorRow->addWidget(bodyColorEdit_);
+    bodyColorRow->addWidget(pickBodyColorBtn_);
+    bodyColorRow->addWidget(setBodyColorBtn_);
+    bodyColorRow->addStretch(1);
+    leftLayout->addLayout(bodyColorRow);
+
+    auto* transformGrid = new QGridLayout();
+    transformGrid->setHorizontalSpacing(6);
+    transformGrid->setVerticalSpacing(4);
+    const QStringList axisLabels = {QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")};
+    for (int i = 0; i < 3; ++i) {
+        auto* axisLabel = new QLabel(axisLabels.at(i), left);
+        axisLabel->setAlignment(Qt::AlignCenter);
+        axisLabel->setObjectName(QStringLiteral("CadAxisLabel"));
+        transformGrid->addWidget(axisLabel, 0, i + 1);
+    }
+    auto addAxisLabel = [left, transformGrid](const QString& text, int row) {
+        auto* label = new QLabel(text, left);
+        label->setObjectName(QStringLiteral("CadAxisLabel"));
+        transformGrid->addWidget(label, row, 0);
+    };
+    addAxisLabel(QStringLiteral("Translate mm"), 1);
+    addAxisLabel(QStringLiteral("Rotate deg"), 2);
+    addAxisLabel(QStringLiteral("Scale"), 3);
+    for (int i = 0; i < 3; ++i) {
+        translateSpin_[i] = makeDimSpin(left, -100000.0, 100000.0, 0.0, 2);
+        rotateSpin_[i] = makeDimSpin(left, -36000.0, 36000.0, 0.0, 2);
+        scaleSpin_[i] = makeDimSpin(left, 0.001, 1000.0, 1.0, 4);
+        translateSpin_[i]->setObjectName(QStringLiteral("CadTranslate%1").arg(axisLabels.at(i)));
+        rotateSpin_[i]->setObjectName(QStringLiteral("CadRotate%1").arg(axisLabels.at(i)));
+        scaleSpin_[i]->setObjectName(QStringLiteral("CadScale%1").arg(axisLabels.at(i)));
+        transformGrid->addWidget(translateSpin_[i], 1, i + 1);
+        transformGrid->addWidget(rotateSpin_[i], 2, i + 1);
+        transformGrid->addWidget(scaleSpin_[i], 3, i + 1);
+    }
+    leftLayout->addLayout(transformGrid);
     applyTransformBtn_ = new QPushButton(QStringLiteral("Apply Transform"), left);
     applyTransformBtn_->setObjectName(QStringLiteral("CadApplyTransformBtn"));
     leftLayout->addWidget(applyTransformBtn_);
 
-    auto* importCaption = new QLabel(QStringLiteral("IMPORT MESH"), left);
-    importCaption->setObjectName(QStringLiteral("CadSectionLabel"));
-    leftLayout->addWidget(importCaption);
+    leftLayout->addWidget(makeSectionLabel(QStringLiteral("PATTERN / MIRROR"), QStringLiteral("CadSectionLabel")));
+    auto* mirrorRow = new QHBoxLayout();
+    mirrorRow->setSpacing(6);
+    mirrorCopyCheck_ = new QCheckBox(QStringLiteral("Mirror as copy"), left);
+    mirrorCopyCheck_->setObjectName(QStringLiteral("CadMirrorCopyCheck"));
+    mirrorCopyCheck_->setChecked(true);
+    mirrorXBtn_ = new QPushButton(QStringLiteral("Mirror X"), left);
+    mirrorXBtn_->setObjectName(QStringLiteral("CadMirrorXBtn"));
+    mirrorYBtn_ = new QPushButton(QStringLiteral("Mirror Y"), left);
+    mirrorYBtn_->setObjectName(QStringLiteral("CadMirrorYBtn"));
+    mirrorZBtn_ = new QPushButton(QStringLiteral("Mirror Z"), left);
+    mirrorZBtn_->setObjectName(QStringLiteral("CadMirrorZBtn"));
+    mirrorRow->addWidget(mirrorCopyCheck_);
+    mirrorRow->addWidget(mirrorXBtn_);
+    mirrorRow->addWidget(mirrorYBtn_);
+    mirrorRow->addWidget(mirrorZBtn_);
+    leftLayout->addLayout(mirrorRow);
+
+    auto* patternGrid = new QGridLayout();
+    patternGrid->setHorizontalSpacing(6);
+    patternGrid->setVerticalSpacing(4);
+    auto* countLabel = new QLabel(QStringLiteral("Count"), left);
+    countLabel->setObjectName(QStringLiteral("CadAxisLabel"));
+    patternGrid->addWidget(countLabel, 0, 0);
+    patternCountSpin_ = makeIntSpin(left, 2, 32, 3);
+    patternCountSpin_->setObjectName(QStringLiteral("CadPatternCount"));
+    patternGrid->addWidget(patternCountSpin_, 0, 1);
+    const QStringList offsetLabels = {QStringLiteral("Step X (mm)"), QStringLiteral("Step Y (mm)"), QStringLiteral("Step Z (mm)")};
+    for (int i = 0; i < 3; ++i) {
+        auto* label = new QLabel(offsetLabels.at(i), left);
+        label->setObjectName(QStringLiteral("CadAxisLabel"));
+        patternGrid->addWidget(label, 1 + i, 0);
+        patternOffsetSpin_[i] = makeDimSpin(left, -10000.0, 10000.0, i == 0 ? 0.0 : (i == 1 ? 20.0 : 0.0), 2);
+        patternOffsetSpin_[i]->setObjectName(QStringLiteral("CadPatternOffset%1").arg(axisLabels.at(i)));
+        patternGrid->addWidget(patternOffsetSpin_[i], 1 + i, 1);
+    }
+    leftLayout->addLayout(patternGrid);
+    patternApplyBtn_ = new QPushButton(QStringLiteral("Apply Linear Pattern"), left);
+    patternApplyBtn_->setObjectName(QStringLiteral("CadPatternApplyBtn"));
+    leftLayout->addWidget(patternApplyBtn_);
+
+    leftLayout->addWidget(makeSectionLabel(QStringLiteral("IMPORT MESH"), QStringLiteral("CadSectionLabel")));
     auto* importRow = new QHBoxLayout();
     importRow->setSpacing(6);
     importPathEdit_ = new QLineEdit(left);
     importPathEdit_->setObjectName(QStringLiteral("CadImportPathEdit"));
-    importPathEdit_->setPlaceholderText(QStringLiteral("OBJ / STL / PLY path"));
+    importPathEdit_->setPlaceholderText(QStringLiteral("OBJ / STL / PLY / OFF / glTF / FBX path"));
     browseMeshBtn_ = new QPushButton(QStringLiteral("Browse"), left);
     browseMeshBtn_->setObjectName(QStringLiteral("CadBrowseMeshBtn"));
     importMeshBtn_ = new QPushButton(QStringLiteral("Import"), left);
@@ -350,6 +673,8 @@ void WrightCadPanel::buildUi()
     importRow->addWidget(browseMeshBtn_);
     importRow->addWidget(importMeshBtn_);
     leftLayout->addLayout(importRow);
+    leftLayout->addStretch(1);
+    leftScroll->setWidget(left);
 
     auto* right = new QFrame(splitter);
     right->setObjectName(QStringLiteral("CadRightPane"));
@@ -367,10 +692,31 @@ void WrightCadPanel::buildUi()
     previewHeader->addWidget(previewCaption);
     previewHeader->addWidget(previewMetaLabel_, 1);
     rightLayout->addLayout(previewHeader);
+
     preview_ = new wright::surfaces::Mesh3DSurface(QString(), right);
     preview_->setObjectName(QStringLiteral("CadMeshPreview"));
     preview_->setMinimumHeight(260);
     rightLayout->addWidget(preview_, 1);
+
+    auto* cameraRow = new QHBoxLayout();
+    cameraRow->setSpacing(6);
+    auto* cameraLabel = new QLabel(QStringLiteral("VIEW"), right);
+    cameraLabel->setObjectName(QStringLiteral("CadSectionLabel"));
+    cameraRow->addWidget(cameraLabel);
+    auto addCameraBtn = [this, right, cameraRow](const QString& label, double yaw, double pitch) {
+        auto* btn = new QPushButton(label, right);
+        btn->setObjectName(QStringLiteral("CadCameraBtn"));
+        QObject::connect(btn, &QPushButton::clicked, this, [this, yaw, pitch]() {
+            if (preview_) preview_->setOrbit(yaw, pitch);
+        });
+        cameraRow->addWidget(btn);
+    };
+    addCameraBtn(QStringLiteral("Iso"), 35.0, 24.0);
+    addCameraBtn(QStringLiteral("Front"), 0.0, 0.0);
+    addCameraBtn(QStringLiteral("Top"), 0.0, 89.0);
+    addCameraBtn(QStringLiteral("Right"), 90.0, 0.0);
+    cameraRow->addStretch(1);
+    rightLayout->addLayout(cameraRow);
 
     auto* exportRow = new QHBoxLayout();
     exportRow->setSpacing(8);
@@ -378,14 +724,18 @@ void WrightCadPanel::buildUi()
     exportFormatCombo_->setObjectName(QStringLiteral("CadExportFormat"));
     exportFormatCombo_->addItems({
         QStringLiteral("stl"), QStringLiteral("obj"), QStringLiteral("ply"),
+        QStringLiteral("off"), QStringLiteral("gltf"),
     });
     exportNameEdit_ = new QLineEdit(right);
     exportNameEdit_->setObjectName(QStringLiteral("CadExportName"));
     exportNameEdit_->setPlaceholderText(QStringLiteral("Output name (optional)"));
+    exportSelectedOnlyCheck_ = new QCheckBox(QStringLiteral("Selected only"), right);
+    exportSelectedOnlyCheck_->setObjectName(QStringLiteral("CadExportSelectedOnly"));
     exportBtn_ = new QPushButton(QStringLiteral("Export"), right);
     exportBtn_->setObjectName(QStringLiteral("CadExportBtn"));
     exportRow->addWidget(exportFormatCombo_);
     exportRow->addWidget(exportNameEdit_, 1);
+    exportRow->addWidget(exportSelectedOnlyCheck_);
     exportRow->addWidget(exportBtn_);
     rightLayout->addLayout(exportRow);
 
@@ -401,32 +751,64 @@ void WrightCadPanel::buildUi()
     logView_ = new QPlainTextEdit(right);
     logView_->setObjectName(QStringLiteral("CadLog"));
     logView_->setReadOnly(true);
-    logView_->setMaximumBlockCount(300);
+    logView_->setMaximumBlockCount(400);
     logView_->setMinimumHeight(110);
     rightLayout->addWidget(logView_);
 
-    splitter->addWidget(left);
+    splitter->addWidget(leftScroll);
     splitter->addWidget(right);
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
-    splitter->setSizes({430, 860});
+    splitter->setSizes({470, 860});
     root->addWidget(splitter, 1);
+
+    shapeCombo_->addItems({
+        QStringLiteral("box"), QStringLiteral("cylinder"), QStringLiteral("cone"),
+        QStringLiteral("sphere"), QStringLiteral("torus"), QStringLiteral("wedge"),
+        QStringLiteral("tube"), QStringLiteral("capsule"), QStringLiteral("extrude"),
+        QStringLiteral("revolve"),
+    });
 
     connect(refreshBtn_, &QPushButton::clicked, this, &WrightCadPanel::refresh);
     connect(newDocBtn_, &QPushButton::clicked, this, &WrightCadPanel::newDocument);
     connect(saveDocBtn_, &QPushButton::clicked, this, &WrightCadPanel::saveDocument);
-    connect(loadDocBtn_, &QPushButton::clicked, this, &WrightCadPanel::loadSelectedDocument);
+    connect(undoBtn_, &QPushButton::clicked, this, &WrightCadPanel::undo);
+    connect(redoBtn_, &QPushButton::clicked, this, &WrightCadPanel::redo);
     connect(measureBtn_, &QPushButton::clicked, this, &WrightCadPanel::measureDocument);
     connect(exportBtn_, &QPushButton::clicked, this, &WrightCadPanel::exportDocument);
     connect(addPrimitiveBtn_, &QPushButton::clicked, this, &WrightCadPanel::addPrimitive);
     connect(applyBooleanBtn_, &QPushButton::clicked, this, &WrightCadPanel::applyBoolean);
     connect(applyTransformBtn_, &QPushButton::clicked, this, &WrightCadPanel::applyTransform);
     connect(deleteBodyBtn_, &QPushButton::clicked, this, &WrightCadPanel::deleteBody);
+    connect(duplicateBodyBtn_, &QPushButton::clicked, this, &WrightCadPanel::duplicateBody);
+    connect(renameBodyBtn_, &QPushButton::clicked, this, &WrightCadPanel::renameBody);
+    connect(setBodyColorBtn_, &QPushButton::clicked, this, &WrightCadPanel::recolorBody);
+    connect(renameDocBtn_, &QPushButton::clicked, this, &WrightCadPanel::renameDocument);
     connect(importMeshBtn_, &QPushButton::clicked, this, &WrightCadPanel::importMesh);
+    connect(mirrorXBtn_, &QPushButton::clicked, this, [this]() { mirrorBody(QStringLiteral("x")); });
+    connect(mirrorYBtn_, &QPushButton::clicked, this, [this]() { mirrorBody(QStringLiteral("y")); });
+    connect(mirrorZBtn_, &QPushButton::clicked, this, [this]() { mirrorBody(QStringLiteral("z")); });
+    connect(patternApplyBtn_, &QPushButton::clicked, this, &WrightCadPanel::patternBody);
+
+    connect(bannerDismissBtn_, &QPushButton::clicked, this, &WrightCadPanel::clearBanner);
+    connect(docsTable_, &QTableWidget::cellDoubleClicked, this, [this](int, int) {
+        loadSelectedDocument();
+    });
+    connect(shapeCombo_, &QComboBox::currentIndexChanged, this, [this](int) { updateParamPage(); });
+    connect(transformBodyCombo_, &QComboBox::currentIndexChanged, this, [this](int) {
+        updateBodyEditFields();
+    });
     connect(browseMeshBtn_, &QPushButton::clicked, this, [this]() {
+        QStringList patterns;
+        for (const QString& fmt : status_.importFormats) patterns << QStringLiteral("*.%1").arg(fmt);
+        if (patterns.isEmpty()) {
+            patterns << QStringLiteral("*.obj") << QStringLiteral("*.stl")
+                     << QStringLiteral("*.ply") << QStringLiteral("*.off");
+        }
+        const QString filter = QStringLiteral("CAD meshes (%1);;All files (*)")
+            .arg(patterns.join(QLatin1Char(' ')));
         const QString path = QFileDialog::getOpenFileName(
-            this, QStringLiteral("Import mesh"), workspaceRoot_,
-            QStringLiteral("Meshes (*.obj *.stl *.ply *.off);;All files (*)"));
+            this, QStringLiteral("Import mesh"), workspaceRoot_, filter);
         if (!path.isEmpty()) {
             importPathEdit_->setText(path);
             if (nameEdit_->text().trimmed().isEmpty()) {
@@ -434,12 +816,23 @@ void WrightCadPanel::buildUi()
             }
         }
     });
-    connect(docsTable_, &QTableWidget::cellDoubleClicked, this, [this](int, int) {
-        loadSelectedDocument();
+    auto pickColor = [this](QLineEdit* edit) {
+        if (!edit) return;
+        QColor initial(edit->text().trimmed());
+        if (!initial.isValid()) initial = QColor(QStringLiteral("#5aa9e6"));
+        const QColor chosen = QColorDialog::getColor(initial, this, QStringLiteral("Choose CAD color"));
+        if (chosen.isValid()) edit->setText(chosen.name());
+    };
+    connect(pickPrimitiveColorBtn_, &QPushButton::clicked, this, [this, pickColor]() {
+        pickColor(colorEdit_);
     });
-    connect(shapeCombo_, &QComboBox::currentIndexChanged, this, [this](int) { updateParamsTemplate(); });
-    connect(bannerDismissBtn_, &QPushButton::clicked, this, &WrightCadPanel::clearBanner);
-    updateParamsTemplate();
+    connect(pickBodyColorBtn_, &QPushButton::clicked, this, [this, pickColor]() {
+        pickColor(bodyColorEdit_);
+    });
+
+    updateParamPage();
+    updateBodyEditFields();
+    updateActionStates();
 }
 
 void WrightCadPanel::applyPanelStyle()
@@ -447,21 +840,24 @@ void WrightCadPanel::applyPanelStyle()
     setStyleSheet(QStringLiteral(R"QSS(
         #CadHeader { background: rgba(18, 22, 32, 235); border-bottom: 1px solid #2a3346; }
         #CadTitle { color: #e6ecf7; font-size: 17px; font-weight: 600; }
-        #CadWorkspace, #CadToolSummary, #CadDocMeta, #CadPreviewMeta, #CadExportResult { color: #8fa0bd; }
+        #CadWorkspace, #CadToolSummary, #CadDocMeta, #CadPreviewMeta, #CadExportResult, #CadAxisLabel { color: #8fa0bd; }
         #CadStatus { color: #9fe8c1; font-weight: 600; padding: 2px 8px; border-radius: 8px; background: #182a26; }
         #CadStatus[busy="true"] { color: #ffd28a; background: #332a18; }
         #CadBanner { background: #3b2428; border-bottom: 1px solid #7a3a45; }
         #CadBanner[succeeded="true"] { background: #1e3329; border-bottom: 1px solid #2d6b50; }
         #CadBannerLabel { color: #f2f4f8; }
+        #CadLeftScroll { background: rgba(16, 19, 28, 225); border: none; }
         #CadLeftPane { background: rgba(16, 19, 28, 225); border-right: 1px solid #2a3346; }
         #CadRightPane { background: rgba(12, 15, 23, 215); }
         #CadSectionLabel { color: #7f93b4; font-size: 11px; font-weight: 700; letter-spacing: 0.8px; }
-        #CadDocsTable { background: #111622; color: #dfe7f5; gridline-color: #263044; border: 1px solid #2a3346; }
+        #CadDocsTable, #CadExtrudePoints, #CadRevolveProfile { background: #111622; color: #dfe7f5; gridline-color: #263044; border: 1px solid #2a3346; }
         #CadLog { background: #0e121c; color: #c8d4e8; border: 1px solid #2a3346; font-family: monospace; }
         #CadMeshPreview { border: 1px solid #2a3346; }
-        QLineEdit, QComboBox { background: #131a28; color: #e3eaf6; border: 1px solid #2e3a52; border-radius: 4px; padding: 3px 5px; }
+        #CadCameraBtn { background: #1a2335; color: #cdd8ea; border: 1px solid #2e3a52; padding: 3px 8px; }
+        QLineEdit, QComboBox, QDoubleSpinBox, QSpinBox { background: #131a28; color: #e3eaf6; border: 1px solid #2e3a52; border-radius: 4px; padding: 3px 5px; }
         QPushButton { background: #1d6b57; color: #f2f7f4; border: none; border-radius: 4px; padding: 5px 10px; }
         QPushButton:disabled { background: #243041; color: #70809b; }
+        QCheckBox { color: #b9c7dd; }
     )QSS"));
 }
 
@@ -477,13 +873,16 @@ void WrightCadPanel::resetWorkspaceState()
     docName_.clear();
     snapshotHash_.clear();
     docSeq_ = 0;
+    undoStack_.clear();
+    redoStack_.clear();
     clearBanner();
     if (logView_) logView_->clear();
     if (exportResultLabel_) exportResultLabel_->setText(QStringLiteral("No export or measurement yet"));
     if (previewMetaLabel_) previewMetaLabel_->setText(QStringLiteral("No mesh preview"));
-    if (preview_) {
-        preview_->setVisible(false);
-    }
+    if (docNameEdit_) docNameEdit_->clear();
+    if (bodyNameEdit_) bodyNameEdit_->clear();
+    if (bodyColorEdit_) bodyColorEdit_->clear();
+    if (preview_) preview_->setVisible(false);
     updateWorkspaceUi();
     updateDocTable();
     updateBodyCombos();
@@ -566,7 +965,9 @@ void WrightCadPanel::refreshStatus()
                 status_.assimpAvailable = asBool(mapGet(map, "assimp_available"));
                 status_.assimpVersion = asString(mapGet(map, "assimp_version"));
                 status_.exportFormats = stringArray(mapGet(map, "export_formats"));
+                status_.importFormats = stringArray(mapGet(map, "import_formats"));
                 status_.primitives = stringArray(mapGet(map, "primitives"));
+                status_.ops = stringArray(mapGet(map, "ops"));
                 status_.csgMaxOperandTriangles =
                     static_cast<uint32_t>(asUint(mapGet(map, "csg_max_operand_triangles")));
                 if (shapeCombo_ && !status_.primitives.isEmpty()) {
@@ -577,6 +978,7 @@ void WrightCadPanel::refreshStatus()
                     const int idx = shapeCombo_->findText(current);
                     shapeCombo_->setCurrentIndex(idx >= 0 ? idx : 0);
                     shapeCombo_->blockSignals(false);
+                    updateParamPage();
                 }
                 if (exportFormatCombo_ && !status_.exportFormats.isEmpty()) {
                     const QString current = exportFormatCombo_->currentText();
@@ -646,11 +1048,13 @@ void WrightCadPanel::newDocument()
                     notify(QStringLiteral("Create document failed: %1").arg(error), true);
                     return;
                 }
+                undoStack_.clear();
+                redoStack_.clear();
                 parseDocPayload(map);
                 loadDocuments();
                 refreshPreview();
-                appendLog(QStringLiteral("Created CAD document '%1' (%2)").arg(name, docId_));
-                notify(QStringLiteral("Created CAD document '%1'").arg(name), false, true);
+                notify(QStringLiteral("Created CAD document '%1' (%2)").arg(name, docId_), false, true);
+                updateActionStates();
             });
 }
 
@@ -671,8 +1075,9 @@ void WrightCadPanel::saveDocument()
                     return;
                 }
                 parseDocPayload(map);
-                appendLog(QStringLiteral("Saved snapshot seq=%1 hash=%2").arg(docSeq_).arg(snapshotHash_.left(16)));
-                notify(QStringLiteral("Saved CAD snapshot"), false, true);
+                loadDocuments();
+                notify(QStringLiteral("Saved CAD snapshot seq=%1").arg(docSeq_), false, true);
+                updateActionStates();
             });
 }
 
@@ -696,11 +1101,13 @@ void WrightCadPanel::loadSelectedDocument()
                     notify(QStringLiteral("Load failed: %1").arg(error), true);
                     return;
                 }
+                undoStack_.clear();
+                redoStack_.clear();
                 parseDocPayload(map);
                 updateDocTable();
                 refreshPreview();
-                appendLog(QStringLiteral("Loaded CAD document %1").arg(id));
-                clearBanner();
+                notify(QStringLiteral("Loaded CAD document %1").arg(id), false, true);
+                updateActionStates();
             });
 }
 
@@ -744,23 +1151,29 @@ void WrightCadPanel::parseDocPayload(const wright::ipc::MsgMap& map)
 
 void WrightCadPanel::syncDocMeta()
 {
-    if (!docMetaLabel_) return;
-    if (docId_.isEmpty()) {
-        docMetaLabel_->setText(QStringLiteral("No document loaded"));
-        return;
+    if (docMetaLabel_) {
+        if (docId_.isEmpty()) {
+            docMetaLabel_->setText(QStringLiteral("No document loaded"));
+        } else {
+            docMetaLabel_->setText(
+                QStringLiteral("%1 · %2 · seq %3 · %4 body(ies) · %5…")
+                    .arg(docId_, docName_.isEmpty() ? QStringLiteral("(unnamed)") : docName_)
+                    .arg(docSeq_)
+                    .arg(bodies_.size())
+                    .arg(snapshotHash_.left(12)));
+        }
     }
-    docMetaLabel_->setText(
-        QStringLiteral("%1 · %2 · seq %3 · %4 body(ies) · %5…")
-            .arg(docId_, docName_.isEmpty() ? QStringLiteral("(unnamed)") : docName_)
-            .arg(docSeq_)
-            .arg(bodies_.size())
-            .arg(snapshotHash_.left(12)));
+    if (docNameEdit_) {
+        if (docNameEdit_->text() != docName_) docNameEdit_->setText(docName_);
+    }
     if (exportNameEdit_ && exportNameEdit_->text().trimmed().isEmpty() && !docName_.isEmpty()) {
         QString safe = docName_;
         for (QChar& ch : safe) {
             if (!ch.isLetterOrNumber() && ch != QLatin1Char('-') && ch != QLatin1Char('_')) ch = QLatin1Char('_');
         }
-        exportNameEdit_->setPlaceholderText(safe + QStringLiteral(".stl"));
+        const QString ext = (exportFormatCombo_ && !exportFormatCombo_->currentText().isEmpty())
+            ? exportFormatCombo_->currentText() : QStringLiteral("stl");
+        exportNameEdit_->setPlaceholderText(safe + QLatin1Char('.') + ext);
     }
 }
 
@@ -789,38 +1202,99 @@ void WrightCadPanel::updateDocTable()
 
 void WrightCadPanel::updateBodyCombos()
 {
-    const auto fillCombo = [this](QComboBox* combo, bool allowNone) {
+    const auto fillCombo = [this](QComboBox* combo) {
         if (!combo) return;
         const QString previous = combo->currentData().toString();
         combo->blockSignals(true);
         combo->clear();
-        if (allowNone) combo->addItem(QStringLiteral("(none)"), QString());
         for (const auto& body : bodies_) {
             combo->addItem(QStringLiteral("%1 · %2").arg(body.bodyId, body.name), body.bodyId);
         }
-        const int idx = combo->findData(previous);
-        combo->setCurrentIndex(idx >= 0 ? idx : (combo->count() > 0 ? 0 : -1));
+        int idx = combo->findData(previous);
+        if (idx < 0 && combo->count() > 0) idx = 0;
+        combo->setCurrentIndex(idx);
         combo->blockSignals(false);
     };
-    fillCombo(targetBodyCombo_, false);
-    fillCombo(toolBodyCombo_, false);
-    fillCombo(transformBodyCombo_, false);
+    fillCombo(targetBodyCombo_);
+    fillCombo(toolBodyCombo_);
+    fillCombo(transformBodyCombo_);
     if (targetBodyCombo_ && toolBodyCombo_ && toolBodyCombo_->count() > 1
         && toolBodyCombo_->currentIndex() == targetBodyCombo_->currentIndex()) {
-        toolBodyCombo_->setCurrentIndex(0);
+        toolBodyCombo_->blockSignals(true);
+        toolBodyCombo_->setCurrentIndex(targetBodyCombo_->currentIndex() == 0 ? 1 : 0);
+        toolBodyCombo_->blockSignals(false);
     }
+    updateBodyEditFields();
 }
 
-void WrightCadPanel::updateParamsTemplate()
+void WrightCadPanel::updateBodyEditFields()
 {
-    if (!shapeCombo_ || !paramsEdit_) return;
+    const QString selected = currentBodyId();
+    const CadBodyInfo* found = nullptr;
+    for (const auto& body : bodies_) {
+        if (body.bodyId == selected) {
+            found = &body;
+            break;
+        }
+    }
+    if (bodyNameEdit_) bodyNameEdit_->setText(found ? found->name : QString());
+    if (bodyColorEdit_) bodyColorEdit_->setText(found ? found->color : QString());
+}
+
+void WrightCadPanel::updateParamPage()
+{
+    if (!shapeCombo_ || !paramsStack_) return;
     const QString shape = shapeCombo_->currentText();
-    const char* tmpl = kParamsBox;
-    if (shape == QLatin1String("cylinder")) tmpl = kParamsCylinder;
-    else if (shape == QLatin1String("cone")) tmpl = kParamsCone;
-    else if (shape == QLatin1String("sphere")) tmpl = kParamsSphere;
-    else if (shape == QLatin1String("torus")) tmpl = kParamsTorus;
-    paramsEdit_->setText(QString::fromLatin1(tmpl));
+    QWidget* page = paramPages_.value(shape, nullptr);
+    if (!page) page = paramPages_.value(QStringLiteral("box"), nullptr);
+    if (!page) return;
+    paramsStack_->setCurrentWidget(page);
+    if (page->layout()) page->layout()->activate();
+    const int pageHeight = page->sizeHint().height();
+    paramsStack_->setMinimumHeight(0);
+    paramsStack_->setMaximumHeight(pageHeight > 0 ? pageHeight : 140);
+}
+
+QJsonObject WrightCadPanel::primitiveParams(const QString& shape) const
+{
+    const auto dim = [this](const QString& key) -> double {
+        const auto* spin = dimInputs_.value(key, nullptr);
+        return spin ? spin->value() : 0.0;
+    };
+    const auto integer = [this](const QString& key) -> int {
+        const auto* spin = intInputs_.value(key, nullptr);
+        return spin ? spin->value() : 0;
+    };
+    QJsonObject params;
+    const QString p = shape + QLatin1Char('.');
+    if (shape == QLatin1String("box") || shape == QLatin1String("wedge")) {
+        params.insert(QStringLiteral("size_x"), dim(p + QStringLiteral("size_x")));
+        params.insert(QStringLiteral("size_y"), dim(p + QStringLiteral("size_y")));
+        params.insert(QStringLiteral("size_z"), dim(p + QStringLiteral("size_z")));
+    } else if (shape == QLatin1String("cylinder") || shape == QLatin1String("cone")) {
+        params.insert(QStringLiteral("radius"), dim(p + QStringLiteral("radius")));
+        params.insert(QStringLiteral("height"), dim(p + QStringLiteral("height")));
+        params.insert(QStringLiteral("segments"), integer(p + QStringLiteral("segments")));
+    } else if (shape == QLatin1String("sphere")) {
+        params.insert(QStringLiteral("radius"), dim(p + QStringLiteral("radius")));
+        params.insert(QStringLiteral("lat_segments"), integer(p + QStringLiteral("lat_segments")));
+        params.insert(QStringLiteral("lon_segments"), integer(p + QStringLiteral("lon_segments")));
+    } else if (shape == QLatin1String("torus")) {
+        params.insert(QStringLiteral("major_radius"), dim(p + QStringLiteral("major_radius")));
+        params.insert(QStringLiteral("minor_radius"), dim(p + QStringLiteral("minor_radius")));
+        params.insert(QStringLiteral("major_segments"), integer(p + QStringLiteral("major_segments")));
+        params.insert(QStringLiteral("minor_segments"), integer(p + QStringLiteral("minor_segments")));
+    } else if (shape == QLatin1String("tube")) {
+        params.insert(QStringLiteral("outer_radius"), dim(p + QStringLiteral("outer_radius")));
+        params.insert(QStringLiteral("inner_radius"), dim(p + QStringLiteral("inner_radius")));
+        params.insert(QStringLiteral("height"), dim(p + QStringLiteral("height")));
+        params.insert(QStringLiteral("segments"), integer(p + QStringLiteral("segments")));
+    } else if (shape == QLatin1String("capsule")) {
+        params.insert(QStringLiteral("radius"), dim(p + QStringLiteral("radius")));
+        params.insert(QStringLiteral("height"), dim(p + QStringLiteral("height")));
+        params.insert(QStringLiteral("segments"), integer(p + QStringLiteral("segments")));
+    }
+    return params;
 }
 
 void WrightCadPanel::addPrimitive()
@@ -829,26 +1303,45 @@ void WrightCadPanel::addPrimitive()
         notify(QStringLiteral("Create or load a CAD document first"), true);
         return;
     }
-    QJsonParseError parseError{};
-    const QJsonDocument paramsDoc = QJsonDocument::fromJson(paramsEdit_->text().toUtf8(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !paramsDoc.isObject()) {
-        notify(QStringLiteral("Primitive parameters must be a valid JSON object"), true);
-        return;
-    }
-    const QString shape = shapeCombo_->currentText();
-    QString name = nameEdit_->text().trimmed();
-    if (name.isEmpty()) {
-        name = QStringLiteral("%1-%2").arg(shape).arg(bodies_.size() + 1);
-    }
-    QString color = colorEdit_->text().trimmed();
+    const QString shape = shapeCombo_ ? shapeCombo_->currentText() : QStringLiteral("box");
+    QString name = nameEdit_ ? nameEdit_->text().trimmed() : QString();
+    if (name.isEmpty()) name = QStringLiteral("%1-%2").arg(shape).arg(bodies_.size() + 1);
+    QString color = colorEdit_ ? colorEdit_->text().trimmed() : QString();
     if (color.isEmpty()) color = QStringLiteral("#5aa9e6");
     QJsonObject op;
-    op.insert(QStringLiteral("op"), QStringLiteral("add_primitive"));
-    op.insert(QStringLiteral("shape"), shape);
+    if (shape == QLatin1String("extrude")) {
+        QJsonArray points;
+        QString err;
+        if (!readPointsTable(extrudePointsTable_, points, err)) {
+            notify(QStringLiteral("Extrude polygon invalid: %1").arg(err), true);
+            return;
+        }
+        op.insert(QStringLiteral("op"), QStringLiteral("add_extrude"));
+        op.insert(QStringLiteral("points"), points);
+        op.insert(QStringLiteral("height"), dimInputs_.value(QStringLiteral("extrude.height"), nullptr)
+                                               ? dimInputs_.value(QStringLiteral("extrude.height"))->value()
+                                               : 10.0);
+    } else if (shape == QLatin1String("revolve")) {
+        QJsonArray profile;
+        QString err;
+        if (!readPointsTable(revolveProfileTable_, profile, err)) {
+            notify(QStringLiteral("Revolve profile invalid: %1").arg(err), true);
+            return;
+        }
+        op.insert(QStringLiteral("op"), QStringLiteral("add_revolve"));
+        op.insert(QStringLiteral("profile"), profile);
+        op.insert(QStringLiteral("segments"),
+                  intInputs_.value(QStringLiteral("revolve.segments"), nullptr)
+                      ? intInputs_.value(QStringLiteral("revolve.segments"))->value()
+                      : 48);
+    } else {
+        op.insert(QStringLiteral("op"), QStringLiteral("add_primitive"));
+        op.insert(QStringLiteral("shape"), shape);
+        op.insert(QStringLiteral("params"), primitiveParams(shape));
+    }
     op.insert(QStringLiteral("name"), name);
-    op.insert(QStringLiteral("params"), paramsDoc.object());
     op.insert(QStringLiteral("color"), color);
-    applyOp(op, QStringLiteral("Added %1 '%2'").arg(shape, name));
+    applyOp(op, QStringLiteral("Added %1 '%2'").arg(shape, name), true);
 }
 
 void WrightCadPanel::applyBoolean()
@@ -873,8 +1366,8 @@ void WrightCadPanel::applyBoolean()
     op.insert(QStringLiteral("boolean"), boolOp);
     op.insert(QStringLiteral("target_body_id"), target);
     op.insert(QStringLiteral("tool_body_id"), tool);
-    op.insert(QStringLiteral("keep_tool"), false);
-    applyOp(op, QStringLiteral("Boolean %1 applied to %2").arg(boolOp, target));
+    op.insert(QStringLiteral("keep_tool"), booleanKeepToolCheck_ && booleanKeepToolCheck_->isChecked());
+    applyOp(op, QStringLiteral("Boolean %1 applied to %2").arg(boolOp, target), false);
 }
 
 void WrightCadPanel::applyTransform()
@@ -883,26 +1376,120 @@ void WrightCadPanel::applyTransform()
         notify(QStringLiteral("No CAD document loaded"), true);
         return;
     }
-    const QString body = transformBodyCombo_ ? transformBodyCombo_->currentData().toString() : QString();
+    const QString body = currentBodyId();
     if (body.isEmpty()) {
         notify(QStringLiteral("Select a body to transform"), true);
-        return;
-    }
-    QJsonArray translate;
-    QJsonArray rotate;
-    QJsonArray scale;
-    if (!parseVec3(translateEdit_, translate) || !parseVec3(rotateEdit_, rotate)
-        || !parseVec3(scaleEdit_, scale)) {
-        notify(QStringLiteral("Translate, rotate and scale must each be x,y,z numbers"), true);
         return;
     }
     QJsonObject op;
     op.insert(QStringLiteral("op"), QStringLiteral("transform_body"));
     op.insert(QStringLiteral("body_id"), body);
-    op.insert(QStringLiteral("translate"), translate);
-    op.insert(QStringLiteral("rotate_deg"), rotate);
-    op.insert(QStringLiteral("scale"), scale);
-    applyOp(op, QStringLiteral("Transformed body %1").arg(body));
+    op.insert(QStringLiteral("translate"), vec3FromSpins(translateSpin_, 0.0));
+    op.insert(QStringLiteral("rotate_deg"), vec3FromSpins(rotateSpin_, 0.0));
+    op.insert(QStringLiteral("scale"), vec3FromSpins(scaleSpin_, 1.0));
+    applyOp(op, QStringLiteral("Transformed body %1").arg(body), false);
+}
+
+void WrightCadPanel::duplicateBody()
+{
+    if (docId_.isEmpty()) {
+        notify(QStringLiteral("No CAD document loaded"), true);
+        return;
+    }
+    const QString body = currentBodyId();
+    if (body.isEmpty()) {
+        notify(QStringLiteral("Select a body to duplicate"), true);
+        return;
+    }
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("duplicate_body"));
+    op.insert(QStringLiteral("body_id"), body);
+    applyOp(op, QStringLiteral("Duplicated body %1").arg(body), true);
+}
+
+void WrightCadPanel::mirrorBody(const QString& axis)
+{
+    if (docId_.isEmpty()) {
+        notify(QStringLiteral("No CAD document loaded"), true);
+        return;
+    }
+    const QString body = currentBodyId();
+    if (body.isEmpty()) {
+        notify(QStringLiteral("Select a body to mirror"), true);
+        return;
+    }
+    const bool copy = !mirrorCopyCheck_ || mirrorCopyCheck_->isChecked();
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("mirror_body"));
+    op.insert(QStringLiteral("body_id"), body);
+    op.insert(QStringLiteral("axis"), axis);
+    op.insert(QStringLiteral("copy"), copy);
+    applyOp(op, QStringLiteral("Mirrored body %1 on %2").arg(body, axis.toUpper()), copy);
+}
+
+void WrightCadPanel::patternBody()
+{
+    if (docId_.isEmpty()) {
+        notify(QStringLiteral("No CAD document loaded"), true);
+        return;
+    }
+    const QString body = currentBodyId();
+    if (body.isEmpty()) {
+        notify(QStringLiteral("Select a body to pattern"), true);
+        return;
+    }
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("pattern_body"));
+    op.insert(QStringLiteral("body_id"), body);
+    op.insert(QStringLiteral("count"), patternCountSpin_ ? patternCountSpin_->value() : 3);
+    op.insert(QStringLiteral("translate"), vec3FromSpins(patternOffsetSpin_, 0.0));
+    applyOp(op, QStringLiteral("Patterned body %1").arg(body), true);
+}
+
+void WrightCadPanel::renameBody()
+{
+    if (docId_.isEmpty()) {
+        notify(QStringLiteral("No CAD document loaded"), true);
+        return;
+    }
+    const QString body = currentBodyId();
+    if (body.isEmpty()) {
+        notify(QStringLiteral("Select a body to rename"), true);
+        return;
+    }
+    const QString name = bodyNameEdit_ ? bodyNameEdit_->text().trimmed() : QString();
+    if (name.isEmpty()) {
+        notify(QStringLiteral("Enter a new body name"), true);
+        return;
+    }
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("rename_body"));
+    op.insert(QStringLiteral("body_id"), body);
+    op.insert(QStringLiteral("name"), name);
+    applyOp(op, QStringLiteral("Renamed body %1 to '%2'").arg(body, name), false);
+}
+
+void WrightCadPanel::recolorBody()
+{
+    if (docId_.isEmpty()) {
+        notify(QStringLiteral("No CAD document loaded"), true);
+        return;
+    }
+    const QString body = currentBodyId();
+    if (body.isEmpty()) {
+        notify(QStringLiteral("Select a body to recolor"), true);
+        return;
+    }
+    const QString color = bodyColorEdit_ ? bodyColorEdit_->text().trimmed() : QString();
+    if (color.isEmpty()) {
+        notify(QStringLiteral("Enter a color as #rrggbb"), true);
+        return;
+    }
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("set_body_color"));
+    op.insert(QStringLiteral("body_id"), body);
+    op.insert(QStringLiteral("color"), color);
+    applyOp(op, QStringLiteral("Recolored body %1 to %2").arg(body, color), false);
 }
 
 void WrightCadPanel::deleteBody()
@@ -911,7 +1498,7 @@ void WrightCadPanel::deleteBody()
         notify(QStringLiteral("No CAD document loaded"), true);
         return;
     }
-    const QString body = targetBodyCombo_ ? targetBodyCombo_->currentData().toString() : QString();
+    const QString body = currentBodyId();
     if (body.isEmpty()) {
         notify(QStringLiteral("Select a body to delete"), true);
         return;
@@ -919,7 +1506,24 @@ void WrightCadPanel::deleteBody()
     QJsonObject op;
     op.insert(QStringLiteral("op"), QStringLiteral("delete_body"));
     op.insert(QStringLiteral("body_id"), body);
-    applyOp(op, QStringLiteral("Deleted body %1").arg(body));
+    applyOp(op, QStringLiteral("Deleted body %1").arg(body), false);
+}
+
+void WrightCadPanel::renameDocument()
+{
+    if (docId_.isEmpty()) {
+        notify(QStringLiteral("No CAD document loaded"), true);
+        return;
+    }
+    const QString name = docNameEdit_ ? docNameEdit_->text().trimmed() : QString();
+    if (name.isEmpty()) {
+        notify(QStringLiteral("Enter a new document name"), true);
+        return;
+    }
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("rename_doc"));
+    op.insert(QStringLiteral("name"), name);
+    applyOp(op, QStringLiteral("Renamed document to '%1'").arg(name), false);
 }
 
 void WrightCadPanel::importMesh()
@@ -928,47 +1532,72 @@ void WrightCadPanel::importMesh()
         notify(QStringLiteral("Create or load a CAD document first"), true);
         return;
     }
-    const QString path = importPathEdit_->text().trimmed();
+    const QString path = importPathEdit_ ? importPathEdit_->text().trimmed() : QString();
     if (path.isEmpty()) {
-        notify(QStringLiteral("Choose an OBJ/STL/PLY mesh file to import"), true);
+        notify(QStringLiteral("Choose a mesh file to import"), true);
         return;
     }
-    QString name = nameEdit_->text().trimmed();
+    QString name = nameEdit_ ? nameEdit_->text().trimmed() : QString();
     if (name.isEmpty()) name = QFileInfo(path).completeBaseName();
-    QString color = colorEdit_->text().trimmed();
+    if (name.isEmpty()) name = QStringLiteral("Imported");
+    QString color = colorEdit_ ? colorEdit_->text().trimmed() : QString();
     if (color.isEmpty()) color = QStringLiteral("#5aa9e6");
     QJsonObject op;
     op.insert(QStringLiteral("op"), QStringLiteral("import_mesh"));
     op.insert(QStringLiteral("source_path"), path);
     op.insert(QStringLiteral("name"), name);
     op.insert(QStringLiteral("color"), color);
-    applyOp(op, QStringLiteral("Imported mesh '%1'").arg(name));
+    applyOp(op, QStringLiteral("Imported mesh '%1'").arg(name), true);
 }
 
-void WrightCadPanel::applyOp(const QJsonObject& op, const QString& successMessage)
+QString WrightCadPanel::formatMeasurements(const QString& json) const
 {
-    if (docId_.isEmpty() || workspaceRoot_.isEmpty()) {
-        notify(QStringLiteral("No active CAD document/workspace"), true);
-        return;
-    }
-    const QString editJson = QString::fromUtf8(QJsonDocument(op).toJson(QJsonDocument::Compact));
-    const wright::ipc::MsgMap params{
-        {wright::ipc::MsgValue::fromStr("workspace_root"), wright::ipc::MsgValue(workspaceRoot_)},
-        {wright::ipc::MsgValue::fromStr("doc_id"), wright::ipc::MsgValue(docId_)},
-        {wright::ipc::MsgValue::fromStr("op_json"), wright::ipc::MsgValue(editJson)},
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) return json;
+    const QJsonObject o = doc.object();
+    const auto num = [&o](const QString& key) { return o.value(key).toDouble(); };
+    const auto arr = [](const QJsonValue& v) {
+        const QJsonArray a = v.toArray();
+        QStringList parts;
+        for (const QJsonValue& item : a) parts << QString::number(item.toDouble(), 'f', 3);
+        return parts.join(QStringLiteral(", "));
     };
-    callRpc(QStringLiteral("cad_doc_apply"), params, 20000,
-            [this, successMessage](bool ok, const wright::ipc::MsgMap& map, const QString& error) {
-                if (!ok) {
-                    notify(QStringLiteral("CAD operation failed: %1").arg(error), true);
-                    return;
-                }
-                parseDocPayload(map);
-                loadDocuments();
-                refreshPreview();
-                appendLog(successMessage);
-                notify(successMessage, false, true);
-            });
+    QStringList lines;
+    lines << QStringLiteral("Bodies: %1 · Triangles: %2 · Vertices: %3")
+                 .arg(static_cast<qint64>(num(QStringLiteral("body_count"))))
+                 .arg(static_cast<qint64>(num(QStringLiteral("total_triangles"))))
+                 .arg(static_cast<qint64>(num(QStringLiteral("total_vertices"))));
+    const QJsonObject bounds = o.value(QStringLiteral("bounds")).toObject();
+    if (!bounds.isEmpty()) {
+        lines << QStringLiteral("Bounds: %1 mm · min(%2) max(%3)")
+                     .arg(arr(bounds.value(QStringLiteral("size"))),
+                          arr(bounds.value(QStringLiteral("min"))),
+                          arr(bounds.value(QStringLiteral("max"))));
+    }
+    lines << QStringLiteral("Volume: %1 mm³ · Surface: %2 mm²")
+                 .arg(num(QStringLiteral("total_volume_mm3")), 0, 'f', 3)
+                 .arg(num(QStringLiteral("total_surface_area_mm2")), 0, 'f', 3);
+    const QJsonArray bodies = o.value(QStringLiteral("bodies")).toArray();
+    int shown = 0;
+    for (const QJsonValue& value : bodies) {
+        if (shown >= 12) {
+            lines << QStringLiteral("… %1 more bodies").arg(bodies.size() - shown);
+            break;
+        }
+        const QJsonObject b = value.toObject();
+        lines << QStringLiteral("- %1 %2 · %3 tris · vol %4 mm³ · area %5 mm² · %6")
+                     .arg(b.value(QStringLiteral("body_id")).toString(),
+                          b.value(QStringLiteral("name")).toString())
+                     .arg(static_cast<qint64>(b.value(QStringLiteral("triangle_count")).toDouble()))
+                     .arg(b.value(QStringLiteral("volume_mm3")).toDouble(), 0, 'f', 3)
+                     .arg(b.value(QStringLiteral("surface_area_mm2")).toDouble(), 0, 'f', 3)
+                     .arg(b.value(QStringLiteral("watertight")).toBool()
+                              ? QStringLiteral("watertight")
+                              : QStringLiteral("open"));
+        ++shown;
+    }
+    return lines.join(QLatin1Char('\n'));
 }
 
 void WrightCadPanel::measureDocument()
@@ -990,9 +1619,9 @@ void WrightCadPanel::measureDocument()
                 const QString measurements = asString(mapGet(map, "measurements_json"));
                 if (exportResultLabel_) {
                     exportResultLabel_->setText(measurements.isEmpty()
-                        ? QStringLiteral("Measurements returned empty") : measurements);
+                        ? QStringLiteral("Measurements returned empty")
+                        : formatMeasurements(measurements));
                 }
-                appendLog(QStringLiteral("Measurements: %1").arg(measurements));
                 notify(QStringLiteral("Measured CAD document"), false, true);
             });
 }
@@ -1011,7 +1640,17 @@ void WrightCadPanel::exportDocument()
         {wright::ipc::MsgValue::fromStr("format"), wright::ipc::MsgValue(format)},
     };
     if (!outputName.isEmpty()) {
-        params.emplace_back(wright::ipc::MsgValue::fromStr("output_name"), wright::ipc::MsgValue(outputName));
+        params.emplace_back(wright::ipc::MsgValue::fromStr("output_name"),
+                            wright::ipc::MsgValue(outputName));
+    }
+    if (exportSelectedOnlyCheck_ && exportSelectedOnlyCheck_->isChecked()) {
+        const QString body = currentBodyId();
+        if (body.isEmpty()) {
+            notify(QStringLiteral("Select a body before exporting selected only"), true);
+            return;
+        }
+        params.emplace_back(wright::ipc::MsgValue::fromStr("body_ids"),
+                            wright::ipc::MsgValue(wright::ipc::MsgArray{wright::ipc::MsgValue(body)}));
     }
     callRpc(QStringLiteral("cad_doc_export"), params, 15000,
             [this, format](bool ok, const wright::ipc::MsgMap& map, const QString& error) {
@@ -1027,10 +1666,13 @@ void WrightCadPanel::exportDocument()
                 if (exportResultLabel_) {
                     exportResultLabel_->setText(
                         QStringLiteral("Exported %1 · %2 bytes · %3 triangles / %4 vertices\n%5\nhash %6")
-                            .arg(format).arg(size).arg(tris).arg(verts).arg(path, hash.left(24)));
+                            .arg(format)
+                            .arg(size)
+                            .arg(tris)
+                            .arg(verts)
+                            .arg(path, hash.left(24)));
                 }
-                appendLog(QStringLiteral("Exported %1 -> %2 (%3 bytes, %4 tris)").arg(format, path).arg(size).arg(tris));
-                if (preview_ && !path.isEmpty()) {
+                if (preview_ && !path.isEmpty() && format == QLatin1String("stl")) {
                     (void)preview_->loadFile(path, hash, size, format);
                     preview_->setVisible(true);
                     if (previewMetaLabel_) {
@@ -1045,6 +1687,11 @@ void WrightCadPanel::exportDocument()
 void WrightCadPanel::refreshPreview()
 {
     if (docId_.isEmpty() || !preview_) return;
+    if (bodies_.empty()) {
+        preview_->setVisible(false);
+        if (previewMetaLabel_) previewMetaLabel_->setText(QStringLiteral("No geometry yet"));
+        return;
+    }
     const QString previewFormat = (exportFormatCombo_ && exportFormatCombo_->findText(QStringLiteral("stl")) >= 0)
         ? QStringLiteral("stl") : QStringLiteral("obj");
     const QString outputName = QStringLiteral("studio-%1.%2").arg(docId_, previewFormat);
@@ -1071,6 +1718,100 @@ void WrightCadPanel::refreshPreview()
                     previewMetaLabel_->setText(
                         QStringLiteral("%1 · %2 triangles · %3 vertices").arg(QFileInfo(path).fileName()).arg(tris).arg(verts));
                 }
+            });
+}
+
+void WrightCadPanel::pushUndo(const QString& previousJson)
+{
+    if (previousJson.isEmpty()) return;
+    undoStack_.append(previousJson);
+    while (undoStack_.size() > kMaxHistory) undoStack_.removeFirst();
+    redoStack_.clear();
+}
+
+void WrightCadPanel::applyOp(const QJsonObject& op, const QString& successMessage, bool selectNewBody)
+{
+    if (docId_.isEmpty() || workspaceRoot_.isEmpty()) {
+        notify(QStringLiteral("No active CAD document/workspace"), true);
+        return;
+    }
+    const QString editJson = QString::fromUtf8(QJsonDocument(op).toJson(QJsonDocument::Compact));
+    const QString previousJson = docJson_;
+    const wright::ipc::MsgMap params{
+        {wright::ipc::MsgValue::fromStr("workspace_root"), wright::ipc::MsgValue(workspaceRoot_)},
+        {wright::ipc::MsgValue::fromStr("doc_id"), wright::ipc::MsgValue(docId_)},
+        {wright::ipc::MsgValue::fromStr("op_json"), wright::ipc::MsgValue(editJson)},
+    };
+    callRpc(QStringLiteral("cad_doc_apply"), params, 20000,
+            [this, previousJson, successMessage, selectNewBody](
+                bool ok, const wright::ipc::MsgMap& map, const QString& error) {
+                if (!ok) {
+                    notify(QStringLiteral("CAD operation failed: %1").arg(error), true);
+                    return;
+                }
+                pushUndo(previousJson);
+                parseDocPayload(map);
+                if (selectNewBody && transformBodyCombo_ && transformBodyCombo_->count() > 0) {
+                    transformBodyCombo_->setCurrentIndex(transformBodyCombo_->count() - 1);
+                    updateBodyEditFields();
+                }
+                refreshPreview();
+                notify(successMessage, false, true);
+                updateActionStates();
+            });
+}
+
+void WrightCadPanel::undo()
+{
+    if (docId_.isEmpty() || undoStack_.isEmpty() || workspaceRoot_.isEmpty()) return;
+    const QString targetDocId = docId_;
+    const QString targetJson = undoStack_.last();
+    const QString currentJson = docJson_;
+    const wright::ipc::MsgMap params{
+        {wright::ipc::MsgValue::fromStr("workspace_root"), wright::ipc::MsgValue(workspaceRoot_)},
+        {wright::ipc::MsgValue::fromStr("doc_json"), wright::ipc::MsgValue(targetJson)},
+    };
+    callRpc(QStringLiteral("cad_doc_save"), params, 10000,
+            [this, targetDocId, currentJson](bool ok, const wright::ipc::MsgMap& map, const QString& error) {
+                if (!ok) {
+                    notify(QStringLiteral("Undo failed: %1").arg(error), true);
+                    return;
+                }
+                if (docId_ != targetDocId) return;
+                redoStack_.append(currentJson);
+                while (redoStack_.size() > kMaxHistory) redoStack_.removeFirst();
+                if (!undoStack_.isEmpty()) undoStack_.removeLast();
+                parseDocPayload(map);
+                refreshPreview();
+                notify(QStringLiteral("Undo applied (snapshot seq=%1)").arg(docSeq_), false, true);
+                updateActionStates();
+            });
+}
+
+void WrightCadPanel::redo()
+{
+    if (docId_.isEmpty() || redoStack_.isEmpty() || workspaceRoot_.isEmpty()) return;
+    const QString targetDocId = docId_;
+    const QString targetJson = redoStack_.last();
+    const QString currentJson = docJson_;
+    const wright::ipc::MsgMap params{
+        {wright::ipc::MsgValue::fromStr("workspace_root"), wright::ipc::MsgValue(workspaceRoot_)},
+        {wright::ipc::MsgValue::fromStr("doc_json"), wright::ipc::MsgValue(targetJson)},
+    };
+    callRpc(QStringLiteral("cad_doc_save"), params, 10000,
+            [this, targetDocId, currentJson](bool ok, const wright::ipc::MsgMap& map, const QString& error) {
+                if (!ok) {
+                    notify(QStringLiteral("Redo failed: %1").arg(error), true);
+                    return;
+                }
+                if (docId_ != targetDocId) return;
+                undoStack_.append(currentJson);
+                while (undoStack_.size() > kMaxHistory) undoStack_.removeFirst();
+                if (!redoStack_.isEmpty()) redoStack_.removeLast();
+                parseDocPayload(map);
+                refreshPreview();
+                notify(QStringLiteral("Redo applied (snapshot seq=%1)").arg(docSeq_), false, true);
+                updateActionStates();
             });
 }
 
@@ -1102,11 +1843,20 @@ void WrightCadPanel::updateStatusUi()
     }
     if (toolSummaryLabel_) {
         toolSummaryLabel_->setText(
-            QStringLiteral("%1 docs · assimp %2%3 · %4-format exports")
+            QStringLiteral("%1 docs · %2 ops · %3 shapes · %4 exports · assimp %5")
                 .arg(status_.docCount)
-                .arg(status_.assimpAvailable ? QStringLiteral("on") : QStringLiteral("off"))
-                .arg(status_.assimpVersion.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(status_.assimpVersion))
-                .arg(status_.exportFormats.isEmpty() ? 3 : status_.exportFormats.size()));
+                .arg(static_cast<int>(status_.ops.size()))
+                .arg(static_cast<int>(status_.primitives.size()))
+                .arg(static_cast<int>(status_.exportFormats.size()))
+                .arg(status_.assimpAvailable ? QStringLiteral("on") : QStringLiteral("off")));
+        toolSummaryLabel_->setToolTip(
+            QStringLiteral("CSG operand triangle cap: %1\nPrimitives: %2\nOps: %3\nExport formats: %4\nImport formats: %5\nAssimp: %6")
+                .arg(status_.csgMaxOperandTriangles)
+                .arg(status_.primitives.join(QStringLiteral(", ")))
+                .arg(status_.ops.join(QStringLiteral(", ")))
+                .arg(status_.exportFormats.join(QStringLiteral(", ")))
+                .arg(status_.importFormats.join(QStringLiteral(", ")))
+                .arg(status_.assimpVersion.isEmpty() ? QStringLiteral("not available") : status_.assimpVersion));
     }
 }
 
@@ -1115,22 +1865,43 @@ void WrightCadPanel::updateBusyUi()
     updateStatusUi();
 }
 
+void WrightCadPanel::updateUndoRedoUi()
+{
+    const bool ready = client_ && !workspaceRoot_.isEmpty();
+    const bool busy = pendingCount_ > 0;
+    const bool docReady = ready && !busy && !docId_.isEmpty();
+    if (undoBtn_) undoBtn_->setEnabled(docReady && !undoStack_.isEmpty());
+    if (redoBtn_) redoBtn_->setEnabled(docReady && !redoStack_.isEmpty());
+}
+
 void WrightCadPanel::updateActionStates()
 {
     const bool ready = client_ && !workspaceRoot_.isEmpty();
     const bool busy = pendingCount_ > 0;
+    const bool docReady = ready && !busy && !docId_.isEmpty();
+    const bool bodyReady = docReady && bodyCount() >= 1;
     if (refreshBtn_) refreshBtn_->setEnabled(ready && !busy);
     if (newDocBtn_) newDocBtn_->setEnabled(ready && !busy);
     if (loadDocBtn_) loadDocBtn_->setEnabled(ready && !busy && docCount() > 0);
-    if (saveDocBtn_) saveDocBtn_->setEnabled(ready && !busy && !docId_.isEmpty());
-    if (measureBtn_) measureBtn_->setEnabled(ready && !busy && !docId_.isEmpty());
-    if (exportBtn_) exportBtn_->setEnabled(ready && !busy && !docId_.isEmpty());
-    const bool docReady = ready && !busy && !docId_.isEmpty();
+    if (saveDocBtn_) saveDocBtn_->setEnabled(docReady);
+    if (measureBtn_) measureBtn_->setEnabled(docReady);
+    if (exportBtn_) exportBtn_->setEnabled(docReady);
+    if (renameDocBtn_) renameDocBtn_->setEnabled(docReady);
     if (addPrimitiveBtn_) addPrimitiveBtn_->setEnabled(docReady);
     if (applyBooleanBtn_) applyBooleanBtn_->setEnabled(docReady && bodyCount() >= 2);
-    if (deleteBodyBtn_) deleteBodyBtn_->setEnabled(docReady && bodyCount() >= 1);
-    if (applyTransformBtn_) applyTransformBtn_->setEnabled(docReady && bodyCount() >= 1);
+    if (deleteBodyBtn_) deleteBodyBtn_->setEnabled(bodyReady);
+    if (duplicateBodyBtn_) duplicateBodyBtn_->setEnabled(bodyReady);
+    if (renameBodyBtn_) renameBodyBtn_->setEnabled(bodyReady);
+    if (pickBodyColorBtn_) pickBodyColorBtn_->setEnabled(bodyReady);
+    if (setBodyColorBtn_) setBodyColorBtn_->setEnabled(bodyReady);
+    if (applyTransformBtn_) applyTransformBtn_->setEnabled(bodyReady);
+    if (mirrorXBtn_) mirrorXBtn_->setEnabled(bodyReady);
+    if (mirrorYBtn_) mirrorYBtn_->setEnabled(bodyReady);
+    if (mirrorZBtn_) mirrorZBtn_->setEnabled(bodyReady);
+    if (patternApplyBtn_) patternApplyBtn_->setEnabled(bodyReady);
     if (importMeshBtn_) importMeshBtn_->setEnabled(docReady);
+    if (browseMeshBtn_) browseMeshBtn_->setEnabled(docReady);
+    updateUndoRedoUi();
 }
 
 void WrightCadPanel::appendLog(const QString& line)
@@ -1164,7 +1935,6 @@ void WrightCadPanel::notify(const QString& message, bool isError, bool success)
 {
     showBanner(message, isError, success);
     appendLog(message);
-    clearBanner();
 }
 
 }  // namespace wright::cad

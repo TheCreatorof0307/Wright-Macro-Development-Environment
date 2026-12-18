@@ -2204,8 +2204,16 @@ fn cad_status_msg(s: &cad_core::CadStatus) -> MsgValue {
             MsgValue::Array(s.export_formats.iter().cloned().map(MsgValue::Str).collect()),
         ),
         (
+            MsgValue::Str("import_formats".into()),
+            MsgValue::Array(s.import_formats.iter().cloned().map(MsgValue::Str).collect()),
+        ),
+        (
             MsgValue::Str("primitives".into()),
             MsgValue::Array(s.primitives.iter().cloned().map(MsgValue::Str).collect()),
+        ),
+        (
+            MsgValue::Str("ops".into()),
+            MsgValue::Array(s.ops.iter().cloned().map(MsgValue::Str).collect()),
         ),
         (
             MsgValue::Str("csg_max_operand_triangles".into()),

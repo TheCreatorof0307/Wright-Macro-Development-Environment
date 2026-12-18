@@ -2,6 +2,7 @@
 
 #include "kernel_client.hpp"
 
+#include <QHash>
 #include <QJsonObject>
 #include <QPointer>
 #include <QString>
@@ -12,12 +13,16 @@
 #include <functional>
 #include <vector>
 
+class QCheckBox;
 class QComboBox;
+class QDoubleSpinBox;
 class QFrame;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
+class QSpinBox;
+class QStackedWidget;
 class QTableWidget;
 
 namespace wright::surfaces {
@@ -50,7 +55,9 @@ struct CadStatusInfo {
     bool assimpAvailable{false};
     QString assimpVersion;
     QStringList exportFormats;
+    QStringList importFormats;
     QStringList primitives;
+    QStringList ops;
     uint32_t csgMaxOperandTriangles{0};
 };
 
@@ -58,8 +65,11 @@ struct CadStatusInfo {
 /// Drives the kernel CAD core (`cad_status`, `cad_doc_list`, `cad_doc_create`,
 /// `cad_doc_load`, `cad_doc_save`, `cad_doc_apply`, `cad_doc_measure`,
 /// `cad_doc_export`) asynchronously with generation-guarded responses. The
-/// viewport reuses the native `Mesh3DSurface` renderer to display the active
-/// document's exported mesh; there are no idle timers or polling loops.
+/// panel exposes the full codeless modeling surface: structured primitive
+/// and sketch parameter forms, extrude/revolve profile tables, CSG booleans,
+/// transforms, duplicate/mirror/linear-pattern operations, body rename/
+/// recolor/delete, undo/redo, imports and all export formats. The viewport
+/// reuses the native `Mesh3DSurface` renderer; no idle timers or polling.
 class WrightCadPanel final : public QWidget {
     Q_OBJECT
 
@@ -76,6 +86,9 @@ public:
     [[nodiscard]] int docCount() const { return static_cast<int>(docs_.size()); }
     [[nodiscard]] int bodyCount() const { return static_cast<int>(bodies_.size()); }
     [[nodiscard]] int activeTabIndex() const;
+    [[nodiscard]] int undoDepth() const { return static_cast<int>(undoStack_.size()); }
+    [[nodiscard]] int redoDepth() const { return static_cast<int>(redoStack_.size()); }
+    [[nodiscard]] QString currentBodyId() const;
 
 signals:
     void statusMessage(const QString& message, bool isError);
@@ -103,12 +116,23 @@ private:
     void addPrimitive();
     void applyBoolean();
     void applyTransform();
+    void duplicateBody();
+    void mirrorBody(const QString& axis);
+    void patternBody();
+    void renameBody();
+    void recolorBody();
     void deleteBody();
+    void renameDocument();
     void importMesh();
     void measureDocument();
     void exportDocument();
     void loadSelectedDocument();
-    void applyOp(const QJsonObject& op, const QString& successMessage);
+    void undo();
+    void redo();
+    void applyOp(const QJsonObject& op, const QString& successMessage, bool selectNewBody = false);
+    QJsonObject primitiveParams(const QString& shape) const;
+    QString formatMeasurements(const QString& json) const;
+    void pushUndo(const QString& previousJson);
     void appendLog(const QString& line);
     void showBanner(const QString& message, bool isError, bool success = false);
     void clearBanner();
@@ -118,9 +142,11 @@ private:
     void updateStatusUi();
     void updateBusyUi();
     void updateActionStates();
+    void updateUndoRedoUi();
     void updateDocTable();
     void updateBodyCombos();
-    void updateParamsTemplate();
+    void updateBodyEditFields();
+    void updateParamPage();
     void syncDocMeta();
 
     QPointer<wright::ipc::WrightKernelClient> client_;
@@ -140,6 +166,8 @@ private:
     QString docName_;
     QString snapshotHash_;
     uint64_t docSeq_{0};
+    QStringList undoStack_;
+    QStringList redoStack_;
 
     QLabel* titleLabel_{nullptr};
     QLabel* workspaceLabel_{nullptr};
@@ -156,26 +184,53 @@ private:
     QPushButton* newDocBtn_{nullptr};
     QPushButton* loadDocBtn_{nullptr};
     QPushButton* saveDocBtn_{nullptr};
+    QPushButton* undoBtn_{nullptr};
+    QPushButton* redoBtn_{nullptr};
     QPushButton* measureBtn_{nullptr};
     QTableWidget* docsTable_{nullptr};
+
+    QLineEdit* docNameEdit_{nullptr};
+    QPushButton* renameDocBtn_{nullptr};
 
     QComboBox* shapeCombo_{nullptr};
     QLineEdit* nameEdit_{nullptr};
     QLineEdit* colorEdit_{nullptr};
-    QLineEdit* paramsEdit_{nullptr};
+    QPushButton* pickPrimitiveColorBtn_{nullptr};
+    QStackedWidget* paramsStack_{nullptr};
+    QHash<QString, QWidget*> paramPages_;
+    QHash<QString, QDoubleSpinBox*> dimInputs_;
+    QHash<QString, QSpinBox*> intInputs_;
+    QTableWidget* extrudePointsTable_{nullptr};
+    QTableWidget* revolveProfileTable_{nullptr};
     QPushButton* addPrimitiveBtn_{nullptr};
 
     QComboBox* targetBodyCombo_{nullptr};
     QComboBox* toolBodyCombo_{nullptr};
     QComboBox* booleanCombo_{nullptr};
+    QCheckBox* booleanKeepToolCheck_{nullptr};
     QPushButton* applyBooleanBtn_{nullptr};
-    QPushButton* deleteBodyBtn_{nullptr};
 
     QComboBox* transformBodyCombo_{nullptr};
-    QLineEdit* translateEdit_{nullptr};
-    QLineEdit* rotateEdit_{nullptr};
-    QLineEdit* scaleEdit_{nullptr};
+    QLineEdit* bodyNameEdit_{nullptr};
+    QPushButton* renameBodyBtn_{nullptr};
+    QLineEdit* bodyColorEdit_{nullptr};
+    QPushButton* pickBodyColorBtn_{nullptr};
+    QPushButton* setBodyColorBtn_{nullptr};
+    QPushButton* deleteBodyBtn_{nullptr};
+    QPushButton* duplicateBodyBtn_{nullptr};
+
+    QDoubleSpinBox* translateSpin_[3]{nullptr, nullptr, nullptr};
+    QDoubleSpinBox* rotateSpin_[3]{nullptr, nullptr, nullptr};
+    QDoubleSpinBox* scaleSpin_[3]{nullptr, nullptr, nullptr};
     QPushButton* applyTransformBtn_{nullptr};
+
+    QCheckBox* mirrorCopyCheck_{nullptr};
+    QPushButton* mirrorXBtn_{nullptr};
+    QPushButton* mirrorYBtn_{nullptr};
+    QPushButton* mirrorZBtn_{nullptr};
+    QSpinBox* patternCountSpin_{nullptr};
+    QDoubleSpinBox* patternOffsetSpin_[3]{nullptr, nullptr, nullptr};
+    QPushButton* patternApplyBtn_{nullptr};
 
     QLineEdit* importPathEdit_{nullptr};
     QPushButton* browseMeshBtn_{nullptr};
@@ -183,6 +238,7 @@ private:
 
     QComboBox* exportFormatCombo_{nullptr};
     QLineEdit* exportNameEdit_{nullptr};
+    QCheckBox* exportSelectedOnlyCheck_{nullptr};
     QPushButton* exportBtn_{nullptr};
     QPlainTextEdit* logView_{nullptr};
 

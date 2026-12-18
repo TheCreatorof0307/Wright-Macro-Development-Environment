@@ -1,13 +1,14 @@
 //! Full-stack 3D CAD core for Wright MDE (P4.3 CAD suite).
 //!
 //! Deterministic, dependency-free solid/mesh geometry kernel:
-//! * Primitives: box, cylinder, cone, sphere, torus.
+//! * Primitives: box, cylinder, cone, sphere, torus, wedge, tube, capsule.
 //! * Sketch operations: polygon extrusion and profile revolution.
-//! * Affine transforms with winding correction.
+//! * Affine transforms with winding correction, duplicate/mirror/linear pattern.
 //! * BSP constructive solid geometry (union, difference, intersection).
 //! * Exact mesh measurements (bounds, signed volume, surface area, centroid,
 //!   manifold edge check) and binary content-addressed mesh blobs.
-//! * Authenticated CAD project documents + operations + exports (STL/OBJ/PLY).
+//! * Authenticated CAD project documents + operations + exports
+//!   (STL/OBJ/PLY/OFF/glTF 2.0).
 //!
 //! All coordinates are millimetres (`f64`). Geometry operations are pure and
 //! deterministic; persistence writes only under `<workspace>/.wright/cad/`.
@@ -753,6 +754,81 @@ pub fn torus_mesh(
     mesh.validate()?;
     mesh.fix_orientation();
     Ok(mesh)
+}
+
+pub fn wedge_mesh(size_x: f64, size_y: f64, size_z: f64) -> Result<CadMesh, CadError> {
+    let sx = validate_dim(size_x, "size_x")?;
+    let sy = validate_dim(size_y, "size_y")?;
+    let sz = validate_dim(size_z, "size_z")?;
+    let (hx, hy, hz) = (sx / 2.0, sy / 2.0, sz / 2.0);
+    let vertices = vec![
+        [-hx, -hy, -hz],
+        [hx, -hy, -hz],
+        [-hx, -hy, hz],
+        [-hx, hy, -hz],
+        [hx, hy, -hz],
+        [-hx, hy, hz],
+    ];
+    let triangles = vec![
+        [0, 1, 2],
+        [3, 5, 4],
+        [0, 4, 1],
+        [0, 3, 4],
+        [0, 5, 3],
+        [0, 2, 5],
+        [2, 1, 4],
+        [2, 4, 5],
+    ];
+    let mut mesh = CadMesh { vertices, triangles };
+    mesh.validate()?;
+    mesh.fix_orientation();
+    Ok(mesh)
+}
+
+pub fn tube_mesh(
+    outer_radius: f64,
+    inner_radius: f64,
+    height: f64,
+    segments: u32,
+) -> Result<CadMesh, CadError> {
+    let outer = validate_dim(outer_radius, "outer_radius")?;
+    let inner = validate_dim(inner_radius, "inner_radius")?;
+    let h = validate_dim(height, "height")?;
+    if inner >= outer {
+        return Err(CadError::new(
+            "INVALID_ARGUMENT",
+            "inner_radius must be smaller than outer_radius",
+        ));
+    }
+    let profile = [
+        [inner, -h / 2.0],
+        [outer, -h / 2.0],
+        [outer, h / 2.0],
+        [inner, h / 2.0],
+        [inner, -h / 2.0],
+    ];
+    revolve_profile(&profile, segments)
+}
+
+pub fn capsule_mesh(radius: f64, height: f64, segments: u32) -> Result<CadMesh, CadError> {
+    let r = validate_dim(radius, "radius")?;
+    let h = validate_dim(height, "height")?;
+    let arc_steps = ((segments as usize) / 4).clamp(4, 16);
+    let mut profile: Vec<[f64; 2]> = Vec::with_capacity(2 * arc_steps + 2);
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    for i in 0..=arc_steps {
+        let phi = -half_pi + half_pi * (i as f64) / (arc_steps as f64);
+        let rr = (r * phi.cos()).max(0.0);
+        let z = -h / 2.0 + r * phi.sin();
+        profile.push([if rr <= GEOM_EPS { 0.0 } else { rr }, z]);
+    }
+    for i in 0..=arc_steps {
+        let phi = half_pi * (i as f64) / (arc_steps as f64);
+        let rr = (r * phi.cos()).max(0.0);
+        let z = h / 2.0 + r * phi.sin();
+        profile.push([if rr <= GEOM_EPS { 0.0 } else { rr }, z]);
+    }
+    revolve_profile(&profile, segments)
 }
 
 // ============================================================================
@@ -2075,9 +2151,40 @@ fn primitive_from_params(shape: &str, params: &[(String, Json)]) -> Result<CadMe
                 j_u32(field(params, "minor_segments", "params")?, "minor_segments")?,
             )
         }
+        "wedge" => {
+            expect_keys(params, &["size_x", "size_y", "size_z"], "params")?;
+            wedge_mesh(
+                json_number(field(params, "size_x", "params")?, "size_x")?,
+                json_number(field(params, "size_y", "params")?, "size_y")?,
+                json_number(field(params, "size_z", "params")?, "size_z")?,
+            )
+        }
+        "tube" => {
+            expect_keys(
+                params,
+                &["outer_radius", "inner_radius", "height", "segments"],
+                "params",
+            )?;
+            tube_mesh(
+                json_number(field(params, "outer_radius", "params")?, "outer_radius")?,
+                json_number(field(params, "inner_radius", "params")?, "inner_radius")?,
+                json_number(field(params, "height", "params")?, "height")?,
+                j_u32(field(params, "segments", "params")?, "segments")?,
+            )
+        }
+        "capsule" => {
+            expect_keys(params, &["radius", "height", "segments"], "params")?;
+            capsule_mesh(
+                json_number(field(params, "radius", "params")?, "radius")?,
+                json_number(field(params, "height", "params")?, "height")?,
+                j_u32(field(params, "segments", "params")?, "segments")?,
+            )
+        }
         _ => Err(CadError::new(
             "INVALID_ARGUMENT",
-            format!("unknown primitive `{shape}` (expected box|cylinder|cone|sphere|torus)"),
+            format!(
+                "unknown primitive `{shape}` (expected box|cylinder|cone|sphere|torus|wedge|tube|capsule)"
+            ),
         )),
     }
 }
@@ -2098,6 +2205,48 @@ fn parse_points_array(j: &Json, ctx: &str, max_points: usize) -> Result<Vec<[f64
         out.push([vals[0], vals[1]]);
     }
     Ok(out)
+}
+
+fn parse_transform_arrays(
+    fields: &[(String, Json)],
+) -> Result<([f64; 3], [f64; 3], [f64; 3]), CadError> {
+    let translate: [f64; 3] = fields
+        .iter()
+        .find(|(k, _)| k == "translate")
+        .map(|(_, v)| json_f64_array(v, 3, "translate"))
+        .transpose()?
+        .unwrap_or_else(|| vec![0.0, 0.0, 0.0])
+        .try_into()
+        .map_err(|_| CadError::new("INVALID_ARGUMENT", "translate must have 3 numbers"))?;
+    let rotate: [f64; 3] = fields
+        .iter()
+        .find(|(k, _)| k == "rotate_deg")
+        .map(|(_, v)| json_f64_array(v, 3, "rotate_deg"))
+        .transpose()?
+        .unwrap_or_else(|| vec![0.0, 0.0, 0.0])
+        .try_into()
+        .map_err(|_| CadError::new("INVALID_ARGUMENT", "rotate_deg must have 3 numbers"))?;
+    let scale: [f64; 3] = fields
+        .iter()
+        .find(|(k, _)| k == "scale")
+        .map(|(_, v)| json_f64_array(v, 3, "scale"))
+        .transpose()?
+        .unwrap_or_else(|| vec![1.0, 1.0, 1.0])
+        .try_into()
+        .map_err(|_| CadError::new("INVALID_ARGUMENT", "scale must have 3 numbers"))?;
+    Ok((translate, rotate, scale))
+}
+
+fn derived_body_name(base: &str, suffix: &str) -> String {
+    let candidate = format!("{base} {suffix}");
+    if candidate.len() <= 128
+        && candidate.trim() == candidate
+        && !candidate.chars().any(char::is_control)
+    {
+        candidate
+    } else {
+        format!("Body {suffix}").chars().take(128).collect()
+    }
 }
 
 fn parse_obj_mesh(text: &str) -> Result<CadMesh, CadError> {
@@ -2538,6 +2687,190 @@ pub fn apply_cad_op(
             doc.bodies[idx].triangle_count = mesh_out.triangle_count() as u32;
             doc.bodies[idx].vertex_count = mesh_out.vertex_count() as u32;
         }
+        "duplicate_body" => {
+            for (k, _) in fields {
+                if ![
+                    "op",
+                    "body_id",
+                    "name",
+                    "color",
+                    "translate",
+                    "rotate_deg",
+                    "scale",
+                ]
+                .contains(&k.as_str())
+                {
+                    return Err(CadError::new(
+                        "INVALID_ARGUMENT",
+                        format!("cad_op: unknown field `{k}`"),
+                    ));
+                }
+            }
+            let body_id = j_str(field(fields, "body_id", "cad_op")?, "body_id")?;
+            let idx = doc
+                .bodies
+                .iter()
+                .position(|b| b.body_id == body_id)
+                .ok_or_else(|| CadError::new("NOT_FOUND", format!("unknown body `{body_id}`")))?;
+            let source = doc.bodies[idx].clone();
+            let (translate, rotate, scale) = parse_transform_arrays(fields)?;
+            let mat = Mat4::euler_translate_scale(translate, rotate, scale)?;
+            let mesh = load_mesh(&root, &source.mesh_hash)?.transformed(&mat)?;
+            let name = match fields.iter().find(|(k, _)| k == "name") {
+                Some((_, v)) => j_str(v, "name")?.to_owned(),
+                None => derived_body_name(&source.name, "Copy"),
+            };
+            let color = match fields.iter().find(|(k, _)| k == "color") {
+                Some((_, v)) => Some(j_str(v, "color")?.to_owned()),
+                None => None,
+            };
+            append_body_with_mesh(
+                &root,
+                &mut doc,
+                name,
+                color.as_deref().or(Some(source.color.as_str())),
+                &mesh,
+            )?;
+        }
+        "mirror_body" => {
+            for (k, _) in fields {
+                if !["op", "body_id", "axis", "copy", "name", "color"].contains(&k.as_str()) {
+                    return Err(CadError::new(
+                        "INVALID_ARGUMENT",
+                        format!("cad_op: unknown field `{k}`"),
+                    ));
+                }
+            }
+            let body_id = j_str(field(fields, "body_id", "cad_op")?, "body_id")?;
+            let idx = doc
+                .bodies
+                .iter()
+                .position(|b| b.body_id == body_id)
+                .ok_or_else(|| CadError::new("NOT_FOUND", format!("unknown body `{body_id}`")))?;
+            let axis_raw = j_str(field(fields, "axis", "cad_op")?, "axis")?;
+            let axis_lc = axis_raw.to_ascii_lowercase();
+            let factors: [f64; 3] = match axis_lc.as_str() {
+                "x" => [-1.0, 1.0, 1.0],
+                "y" => [1.0, -1.0, 1.0],
+                "z" => [1.0, 1.0, -1.0],
+                _ => {
+                    return Err(CadError::new(
+                        "INVALID_ARGUMENT",
+                        "axis must be one of x|y|z",
+                    ));
+                }
+            };
+            let copy = match fields.iter().find(|(k, _)| k == "copy") {
+                Some((_, v)) => j_bool(v, "copy")?,
+                None => false,
+            };
+            if !copy && fields.iter().any(|(k, _)| k == "name" || k == "color") {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    "mirror_body name/color require copy=true",
+                ));
+            }
+            let source = doc.bodies[idx].clone();
+            let mat = Mat4::scale(factors[0], factors[1], factors[2]);
+            let mesh = load_mesh(&root, &source.mesh_hash)?.transformed(&mat)?;
+            if copy {
+                let name = match fields.iter().find(|(k, _)| k == "name") {
+                    Some((_, v)) => j_str(v, "name")?.to_owned(),
+                    None => derived_body_name(
+                        &source.name,
+                        &format!("Mirror {}", axis_lc.to_ascii_uppercase()),
+                    ),
+                };
+                let color = match fields.iter().find(|(k, _)| k == "color") {
+                    Some((_, v)) => Some(j_str(v, "color")?.to_owned()),
+                    None => None,
+                };
+                append_body_with_mesh(
+                    &root,
+                    &mut doc,
+                    name,
+                    color.as_deref().or(Some(source.color.as_str())),
+                    &mesh,
+                )?;
+            } else {
+                let hash = store_mesh(&root, &mesh)?;
+                doc.bodies[idx].mesh_hash = hash;
+                doc.bodies[idx].triangle_count = u32::try_from(mesh.triangle_count())
+                    .map_err(|_| CadError::new("LIMIT_EXCEEDED", "triangle count overflow"))?;
+                doc.bodies[idx].vertex_count = u32::try_from(mesh.vertex_count())
+                    .map_err(|_| CadError::new("LIMIT_EXCEEDED", "vertex count overflow"))?;
+            }
+        }
+        "pattern_body" => {
+            for (k, _) in fields {
+                if !["op", "body_id", "count", "translate", "rotate_deg"].contains(&k.as_str()) {
+                    return Err(CadError::new(
+                        "INVALID_ARGUMENT",
+                        format!("cad_op: unknown field `{k}`"),
+                    ));
+                }
+            }
+            let body_id = j_str(field(fields, "body_id", "cad_op")?, "body_id")?;
+            let idx = doc
+                .bodies
+                .iter()
+                .position(|b| b.body_id == body_id)
+                .ok_or_else(|| CadError::new("NOT_FOUND", format!("unknown body `{body_id}`")))?;
+            let source = doc.bodies[idx].clone();
+            let count = j_u32(field(fields, "count", "cad_op")?, "count")?;
+            if !(2..=32).contains(&count) {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    "count must be in 2..=32",
+                ));
+            }
+            let translate: [f64; 3] = fields
+                .iter()
+                .find(|(k, _)| k == "translate")
+                .map(|(_, v)| json_f64_array(v, 3, "translate"))
+                .transpose()?
+                .unwrap_or_else(|| vec![0.0, 0.0, 0.0])
+                .try_into()
+                .map_err(|_| CadError::new("INVALID_ARGUMENT", "translate must have 3 numbers"))?;
+            let rotate: [f64; 3] = fields
+                .iter()
+                .find(|(k, _)| k == "rotate_deg")
+                .map(|(_, v)| json_f64_array(v, 3, "rotate_deg"))
+                .transpose()?
+                .unwrap_or_else(|| vec![0.0, 0.0, 0.0])
+                .try_into()
+                .map_err(|_| CadError::new("INVALID_ARGUMENT", "rotate_deg must have 3 numbers"))?;
+            if translate.iter().all(|v| v.abs() <= GEOM_EPS)
+                && rotate.iter().all(|v| v.abs() <= GEOM_EPS)
+            {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    "pattern_body requires a non-zero translate or rotate_deg step",
+                ));
+            }
+            if doc.bodies.len().saturating_add((count - 1) as usize) > MAX_CAD_BODIES {
+                return Err(CadError::new(
+                    "LIMIT_EXCEEDED",
+                    format!("CAD body limit reached ({MAX_CAD_BODIES})"),
+                ));
+            }
+            let base_mesh = load_mesh(&root, &source.mesh_hash)?;
+            for i in 1..count {
+                let factor = i as f64;
+                let step_t = [translate[0] * factor, translate[1] * factor, translate[2] * factor];
+                let step_r = [rotate[0] * factor, rotate[1] * factor, rotate[2] * factor];
+                let mat = Mat4::euler_translate_scale(step_t, step_r, [1.0, 1.0, 1.0])?;
+                let mesh = base_mesh.transformed(&mat)?;
+                let name = derived_body_name(&source.name, &format!("{}", i + 1));
+                append_body_with_mesh(
+                    &root,
+                    &mut doc,
+                    name,
+                    Some(source.color.as_str()),
+                    &mesh,
+                )?;
+            }
+        }
         "boolean" => {
             for (k, _) in fields {
                 if ![
@@ -2889,6 +3222,169 @@ fn export_ply_text(doc: &CadDocument, merged: &CadMesh) -> String {
     out
 }
 
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn export_off_text(merged: &CadMesh) -> String {
+    let mut out = String::new();
+    out.push_str("OFF\n");
+    out.push_str(&format!("{} {} 0\n", merged.vertex_count(), merged.triangle_count()));
+    for v in &merged.vertices {
+        out.push_str(&format!("{:.6} {:.6} {:.6}\n", v[0], v[1], v[2]));
+    }
+    for t in &merged.triangles {
+        out.push_str(&format!("3 {} {} {}\n", t[0], t[1], t[2]));
+    }
+    out
+}
+
+fn export_gltf_text(doc: &CadDocument, merged: &CadMesh) -> Result<String, CadError> {
+    let mut positions = Vec::with_capacity(merged.vertex_count() * 12);
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for v in &merged.vertices {
+        let p = [v[0] as f32, v[1] as f32, v[2] as f32];
+        if !p.iter().all(|c| c.is_finite()) {
+            return Err(CadError::new(
+                "LIMIT_EXCEEDED",
+                "mesh coordinates exceed glTF float32 range",
+            ));
+        }
+        for i in 0..3 {
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+        for c in p {
+            positions.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let mut indices = Vec::with_capacity(merged.triangle_count() * 12);
+    for t in &merged.triangles {
+        for idx in t {
+            indices.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    let pos_len = positions.len() as u64;
+    let idx_len = indices.len() as u64;
+    let mut buffer = Vec::with_capacity(positions.len() + indices.len());
+    buffer.extend_from_slice(&positions);
+    buffer.extend_from_slice(&indices);
+    let uri = format!(
+        "data:application/octet-stream;base64,{}",
+        base64_encode(&buffer)
+    );
+    let float_triplet = |v: [f32; 3]| -> Json {
+        Json::Array(v.iter().map(|c| Json::Float(*c as f64)).collect())
+    };
+    let doc_name = doc.name.clone();
+    let gltf = Json::Object(vec![
+        (
+            "asset".into(),
+            Json::Object(vec![
+                ("version".into(), Json::Str("2.0".into())),
+                ("generator".into(), Json::Str("Wright MDE CAD".into())),
+            ]),
+        ),
+        ("scene".into(), Json::Uint(0)),
+        (
+            "scenes".into(),
+            Json::Array(vec![Json::Object(vec![(
+                "nodes".into(),
+                Json::Array(vec![Json::Uint(0)]),
+            )])]),
+        ),
+        (
+            "nodes".into(),
+            Json::Array(vec![Json::Object(vec![
+                ("name".into(), Json::Str(doc_name.clone())),
+                ("mesh".into(), Json::Uint(0)),
+            ])]),
+        ),
+        (
+            "meshes".into(),
+            Json::Array(vec![Json::Object(vec![
+                ("name".into(), Json::Str(doc_name)),
+                (
+                    "primitives".into(),
+                    Json::Array(vec![Json::Object(vec![
+                        (
+                            "attributes".into(),
+                            Json::Object(vec![("POSITION".into(), Json::Uint(0))]),
+                        ),
+                        ("indices".into(), Json::Uint(1)),
+                        ("mode".into(), Json::Uint(4)),
+                    ])]),
+                ),
+            ])]),
+        ),
+        (
+            "buffers".into(),
+            Json::Array(vec![Json::Object(vec![
+                ("byteLength".into(), Json::Uint(buffer.len() as u64)),
+                ("uri".into(), Json::Str(uri)),
+            ])]),
+        ),
+        (
+            "bufferViews".into(),
+            Json::Array(vec![
+                Json::Object(vec![
+                    ("buffer".into(), Json::Uint(0)),
+                    ("byteOffset".into(), Json::Uint(0)),
+                    ("byteLength".into(), Json::Uint(pos_len)),
+                    ("byteStride".into(), Json::Uint(12)),
+                    ("target".into(), Json::Uint(34962)),
+                ]),
+                Json::Object(vec![
+                    ("buffer".into(), Json::Uint(0)),
+                    ("byteOffset".into(), Json::Uint(pos_len)),
+                    ("byteLength".into(), Json::Uint(idx_len)),
+                    ("target".into(), Json::Uint(34963)),
+                ]),
+            ]),
+        ),
+        (
+            "accessors".into(),
+            Json::Array(vec![
+                Json::Object(vec![
+                    ("bufferView".into(), Json::Uint(0)),
+                    ("componentType".into(), Json::Uint(5126)),
+                    ("count".into(), Json::Uint(merged.vertex_count() as u64)),
+                    ("type".into(), Json::Str("VEC3".into())),
+                    ("min".into(), float_triplet(min)),
+                    ("max".into(), float_triplet(max)),
+                ]),
+                Json::Object(vec![
+                    ("bufferView".into(), Json::Uint(1)),
+                    ("componentType".into(), Json::Uint(5125)),
+                    ("count".into(), Json::Uint((merged.triangle_count() * 3) as u64)),
+                    ("type".into(), Json::Str("SCALAR".into())),
+                ]),
+            ]),
+        ),
+    ]);
+    Ok(gltf.stringify())
+}
+
 pub fn export_cad_document(
     workspace_root: &Path,
     doc_id: &str,
@@ -2902,10 +3398,12 @@ pub fn export_cad_document(
         "stl" => "stl",
         "obj" => "obj",
         "ply" => "ply",
+        "off" => "off",
+        "gltf" => "gltf",
         other => {
             return Err(CadError::new(
                 "INVALID_ARGUMENT",
-                format!("unsupported CAD export format `{other}` (expected stl|obj|ply)"),
+                format!("unsupported CAD export format `{other}` (expected stl|obj|ply|off|gltf)"),
             ));
         }
     };
@@ -2948,6 +3446,8 @@ pub fn export_cad_document(
         "obj" => export_obj_text(&doc, &selected, &merged),
         "stl" => export_stl_text(&doc, &merged),
         "ply" => export_ply_text(&doc, &merged),
+        "off" => export_off_text(&merged),
+        "gltf" => export_gltf_text(&doc, &merged)?,
         _ => unreachable!(),
     };
     if text.len() > MAX_EXPORT_BYTES {
@@ -3009,7 +3509,9 @@ pub struct CadStatus {
     pub assimp_available: bool,
     pub assimp_version: String,
     pub export_formats: Vec<String>,
+    pub import_formats: Vec<String>,
     pub primitives: Vec<String>,
+    pub ops: Vec<String>,
     pub csg_max_operand_triangles: u32,
 }
 
@@ -3052,15 +3554,52 @@ pub fn cad_status(workspace_root: &Path) -> Result<CadStatus, CadError> {
         doc_count: count,
         assimp_available,
         assimp_version,
-        export_formats: vec!["stl".into(), "obj".into(), "ply".into()],
+        export_formats: vec![
+            "stl".into(),
+            "obj".into(),
+            "ply".into(),
+            "off".into(),
+            "gltf".into(),
+        ],
+        import_formats: vec![
+            "obj".into(),
+            "stl".into(),
+            "ply".into(),
+            "off".into(),
+            "gltf".into(),
+            "glb".into(),
+            "fbx".into(),
+            "dae".into(),
+            "3ds".into(),
+            "x".into(),
+            "blend".into(),
+        ],
         primitives: vec![
             "box".into(),
             "cylinder".into(),
             "cone".into(),
             "sphere".into(),
             "torus".into(),
+            "wedge".into(),
+            "tube".into(),
+            "capsule".into(),
             "extrude".into(),
             "revolve".into(),
+        ],
+        ops: vec![
+            "add_primitive".into(),
+            "add_extrude".into(),
+            "add_revolve".into(),
+            "import_mesh".into(),
+            "transform_body".into(),
+            "duplicate_body".into(),
+            "mirror_body".into(),
+            "pattern_body".into(),
+            "boolean".into(),
+            "delete_body".into(),
+            "rename_body".into(),
+            "set_body_color".into(),
+            "rename_doc".into(),
         ],
         csg_max_operand_triangles: CSG_MAX_OPERAND_TRIANGLES as u32,
     })
@@ -3381,5 +3920,175 @@ mod tests {
             .expect_err("missing doc");
         assert_eq!(err.code, "NOT_FOUND");
     }
-}
 
+    #[test]
+    fn cad_max_coverage_primitives_ops_and_exports() {
+        let wedge = wedge_mesh(10.0, 20.0, 30.0).expect("wedge");
+        assert!(approx(wedge.volume(), 3000.0, 1e-9), "wedge vol {}", wedge.volume());
+        assert!(wedge.is_watertight(1e-6), "wedge watertight");
+        assert_eq!(wedge.bounds().unwrap().size(), [10.0, 20.0, 30.0]);
+
+        let tube = tube_mesh(10.0, 5.0, 12.0, 48).expect("tube");
+        let expected_tube = std::f64::consts::PI * (100.0 - 25.0) * 12.0;
+        assert!(approx(tube.volume(), expected_tube, 0.02), "tube vol {}", tube.volume());
+        assert!(tube.is_watertight(1e-5), "tube watertight");
+
+        let capsule = capsule_mesh(6.0, 20.0, 32).expect("capsule");
+        let expected_capsule = std::f64::consts::PI * 36.0 * 20.0
+            + 4.0 / 3.0 * std::f64::consts::PI * 6.0_f64.powi(3);
+        assert!(
+            approx(capsule.volume(), expected_capsule, 0.03),
+            "capsule vol {} expected {expected_capsule}",
+            capsule.volume()
+        );
+        assert!(capsule.is_watertight(1e-5), "capsule watertight");
+        let cb = capsule.bounds().unwrap().size();
+        assert!(approx(cb[2], 32.0, 0.02), "capsule height {}", cb[2]);
+
+        assert!(tube_mesh(10.0, 10.0, 5.0, 16).is_err());
+        assert!(wedge_mesh(0.0, 1.0, 1.0).is_err());
+
+        let root = scratch();
+        initialize_cad_store(&root).expect("provision CAD");
+        let status = cad_status(&root).expect("status");
+        assert!(status.primitives.contains(&"wedge".to_string()));
+        assert!(status.primitives.contains(&"tube".to_string()));
+        assert!(status.primitives.contains(&"capsule".to_string()));
+        assert!(status.export_formats.contains(&"off".to_string()));
+        assert!(status.export_formats.contains(&"gltf".to_string()));
+        assert!(status.ops.contains(&"pattern_body".to_string()));
+
+        let (doc, _, _) = create_cad_document(&root, "Full Coverage").expect("create");
+        let id = doc.doc_id.clone();
+        let (doc, _, _) = apply_cad_op(
+            &root,
+            &id,
+            r#"{"op":"add_primitive","shape":"box","name":"Base","params":{"size_x":10.0,"size_y":10.0,"size_z":10.0}}"#,
+        )
+        .expect("add box");
+        let base_id = doc.bodies[0].body_id.clone();
+
+        let (doc, _, _) = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"duplicate_body","body_id":"{base_id}","translate":[30.0,0.0,0.0]}}"#),
+        )
+        .expect("duplicate");
+        assert_eq!(doc.bodies.len(), 2);
+        assert_eq!(doc.bodies[1].body_id, "body-0002");
+
+        let (doc, _, _) = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"mirror_body","body_id":"{base_id}","axis":"x","copy":true}}"#),
+        )
+        .expect("mirror copy");
+        assert_eq!(doc.bodies.len(), 3);
+        assert_eq!(doc.bodies[2].name, "Base Mirror X");
+
+        let (doc, _, _) = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"mirror_body","body_id":"body-0002","axis":"y","copy":false}}"#),
+        )
+        .expect("mirror in place");
+        assert_eq!(doc.bodies.len(), 3);
+        assert_eq!(doc.bodies[1].name, "Base Copy");
+
+        let (doc, _, _) = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"pattern_body","body_id":"{base_id}","count":3,"translate":[0.0,20.0,0.0]}}"#),
+        )
+        .expect("pattern");
+        assert_eq!(doc.bodies.len(), 5);
+        assert_eq!(doc.bodies[3].name, "Base 2");
+        assert_eq!(doc.bodies[4].name, "Base 3");
+
+        let third_id = doc.bodies[3].body_id.clone();
+        let (doc, _, _) = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"rename_body","body_id":"{third_id}","name":"Row Part"}}"#),
+        )
+        .expect("rename body");
+        assert_eq!(doc.bodies[3].name, "Row Part");
+        let (doc, _, _) = apply_cad_op(
+            &root,
+            &id,
+            &format!(r##"{{"op":"set_body_color","body_id":"{third_id}","color":"#112233"}}"##),
+        )
+        .expect("recolor body");
+        assert_eq!(doc.bodies[3].color, "#112233");
+        let (doc, _, _) = apply_cad_op(
+            &root,
+            &id,
+            r#"{"op":"rename_doc","name":"Renamed Coverage"}"#,
+        )
+        .expect("rename doc");
+        assert_eq!(doc.name, "Renamed Coverage");
+
+        let measured = measure_cad_document(&root, &id).expect("measure");
+        assert_eq!(measured.body_count, 5);
+        assert_eq!(measured.total_triangles, 5 * 12);
+        assert!(approx(measured.total_volume_mm3, 5.0 * 1000.0, 1e-6));
+        let bounds = measured.bounds.expect("bounds");
+        // Base spans [-5,5] on X, shifted copy [25,35], row copies at y=20,40.
+        assert!(approx(bounds.min[0], -5.0, 1e-6));
+        assert!(approx(bounds.max[0], 35.0, 1e-6));
+        assert!(approx(bounds.max[1], 45.0, 1e-6));
+
+        let off = export_cad_document(&root, &id, None, "off", Some("coverage.off"))
+            .expect("export off");
+        let off_bytes = fs::read(&off.output_path).expect("read off");
+        assert!(off_bytes.starts_with(b"OFF\n"));
+        let off_text = std::str::from_utf8(&off_bytes).expect("off utf8");
+        let counts_line = off_text.lines().nth(1).expect("off counts");
+        assert_eq!(counts_line, format!("{} {} 0", off.vertex_count, off.triangle_count));
+        assert_eq!(off.vertex_count, measured.total_vertices as u32);
+        assert_eq!(off.triangle_count, measured.total_triangles as u32);
+        assert_eq!(
+            blake3_file_hex(Path::new(&off.output_path)).unwrap(),
+            off.content_hash
+        );
+
+        let gltf = export_cad_document(&root, &id, None, "gltf", Some("coverage.gltf"))
+            .expect("export gltf");
+        let gltf_text = fs::read_to_string(&gltf.output_path).expect("read gltf");
+        let parsed = parse_json(&gltf_text).expect("valid gltf json");
+        let fields = json_obj(&parsed, "gltf").expect("gltf object");
+        assert!(field(fields, "asset", "gltf").is_ok());
+        assert!(gltf_text.contains("\"version\":\"2.0\""));
+        assert!(gltf_text.contains("data:application/octet-stream;base64,"));
+        assert_eq!(gltf.triangle_count, measured.total_triangles as u32);
+
+        let err = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"mirror_body","body_id":"{base_id}","axis":"q","copy":true}}"#),
+        )
+        .expect_err("bad axis");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        let err = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"mirror_body","body_id":"{base_id}","axis":"x","copy":false,"name":"Nope"}}"#),
+        )
+        .expect_err("name with copy false");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        let err = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"pattern_body","body_id":"{base_id}","count":2,"translate":[0.0,0.0,0.0]}}"#),
+        )
+        .expect_err("zero pattern step");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        let err = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"pattern_body","body_id":"{base_id}","count":1,"translate":[1.0,0.0,0.0]}}"#),
+        )
+        .expect_err("count too small");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+    }
+}

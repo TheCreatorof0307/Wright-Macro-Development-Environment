@@ -259,7 +259,8 @@ daemon (`lib.rs` declares them all).
 - **Frontier studios & assurance:** `creative_suite.rs` (media
   ingest, timeline projects, edits, renders, audio/image processing and
   sealed render receipts), `cad_core.rs` (authenticated CAD documents,
-  primitives, CSG booleans, transforms, mesh import/export, measurement and
+  8 primitives, extrude/revolve sketches, CSG booleans, transforms,
+  duplicate/mirror/pattern operations, mesh import/export, measurement and
   mesh hashing), `compliance.rs` (compliance status/evidence-pack state),
   `frontier_crypto_policy.rs` (CNSA 2.0 / CSfC suite policy, CBOM,
   negotiation), `frontier_mils_policy.rs` (lattice MAC, IEC 62443, ARINC
@@ -307,20 +308,32 @@ daemon (`lib.rs` declares them all).
 - **Image tab:** ImageMagick effects (`grayscale`, `sepia`, `invert`, `blur`,
   `resize`) with preview and bounded dimensions.
 
-### 3D CAD Studio (P4)
+### 3D CAD Studio (P4 full coverage)
 
 `ui/src/wright_cad_panel.cpp` + `crates/wright-kerneld/src/cad_core.rs`.
 
 - Authenticated CAD documents (`cad_doc_create/load/save/list`) with
-  snapshot hashes and sequence numbers.
-- Primitive creation: box, cylinder, cone, sphere, torus with validated
-  parameter schemas.
-- CSG booleans: union, difference, intersection with bounded triangle caps.
-- Rigid transforms (translate / rotate / scale), body rename/delete/color,
-  mesh import (OBJ / STL / PLY / OFF), export (STL / OBJ / PLY), and
-  document measurements (`cad_doc_measure`).
-- Native `Mesh3DSurface` preview with orbit, wireframe, orthographic, and
-  grid controls; no external renderer required.
+  snapshot hashes, sequence numbers, document rename, and a 32-step
+  authenticated undo/redo history.
+- **Codeless shape creation:** structured numeric forms for box, cylinder,
+  cone, sphere, torus, wedge, tube, and capsule; plus sketch-style point
+  tables for simple-polygon extrusion (`add_extrude`) and profile
+  revolution (`add_revolve`). Color picker and name fields are built in.
+- **Modeling operations:** CSG booleans (union, difference, intersection)
+  with a keep-tool option and 4,096-triangle operand cap; rigid transforms
+  (translate / rotate / scale); duplicate; mirror X/Y/Z (in-place or copy);
+  linear patterns (2–32 instances with per-step translation); body rename,
+  recolor, and delete (`rename_body`, `set_body_color`, `delete_body`).
+- **Exchange coverage:** native import of OBJ, STL, PLY, plus OFF,
+  glTF/GLB, FBX, DAE, 3DS, X, and BLEND through the Assimp fallback; native
+  export of STL, OBJ, PLY, OFF, and glTF 2.0 (embedded base64 buffer), with
+  all-bodies or selected-body export.
+- **Measurements:** overall bounds, volume, surface area, per-body metrics,
+  centroid, and watertight status via `cad_doc_measure` with a readable
+  summary panel (raw JSON remains available from the RPC).
+- Native `Mesh3DSurface` preview with orbit, wireframe, orthographic, grid,
+  fit, and camera presets (Iso/Front/Top/Right); no external renderer or idle
+  timers required.
 
 ### Frontier Assurance panel
 
