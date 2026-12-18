@@ -412,6 +412,8 @@ _UNBOUNDED_ROOTS = {
 _VIRTUAL_PREFIXES = ("/proc", "/sys", "/dev", "/run")
 _HOME_SENSITIVE_SUBDIRS = (
     ".ssh", ".gnupg", ".aws", ".kube", ".config", ".docker", ".netrc",
+    ".gemini", ".qwen", ".hermes", ".mozilla", ".thunderbird",
+    ".password-store", ".git-credentials", ".local",
     ".local/share/keyrings", ".local/share/wright-sde",
 )
 
@@ -778,11 +780,15 @@ def rpc_call(method: str, params: dict[str, Any] | None = None, timeout: float |
                 return {"ok": False, "error": str(exc)}
     # Inject the active workspace for methods that operate on a workspace/repo
     # unless the caller provided an explicit root. Kernel handlers ignore
-    # unrelated extra fields and enforce confinement/RBAC themselves.
+    # unrelated extra fields and enforce confinement/RBAC themselves. When the
+    # caller supplied workspace_root, keep repo_root consistent with it instead
+    # of pairing the validated root with a different active workspace.
     if method not in ("ping", "negotiate_shm"):
         if "workspace_root" not in p and "repo_root" not in p and ACTIVE_WORKSPACE:
             p["workspace_root"] = ACTIVE_WORKSPACE
             p["repo_root"] = ACTIVE_WORKSPACE
+        elif "workspace_root" in p and "repo_root" not in p:
+            p["repo_root"] = p["workspace_root"]
     try:
         _enforce_command_policy(method, p)
     except ValueError as exc:
@@ -1176,6 +1182,8 @@ _UNTRUSTED_CONTENT_METHODS = {
     "workspace_objects_status", "workspace_object_get", "workspace_object_list",
     "workspace_objects_search", "workspace_object_backlinks",
     "workspace_object_comment_list",
+    "workspace_object_create", "workspace_object_update", "workspace_object_archive",
+    "workspace_object_link", "workspace_object_comment_add",
 }
 
 # Methods a default `readonly` (ReadOnlyObserver, Tier 0) MCP session may call.

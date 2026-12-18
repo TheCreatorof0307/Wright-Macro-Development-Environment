@@ -9,6 +9,11 @@
 //! * The `.wright` dirfd is opened with `open_wright_dir_verified` (`O_NOFOLLOW`).
 //! * The database file must be a regular user-owned file with mode `0600`;
 //!   sidecar WAL/SHM/journal files are verified and tightened to `0600`.
+//! * SQLite runs defensively (defensive mode, triggers disabled,
+//!   `trusted_schema=OFF`, `cell_size_check=ON`) against an allowlisted schema,
+//!   so a planted database cannot execute its own schema objects.
+//! * Restore a store together with its sidecars: SQLite replays a pre-existing
+//!   `-wal` and this store has no external anchor for that case.
 //! * File links and export/import paths are confined to the workspace root and
 //!   reject traversal, symlinks, and protected/secret components.
 //! * Export writes a BLAKE3 integrity manifest; import verifies every listed
@@ -102,6 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_objects_kind ON objects(kind);
 CREATE INDEX IF NOT EXISTS idx_objects_status ON objects(status);
 CREATE INDEX IF NOT EXISTS idx_objects_project ON objects(project_id);
 CREATE INDEX IF NOT EXISTS idx_objects_updated ON objects(updated_ms DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_objects_title_lower ON objects(lower(title));
 CREATE TABLE IF NOT EXISTS tags (
     object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
     tag TEXT NOT NULL,
@@ -156,6 +162,13 @@ impl fmt::Display for WorkspaceObjectError {
 impl std::error::Error for WorkspaceObjectError {}
 
 type ObjResult<T> = Result<T, WorkspaceObjectError>;
+
+fn policy_err(e: String) -> WorkspaceObjectError {
+    match e.strip_prefix("POLICY_BLOCKED: ") {
+        Some(rest) => WorkspaceObjectError::new("POLICY_BLOCKED", rest.to_string()),
+        None => WorkspaceObjectError::new("POLICY_BLOCKED", e),
+    }
+}
 
 fn invalid(message: impl Into<String>) -> WorkspaceObjectError {
     WorkspaceObjectError::new("INVALID_ARGUMENT", message)
@@ -390,7 +403,7 @@ fn verify_db_file_meta(md: &fs::Metadata, path: &Path) -> ObjResult<()> {
     if !md.file_type().is_file()
         || md.file_type().is_symlink()
         || md.uid() != current_uid()
-        || md.nlink() < 1
+        || md.nlink() != 1
         || md.mode() & 0o077 != 0
     {
         return Err(WorkspaceObjectError::new(
@@ -401,12 +414,48 @@ fn verify_db_file_meta(md: &fs::Metadata, path: &Path) -> ObjResult<()> {
     Ok(())
 }
 
+/// Verifies sidecar files before SQLite opens the store: a hardlinked or
+/// group/world-writable `-wal` can inject pages into the database during WAL
+/// replay, before any post-open tightening happens.
+fn verify_sidecars(wright_path: &Path) -> ObjResult<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let p = wright_path.join(format!("{DB_FILE}{suffix}"));
+        match fs::symlink_metadata(&p) {
+            Ok(md) => {
+                if md.file_type().is_symlink()
+                    || !md.is_file()
+                    || md.uid() != current_uid()
+                    || md.nlink() != 1
+                    || md.mode() & 0o022 != 0
+                {
+                    return Err(WorkspaceObjectError::new(
+                        "INTEGRITY_ERROR",
+                        format!("unsafe workspace objects sidecar: {}", p.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(WorkspaceObjectError::new(
+                    "IO_ERROR",
+                    format!("stat {}: {e}", p.display()),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn tighten_sidecars(wright_path: &Path) -> ObjResult<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let p = wright_path.join(format!("{DB_FILE}{suffix}"));
         match fs::symlink_metadata(&p) {
             Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_file() || md.uid() != current_uid() {
+                if md.file_type().is_symlink()
+                    || !md.is_file()
+                    || md.uid() != current_uid()
+                    || md.nlink() != 1
+                {
                     return Err(WorkspaceObjectError::new(
                         "INTEGRITY_ERROR",
                         format!("unsafe workspace objects sidecar: {}", p.display()),
@@ -535,13 +584,73 @@ fn verify_schema(conn: &Connection) -> ObjResult<()> {
     Ok(())
 }
 
+const EXPECTED_SCHEMA_OBJECTS: &[&str] = &[
+    "meta",
+    "objects",
+    "tags",
+    "links",
+    "comments",
+    "idx_objects_kind",
+    "idx_objects_status",
+    "idx_objects_project",
+    "idx_objects_updated",
+    "idx_objects_title_lower",
+    "idx_tags_tag",
+    "idx_links_dst",
+    "idx_comments_object",
+];
+
+/// Rejects any schema object that this engine did not create (views, triggers,
+/// virtual tables, shadow tables) before a single statement executes against a
+/// pre-existing database file.
+fn verify_schema_objects(conn: &Connection) -> ObjResult<()> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+        )
+        .map_err(|e| db_err("inspect schema objects", e))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| db_err("query schema objects", e))?;
+    for row in rows {
+        let (kind, name) = row.map_err(|e| db_err("read schema object", e))?;
+        if !matches!(kind.as_str(), "table" | "index")
+            || !EXPECTED_SCHEMA_OBJECTS.contains(&name.as_str())
+        {
+            return Err(WorkspaceObjectError::new(
+                "INTEGRITY_ERROR",
+                format!("unexpected schema object '{kind} {name}' in workspace objects store"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn open_store(workspace_root: &Path, provision: bool) -> ObjResult<Store> {
     let root = verify_workspace_root(workspace_root).map_err(map_creative)?;
     let dir = open_wright_dir_verified(&root, provision).map_err(map_vcs)?;
+    let dir_meta = dir.metadata().map_err(|e| {
+        WorkspaceObjectError::new("IO_ERROR", format!("stat .wright directory: {e}"))
+    })?;
+    if !dir_meta.is_dir() || dir_meta.uid() != current_uid() || dir_meta.mode() & 0o022 != 0 {
+        return Err(WorkspaceObjectError::new(
+            "INTEGRITY_ERROR",
+            "unsafe .wright directory: group/world writable or foreign owner",
+        ));
+    }
     let wright_path = root.join(".wright");
     let db_path = wright_path.join(DB_FILE);
-    match fs::symlink_metadata(&db_path) {
-        Ok(md) => verify_db_file_meta(&md, &db_path)?,
+    let db_via_fd = PathBuf::from(format!(
+        "/proc/self/fd/{}/{}",
+        dir.as_raw_fd(),
+        DB_FILE
+    ));
+    verify_sidecars(&wright_path)?;
+    let pre_meta = match fs::symlink_metadata(&db_via_fd) {
+        Ok(md) => {
+            verify_db_file_meta(&md, &db_path)?;
+            md
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !provision {
                 return Err(WorkspaceObjectError::new(
@@ -549,11 +658,6 @@ fn open_store(workspace_root: &Path, provision: bool) -> ObjResult<Store> {
                     "workspace objects store is not provisioned; run workspace_provision first",
                 ));
             }
-            let db_via_fd = PathBuf::from(format!(
-                "/proc/self/fd/{}/{}",
-                dir.as_raw_fd(),
-                DB_FILE
-            ));
             let f = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -571,13 +675,14 @@ fn open_store(workspace_root: &Path, provision: bool) -> ObjResult<Store> {
                 WorkspaceObjectError::new("IO_ERROR", format!("sync workspace objects db: {e}"))
             })?;
             drop(f);
-            let md = fs::symlink_metadata(&db_path).map_err(|e| {
+            let md = fs::symlink_metadata(&db_via_fd).map_err(|e| {
                 WorkspaceObjectError::new(
                     "IO_ERROR",
                     format!("stat workspace objects db: {e}"),
                 )
             })?;
             verify_db_file_meta(&md, &db_path)?;
+            md
         }
         Err(e) => {
             return Err(WorkspaceObjectError::new(
@@ -585,26 +690,50 @@ fn open_store(workspace_root: &Path, provision: bool) -> ObjResult<Store> {
                 format!("stat workspace objects db: {e}"),
             ))
         }
-    }
-    let db_via_fd = PathBuf::from(format!(
-        "/proc/self/fd/{}/{}",
-        dir.as_raw_fd(),
-        DB_FILE
-    ));
+    };
+    // NOTE: SQLITE_OPEN_NOFOLLOW cannot be combined with the /proc/self/fd
+    // path because that path itself contains a magic symlink. The dirfd pins
+    // the directory object, and the pre/post dev+ino comparison below rejects
+    // a final-component swap that persists across the open.
     let conn = Connection::open_with_flags(
         &db_via_fd,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| db_err("open", e))?;
+    let post_meta = fs::symlink_metadata(&db_via_fd).map_err(|e| {
+        WorkspaceObjectError::new("IO_ERROR", format!("post-open stat workspace objects db: {e}"))
+    })?;
+    if pre_meta.dev() != post_meta.dev() || pre_meta.ino() != post_meta.ino() {
+        return Err(WorkspaceObjectError::new(
+            "INTEGRITY_ERROR",
+            "workspace objects db changed while opening",
+        ));
+    }
     conn.busy_timeout(Duration::from_millis(5000))
         .map_err(|e| db_err("busy_timeout", e))?;
-    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
-        .map_err(|e| db_err("pragma", e))?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+        .map_err(|e| db_err("defensive config", e))?;
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
+        .map_err(|e| db_err("trigger config", e))?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA cell_size_check=ON;",
+    )
+    .map_err(|e| db_err("pragma", e))?;
+    verify_schema_objects(&conn)?;
     let _journal_mode: String = conn
         .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
         .map_err(|e| db_err("journal_mode", e))?;
     if provision {
         ensure_schema(&conn)?;
+        let check: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+            .map_err(|e| db_err("quick_check", e))?;
+        if check != "ok" {
+            return Err(WorkspaceObjectError::new(
+                "INTEGRITY_ERROR",
+                format!("workspace objects store failed quick_check: {check}"),
+            ));
+        }
     } else {
         verify_schema(&conn)?;
     }
@@ -618,14 +747,27 @@ fn open_store(workspace_root: &Path, provision: bool) -> ObjResult<Store> {
 }
 
 fn with_tx<T>(store: &Store, f: impl FnOnce(&Connection) -> ObjResult<T>) -> ObjResult<T> {
-    let tx = store
+    // Acquire the write lock up front: a deferred transaction that upgrades
+    // from read to write fails immediately with SQLITE_BUSY instead of
+    // honoring busy_timeout.
+    store
         .conn
-        .unchecked_transaction()
+        .execute_batch("BEGIN IMMEDIATE")
         .map_err(|e| db_err("begin", e))?;
-    let out = f(&tx)?;
-    tx.commit().map_err(|e| db_err("commit", e))?;
-    tighten_sidecars(&store.wright_path)?;
-    Ok(out)
+    match f(&store.conn) {
+        Ok(out) => {
+            store
+                .conn
+                .execute_batch("COMMIT")
+                .map_err(|e| db_err("commit", e))?;
+            tighten_sidecars(&store.wright_path)?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = store.conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /// Explicit operator provisioning entrypoint; idempotent and fail-closed.
@@ -827,6 +969,7 @@ fn validate_object_id(id: &str) -> ObjResult<()> {
 fn normalize_tag(raw: &str) -> ObjResult<String> {
     let trimmed = raw.trim().trim_start_matches('#').to_ascii_lowercase();
     if trimmed.is_empty()
+        || trimmed == "."
         || trimmed.len() > MAX_TAG_BYTES
         || trimmed.starts_with('/')
         || trimmed.ends_with('/')
@@ -878,6 +1021,12 @@ fn write_canonical_json(value: &Json, depth: usize, out: &mut String) -> ObjResu
         return Err(WorkspaceObjectError::new(
             "LIMIT_EXCEEDED",
             format!("JSON nesting exceeds depth {MAX_JSON_DEPTH}"),
+        ));
+    }
+    if out.len() > MAX_PROPERTIES_BYTES {
+        return Err(WorkspaceObjectError::new(
+            "LIMIT_EXCEEDED",
+            format!("canonical properties exceed {MAX_PROPERTIES_BYTES} bytes"),
         ));
     }
     match value {
@@ -969,7 +1118,7 @@ fn rel_first_component_internal(rel: &str) -> bool {
 
 fn normalize_file_link_target(root: &Path, raw: &str) -> ObjResult<String> {
     let (rel, full) = resolve_confined_existing_or_target(root, raw)
-        .map_err(|e| WorkspaceObjectError::new("POLICY_BLOCKED", e))?;
+        .map_err(policy_err)?;
     if rel.is_empty() || rel == "." || rel_first_component_internal(&rel) {
         return Err(WorkspaceObjectError::new(
             "POLICY_BLOCKED",
@@ -1075,9 +1224,13 @@ fn validate_link_fields(
                 .split_once("://")
                 .map(|(_, r)| r)
                 .unwrap_or("");
-            let host = rest.split('/').next().unwrap_or("");
-            if host.is_empty() || host == "." || host == ".." {
-                return Err(invalid("url link must include a host"));
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if host.is_empty()
+                || host == "."
+                || host == ".."
+                || !host.chars().any(|c| c.is_ascii_alphanumeric())
+            {
+                return Err(invalid("url link must include a valid host"));
             }
             ("url".to_string(), raw_target.to_string())
         }
@@ -2306,15 +2459,17 @@ pub fn workspace_objects_status(workspace_root: &Path) -> ObjResult<WorkspaceObj
 
     let mut broken_links: Vec<ObjectLink> = Vec::new();
     let mut broken_link_count: u64 = scalar(
-        "SELECT COUNT(*) FROM links l WHERE l.dst_kind='object' AND NOT EXISTS \
-         (SELECT 1 FROM objects o WHERE o.id = l.dst_target OR lower(o.title) = lower(l.dst_target))",
+        "SELECT COUNT(*) FROM links l WHERE l.dst_kind='object' \
+         AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.id = l.dst_target) \
+         AND NOT EXISTS (SELECT 1 FROM objects o WHERE lower(o.title) = lower(l.dst_target))",
     )?;
     {
         let mut stmt = conn
             .prepare(
                 "SELECT l.src_id, l.dst_kind, l.dst_target, l.line, l.label, l.origin \
-                 FROM links l WHERE l.dst_kind='object' AND NOT EXISTS \
-                 (SELECT 1 FROM objects o WHERE o.id = l.dst_target OR lower(o.title) = lower(l.dst_target)) \
+                 FROM links l WHERE l.dst_kind='object' \
+                 AND NOT EXISTS (SELECT 1 FROM objects o WHERE o.id = l.dst_target) \
+                 AND NOT EXISTS (SELECT 1 FROM objects o WHERE lower(o.title) = lower(l.dst_target)) \
                  ORDER BY l.src_id ASC, l.dst_target ASC LIMIT 100",
             )
             .map_err(|e| db_err("prepare broken object links", e))?;
@@ -2655,7 +2810,7 @@ fn prepare_export_directory(
         return Err(invalid("dest_dir must be a non-empty relative path inside the workspace"));
     }
     let (rel, full) = resolve_confined_existing_or_target(root, dest_dir)
-        .map_err(|e| WorkspaceObjectError::new("POLICY_BLOCKED", e))?;
+        .map_err(policy_err)?;
     let comps = safe_rel_components(&rel)?;
     let mut cur = root.to_path_buf();
     for seg in &comps {
@@ -2739,7 +2894,7 @@ fn prepare_import_directory(root: &Path, src_dir: &str) -> ObjResult<(String, Pa
         return Err(invalid("src_dir must be a non-empty relative path inside the workspace"));
     }
     let (rel, full) = resolve_confined_existing_or_target(root, src_dir)
-        .map_err(|e| WorkspaceObjectError::new("POLICY_BLOCKED", e))?;
+        .map_err(policy_err)?;
     let _ = safe_rel_components(&rel)?;
     let md = fs::symlink_metadata(&full).map_err(|e| {
         WorkspaceObjectError::new(
@@ -2759,7 +2914,7 @@ fn prepare_import_directory(root: &Path, src_dir: &str) -> ObjResult<(String, Pa
 fn read_export_relative(src_root: &Path, rel: &str, limit: usize) -> ObjResult<Vec<u8>> {
     let _ = safe_rel_components(rel)?;
     let (_, full) = resolve_confined_existing_or_target(src_root, rel)
-        .map_err(|e| WorkspaceObjectError::new("POLICY_BLOCKED", e))?;
+        .map_err(policy_err)?;
     read_file_bounded_regular(&full, limit, None, true)
 }
 
@@ -2909,6 +3064,61 @@ pub fn export_objects(
     let store = open_store(workspace_root, false)?;
     let (dest_rel, dest_root) = prepare_export_directory(&store.root, dest_dir, overwrite)?;
 
+    // Reject an oversized corpus before materializing it. The exact serialized
+    // size is still checked below; this pre-check bounds worst-case memory to
+    // the configured export budget instead of the whole stored corpus.
+    {
+        let (object_rows, body_bytes, props_bytes, title_bytes, comment_rows, comment_bytes): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = store
+            .conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM objects), \
+                        (SELECT COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM objects), \
+                        (SELECT COALESCE(SUM(length(CAST(properties_json AS BLOB))),0) FROM objects), \
+                        (SELECT COALESCE(SUM(length(title)),0) FROM objects), \
+                        (SELECT COUNT(*) FROM comments), \
+                        (SELECT COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM comments)",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .map_err(|e| db_err("measure export corpus", e))?;
+        let raw_total = body_bytes
+            .saturating_add(props_bytes)
+            .saturating_add(title_bytes)
+            .saturating_add(comment_bytes)
+            .saturating_add(object_rows.saturating_mul(512))
+            .saturating_add(comment_rows.saturating_mul(128));
+        if raw_total < 0 || raw_total as u64 > MAX_IMPORT_JSON_BYTES as u64 {
+            return Err(WorkspaceObjectError::new(
+                "LIMIT_EXCEEDED",
+                format!(
+                    "workspace corpus exceeds the {MAX_IMPORT_JSON_BYTES}-byte export budget; archive objects or reduce body size"
+                ),
+            ));
+        }
+    }
+
+    // Hold one read transaction so the exported objects, links and comments are
+    // a consistent snapshot even while another RPC writes.
+    store
+        .conn
+        .execute_batch("BEGIN")
+        .map_err(|e| db_err("begin export snapshot", e))?;
     let mut ids: Vec<String> = Vec::new();
     {
         let mut stmt = store
@@ -2936,10 +3146,25 @@ pub fn export_objects(
         objects.push(obj);
         object_comments.push(comments);
     }
+    store
+        .conn
+        .execute_batch("COMMIT")
+        .map_err(|e| db_err("end export snapshot", e))?;
     let total_links: usize = objects.iter().map(|o| o.links.len()).sum();
     let mut objects_json_items = Vec::with_capacity(objects.len());
+    let mut approx_json_bytes = 0usize;
     for (obj, comments) in objects.iter().zip(object_comments.iter()) {
-        objects_json_items.push(object_to_export_json(obj, comments)?);
+        let item = object_to_export_json(obj, comments)?;
+        approx_json_bytes = approx_json_bytes.saturating_add(item.stringify().len() + 1);
+        if approx_json_bytes > MAX_IMPORT_JSON_BYTES {
+            return Err(WorkspaceObjectError::new(
+                "LIMIT_EXCEEDED",
+                format!(
+                    "export data/objects.json exceeds {MAX_IMPORT_JSON_BYTES} bytes; reduce objects or body size"
+                ),
+            ));
+        }
+        objects_json_items.push(item);
     }
     let objects_json = Json::Object(vec![
         ("format".into(), Json::Str(OBJECTS_FORMAT.into())),
@@ -3947,7 +4172,7 @@ pub fn import_objects(
         return Err(WorkspaceObjectError::new(
             "CONFLICT",
             format!(
-                "{} object id(s) already exist ({}); pass overwrite=true to merge",
+                "{} object id(s) already exist ({}); pass overwrite=true to replace them",
                 conflicts.len(),
                 sample.join(", ")
             ),
@@ -4102,6 +4327,32 @@ pub fn import_objects(
                         preserved += 1;
                     }
                 }
+            }
+            let final_count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+                .map_err(|e| db_err("count objects after import", e))?;
+            if final_count < 0 || final_count as usize > MAX_OBJECTS {
+                return Err(WorkspaceObjectError::new(
+                    "LIMIT_EXCEEDED",
+                    format!(
+                        "import would exceed the {MAX_OBJECTS}-object workspace limit ({final_count} objects)"
+                    ),
+                ));
+            }
+            let orphan: Option<String> = tx
+                .query_row(
+                    "SELECT o.id FROM objects o WHERE o.project_id IS NOT NULL \
+                     AND NOT EXISTS (SELECT 1 FROM objects p WHERE p.id = o.project_id AND p.kind = 'project') \
+                     ORDER BY o.id ASC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| db_err("verify project references after import", e))?;
+            if let Some(id) = orphan {
+                return Err(invalid(format!(
+                    "object '{id}' would reference a project_id that is not a project after import"
+                )));
             }
             Ok((imported, overwritten, skipped, expected, preserved))
         })?;
@@ -5251,5 +5502,60 @@ mod tests {
         assert_eq!(back.incoming.len(), 1);
         assert_eq!(back.incoming[0].src_id, "project_0000");
         assert_eq!(back.incoming[0].src_title, "Object 0000");
+    }
+
+    #[test]
+    fn rejects_hostile_schema_hardlinked_sidecars_and_permissive_wright_dir() {
+        let ws = TempWs::new("hostile_schema");
+        fs::create_dir(ws.path(".wright")).expect("mkdir .wright");
+        fs::set_permissions(
+            ws.path(".wright"),
+            fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .expect("chmod .wright");
+        {
+            let conn = Connection::open(ws.path(".wright/workspace_objects.db"))
+                .expect("open hostile db");
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE objects (id TEXT PRIMARY KEY);
+                 CREATE TABLE amplification (n INTEGER);
+                 CREATE TRIGGER meta_insert_amplify AFTER INSERT ON meta BEGIN
+                   INSERT INTO amplification(n) VALUES (1);
+                 END;",
+            )
+            .expect("craft hostile schema");
+        }
+        fs::set_permissions(
+            ws.path(".wright/workspace_objects.db"),
+            fs::Permissions::from_mode(PRIVATE_FILE_MODE),
+        )
+        .expect("chmod hostile db");
+        let err = assert_err(provision_workspace_objects_store(&ws.0), "INTEGRITY_ERROR");
+        assert!(err.message.contains("unexpected schema object"), "err: {err}");
+        {
+            let conn = Connection::open(ws.path(".wright/workspace_objects.db"))
+                .expect("reopen hostile db");
+            let amplified: i64 = conn
+                .query_row("SELECT COUNT(*) FROM amplification", [], |r| r.get(0))
+                .expect("count amplification");
+            assert_eq!(amplified, 0, "hostile trigger must never execute");
+        }
+
+        let ws2 = TempWs::new("hardlink_sidecar");
+        provision_workspace_objects_store(&ws2.0).expect("provision");
+        ws2.write_str("victim.txt", "victim\n");
+        fs::hard_link(
+            ws2.path("victim.txt"),
+            ws2.path(".wright/workspace_objects.db-wal"),
+        )
+        .expect("hardlink wal");
+        assert_err(workspace_objects_status(&ws2.0), "INTEGRITY_ERROR");
+
+        let ws3 = TempWs::new("wright_mode");
+        fs::create_dir(ws3.path(".wright")).expect("mkdir .wright");
+        fs::set_permissions(ws3.path(".wright"), fs::Permissions::from_mode(0o777))
+            .expect("chmod .wright 0777");
+        assert_err(provision_workspace_objects_store(&ws3.0), "INTEGRITY_ERROR");
     }
 }

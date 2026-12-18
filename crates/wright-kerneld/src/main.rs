@@ -2433,6 +2433,18 @@ fn parse_bool_param(
     }
 }
 
+/// Rejects present-but-wrong-typed optional string parameters instead of
+/// silently treating them as absent.
+fn validate_string_params(params: &[(MsgValue, MsgValue)], keys: &[&str]) -> Result<(), String> {
+    for key in keys {
+        match map_get(params, *key) {
+            None | Some(MsgValue::Nil) | Some(MsgValue::Str(_)) => {}
+            _ => return Err(format!("'{key}' must be a string")),
+        }
+    }
+    Ok(())
+}
+
 fn parse_workspace_object_list_query(
     params: &[(MsgValue, MsgValue)],
 ) -> Result<workspace_objects::ListQuery, String> {
@@ -3088,7 +3100,7 @@ const KILL_SWITCH_BLOCKED_METHODS: &[&str] = &[
     "cad_doc_create", "cad_doc_save", "cad_doc_apply", "cad_doc_export",
     "workspace_object_create", "workspace_object_update", "workspace_object_archive",
     "workspace_object_link", "workspace_object_comment_add", "workspace_objects_export",
-    "workspace_objects_import",
+    "workspace_objects_import", "workspace_provision",
 ];
 
 fn rpc_workspace_root(params: &[(MsgValue, MsgValue)], state: &KernelWorkerState) -> Option<PathBuf> {
@@ -16063,6 +16075,13 @@ fn dispatch_rpc_inner(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'workspace_root', 'kind' or 'title'", ns), ns);
             };
+            if let Err(e) = validate_string_params(
+                params,
+                &["id", "body", "status", "due_date", "project_id", "assignee", "properties_json"],
+            ) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(e, ns), ns);
+            }
             let tags = match parse_string_array_param(map_get(params, "tags"), "tags") {
                 Ok(v) => v,
                 Err(e) => {
@@ -16109,6 +16128,13 @@ fn dispatch_rpc_inner(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'workspace_root' or 'id'", ns), ns);
             };
+            if let Err(e) = validate_string_params(
+                params,
+                &["title", "body", "status", "due_date", "project_id", "assignee", "properties_json"],
+            ) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(e, ns), ns);
+            }
             let tags = match parse_opt_string_array_param(params, "tags") {
                 Ok(v) => v,
                 Err(e) => {
@@ -16196,6 +16222,10 @@ fn dispatch_rpc_inner(
                     ns,
                 );
             };
+            if let Err(e) = validate_string_params(params, &["label"]) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(e, ns), ns);
+            }
             let line = match parse_opt_u32_param(params, "line", 0) {
                 Ok(n) => Some(n),
                 Err(e) => {
@@ -16227,6 +16257,10 @@ fn dispatch_rpc_inner(
                 let ns = t0.elapsed().as_nanos() as u64;
                 return (err_response("missing 'workspace_root', 'id' or 'body'", ns), ns);
             };
+            if let Err(e) = validate_string_params(params, &["author"]) {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response(e, ns), ns);
+            }
             let author = as_str(map_get(params, "author")).unwrap_or("operator");
             match workspace_objects::add_comment(Path::new(ws), id, author, body) {
                 Ok(c) => MsgValue::Map(vec![

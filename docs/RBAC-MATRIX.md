@@ -47,6 +47,22 @@ not a substitute for the source mapping.
 | Bounded execution and orchestration | `job_spawn`, `shell_spawn`, `debug_command`, `cicd_run_start`, `swarm_pipeline_run`, `mega_swarm_create`, `agent_vault_unlock` | `Tier2Execute` |
 | Durable state and security administration | `crud_create`, `crud_update`, `crud_delete`, `crud_restore`, `set_workspace_root`, `workspace_provision`, `vcs_commit`, `git_commit_verified`, `agent_provider_set_credential`, `agent_provider_get_credential`, `rde_principal_enroll`, `rde_principal_revoke`, `mde_policy_kill_switch`, `rde_session_revoke` | `Tier3Commit` |
 
+### 2.1 Workspace object model (`workspace_objects.rs`)
+
+The unified local notes/tasks/projects object model registers exactly these
+13 RPCs in `required_tier_strict()`. All require an explicit or active
+bounded `workspace_root`, and the store must have been provisioned by
+`workspace_provision`.
+
+| Minimum tier | RPC methods | Notes |
+|---|---|---|
+| `Tier0Observe` | `workspace_objects_status`, `workspace_object_get`, `workspace_object_list`, `workspace_objects_search`, `workspace_object_backlinks`, `workspace_object_comment_list` | Read-only inspection; results are workspace content and are marked untrusted by the MCP bridge |
+| `Tier2Execute` | `workspace_object_create`, `workspace_object_update`, `workspace_object_archive`, `workspace_object_link`, `workspace_object_comment_add`, `workspace_objects_export` | Mutations and export; export writes Markdown, `data/objects.json`, linked attachments and a BLAKE3 manifest under a workspace-confined destination |
+| `Tier3Commit` | `workspace_objects_import` | Verifies the export manifest, then applies a transactional merge; with `overwrite=true` it replaces object fields and re-inserts links/comments for existing ids |
+
+All seven mutating methods are recorded in `MUTATING_RPC_AUDIT_ALLOWLIST` and
+halted by the workspace sovereignty kill switch.
+
 ## 3. MCP embedded-agent profiles
 
 Source: `scripts/wright_mcp_server.py`. These are bridge-level least-privilege

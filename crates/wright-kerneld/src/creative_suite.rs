@@ -24,7 +24,7 @@ use crate::flight_recorder::journal::{
 use crate::maia_ir::sealed;
 use crate::vcs::blake3_hex;
 use crate::workspace_scan::is_unbounded_workspace_root;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -317,6 +317,7 @@ impl<'a> JsonCursor<'a> {
     fn parse_object(&mut self) -> Result<Json, CreativeError> {
         self.bump(); // {
         let mut fields: Vec<(String, Json)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -331,7 +332,7 @@ impl<'a> JsonCursor<'a> {
                 ));
             }
             let key = self.parse_string()?;
-            if fields.iter().any(|(existing, _)| existing == &key) {
+            if !seen_keys.insert(key.clone()) {
                 return Err(CreativeError::new(
                     "INVALID_ARGUMENT",
                     format!("duplicate JSON field `{key}`"),
