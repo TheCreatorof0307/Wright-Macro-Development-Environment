@@ -56,12 +56,13 @@ pub const CAD_DOC_FORMAT_VERSION: u32 = 1;
 pub const CAD_LEDGER_STREAM_NAME: &str = "cad_ledger";
 pub const CAD_DIR: &str = ".wright/cad";
 pub const MAX_CAD_DOCS: usize = 64;
-pub const MAX_CAD_BODIES: usize = 128;
+pub const MAX_CAD_BODIES: usize = 512;
 pub const MAX_CAD_TRIANGLES: usize = 200_000;
 pub const MAX_CAD_VERTICES: usize = 300_000;
 pub const MAX_CAD_DOC_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_MESH_BLOB_BYTES: usize = 64 * 1024 * 1024;
 pub const CSG_MAX_OPERAND_TRIANGLES: usize = 4096;
+pub const MAX_PATTERN_COUNT: u32 = 128;
 pub const MIN_DIM_MM: f64 = 0.01;
 pub const MAX_DIM_MM: f64 = 100_000.0;
 pub const GEOM_EPS: f64 = 1e-7;
@@ -2543,6 +2544,107 @@ fn import_mesh_file(root: &Path, source_path: &Path) -> Result<CadMesh, CadError
     }
 }
 
+fn manta_world_bridge_path() -> PathBuf {
+    if let Ok(path) = std::env::var("WRIGHT_MANTA_BRIDGE") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/kira0".to_string());
+    PathBuf::from(home)
+        .join("konektika-unified")
+        .join("manta")
+        .join("wright_world.py")
+}
+
+fn apply_world_plan_json(
+    root: &Path,
+    doc: &mut CadDocument,
+    plan_json: &str,
+) -> Result<u32, CadError> {
+    let parsed = parse_json(plan_json)?;
+    let plan = json_obj(&parsed, "manta_world")?;
+    let bodies_val = field(plan, "bodies", "manta_world")?;
+    let Json::Array(body_items) = bodies_val else {
+        return Err(CadError::new(
+            "INVALID_ARGUMENT",
+            "manta_world.bodies must be an array",
+        ));
+    };
+    if body_items.is_empty() {
+        return Err(CadError::new(
+            "INVALID_ARGUMENT",
+            "manta_world.bodies must not be empty",
+        ));
+    }
+    if doc.bodies.len().saturating_add(body_items.len()) > MAX_CAD_BODIES {
+        return Err(CadError::new(
+            "LIMIT_EXCEEDED",
+            format!("Manta world exceeds CAD body limit ({MAX_CAD_BODIES})"),
+        ));
+    }
+    let mut added = 0u32;
+    for (idx, item) in body_items.iter().enumerate() {
+        let body = json_obj(item, &format!("manta_world.bodies[{idx}]"))?;
+        for (k, _) in body {
+            if ![
+                "name",
+                "shape",
+                "params",
+                "color",
+                "translate",
+                "rotate_deg",
+                "scale",
+            ]
+            .contains(&k.as_str())
+            {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    format!("manta_world body {idx}: unknown field `{k}`"),
+                ));
+            }
+        }
+        let name = j_str(field(body, "name", "manta_world body")?, "name")?.to_owned();
+        let shape = j_str(field(body, "shape", "manta_world body")?, "shape")?;
+        let params = json_obj(field(body, "params", "manta_world body")?, "params")?;
+        let color = match body.iter().find(|(k, _)| k == "color") {
+            Some((_, Json::Str(s))) => Some(s.as_str()),
+            Some((_, _)) => {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    format!("manta_world body {idx}: color must be a string"),
+                ));
+            }
+            None => None,
+        };
+        let vec3 = |key: &str, default: [f64; 3]| -> Result<[f64; 3], CadError> {
+            match body.iter().find(|(k, _)| k == key) {
+                Some((_, value)) => json_f64_array(value, 3, key)?
+                    .try_into()
+                    .map_err(|_| CadError::new("INVALID_ARGUMENT", format!("{key} must have 3 numbers"))),
+                None => Ok(default),
+            }
+        };
+        let translate = vec3("translate", [0.0, 0.0, 0.0])?;
+        let rotate = vec3("rotate_deg", [0.0, 0.0, 0.0])?;
+        let scale = vec3("scale", [1.0, 1.0, 1.0])?;
+        let mesh = primitive_from_params(shape, params)?;
+        let needs_transform = translate != [0.0, 0.0, 0.0]
+            || rotate != [0.0, 0.0, 0.0]
+            || scale != [1.0, 1.0, 1.0];
+        let mesh = if needs_transform {
+            let mat = Mat4::euler_translate_scale(translate, rotate, scale)?;
+            mesh.transformed(&mat)?
+        } else {
+            mesh
+        };
+        append_body_with_mesh(root, doc, name, color, &mesh)?;
+        added += 1;
+    }
+    Ok(added)
+}
+
 pub fn apply_cad_op(
     workspace_root: &Path,
     doc_id: &str,
@@ -2555,6 +2657,78 @@ pub fn apply_cad_op(
     let op = j_str(field(fields, "op", "cad_op")?, "cad_op.op")?.to_owned();
     validate_required_name(&op, "op")?;
     match op.as_str() {
+        "generate_world" => {
+            for (k, _) in fields {
+                if !["op", "seed", "rooms", "size_m"].contains(&k.as_str()) {
+                    return Err(CadError::new(
+                        "INVALID_ARGUMENT",
+                        format!("cad_op: unknown field `{k}`"),
+                    ));
+                }
+            }
+            let seed = match fields.iter().find(|(k, _)| k == "seed") {
+                Some((_, v)) => j_u64(v, "seed")?,
+                None => 42,
+            };
+            if seed > 1_000_000 {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    "seed must be in 0..=1000000",
+                ));
+            }
+            let rooms = match fields.iter().find(|(k, _)| k == "rooms") {
+                Some((_, v)) => j_u32(v, "rooms")?,
+                None => 8,
+            };
+            if !(3..=24).contains(&rooms) {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    "rooms must be in 3..=24",
+                ));
+            }
+            let size_m = match fields.iter().find(|(k, _)| k == "size_m") {
+                Some((_, v)) => json_number(v, "size_m")?,
+                None => 80.0,
+            };
+            if !(20.0..=100.0).contains(&size_m) {
+                return Err(CadError::new(
+                    "INVALID_ARGUMENT",
+                    "size_m must be in 20..=100",
+                ));
+            }
+            let script = manta_world_bridge_path();
+            if !script.is_file() {
+                return Err(CadError::new(
+                    "TOOL_UNAVAILABLE",
+                    format!("Manta world bridge not found: {}", script.display()),
+                ));
+            }
+            let args = vec![
+                script.to_string_lossy().into_owned(),
+                "--seed".to_string(),
+                seed.to_string(),
+                "--rooms".to_string(),
+                rooms.to_string(),
+                "--size-m".to_string(),
+                format!("{size_m}"),
+            ];
+            let out = run_bounded(
+                "/usr/bin/python3",
+                &args,
+                Duration::from_millis(15_000),
+                MAX_CAPTURE_BYTES,
+            )?;
+            if !out.success {
+                return Err(CadError::new(
+                    "TOOL_ERROR",
+                    format!("Manta world bridge failed: {}", stderr_excerpt(&out.stderr)),
+                ));
+            }
+            let text = String::from_utf8(out.stdout).map_err(|_| {
+                CadError::new("TOOL_ERROR", "Manta world bridge output is not UTF-8")
+            })?;
+            apply_world_plan_json(&root, &mut doc, &text)?;
+        }
         "add_primitive" => {
             expect_keys(fields, &["op", "shape", "name", "params", "color"], "cad_op")
                 .or_else(|_| {
@@ -2818,10 +2992,10 @@ pub fn apply_cad_op(
                 .ok_or_else(|| CadError::new("NOT_FOUND", format!("unknown body `{body_id}`")))?;
             let source = doc.bodies[idx].clone();
             let count = j_u32(field(fields, "count", "cad_op")?, "count")?;
-            if !(2..=32).contains(&count) {
+            if !(2..=MAX_PATTERN_COUNT).contains(&count) {
                 return Err(CadError::new(
                     "INVALID_ARGUMENT",
-                    "count must be in 2..=32",
+                    format!("count must be in 2..={MAX_PATTERN_COUNT}"),
                 ));
             }
             let translate: [f64; 3] = fields
@@ -3163,7 +3337,7 @@ fn sanitize_stl_name(name: &str) -> String {
     if s.is_empty() { "wright_cad".into() } else { s.chars().take(64).collect() }
 }
 
-fn export_obj_text(doc: &CadDocument, selected: &[(String, CadMesh)], merged: &CadMesh) -> String {
+fn export_obj_text(doc: &CadDocument, selected: &[(String, u32, u32)], merged: &CadMesh) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# Wright MDE CAD export\n# doc: {} ({})\n# bodies: {}\n",
@@ -3171,8 +3345,8 @@ fn export_obj_text(doc: &CadDocument, selected: &[(String, CadMesh)], merged: &C
         doc.doc_id,
         selected.len()
     ));
-    for (name, mesh) in selected {
-        out.push_str(&format!("# body: {} ({}V/{}T)\n", name, mesh.vertex_count(), mesh.triangle_count()));
+    for (name, vertex_count, triangle_count) in selected {
+        out.push_str(&format!("# body: {} ({}V/{}T)\n", name, vertex_count, triangle_count));
     }
     for v in &merged.vertices {
         out.push_str(&format!("v {:.6} {:.6} {:.6}\n", v[0], v[1], v[2]));
@@ -3385,6 +3559,71 @@ fn export_gltf_text(doc: &CadDocument, merged: &CadMesh) -> Result<String, CadEr
     Ok(gltf.stringify())
 }
 
+fn export_stl_binary(merged: &CadMesh) -> Vec<u8> {
+    let mut out = Vec::with_capacity(84 + merged.triangle_count() * 50);
+    let mut header = [0u8; 80];
+    let title = b"Wright MDE binary STL";
+    header[..title.len()].copy_from_slice(title);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&(merged.triangle_count() as u32).to_le_bytes());
+    for t in &merged.triangles {
+        let a = Vec3::from_arr(merged.vertices[t[0] as usize]);
+        let b = Vec3::from_arr(merged.vertices[t[1] as usize]);
+        let c = Vec3::from_arr(merged.vertices[t[2] as usize]);
+        let n = b.sub(a).cross(c.sub(a)).normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+        for p in [n, a, b, c] {
+            for component in [p.x, p.y, p.z] {
+                out.extend_from_slice(&(component as f32).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out
+}
+
+fn parse_hex_color_rgb(color: &str) -> Result<[u8; 3], CadError> {
+    let bytes = color.as_bytes();
+    if bytes.len() != 7 || bytes[0] != b'#' {
+        return Err(CadError::new("INVALID_ARGUMENT", "color must be #rrggbb"));
+    }
+    let parse = |part: &str| -> Result<u8, CadError> {
+        u8::from_str_radix(part, 16)
+            .map_err(|_| CadError::new("INVALID_ARGUMENT", "color must be #rrggbb"))
+    };
+    Ok([
+        parse(&color[1..3])?,
+        parse(&color[3..5])?,
+        parse(&color[5..7])?,
+    ])
+}
+
+fn export_wcpv_binary(merged: &CadMesh, tri_colors: &[[u8; 3]]) -> Result<Vec<u8>, CadError> {
+    if tri_colors.len() != merged.triangles.len() {
+        return Err(CadError::new(
+            "INTEGRITY_ERROR",
+            "WCPV preview color count does not match triangles",
+        ));
+    }
+    let mut out = Vec::with_capacity(16 + merged.vertex_count() * 12 + merged.triangle_count() * 15);
+    out.extend_from_slice(b"WCPV0001");
+    out.extend_from_slice(&(merged.vertex_count() as u32).to_le_bytes());
+    out.extend_from_slice(&(merged.triangle_count() as u32).to_le_bytes());
+    for v in &merged.vertices {
+        for c in v {
+            out.extend_from_slice(&(*c as f32).to_le_bytes());
+        }
+    }
+    for t in &merged.triangles {
+        for idx in t {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    for c in tri_colors {
+        out.extend_from_slice(c);
+    }
+    Ok(out)
+}
+
 pub fn export_cad_document(
     workspace_root: &Path,
     doc_id: &str,
@@ -3394,19 +3633,22 @@ pub fn export_cad_document(
 ) -> Result<CadExportResult, CadError> {
     let root = verify_workspace_root(workspace_root)?;
     let (doc, _hash, _seq) = load_cad_snapshot(&root, doc_id)?;
+    let binary_stl = format == "stlb";
     let ext = match format {
-        "stl" => "stl",
+        "stl" | "stlb" => "stl",
         "obj" => "obj",
         "ply" => "ply",
         "off" => "off",
         "gltf" => "gltf",
+        "wcpv" => "wcpv",
         other => {
             return Err(CadError::new(
                 "INVALID_ARGUMENT",
-                format!("unsupported CAD export format `{other}` (expected stl|obj|ply|off|gltf)"),
+                format!("unsupported CAD export format `{other}` (expected stl|stlb|obj|ply|off|gltf|wcpv)"),
             ));
         }
     };
+    let need_colors = ext == "wcpv";
     let default_name = format!("{}.{}", doc.doc_id, ext);
     let file_name = match output_name {
         Some(n) => validate_output_filename(n, &[ext], "output_name")?,
@@ -3430,27 +3672,68 @@ pub fn export_cad_document(
     if selected_bodies.is_empty() {
         return Err(CadError::new("INVALID_ARGUMENT", "no CAD bodies selected for export"));
     }
-    let mut selected: Vec<(String, CadMesh)> = Vec::with_capacity(selected_bodies.len());
-    let mut merged: Option<CadMesh> = None;
+    let mut selected: Vec<(String, u32, u32)> = Vec::with_capacity(selected_bodies.len());
+    let mut tri_colors: Vec<[u8; 3]> = Vec::new();
+    let mut merged = CadMesh {
+        vertices: Vec::new(),
+        triangles: Vec::new(),
+    };
     for body in &selected_bodies {
         let mesh = load_mesh(&root, &body.mesh_hash)?;
-        let next = match &merged {
-            Some(m) => m.merge(&mesh)?,
-            None => mesh.clone(),
+        let body_rgb = if need_colors {
+            Some(parse_hex_color_rgb(&body.color)?)
+        } else {
+            None
         };
-        merged = Some(next);
-        selected.push((body.name.clone(), mesh));
+        if merged.vertices.len().saturating_add(mesh.vertices.len()) > MAX_CAD_VERTICES
+            || merged.triangles.len().saturating_add(mesh.triangles.len()) > MAX_CAD_TRIANGLES
+        {
+            return Err(CadError::new(
+                "LIMIT_EXCEEDED",
+                "merged CAD export exceeds mesh bounds",
+            ));
+        }
+        let offset = u32::try_from(merged.vertices.len())
+            .map_err(|_| CadError::new("LIMIT_EXCEEDED", "vertex index overflow"))?;
+        merged.vertices.extend_from_slice(&mesh.vertices);
+        merged.triangles.reserve(mesh.triangles.len());
+        for t in &mesh.triangles {
+            merged.triangles.push([t[0] + offset, t[1] + offset, t[2] + offset]);
+        }
+        if let Some(rgb) = body_rgb {
+            tri_colors.reserve(mesh.triangles.len());
+            for _ in 0..mesh.triangles.len() {
+                tri_colors.push(rgb);
+            }
+        }
+        selected.push((
+            body.name.clone(),
+            u32::try_from(mesh.vertex_count())
+                .map_err(|_| CadError::new("LIMIT_EXCEEDED", "vertex count overflow"))?,
+            u32::try_from(mesh.triangle_count())
+                .map_err(|_| CadError::new("LIMIT_EXCEEDED", "triangle count overflow"))?,
+        ));
     }
-    let merged = merged.ok_or_else(|| CadError::new("INVALID_ARGUMENT", "no geometry selected"))?;
-    let text = match ext {
-        "obj" => export_obj_text(&doc, &selected, &merged),
-        "stl" => export_stl_text(&doc, &merged),
-        "ply" => export_ply_text(&doc, &merged),
-        "off" => export_off_text(&merged),
-        "gltf" => export_gltf_text(&doc, &merged)?,
+    if merged.triangles.is_empty() {
+        return Err(CadError::new("INVALID_ARGUMENT", "no geometry selected"));
+    }
+    merged.validate()?;
+    let bytes: Vec<u8> = match ext {
+        "obj" => export_obj_text(&doc, &selected, &merged).into_bytes(),
+        "stl" => {
+            if binary_stl {
+                export_stl_binary(&merged)
+            } else {
+                export_stl_text(&doc, &merged).into_bytes()
+            }
+        }
+        "ply" => export_ply_text(&doc, &merged).into_bytes(),
+        "off" => export_off_text(&merged).into_bytes(),
+        "gltf" => export_gltf_text(&doc, &merged)?.into_bytes(),
+        "wcpv" => export_wcpv_binary(&merged, &tri_colors)?,
         _ => unreachable!(),
     };
-    if text.len() > MAX_EXPORT_BYTES {
+    if bytes.len() > MAX_EXPORT_BYTES {
         return Err(CadError::new("LIMIT_EXCEEDED", "CAD export exceeds size bound"));
     }
     let exports_dir = cad_dir(&root, Some("exports"))?;
@@ -3467,7 +3750,7 @@ pub fn export_cad_document(
         .open(&temp)
         .map_err(|e| CadError::new("IO_ERROR", format!("create CAD export temp: {e}")))?;
     use std::io::Write;
-    file.write_all(text.as_bytes())
+    file.write_all(&bytes)
         .and_then(|_| file.sync_all())
         .map_err(|e| CadError::new("IO_ERROR", format!("write CAD export: {e}")))?;
     drop(file);
@@ -3495,7 +3778,7 @@ pub fn export_cad_document(
             .into_owned(),
         content_hash,
         size_bytes,
-        format: ext.to_string(),
+        format: if binary_stl { "stlb".to_string() } else { ext.to_string() },
         body_count: selected.len() as u32,
         triangle_count: merged.triangle_count() as u32,
         vertex_count: merged.vertex_count() as u32,
@@ -3513,6 +3796,12 @@ pub struct CadStatus {
     pub primitives: Vec<String>,
     pub ops: Vec<String>,
     pub csg_max_operand_triangles: u32,
+    pub max_bodies: u32,
+    pub max_triangles: u32,
+    pub max_vertices: u32,
+    pub max_pattern_count: u32,
+    pub max_doc_bytes: u64,
+    pub max_dim_mm: u64,
 }
 
 pub fn cad_status(workspace_root: &Path) -> Result<CadStatus, CadError> {
@@ -3556,6 +3845,7 @@ pub fn cad_status(workspace_root: &Path) -> Result<CadStatus, CadError> {
         assimp_version,
         export_formats: vec![
             "stl".into(),
+            "stlb".into(),
             "obj".into(),
             "ply".into(),
             "off".into(),
@@ -3600,8 +3890,15 @@ pub fn cad_status(workspace_root: &Path) -> Result<CadStatus, CadError> {
             "rename_body".into(),
             "set_body_color".into(),
             "rename_doc".into(),
+            "generate_world".into(),
         ],
         csg_max_operand_triangles: CSG_MAX_OPERAND_TRIANGLES as u32,
+        max_bodies: MAX_CAD_BODIES as u32,
+        max_triangles: MAX_CAD_TRIANGLES as u32,
+        max_vertices: MAX_CAD_VERTICES as u32,
+        max_pattern_count: MAX_PATTERN_COUNT,
+        max_doc_bytes: MAX_CAD_DOC_BYTES as u64,
+        max_dim_mm: MAX_DIM_MM as u64,
     })
 }
 
@@ -3956,7 +4253,11 @@ mod tests {
         assert!(status.primitives.contains(&"capsule".to_string()));
         assert!(status.export_formats.contains(&"off".to_string()));
         assert!(status.export_formats.contains(&"gltf".to_string()));
+        assert!(status.export_formats.contains(&"stlb".to_string()));
         assert!(status.ops.contains(&"pattern_body".to_string()));
+        assert_eq!(status.max_bodies, MAX_CAD_BODIES as u32);
+        assert_eq!(status.max_pattern_count, MAX_PATTERN_COUNT);
+        assert_eq!(status.max_triangles, MAX_CAD_TRIANGLES as u32);
 
         let (doc, _, _) = create_cad_document(&root, "Full Coverage").expect("create");
         let id = doc.doc_id.clone();
@@ -4052,6 +4353,34 @@ mod tests {
             off.content_hash
         );
 
+        let wcpv = export_cad_document(&root, &id, None, "wcpv", Some("coverage.wcpv"))
+            .expect("export wcpv");
+        let wcpv_bytes = fs::read(&wcpv.output_path).expect("read wcpv");
+        assert_eq!(wcpv.format, "wcpv");
+        assert!(wcpv_bytes.starts_with(b"WCPV0001"));
+        let wcpv_nv = u32::from_le_bytes(wcpv_bytes[8..12].try_into().unwrap()) as usize;
+        let wcpv_nt = u32::from_le_bytes(wcpv_bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(wcpv_nt as u32, wcpv.triangle_count);
+        assert_eq!(wcpv_bytes.len(), 16 + wcpv_nv * 12 + wcpv_nt * 12 + wcpv_nt * 3);
+        let wcpv_colors = &wcpv_bytes[16 + wcpv_nv * 12 + wcpv_nt * 12..];
+        assert!(wcpv_colors.chunks(3).any(|c| c == [0x11, 0x22, 0x33]));
+        assert_eq!(
+            blake3_file_hex(Path::new(&wcpv.output_path)).unwrap(),
+            wcpv.content_hash
+        );
+
+        let stlb = export_cad_document(&root, &id, None, "stlb", Some("coverage-binary.stl"))
+            .expect("export binary stl");
+        let stlb_bytes = fs::read(&stlb.output_path).expect("read binary stl");
+        assert_eq!(stlb.format, "stlb");
+        assert_eq!(stlb_bytes.len(), 84 + stlb.triangle_count as usize * 50);
+        let stlb_mesh = parse_stl_mesh(&stlb_bytes).expect("parse binary stl");
+        assert_eq!(stlb_mesh.triangle_count() as u32, stlb.triangle_count);
+        assert_eq!(blake3_file_hex(Path::new(&stlb.output_path)).unwrap(), stlb.content_hash);
+        let ascii_stl = export_cad_document(&root, &id, None, "stl", Some("coverage-ascii.stl"))
+            .expect("export ascii stl");
+        assert!(stlb.size_bytes < ascii_stl.size_bytes);
+
         let gltf = export_cad_document(&root, &id, None, "gltf", Some("coverage.gltf"))
             .expect("export gltf");
         let gltf_text = fs::read_to_string(&gltf.output_path).expect("read gltf");
@@ -4089,6 +4418,53 @@ mod tests {
             &format!(r#"{{"op":"pattern_body","body_id":"{base_id}","count":1,"translate":[1.0,0.0,0.0]}}"#),
         )
         .expect_err("count too small");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        let err = apply_cad_op(
+            &root,
+            &id,
+            &format!(r#"{{"op":"pattern_body","body_id":"{base_id}","count":129,"translate":[1.0,0.0,0.0]}}"#),
+        )
+        .expect_err("count too large");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn manta_world_plan_and_generate_world_validation() {
+        let root = scratch();
+        initialize_cad_store(&root).expect("provision CAD");
+        let (mut doc, _, _) = create_cad_document(&root, "Manta Plan").expect("create");
+        let plan = r##"{"generator":"manta-worldgen-v1","bodies":[
+            {"name":"Manta Ground","shape":"box","params":{"size_x":1000.0,"size_y":1000.0,"size_z":50.0},"color":"#3f6b4a","translate":[0.0,0.0,-25.0]},
+            {"name":"Manta Tower","shape":"box","params":{"size_x":100.0,"size_y":100.0,"size_z":300.0},"color":"#aabbcc","translate":[0.0,0.0,150.0]},
+            {"name":"Manta Roof","shape":"wedge","params":{"size_x":140.0,"size_y":140.0,"size_z":80.0},"color":"#aabbcc","translate":[0.0,0.0,300.0]},
+            {"name":"Manta Tree","shape":"sphere","params":{"radius":30.0,"lat_segments":6,"lon_segments":8},"color":"#2f7a3f","translate":[200.0,0.0,100.0]}
+        ]}"##;
+        let added = apply_world_plan_json(&root, &mut doc, plan).expect("apply plan");
+        assert_eq!(added, 4);
+        assert_eq!(doc.bodies.len(), 4);
+        assert_eq!(doc.bodies[0].name, "Manta Ground");
+        assert_eq!(doc.bodies[1].color, "#aabbcc");
+        let (_saved, hash, _) = crate::cad_core::save_cad_document(&root, &doc).expect("save plan");
+        assert_eq!(hash.len(), 64);
+        let measured = measure_cad_document(&root, &doc.doc_id).expect("measure plan");
+        assert_eq!(measured.body_count, 4);
+        assert!(measured.bounds.is_some());
+
+        assert!(apply_world_plan_json(&root, &mut doc, r#"{"bodies":[]}"#).is_err());
+        assert!(apply_world_plan_json(&root, &mut doc, r#"{"bodies":[{"name":"X","shape":"box","params":{"size_x":1.0,"size_y":1.0,"size_z":1.0},"bogus":1}]}"#).is_err());
+        assert!(apply_world_plan_json(&root, &mut doc, r#"{"bodies":[{"name":"X","shape":"nope","params":{}}]}"#).is_err());
+
+        let err = apply_cad_op(&root, &doc.doc_id, r#"{"op":"generate_world","rooms":2}"#)
+            .expect_err("rooms too small");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        let err = apply_cad_op(&root, &doc.doc_id, r#"{"op":"generate_world","seed":1000001}"#)
+            .expect_err("seed too large");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        let err = apply_cad_op(&root, &doc.doc_id, r#"{"op":"generate_world","size_m":10.0}"#)
+            .expect_err("size too small");
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        let err = apply_cad_op(&root, &doc.doc_id, r#"{"op":"generate_world","bogus":1}"#)
+            .expect_err("unknown field");
         assert_eq!(err.code, "INVALID_ARGUMENT");
     }
 }

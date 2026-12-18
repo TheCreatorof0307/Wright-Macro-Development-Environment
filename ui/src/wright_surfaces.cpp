@@ -18,6 +18,8 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QLinearGradient>
+#include <QLibrary>
+#include <QCoreApplication>
 #include <QMatrix4x4>
 #include <QMouseEvent>
 #include <QPainter>
@@ -2013,6 +2015,55 @@ QuantKey quantizeVertex(const QVector3D& v, float invEps) {
             quantizeComponent(v.z(), invEps)};
 }
 
+using MantaRenderMeshFn = int (*)(
+    size_t, size_t,
+    const float*, const unsigned char*, size_t,
+    float, float, float, float,
+    float, float, float, float, float,
+    uint32_t, unsigned char*, size_t);
+
+struct MantaRasterApi {
+    QLibrary lib;
+    MantaRenderMeshFn renderMesh{nullptr};
+    bool attempted{false};
+    QString path;
+};
+
+MantaRasterApi& mantaRasterApi() {
+    static MantaRasterApi api;
+    if (!api.attempted) {
+        api.attempted = true;
+        QStringList candidates;
+        const QString envPath = qEnvironmentVariable("WRIGHT_MANTA_ECS_LIB");
+        if (!envPath.isEmpty()) candidates << envPath;
+        candidates << (QDir::homePath() + QStringLiteral("/konektika-unified/manta/rust/target/release/libmanta_ecs.so"));
+        candidates << QStringLiteral("/mnt/kira1/build/cargo/release/libmanta_ecs.so");
+        candidates << (QCoreApplication::applicationDirPath() + QStringLiteral("/../manta/libmanta_ecs.so"));
+        candidates << (QCoreApplication::applicationDirPath() + QStringLiteral("/libmanta_ecs.so"));
+        for (const QString& candidate : candidates) {
+            if (!QFileInfo::exists(candidate)) continue;
+            api.lib.setFileName(candidate);
+            if (!api.lib.load()) continue;
+            const QFunctionPointer sym = api.lib.resolve("manta_rasterizer_render_mesh");
+            if (!sym) {
+                api.lib.unload();
+                continue;
+            }
+            MantaRenderMeshFn fn = nullptr;
+            static_assert(sizeof(fn) == sizeof(sym));
+            std::memcpy(&fn, &sym, sizeof(fn));
+            api.renderMesh = fn;
+            api.path = candidate;
+            break;
+        }
+    }
+    return api;
+}
+
+bool mantaRasterAvailable() {
+    return mantaRasterApi().renderMesh != nullptr;
+}
+
 }  // namespace
 
 class MeshViewportWidget final : public QWidget {
@@ -2034,6 +2085,7 @@ public:
         scale_ = normScale > 1e-6f ? normScale : 1.0f;
         renderedCount_ = static_cast<int>(std::min(tris_.size(), kMaxRenderedTriangles));
         rebuildSmoothNormals();
+        rebuildMantaCache();
         update();
     }
 
@@ -2104,8 +2156,18 @@ public:
         centroid_ = QVector3D(0, 0, 0);
         uniqueEdges_ = 0;
         watertight_ = false;
+        mantaPositions_.clear();
+        mantaColors_.clear();
+        mantaTriangleCount_ = 0;
         update();
     }
+
+    void setMantaEnabled(bool enabled) {
+        mantaEnabled_ = enabled;
+        update();
+    }
+
+    [[nodiscard]] bool mantaEnabled() const { return mantaEnabled_; }
 
     void resetView() {
         zoom_ = 1.0f;
@@ -2115,6 +2177,50 @@ public:
         pitchDeg_ = 24.0;
         if (onOrbitChanged) onOrbitChanged(yawDeg_, pitchDeg_);
         update();
+    }
+
+    void rebuildMantaCache() {
+        const size_t count = std::min(tris_.size(), kMaxRenderedTriangles);
+        mantaPositions_.clear();
+        mantaColors_.clear();
+        mantaPositions_.reserve(count * 9);
+        mantaColors_.reserve(count * 3);
+        for (size_t ti = 0; ti < count; ++ti) {
+            const MeshTriangle& t = tris_[ti];
+            for (int i = 0; i < 3; ++i) {
+                const QVector3D& v = t.v[static_cast<size_t>(i)];
+                mantaPositions_.push_back(v.x());
+                mantaPositions_.push_back(v.y());
+                mantaPositions_.push_back(v.z());
+            }
+            mantaColors_.push_back(t.color[0]);
+            mantaColors_.push_back(t.color[1]);
+            mantaColors_.push_back(t.color[2]);
+        }
+        mantaTriangleCount_ = static_cast<int>(count);
+    }
+
+    bool renderMantaScene(QPainter& p, int w, int h) const {
+        const auto& api = mantaRasterApi();
+        if (!api.renderMesh || mantaTriangleCount_ <= 0) return false;
+        const size_t bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4;
+        if (bytes == 0) return false;
+        mantaImage_.resize(bytes);
+        const int rc = api.renderMesh(
+            static_cast<size_t>(w),
+            static_cast<size_t>(h),
+            mantaPositions_.data(),
+            mantaColors_.data(),
+            static_cast<size_t>(mantaTriangleCount_),
+            center_.x(), center_.y(), center_.z(), scale_,
+            static_cast<float>(yawDeg_), static_cast<float>(pitchDeg_), zoom_,
+            panX_, panY_,
+            orthographic_ ? 1u : 0u,
+            mantaImage_.data(), mantaImage_.size());
+        if (rc != 0) return false;
+        const QImage img(mantaImage_.data(), w, h, w * 4, QImage::Format_RGBA8888);
+        p.drawImage(QPoint(0, 0), img);
+        return true;
     }
 
     void renderToPainter(QPainter& p, int w, int h) const {
@@ -2161,6 +2267,10 @@ public:
             return;
         }
 
+        const bool mantaRendered = (mantaEnabled_ && mantaTriangleCount_ > 0)
+            ? renderMantaScene(p, w, h)
+            : false;
+        if (!mantaRendered) {
         struct ProjectedTri {
             std::array<QPointF, 3> pts;
             float avgZ;
@@ -2227,9 +2337,10 @@ public:
             const float lum = std::clamp((0.20f + 0.62f * diff1 + 0.24f * diff2 + rim) * backScale,
                                          0.10f, 1.0f);
 
-            const int rCol = std::clamp(static_cast<int>(std::lround(32.0f + 76.0f * lum)), 0, 255);
-            const int gCol = std::clamp(static_cast<int>(std::lround(112.0f + 104.0f * lum)), 0, 255);
-            const int bCol = std::clamp(static_cast<int>(std::lround(158.0f + 88.0f * lum)), 0, 255);
+            const float shade = 0.45f + 0.75f * lum;
+            const int rCol = std::clamp(static_cast<int>(std::lround(t.color[0] * shade)), 0, 255);
+            const int gCol = std::clamp(static_cast<int>(std::lround(t.color[1] * shade)), 0, 255);
+            const int bCol = std::clamp(static_cast<int>(std::lround(t.color[2] * shade)), 0, 255);
 
             ProjectedTri pt;
             pt.pts = screenPts;
@@ -2263,6 +2374,7 @@ public:
             p.drawPolygon(poly);
         }
         p.restore();
+        }
 
         // Bottom-left XYZ orientation gizmo (scaled with the UI font)
         const double uiScale = wright::theme::metrics().scale;
@@ -2682,7 +2794,12 @@ private:
     bool orthographic_{false};
     bool grid_{true};
     bool planes_{true};
+    bool mantaEnabled_{true};
     int activePlane_{0};
+    std::vector<float> mantaPositions_;
+    std::vector<unsigned char> mantaColors_;
+    int mantaTriangleCount_{0};
+    mutable std::vector<unsigned char> mantaImage_;
     bool dragging_{false};
     bool panning_{false};
     QPoint lastPos_;
@@ -2701,6 +2818,53 @@ namespace {
     const QVector3D n = QVector3D::crossProduct(b - a, c - a);
     const float len = n.length();
     return len > 1e-7f ? (n / len) : QVector3D(0, 0, 1);
+}
+
+bool parseWcpvMesh(const QByteArray& raw, std::vector<MeshTriangle>& outTris, int& outVertices) {
+    if (raw.size() < 16 || std::memcmp(raw.constData(), "WCPV0001", 8) != 0) return false;
+    auto readU32 = [&raw](int offset) -> uint32_t {
+        return static_cast<uint32_t>(static_cast<unsigned char>(raw[offset])) |
+               (static_cast<uint32_t>(static_cast<unsigned char>(raw[offset + 1])) << 8) |
+               (static_cast<uint32_t>(static_cast<unsigned char>(raw[offset + 2])) << 16) |
+               (static_cast<uint32_t>(static_cast<unsigned char>(raw[offset + 3])) << 24);
+    };
+    const uint32_t nv = readU32(8);
+    const uint32_t nt = readU32(12);
+    if (nv == 0 || nt == 0 || nv > 300000u || nt > 200000u) return false;
+    const uint64_t expected = 16ull + static_cast<uint64_t>(nv) * 12ull +
+                              static_cast<uint64_t>(nt) * 12ull + static_cast<uint64_t>(nt) * 3ull;
+    if (static_cast<uint64_t>(raw.size()) != expected) return false;
+    std::vector<QVector3D> verts;
+    verts.reserve(nv);
+    const unsigned char* data = reinterpret_cast<const unsigned char*>(raw.constData());
+    const unsigned char* posPtr = data + 16;
+    for (uint32_t i = 0; i < nv; ++i) {
+        float f[3];
+        std::memcpy(f, posPtr + static_cast<size_t>(i) * 12, 12);
+        if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2])) return false;
+        verts.emplace_back(f[0], f[1], f[2]);
+    }
+    const unsigned char* idxPtr = posPtr + static_cast<size_t>(nv) * 12;
+    const unsigned char* colPtr = idxPtr + static_cast<size_t>(nt) * 12;
+    outTris.clear();
+    outTris.reserve(nt);
+    for (uint32_t ti = 0; ti < nt; ++ti) {
+        uint32_t idx[3];
+        std::memcpy(idx, idxPtr + static_cast<size_t>(ti) * 12, 12);
+        if (idx[0] >= nv || idx[1] >= nv || idx[2] >= nv) return false;
+        const QVector3D& a = verts[idx[0]];
+        const QVector3D& b = verts[idx[1]];
+        const QVector3D& c = verts[idx[2]];
+        MeshTriangle tri;
+        tri.v = {a, b, c};
+        tri.normal = computeFaceNormal(a, b, c);
+        tri.color = {colPtr[static_cast<size_t>(ti) * 3],
+                     colPtr[static_cast<size_t>(ti) * 3 + 1],
+                     colPtr[static_cast<size_t>(ti) * 3 + 2]};
+        outTris.push_back(tri);
+    }
+    outVertices = static_cast<int>(nv);
+    return true;
 }
 
 bool parseObjMesh(const QByteArray& raw, std::vector<MeshTriangle>& outTris, int& outVertices) {
@@ -3061,6 +3225,13 @@ Mesh3DSurface::Mesh3DSurface(QString workspaceRoot, QWidget* parent)
     planesBtn_ = makeModePill(QStringLiteral("Planes"), true);
     planesBtn_->setChecked(true);
     planesBtn_->setToolTip(QStringLiteral("Toggle origin planes XY/XZ/YZ, world axes, and origin"));
+    mantaBtn_ = makeModePill(QStringLiteral("Manta"), true);
+    const bool mantaOk = mantaRasterAvailable();
+    mantaBtn_->setChecked(mantaOk);
+    mantaBtn_->setEnabled(mantaOk);
+    mantaBtn_->setToolTip(mantaOk
+        ? QStringLiteral("Manta CPU z-buffer rasterizer (Rust FFI); uncheck for Qt QPainter fallback")
+        : QStringLiteral("Manta rasterizer library not found (build manta/rust libmanta_ecs.so)"));
     fitBtn_ = makeModePill(QStringLiteral("Fit"), false);
     fitBtn_->setToolTip(QStringLiteral("Reset zoom, pan, and orbit to fit the bounding box"));
     auto* resetOrbitBtn = makeModePill(QStringLiteral("Orbit"), false);
@@ -3077,6 +3248,7 @@ Mesh3DSurface::Mesh3DSurface(QString workspaceRoot, QWidget* parent)
     headerControlsLayout()->addWidget(orthoBtn_);
     headerControlsLayout()->addWidget(gridBtn_);
     headerControlsLayout()->addWidget(planesBtn_);
+    headerControlsLayout()->addWidget(mantaBtn_);
     headerControlsLayout()->addWidget(fitBtn_);
     headerControlsLayout()->addWidget(resetOrbitBtn);
     headerControlsLayout()->addWidget(readoutLabel_, 1);
@@ -3091,6 +3263,8 @@ Mesh3DSurface::Mesh3DSurface(QString workspaceRoot, QWidget* parent)
             [this](bool on) { viewport_->setGridEnabled(on); });
     connect(planesBtn_, &QPushButton::toggled, this,
             [this](bool on) { viewport_->setPlanesEnabled(on); });
+    connect(mantaBtn_, &QPushButton::toggled, this,
+            [this](bool on) { viewport_->setMantaEnabled(on); });
     connect(fitBtn_, &QPushButton::clicked, this, [this]() { viewport_->resetView(); });
     connect(resetOrbitBtn, &QPushButton::clicked, this,
             [this]() { viewport_->setOrbit(35.0, 24.0); });
@@ -3142,6 +3316,8 @@ bool Mesh3DSurface::loadFile(
         ok = parsePlyMesh(raw, tris, verts);
     } else if (ext == QLatin1String("off")) {
         ok = parseOffMesh(raw, tris, verts);
+    } else if (ext == QLatin1String("wcpv")) {
+        ok = parseWcpvMesh(raw, tris, verts);
     } else {
         ok = parseObjMesh(raw, tris, verts);
     }
@@ -3222,6 +3398,15 @@ void Mesh3DSurface::setPlanesEnabled(bool enabled) {
 }
 
 bool Mesh3DSurface::planesEnabled() const { return viewport_->planesEnabled(); }
+
+void Mesh3DSurface::setMantaEnabled(bool enabled) {
+    if (mantaBtn_) mantaBtn_->setChecked(enabled && mantaBtn_->isEnabled());
+    viewport_->setMantaEnabled(enabled && mantaRasterAvailable());
+}
+
+bool Mesh3DSurface::mantaEnabled() const { return viewport_->mantaEnabled(); }
+
+bool Mesh3DSurface::mantaAvailable() const { return mantaRasterAvailable(); }
 
 void Mesh3DSurface::setActivePlane(const QString& plane) {
     const QString upper = plane.trimmed().toUpper();

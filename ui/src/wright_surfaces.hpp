@@ -416,6 +416,7 @@ private:
 struct MeshTriangle {
     std::array<QVector3D, 3> v{};
     QVector3D normal{0, 0, 1};
+    std::array<unsigned char, 3> color{{0x5a, 0xa9, 0xe6}};
 };
 
 class MeshViewportWidget;
@@ -442,6 +443,9 @@ public:
     [[nodiscard]] bool planesEnabled() const;
     void setActivePlane(const QString& plane);
     [[nodiscard]] QString activePlane() const;
+    void setMantaEnabled(bool enabled);
+    [[nodiscard]] bool mantaEnabled() const;
+    [[nodiscard]] bool mantaAvailable() const;
     void clear();
     [[nodiscard]] int vertexCount() const { return vertexCount_; }
     [[nodiscard]] int faceCount() const { return faceCount_; }
@@ -460,6 +464,7 @@ private:
     QPushButton* orthoBtn_{nullptr};
     QPushButton* gridBtn_{nullptr};
     QPushButton* planesBtn_{nullptr};
+    QPushButton* mantaBtn_{nullptr};
     QPushButton* fitBtn_{nullptr};
     QLabel* readoutLabel_{nullptr};
     int vertexCount_{0};

@@ -322,12 +322,36 @@ daemon (`lib.rs` declares them all).
 - **Modeling operations:** CSG booleans (union, difference, intersection)
   with a keep-tool option and 4,096-triangle operand cap; rigid transforms
   (translate / rotate / scale); duplicate; mirror X/Y/Z (in-place or copy);
-  linear patterns (2–32 instances with per-step translation); body rename,
+  linear patterns (2–128 instances with per-step translation); body rename,
   recolor, and delete (`rename_body`, `set_body_color`, `delete_body`).
 - **Exchange coverage:** native import of OBJ, STL, PLY, plus OFF,
   glTF/GLB, FBX, DAE, 3DS, X, and BLEND through the Assimp fallback; native
-  export of STL, OBJ, PLY, OFF, and glTF 2.0 (embedded base64 buffer), with
-  all-bodies or selected-body export.
+  export of STL (ASCII and compact binary `stlb`), OBJ, PLY, OFF, and
+  glTF 2.0 (embedded base64 buffer), with all-bodies or selected-body export.
+- **Efficiency & world envelope:** up to 512 bodies, 200,000 triangles,
+  300,000 vertices, 2 MB document manifests, and 128-instance patterns per
+  document; exports merge selected bodies in one linear pass; CAD Studio
+  previews use the compact colored `WCPV` format with a generation guard
+  that drops stale previews; binary STL (`stlb`) exports are ~4.3–4.7×
+  smaller than ASCII; `cad_status` reports live limits (`max_bodies`,
+  `max_triangles`, `max_vertices`, `max_pattern_count`, `max_doc_bytes`,
+  `max_dim_mm`).
+- **Manta rasterizer integration:** the viewport's `Manta` pill enables
+  Manta's Rust CPU z-buffer triangle rasterizer through `libmanta_ecs.so`
+  (`manta_rasterizer_render_mesh`), rendering per-body colored WCPV previews
+  with perspective/orthographic projection, two-light shading, and an alpha
+  mask composited over the reference planes/grid/HUD. When the library is
+  unavailable or the pill is unchecked, the native colored QPainter
+  renderer provides the fallback. Library search order:
+  `WRIGHT_MANTA_ECS_LIB`, `~/konektika-unified/manta/rust/target/release/`,
+  `/mnt/kira1/build/cargo/release/`, and the application directory.
+- **Intelligent world modelling:** the MANTA INTELLIGENT WORLD panel
+  (`seed`, `rooms`, `size (m)`) generates an authenticated CAD world in one
+  transaction via the new `generate_world` CAD op and Manta's procedural
+  `WorldGenerator` bridge (`manta/wright_world.py`, overridable with
+  `WRIGHT_MANTA_BRIDGE`): ground slab, buildings with wedge roofs, corridors
+  as road strips, trees and crates — up to 180 bodies for a 24-room 80 m
+  world. All layout is deterministic per seed and dimensionally bounded.
 - **Measurements:** overall bounds, volume, surface area, per-body metrics,
   centroid, and watertight status via `cad_doc_measure` with a readable
   summary panel (raw JSON remains available from the RPC).

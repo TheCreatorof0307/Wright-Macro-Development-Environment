@@ -2219,6 +2219,15 @@ fn cad_status_msg(s: &cad_core::CadStatus) -> MsgValue {
             MsgValue::Str("csg_max_operand_triangles".into()),
             MsgValue::Uint(u64::from(s.csg_max_operand_triangles)),
         ),
+        (MsgValue::Str("max_bodies".into()), MsgValue::Uint(u64::from(s.max_bodies))),
+        (MsgValue::Str("max_triangles".into()), MsgValue::Uint(u64::from(s.max_triangles))),
+        (MsgValue::Str("max_vertices".into()), MsgValue::Uint(u64::from(s.max_vertices))),
+        (
+            MsgValue::Str("max_pattern_count".into()),
+            MsgValue::Uint(u64::from(s.max_pattern_count)),
+        ),
+        (MsgValue::Str("max_doc_bytes".into()), MsgValue::Uint(s.max_doc_bytes)),
+        (MsgValue::Str("max_dim_mm".into()), MsgValue::Uint(s.max_dim_mm)),
     ])
 }
 

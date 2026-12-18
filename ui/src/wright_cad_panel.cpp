@@ -103,6 +103,11 @@ QStringList stringArray(const wright::ipc::MsgValue* value)
     return out;
 }
 
+QString exportFormatDisplay(const QString& format)
+{
+    return format == QLatin1String("stlb") ? QStringLiteral("stl-binary") : format;
+}
+
 QDoubleSpinBox* makeDimSpin(QWidget* parent, double min, double max, double value, int decimals = 2)
 {
     auto* spin = new QDoubleSpinBox(parent);
@@ -642,7 +647,7 @@ void WrightCadPanel::buildUi()
     auto* countLabel = new QLabel(QStringLiteral("Count"), left);
     countLabel->setObjectName(QStringLiteral("CadAxisLabel"));
     patternGrid->addWidget(countLabel, 0, 0);
-    patternCountSpin_ = makeIntSpin(left, 2, 32, 3);
+    patternCountSpin_ = makeIntSpin(left, 2, 128, 3);
     patternCountSpin_->setObjectName(QStringLiteral("CadPatternCount"));
     patternGrid->addWidget(patternCountSpin_, 0, 1);
     const QStringList offsetLabels = {QStringLiteral("Step X (mm)"), QStringLiteral("Step Y (mm)"), QStringLiteral("Step Z (mm)")};
@@ -658,6 +663,34 @@ void WrightCadPanel::buildUi()
     patternApplyBtn_ = new QPushButton(QStringLiteral("Apply Linear Pattern"), left);
     patternApplyBtn_->setObjectName(QStringLiteral("CadPatternApplyBtn"));
     leftLayout->addWidget(patternApplyBtn_);
+
+    leftLayout->addWidget(makeSectionLabel(QStringLiteral("MANTA INTELLIGENT WORLD"), QStringLiteral("CadSectionLabel")));
+    auto* worldGrid = new QGridLayout();
+    worldGrid->setHorizontalSpacing(6);
+    worldGrid->setVerticalSpacing(4);
+    auto addWorldLabel = [left, worldGrid](const QString& text, int row) {
+        auto* label = new QLabel(text, left);
+        label->setObjectName(QStringLiteral("CadAxisLabel"));
+        worldGrid->addWidget(label, row, 0);
+    };
+    addWorldLabel(QStringLiteral("Seed"), 0);
+    worldSeedSpin_ = makeIntSpin(left, 0, 1000000, 42);
+    worldSeedSpin_->setObjectName(QStringLiteral("CadWorldSeed"));
+    worldGrid->addWidget(worldSeedSpin_, 0, 1);
+    addWorldLabel(QStringLiteral("Rooms"), 1);
+    worldRoomsSpin_ = makeIntSpin(left, 3, 24, 8);
+    worldRoomsSpin_->setObjectName(QStringLiteral("CadWorldRooms"));
+    worldGrid->addWidget(worldRoomsSpin_, 1, 1);
+    addWorldLabel(QStringLiteral("Size (m)"), 2);
+    worldSizeSpin_ = makeDimSpin(left, 20.0, 100.0, 80.0, 1);
+    worldSizeSpin_->setObjectName(QStringLiteral("CadWorldSize"));
+    worldSizeSpin_->setSuffix(QStringLiteral(" m"));
+    worldGrid->addWidget(worldSizeSpin_, 2, 1);
+    leftLayout->addLayout(worldGrid);
+    generateWorldBtn_ = new QPushButton(QStringLiteral("Generate Manta Intelligent World"), left);
+    generateWorldBtn_->setObjectName(QStringLiteral("CadGenerateWorldBtn"));
+    generateWorldBtn_->setToolTip(QStringLiteral("Use Manta's procedural world generator to emit buildings, roads, and trees as CAD bodies"));
+    leftLayout->addWidget(generateWorldBtn_);
 
     leftLayout->addWidget(makeSectionLabel(QStringLiteral("IMPORT MESH"), QStringLiteral("CadSectionLabel")));
     auto* importRow = new QHBoxLayout();
@@ -732,10 +765,12 @@ void WrightCadPanel::buildUi()
     exportRow->setSpacing(8);
     exportFormatCombo_ = new QComboBox(right);
     exportFormatCombo_->setObjectName(QStringLiteral("CadExportFormat"));
-    exportFormatCombo_->addItems({
-        QStringLiteral("stl"), QStringLiteral("obj"), QStringLiteral("ply"),
-        QStringLiteral("off"), QStringLiteral("gltf"),
-    });
+    for (const QString& fmt : {QStringLiteral("stl"), QStringLiteral("stlb"),
+                               QStringLiteral("obj"), QStringLiteral("ply"),
+                               QStringLiteral("off"), QStringLiteral("gltf")}) {
+        exportFormatCombo_->addItem(exportFormatDisplay(fmt), fmt);
+    }
+    exportFormatCombo_->setToolTip(QStringLiteral("stl-binary is ~4-5x smaller and faster for large world meshes"));
     exportNameEdit_ = new QLineEdit(right);
     exportNameEdit_->setObjectName(QStringLiteral("CadExportName"));
     exportNameEdit_->setPlaceholderText(QStringLiteral("Output name (optional)"));
@@ -799,6 +834,7 @@ void WrightCadPanel::buildUi()
     connect(mirrorYBtn_, &QPushButton::clicked, this, [this]() { mirrorBody(QStringLiteral("y")); });
     connect(mirrorZBtn_, &QPushButton::clicked, this, [this]() { mirrorBody(QStringLiteral("z")); });
     connect(patternApplyBtn_, &QPushButton::clicked, this, &WrightCadPanel::patternBody);
+    connect(generateWorldBtn_, &QPushButton::clicked, this, &WrightCadPanel::generateWorld);
 
     connect(bannerDismissBtn_, &QPushButton::clicked, this, &WrightCadPanel::clearBanner);
     connect(docsTable_, &QTableWidget::cellDoubleClicked, this, [this](int, int) {
@@ -987,6 +1023,15 @@ void WrightCadPanel::refreshStatus()
                 status_.ops = stringArray(mapGet(map, "ops"));
                 status_.csgMaxOperandTriangles =
                     static_cast<uint32_t>(asUint(mapGet(map, "csg_max_operand_triangles")));
+                status_.maxBodies = static_cast<uint32_t>(asUint(mapGet(map, "max_bodies")));
+                status_.maxTriangles = static_cast<uint32_t>(asUint(mapGet(map, "max_triangles")));
+                status_.maxVertices = static_cast<uint32_t>(asUint(mapGet(map, "max_vertices")));
+                status_.maxPatternCount = static_cast<uint32_t>(asUint(mapGet(map, "max_pattern_count")));
+                status_.maxDocBytes = asUint(mapGet(map, "max_doc_bytes"));
+                status_.maxDimMm = asUint(mapGet(map, "max_dim_mm"));
+                if (patternCountSpin_ && status_.maxPatternCount >= 2) {
+                    patternCountSpin_->setMaximum(static_cast<int>(status_.maxPatternCount));
+                }
                 if (shapeCombo_ && !status_.primitives.isEmpty()) {
                     const QString current = shapeCombo_->currentText();
                     shapeCombo_->blockSignals(true);
@@ -998,11 +1043,14 @@ void WrightCadPanel::refreshStatus()
                     updateParamPage();
                 }
                 if (exportFormatCombo_ && !status_.exportFormats.isEmpty()) {
-                    const QString current = exportFormatCombo_->currentText();
+                    const QString current = exportFormatCombo_->currentData().toString();
                     exportFormatCombo_->blockSignals(true);
                     exportFormatCombo_->clear();
-                    exportFormatCombo_->addItems(status_.exportFormats);
-                    const int idx = exportFormatCombo_->findText(current);
+                    for (const QString& fmt : status_.exportFormats) {
+                        exportFormatCombo_->addItem(exportFormatDisplay(fmt), fmt);
+                    }
+                    int idx = exportFormatCombo_->findData(current);
+                    if (idx < 0) idx = exportFormatCombo_->findData(QStringLiteral("stl"));
                     exportFormatCombo_->setCurrentIndex(idx >= 0 ? idx : 0);
                     exportFormatCombo_->blockSignals(false);
                 }
@@ -1041,6 +1089,18 @@ void WrightCadPanel::loadDocuments()
                 updateDocTable();
                 updateStatusUi();
                 updateActionStates();
+                if (docId_.isEmpty() && !docs_.empty()) {
+                    const CadDocSummaryInfo* latest = &docs_.front();
+                    int latestRow = 0;
+                    for (int i = 1; i < static_cast<int>(docs_.size()); ++i) {
+                        if (docs_[static_cast<std::size_t>(i)].updatedEpochMs >= latest->updatedEpochMs) {
+                            latest = &docs_[static_cast<std::size_t>(i)];
+                            latestRow = i;
+                        }
+                    }
+                    if (docsTable_ && latestRow >= 0) docsTable_->selectRow(latestRow);
+                    loadDocumentById(latest->docId);
+                }
             });
 }
 
@@ -1106,7 +1166,11 @@ void WrightCadPanel::loadSelectedDocument()
         notify(QStringLiteral("Select a CAD document first"), true);
         return;
     }
-    const QString id = docs_[static_cast<std::size_t>(row)].docId;
+    loadDocumentById(docs_[static_cast<std::size_t>(row)].docId);
+}
+
+void WrightCadPanel::loadDocumentById(const QString& id)
+{
     if (id.isEmpty()) return;
     const wright::ipc::MsgMap params{
         {wright::ipc::MsgValue::fromStr("workspace_root"), wright::ipc::MsgValue(workspaceRoot_)},
@@ -1188,8 +1252,11 @@ void WrightCadPanel::syncDocMeta()
         for (QChar& ch : safe) {
             if (!ch.isLetterOrNumber() && ch != QLatin1Char('-') && ch != QLatin1Char('_')) ch = QLatin1Char('_');
         }
-        const QString ext = (exportFormatCombo_ && !exportFormatCombo_->currentText().isEmpty())
-            ? exportFormatCombo_->currentText() : QStringLiteral("stl");
+        QString selectedFormat = (exportFormatCombo_ && !exportFormatCombo_->currentData().toString().isEmpty())
+            ? exportFormatCombo_->currentData().toString()
+            : QStringLiteral("stl");
+        if (selectedFormat == QLatin1String("stlb")) selectedFormat = QStringLiteral("stl");
+        const QString ext = selectedFormat;
         exportNameEdit_->setPlaceholderText(safe + QLatin1Char('.') + ext);
     }
 }
@@ -1463,6 +1530,27 @@ void WrightCadPanel::patternBody()
     applyOp(op, QStringLiteral("Patterned body %1").arg(body), true);
 }
 
+void WrightCadPanel::generateWorld()
+{
+    if (docId_.isEmpty()) {
+        notify(QStringLiteral("Create or load a CAD document first"), true);
+        return;
+    }
+    const int seed = worldSeedSpin_ ? worldSeedSpin_->value() : 42;
+    const int rooms = worldRoomsSpin_ ? worldRoomsSpin_->value() : 8;
+    const double sizeM = worldSizeSpin_ ? worldSizeSpin_->value() : 80.0;
+    QJsonObject op;
+    op.insert(QStringLiteral("op"), QStringLiteral("generate_world"));
+    op.insert(QStringLiteral("seed"), seed);
+    op.insert(QStringLiteral("rooms"), rooms);
+    op.insert(QStringLiteral("size_m"), sizeM);
+    applyOp(op, QStringLiteral("Generated Manta Intelligent World (seed %1, %2 rooms, %3 m)")
+                   .arg(seed)
+                   .arg(rooms)
+                   .arg(sizeM, 0, 'f', 0),
+            false);
+}
+
 void WrightCadPanel::renameBody()
 {
     if (docId_.isEmpty()) {
@@ -1649,7 +1737,9 @@ void WrightCadPanel::exportDocument()
         notify(QStringLiteral("No CAD document loaded"), true);
         return;
     }
-    const QString format = exportFormatCombo_ ? exportFormatCombo_->currentText() : QStringLiteral("stl");
+    const QString format = exportFormatCombo_ && !exportFormatCombo_->currentData().toString().isEmpty()
+        ? exportFormatCombo_->currentData().toString()
+        : (exportFormatCombo_ ? exportFormatCombo_->currentText() : QStringLiteral("stl"));
     const QString outputName = exportNameEdit_ ? exportNameEdit_->text().trimmed() : QString();
     wright::ipc::MsgMap params{
         {wright::ipc::MsgValue::fromStr("workspace_root"), wright::ipc::MsgValue(workspaceRoot_)},
@@ -1704,23 +1794,25 @@ void WrightCadPanel::exportDocument()
 void WrightCadPanel::refreshPreview()
 {
     if (!preview_) return;
+    ++previewGeneration_;
     if (docId_.isEmpty() || bodies_.empty()) {
         preview_->clear();
         preview_->setVisible(true);
         if (previewMetaLabel_) previewMetaLabel_->setText(QStringLiteral("Reference planes · no geometry yet"));
         return;
     }
-    const QString previewFormat = (exportFormatCombo_ && exportFormatCombo_->findText(QStringLiteral("stl")) >= 0)
-        ? QStringLiteral("stl") : QStringLiteral("obj");
-    const QString outputName = QStringLiteral("studio-%1.%2").arg(docId_, previewFormat);
+    const uint64_t previewGen = previewGeneration_;
+    const QString previewDoc = docId_;
+    const QString outputName = QStringLiteral("studio-%1.wcpv").arg(docId_);
     const wright::ipc::MsgMap params{
         {wright::ipc::MsgValue::fromStr("workspace_root"), wright::ipc::MsgValue(workspaceRoot_)},
         {wright::ipc::MsgValue::fromStr("doc_id"), wright::ipc::MsgValue(docId_)},
-        {wright::ipc::MsgValue::fromStr("format"), wright::ipc::MsgValue(previewFormat)},
+        {wright::ipc::MsgValue::fromStr("format"), wright::ipc::MsgValue(QStringLiteral("wcpv"))},
         {wright::ipc::MsgValue::fromStr("output_name"), wright::ipc::MsgValue(outputName)},
     };
     callRpc(QStringLiteral("cad_doc_export"), params, 15000,
-            [this](bool ok, const wright::ipc::MsgMap& map, const QString& error) {
+            [this, previewGen, previewDoc](bool ok, const wright::ipc::MsgMap& map, const QString& error) {
+                if (previewGen != previewGeneration_ || docId_ != previewDoc) return;
                 if (!ok) {
                     appendLog(QStringLiteral("Preview export unavailable: %1").arg(error));
                     return;
@@ -1730,7 +1822,7 @@ void WrightCadPanel::refreshPreview()
                 const uint64_t tris = asUint(mapGet(map, "triangle_count"));
                 const uint64_t verts = asUint(mapGet(map, "vertex_count"));
                 (void)preview_->loadFile(path, asString(mapGet(map, "content_hash")),
-                                         asUint(mapGet(map, "size_bytes")), QStringLiteral("stl"));
+                                         asUint(mapGet(map, "size_bytes")), QStringLiteral("wcpv"));
                 preview_->setVisible(true);
                 if (previewMetaLabel_) {
                     previewMetaLabel_->setText(
@@ -1867,14 +1959,26 @@ void WrightCadPanel::updateStatusUi()
                 .arg(static_cast<int>(status_.primitives.size()))
                 .arg(static_cast<int>(status_.exportFormats.size()))
                 .arg(status_.assimpAvailable ? QStringLiteral("on") : QStringLiteral("off")));
-        toolSummaryLabel_->setToolTip(
-            QStringLiteral("CSG operand triangle cap: %1\nPrimitives: %2\nOps: %3\nExport formats: %4\nImport formats: %5\nAssimp: %6")
-                .arg(status_.csgMaxOperandTriangles)
-                .arg(status_.primitives.join(QStringLiteral(", ")))
-                .arg(status_.ops.join(QStringLiteral(", ")))
-                .arg(status_.exportFormats.join(QStringLiteral(", ")))
-                .arg(status_.importFormats.join(QStringLiteral(", ")))
-                .arg(status_.assimpVersion.isEmpty() ? QStringLiteral("not available") : status_.assimpVersion));
+        QStringList tip;
+        tip << QStringLiteral("Limits: %1 bodies · %2 triangles · %3 vertices · %4 pattern instances · %5 mm max dim · %6 MB doc")
+                   .arg(status_.maxBodies)
+                   .arg(status_.maxTriangles)
+                   .arg(status_.maxVertices)
+                   .arg(status_.maxPatternCount)
+                   .arg(status_.maxDimMm)
+                   .arg(status_.maxDocBytes / (1024 * 1024));
+        tip << QStringLiteral("CSG operand triangle cap: %1").arg(status_.csgMaxOperandTriangles);
+        tip << QStringLiteral("Primitives: %1").arg(status_.primitives.join(QStringLiteral(", ")));
+        tip << QStringLiteral("Ops: %1").arg(status_.ops.join(QStringLiteral(", ")));
+        tip << QStringLiteral("Export formats: %1").arg(status_.exportFormats.join(QStringLiteral(", ")));
+        tip << QStringLiteral("Import formats: %1").arg(status_.importFormats.join(QStringLiteral(", ")));
+        tip << QStringLiteral("Assimp: %1")
+                   .arg(status_.assimpVersion.isEmpty() ? QStringLiteral("not available") : status_.assimpVersion);
+        tip << QStringLiteral("Manta rasterizer: %1")
+                   .arg(preview_ && preview_->mantaAvailable()
+                            ? QStringLiteral("Rust FFI z-buffer available")
+                            : QStringLiteral("Qt painter fallback (libmanta_ecs.so not found)"));
+        toolSummaryLabel_->setToolTip(tip.join(QLatin1Char('\n')));
     }
 }
 
@@ -1917,6 +2021,7 @@ void WrightCadPanel::updateActionStates()
     if (mirrorYBtn_) mirrorYBtn_->setEnabled(bodyReady);
     if (mirrorZBtn_) mirrorZBtn_->setEnabled(bodyReady);
     if (patternApplyBtn_) patternApplyBtn_->setEnabled(bodyReady);
+    if (generateWorldBtn_) generateWorldBtn_->setEnabled(docReady);
     if (importMeshBtn_) importMeshBtn_->setEnabled(docReady);
     if (browseMeshBtn_) browseMeshBtn_->setEnabled(docReady);
     updateUndoRedoUi();

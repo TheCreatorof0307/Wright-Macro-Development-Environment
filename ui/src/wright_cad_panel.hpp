@@ -59,6 +59,12 @@ struct CadStatusInfo {
     QStringList primitives;
     QStringList ops;
     uint32_t csgMaxOperandTriangles{0};
+    uint32_t maxBodies{0};
+    uint32_t maxTriangles{0};
+    uint32_t maxVertices{0};
+    uint32_t maxPatternCount{0};
+    uint64_t maxDocBytes{0};
+    uint64_t maxDimMm{0};
 };
 
 /// Atelier Glass 3D CAD Studio panel.
@@ -119,6 +125,7 @@ private:
     void duplicateBody();
     void mirrorBody(const QString& axis);
     void patternBody();
+    void generateWorld();
     void renameBody();
     void recolorBody();
     void deleteBody();
@@ -127,6 +134,7 @@ private:
     void measureDocument();
     void exportDocument();
     void loadSelectedDocument();
+    void loadDocumentById(const QString& id);
     void undo();
     void redo();
     void applyOp(const QJsonObject& op, const QString& successMessage, bool selectNewBody = false);
@@ -153,6 +161,7 @@ private:
     QString workspaceRoot_;
 
     uint64_t generation_{0};
+    uint64_t previewGeneration_{0};
     int pendingCount_{0};
     QString statusText_{QStringLiteral("Idle")};
     QString bannerMessage_;
@@ -231,6 +240,11 @@ private:
     QSpinBox* patternCountSpin_{nullptr};
     QDoubleSpinBox* patternOffsetSpin_[3]{nullptr, nullptr, nullptr};
     QPushButton* patternApplyBtn_{nullptr};
+
+    QSpinBox* worldSeedSpin_{nullptr};
+    QSpinBox* worldRoomsSpin_{nullptr};
+    QDoubleSpinBox* worldSizeSpin_{nullptr};
+    QPushButton* generateWorldBtn_{nullptr};
 
     QLineEdit* importPathEdit_{nullptr};
     QPushButton* browseMeshBtn_{nullptr};
