@@ -2077,6 +2077,36 @@ public:
 
     [[nodiscard]] bool gridEnabled() const { return grid_; }
 
+    void setPlanesEnabled(bool enabled) {
+        planes_ = enabled;
+        update();
+    }
+
+    [[nodiscard]] bool planesEnabled() const { return planes_; }
+
+    void setActivePlane(int plane) {
+        activePlane_ = std::clamp(plane, 0, 2);
+        update();
+    }
+
+    [[nodiscard]] int activePlane() const { return activePlane_; }
+
+    void clearMesh() {
+        tris_.clear();
+        smoothNormals_.clear();
+        center_ = QVector3D(0, 0, 0);
+        bboxSize_ = QVector3D(0, 0, 0);
+        scale_ = 1.0f;
+        vertexCount_ = 0;
+        renderedCount_ = 0;
+        area_ = 0.0;
+        volume_ = 0.0;
+        centroid_ = QVector3D(0, 0, 0);
+        uniqueEdges_ = 0;
+        watertight_ = false;
+        update();
+    }
+
     void resetView() {
         zoom_ = 1.0f;
         panX_ = 0.0f;
@@ -2108,18 +2138,6 @@ public:
         glow.setColorAt(1.0, QColor(0, 0, 0, 0));
         p.fillRect(0, 0, w, h, QBrush(glow));
 
-        if (grid_) drawUtilityGrid(p, w, h);
-
-        if (tris_.empty()) {
-            p.setPen(QColor(0xBC, 0xC4, 0xD8));
-            p.setFont(monoFont(wright::theme::metrics().smallFontPt() + 1));
-            p.drawText(QRect(0, 0, w, h), Qt::AlignCenter,
-                       QStringLiteral("No mesh loaded — open .obj, .stl, .ply, or .off"));
-            drawHud(p, w, h);
-            p.restore();
-            return;
-        }
-
         QMatrix4x4 rot;
         rot.rotate(static_cast<float>(pitchDeg_), 1.0f, 0.0f, 0.0f);
         rot.rotate(static_cast<float>(yawDeg_), 0.0f, 1.0f, 0.0f);
@@ -2128,6 +2146,20 @@ public:
         const float focal = 3.6f;
         const float cx = static_cast<float>(w) * 0.5f + panX_;
         const float cy = static_cast<float>(h) * 0.5f + panY_;
+
+        if (grid_ || planes_) {
+            drawReferenceGeometry(p, rot, viewScale, focal, cx, cy);
+        }
+
+        if (tris_.empty()) {
+            p.setPen(QColor(0xBC, 0xC4, 0xD8));
+            p.setFont(monoFont(wright::theme::metrics().smallFontPt() + 1));
+            p.drawText(QRect(0, 0, w, h), Qt::AlignCenter,
+                       QStringLiteral("No mesh loaded — create or load geometry"));
+            drawHud(p, w, h);
+            p.restore();
+            return;
+        }
 
         struct ProjectedTri {
             std::array<QPointF, 3> pts;
@@ -2405,41 +2437,167 @@ private:
         }
     }
 
-    void drawUtilityGrid(QPainter& p, int w, int h) const {
+    void drawReferenceGeometry(QPainter& p, const QMatrix4x4& rot,
+                               float viewScale, float focal, float cx, float cy) const {
         const double ui = wright::theme::metrics().scale;
-        const int minor = std::max(10, static_cast<int>(std::lround(22.0 * ui)));
-        const int major = minor * 5;
+        const float maxDim = std::max({bboxSize_.x(), bboxSize_.y(), bboxSize_.z()});
+        const double extent = maxDim > 1e-3f ? static_cast<double>(maxDim) * 0.76 : 25.0;
+        const float e = static_cast<float>(extent);
+        const float refScale = tris_.empty()
+            ? (1.65f / static_cast<float>(std::max(1.0, extent * 2.0)))
+            : scale_;
+        const auto project = [&](const QVector3D& world, QPointF& out) -> bool {
+            const QVector3D normalized = (tris_.empty() ? world : (world - center_)) * refScale;
+            const QVector3D rv = rot.map(normalized);
+            float persp = 1.0f;
+            if (!orthographic_) {
+                persp = focal / std::max(0.35f, focal - rv.z());
+            }
+            const float sx = cx + rv.x() * viewScale * persp;
+            const float sy = cy - rv.y() * viewScale * persp;
+            if (!std::isfinite(sx) || !std::isfinite(sy)) return false;
+            out = QPointF(sx, sy);
+            return true;
+        };
 
-        p.setPen(QPen(QColor(0x9F, 0xC4, 0xEA, 16), 1.0));
-        for (int x = minor; x < w; x += minor) {
-            if (x % major == 0) continue;
-            p.drawLine(x, 0, x, h);
-        }
-        for (int y = minor; y < h; y += minor) {
-            if (y % major == 0) continue;
-            p.drawLine(0, y, w, y);
-        }
-        p.setPen(QPen(QColor(0x9F, 0xC4, 0xEA, 34), 1.0));
-        for (int x = major; x < w; x += major) p.drawLine(x, 0, x, h);
-        for (int y = major; y < h; y += major) p.drawLine(0, y, w, y);
+        struct PlaneSpec {
+            QVector3D u;
+            QVector3D v;
+            QColor color;
+            QString label;
+        };
+        const QVector3D X(1, 0, 0);
+        const QVector3D Y(0, 1, 0);
+        const QVector3D Z(0, 0, 1);
+        const std::array<PlaneSpec, 3> planes = {{
+            {X, Y, QColor(0x38, 0xBD, 0xF8), QStringLiteral("XY")},
+            {X, Z, QColor(0x4A, 0xDE, 0x80), QStringLiteral("XZ")},
+            {Y, Z, QColor(0xF8, 0x71, 0x71), QStringLiteral("YZ")},
+        }};
+        const int activeIdx = std::clamp(activePlane_, 0, 2);
 
-        // Subtle ground plane cue: converging rays and depth-compressed cross lines
-        const QPointF vp(static_cast<double>(w) * 0.5, static_cast<double>(h) * 0.38);
-        const QColor ground(0x38, 0xBD, 0xF8, 24);
-        p.setPen(QPen(ground, 1.0));
-        const int rays = 14;
-        for (int i = -rays; i <= rays; ++i) {
-            if (i == 0) continue;
-            const double bx = static_cast<double>(w) * 0.5 + static_cast<double>(i) * (static_cast<double>(w) / 12.0);
-            p.drawLine(vp, QPointF(bx, static_cast<double>(h)));
+        // Construction planes (world-space quads centered on the origin).
+        if (planes_) {
+            for (int idx = 2; idx >= 0; --idx) {
+                const auto& sp = planes[static_cast<size_t>(idx)];
+                const bool active = idx == activeIdx;
+                const QVector3D corners[4] = {
+                    sp.u * -e + sp.v * -e,
+                    sp.u * e + sp.v * -e,
+                    sp.u * e + sp.v * e,
+                    sp.u * -e + sp.v * e,
+                };
+                QPolygonF poly;
+                bool ok = true;
+                for (const QVector3D& corner : corners) {
+                    QPointF pt;
+                    if (!project(corner, pt)) {
+                        ok = false;
+                        break;
+                    }
+                    poly << pt;
+                }
+                if (!ok) continue;
+                QColor fill = sp.color;
+                fill.setAlpha(active ? 34 : 13);
+                QColor border = sp.color;
+                border.setAlpha(active ? 190 : 82);
+                p.setBrush(fill);
+                p.setPen(QPen(border, active ? 1.7 : 1.0,
+                              active ? Qt::SolidLine : Qt::DashLine));
+                p.drawPolygon(poly);
+            }
         }
-        for (int j = 1; j <= 6; ++j) {
-            const double t = static_cast<double>(j) / 6.0;
-            const double y = vp.y() + (static_cast<double>(h) - vp.y()) * (t * t);
-            p.drawLine(QPointF(0.0, y), QPointF(static_cast<double>(w), y));
+
+        // Adaptive world grid on the selected construction plane.
+        if (grid_) {
+            const auto& ap = planes[static_cast<size_t>(activeIdx)];
+            const double rawStep = (extent * 2.0) / 10.0;
+            const double mag = std::pow(10.0, std::floor(std::log10(std::max(1e-6, rawStep))));
+            const double norm = rawStep / mag;
+            const double nice = norm < 1.5 ? 1.0 : (norm < 3.5 ? 2.0 : (norm < 7.5 ? 5.0 : 10.0));
+            const double step = std::max(1e-6, nice * mag);
+            int count = static_cast<int>(std::floor(extent / step));
+            count = std::clamp(count, 1, 40);
+            const float span = static_cast<float>(count * step);
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(QColor(0x9F, 0xC4, 0xEA, 52), 1.0));
+            for (int i = -count; i <= count; ++i) {
+                if (i == 0) continue;
+                const float t = static_cast<float>(i * step);
+                QPointF a;
+                QPointF b;
+                if (project(ap.u * -span + ap.v * t, a) && project(ap.u * span + ap.v * t, b)) {
+                    p.drawLine(a, b);
+                }
+                if (project(ap.v * -span + ap.u * t, a) && project(ap.v * span + ap.u * t, b)) {
+                    p.drawLine(a, b);
+                }
+            }
         }
-        p.setPen(QPen(QColor(0x7D, 0xD3, 0xFC, 18), 1.0));
-        p.drawLine(QPointF(0.0, vp.y()), QPointF(static_cast<double>(w), vp.y()));
+
+        if (planes_) {
+            // Plane labels near the positive corner of each plane.
+            QFont lf = monoFont(wright::theme::metrics().smallFontPt());
+            lf.setBold(true);
+            p.setFont(lf);
+            for (int idx = 0; idx < 3; ++idx) {
+                const auto& sp = planes[static_cast<size_t>(idx)];
+                const QVector3D labelWorld = sp.u * (e * 0.82f) + sp.v * (e * 0.82f);
+                QPointF lp;
+                if (!project(labelWorld, lp)) continue;
+                const QRectF bg(lp.x() - 16.0 * ui, lp.y() - 8.0 * ui,
+                                32.0 * ui, 16.0 * ui);
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor(0x07, 0x0C, 0x16, 165));
+                p.drawRoundedRect(bg, 3.0 * ui, 3.0 * ui);
+                QColor col = sp.color;
+                col.setAlpha(idx == activeIdx ? 240 : 145);
+                p.setPen(col);
+                p.drawText(bg, Qt::AlignCenter, sp.label);
+            }
+
+            // World origin axes (negative half dimmed, positive half accent).
+            struct AxisSpec {
+                QVector3D dir;
+                QColor color;
+                QString label;
+            };
+            const std::array<AxisSpec, 3> axes = {{
+                {X, QColor(0xF8, 0x71, 0x71), QStringLiteral("X")},
+                {Y, QColor(0x4A, 0xDE, 0x80), QStringLiteral("Y")},
+                {Z, QColor(0x38, 0xBD, 0xF8), QStringLiteral("Z")},
+            }};
+            QPointF origin;
+            const bool haveOrigin = project(QVector3D(0, 0, 0), origin);
+            for (const auto& ax : axes) {
+                QPointF neg;
+                QPointF pos;
+                if (!haveOrigin || !project(ax.dir * -e, neg) || !project(ax.dir * e, pos)) continue;
+                QColor dim = ax.color;
+                dim.setAlpha(68);
+                QColor bright = ax.color;
+                bright.setAlpha(220);
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(dim, 1.1, Qt::DashLine));
+                p.drawLine(origin, neg);
+                p.setPen(QPen(bright, 1.9, Qt::SolidLine, Qt::RoundCap));
+                p.drawLine(origin, pos);
+                QPointF tip;
+                if (project(ax.dir * (e * 1.09f), tip)) {
+                    p.setFont(monoFont(wright::theme::metrics().smallFontPt()));
+                    p.setPen(bright);
+                    p.drawText(QRectF(tip.x() - 7.0 * ui, tip.y() - 7.0 * ui,
+                                      16.0 * ui, 14.0 * ui),
+                               Qt::AlignCenter, ax.label);
+                }
+            }
+            if (haveOrigin) {
+                p.setPen(QPen(QColor(0xF5, 0xF3, 0xC5, 225), 1.2));
+                p.setBrush(QColor(0xF5, 0xF3, 0xC5, 235));
+                p.drawEllipse(origin, 3.0 * ui, 3.0 * ui);
+            }
+        }
     }
 
     void drawHud(QPainter& p, int w, int h) const {
@@ -2465,6 +2623,13 @@ private:
         lines << QStringLiteral("Edges %1 · Watertight %2")
                      .arg(uniqueEdges_)
                      .arg(watertight_ ? QStringLiteral("yes") : QStringLiteral("no"));
+        const QString planeName = activePlane_ == 1
+            ? QStringLiteral("XZ")
+            : (activePlane_ == 2 ? QStringLiteral("YZ") : QStringLiteral("XY"));
+        lines << QStringLiteral("Ref %1 · Grid %2 · Planes %3")
+                     .arg(planeName)
+                     .arg(grid_ ? QStringLiteral("on") : QStringLiteral("off"))
+                     .arg(planes_ ? QStringLiteral("on") : QStringLiteral("off"));
         lines << QStringLiteral("Yaw %1° · Pitch %2° · %3")
                      .arg(yawDeg_, 0, 'f', 0)
                      .arg(pitchDeg_, 0, 'f', 0)
@@ -2516,6 +2681,8 @@ private:
     bool wireframe_{true};
     bool orthographic_{false};
     bool grid_{true};
+    bool planes_{true};
+    int activePlane_{0};
     bool dragging_{false};
     bool panning_{false};
     QPoint lastPos_;
@@ -2890,7 +3057,10 @@ Mesh3DSurface::Mesh3DSurface(QString workspaceRoot, QWidget* parent)
     orthoBtn_->setToolTip(QStringLiteral("Toggle orthographic / perspective projection"));
     gridBtn_ = makeModePill(QStringLiteral("Grid"), true);
     gridBtn_->setChecked(true);
-    gridBtn_->setToolTip(QStringLiteral("Toggle utility grid and ground plane"));
+    gridBtn_->setToolTip(QStringLiteral("Toggle construction grid on the active plane"));
+    planesBtn_ = makeModePill(QStringLiteral("Planes"), true);
+    planesBtn_->setChecked(true);
+    planesBtn_->setToolTip(QStringLiteral("Toggle origin planes XY/XZ/YZ, world axes, and origin"));
     fitBtn_ = makeModePill(QStringLiteral("Fit"), false);
     fitBtn_->setToolTip(QStringLiteral("Reset zoom, pan, and orbit to fit the bounding box"));
     auto* resetOrbitBtn = makeModePill(QStringLiteral("Orbit"), false);
@@ -2906,6 +3076,7 @@ Mesh3DSurface::Mesh3DSurface(QString workspaceRoot, QWidget* parent)
     headerControlsLayout()->addWidget(wireBtn_);
     headerControlsLayout()->addWidget(orthoBtn_);
     headerControlsLayout()->addWidget(gridBtn_);
+    headerControlsLayout()->addWidget(planesBtn_);
     headerControlsLayout()->addWidget(fitBtn_);
     headerControlsLayout()->addWidget(resetOrbitBtn);
     headerControlsLayout()->addWidget(readoutLabel_, 1);
@@ -2918,6 +3089,8 @@ Mesh3DSurface::Mesh3DSurface(QString workspaceRoot, QWidget* parent)
             [this](bool on) { viewport_->setOrthographicEnabled(on); });
     connect(gridBtn_, &QPushButton::toggled, this,
             [this](bool on) { viewport_->setGridEnabled(on); });
+    connect(planesBtn_, &QPushButton::toggled, this,
+            [this](bool on) { viewport_->setPlanesEnabled(on); });
     connect(fitBtn_, &QPushButton::clicked, this, [this]() { viewport_->resetView(); });
     connect(resetOrbitBtn, &QPushButton::clicked, this,
             [this]() { viewport_->setOrbit(35.0, 24.0); });
@@ -2928,18 +3101,14 @@ Mesh3DSurface::Mesh3DSurface(QString workspaceRoot, QWidget* parent)
 
 void Mesh3DSurface::updateReadout() {
     if (!readoutLabel_ || !viewport_) return;
-    const double yaw = viewport_->orbitYaw();
-    const double pitch = viewport_->orbitPitch();
     readoutLabel_->setText(
-        QStringLiteral("%1V · %2F · BBox(%3,%4,%5) · Vol %6 mm³ · Yaw %7° Pitch %8°")
+        QStringLiteral("%1V · %2F · BBox(%3,%4,%5) · Vol %6 mm³")
             .arg(vertexCount_)
             .arg(faceCount_)
             .arg(static_cast<double>(bboxSize_.x()), 0, 'f', 1)
             .arg(static_cast<double>(bboxSize_.y()), 0, 'f', 1)
             .arg(static_cast<double>(bboxSize_.z()), 0, 'f', 1)
-            .arg(volumeMm3_, 0, 'f', 2)
-            .arg(yaw, 0, 'f', 0)
-            .arg(pitch, 0, 'f', 0));
+            .arg(volumeMm3_, 0, 'f', 2));
     readoutLabel_->setToolTip(
         QStringLiteral("Surface area: %1 mm²\nSigned volume (abs): %2 mm³\n"
                        "Centroid: (%3, %4, %5) mm\nEdges (quantized): %6 · Watertight approx: %7")
@@ -3046,6 +3215,41 @@ void Mesh3DSurface::setGridEnabled(bool enabled) {
 }
 
 bool Mesh3DSurface::gridEnabled() const { return viewport_->gridEnabled(); }
+
+void Mesh3DSurface::setPlanesEnabled(bool enabled) {
+    planesBtn_->setChecked(enabled);
+    viewport_->setPlanesEnabled(enabled);
+}
+
+bool Mesh3DSurface::planesEnabled() const { return viewport_->planesEnabled(); }
+
+void Mesh3DSurface::setActivePlane(const QString& plane) {
+    const QString upper = plane.trimmed().toUpper();
+    const int idx = upper == QLatin1String("XZ") ? 1 : (upper == QLatin1String("YZ") ? 2 : 0);
+    viewport_->setActivePlane(idx);
+}
+
+QString Mesh3DSurface::activePlane() const {
+    switch (viewport_->activePlane()) {
+        case 1: return QStringLiteral("XZ");
+        case 2: return QStringLiteral("YZ");
+        default: return QStringLiteral("XY");
+    }
+}
+
+void Mesh3DSurface::clear() {
+    vertexCount_ = 0;
+    faceCount_ = 0;
+    bboxSize_ = QVector3D(0, 0, 0);
+    centroid_ = QVector3D(0, 0, 0);
+    surfaceArea_ = 0.0;
+    volumeMm3_ = 0.0;
+    uniqueEdges_ = 0;
+    watertight_ = false;
+    viewport_->clearMesh();
+    updateReadout();
+    setSurfaceMeta(QString(), QString(), 0, QStringLiteral("0V/0F"));
+}
 
 double Mesh3DSurface::orbitYaw() const { return viewport_->orbitYaw(); }
 double Mesh3DSurface::orbitPitch() const { return viewport_->orbitPitch(); }

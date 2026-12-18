@@ -236,6 +236,7 @@ private:
     QPushButton* browseMeshBtn_{nullptr};
     QPushButton* importMeshBtn_{nullptr};
 
+    QComboBox* planeCombo_{nullptr};
     QComboBox* exportFormatCombo_{nullptr};
     QLineEdit* exportNameEdit_{nullptr};
     QCheckBox* exportSelectedOnlyCheck_{nullptr};

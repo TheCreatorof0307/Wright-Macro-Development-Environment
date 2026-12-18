@@ -331,9 +331,11 @@ daemon (`lib.rs` declares them all).
 - **Measurements:** overall bounds, volume, surface area, per-body metrics,
   centroid, and watertight status via `cad_doc_measure` with a readable
   summary panel (raw JSON remains available from the RPC).
-- Native `Mesh3DSurface` preview with orbit, wireframe, orthographic, grid,
-  fit, and camera presets (Iso/Front/Top/Right); no external renderer or idle
-  timers required.
+- Native `Mesh3DSurface` preview with world-space reference planes
+  (XY/XZ/YZ), origin axes X/Y/Z with origin marker, adaptive construction
+  grid on the active plane (XY/XZ/YZ selector), plus orbit, wireframe,
+  orthographic, Grid/Planes toggles, fit, and camera presets
+  (Iso/Front/Top/Right); no external renderer or idle timers required.
 
 ### Frontier Assurance panel
 

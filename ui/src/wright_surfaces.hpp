@@ -438,6 +438,11 @@ public:
     [[nodiscard]] bool orthographicEnabled() const;
     void setGridEnabled(bool enabled);
     [[nodiscard]] bool gridEnabled() const;
+    void setPlanesEnabled(bool enabled);
+    [[nodiscard]] bool planesEnabled() const;
+    void setActivePlane(const QString& plane);
+    [[nodiscard]] QString activePlane() const;
+    void clear();
     [[nodiscard]] int vertexCount() const { return vertexCount_; }
     [[nodiscard]] int faceCount() const { return faceCount_; }
     [[nodiscard]] QVector3D bboxSize() const { return bboxSize_; }
@@ -454,6 +459,7 @@ private:
     QPushButton* wireBtn_{nullptr};
     QPushButton* orthoBtn_{nullptr};
     QPushButton* gridBtn_{nullptr};
+    QPushButton* planesBtn_{nullptr};
     QPushButton* fitBtn_{nullptr};
     QLabel* readoutLabel_{nullptr};
     int vertexCount_{0};

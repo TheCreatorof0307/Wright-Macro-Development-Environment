@@ -715,6 +715,16 @@ void WrightCadPanel::buildUi()
     addCameraBtn(QStringLiteral("Front"), 0.0, 0.0);
     addCameraBtn(QStringLiteral("Top"), 0.0, 89.0);
     addCameraBtn(QStringLiteral("Right"), 90.0, 0.0);
+    auto* planeLabel = new QLabel(QStringLiteral("PLANE"), right);
+    planeLabel->setObjectName(QStringLiteral("CadSectionLabel"));
+    cameraRow->addWidget(planeLabel);
+    planeCombo_ = new QComboBox(right);
+    planeCombo_->setObjectName(QStringLiteral("CadPlaneCombo"));
+    planeCombo_->addItems({
+        QStringLiteral("XY"), QStringLiteral("XZ"), QStringLiteral("YZ"),
+    });
+    planeCombo_->setToolTip(QStringLiteral("Active construction plane highlight and world grid plane"));
+    cameraRow->addWidget(planeCombo_);
     cameraRow->addStretch(1);
     rightLayout->addLayout(cameraRow);
 
@@ -798,6 +808,9 @@ void WrightCadPanel::buildUi()
     connect(transformBodyCombo_, &QComboBox::currentIndexChanged, this, [this](int) {
         updateBodyEditFields();
     });
+    connect(planeCombo_, &QComboBox::currentTextChanged, this, [this](const QString& text) {
+        if (preview_) preview_->setActivePlane(text);
+    });
     connect(browseMeshBtn_, &QPushButton::clicked, this, [this]() {
         QStringList patterns;
         for (const QString& fmt : status_.importFormats) patterns << QStringLiteral("*.%1").arg(fmt);
@@ -878,11 +891,15 @@ void WrightCadPanel::resetWorkspaceState()
     clearBanner();
     if (logView_) logView_->clear();
     if (exportResultLabel_) exportResultLabel_->setText(QStringLiteral("No export or measurement yet"));
-    if (previewMetaLabel_) previewMetaLabel_->setText(QStringLiteral("No mesh preview"));
+    if (previewMetaLabel_) previewMetaLabel_->setText(QStringLiteral("Reference planes · no geometry yet"));
     if (docNameEdit_) docNameEdit_->clear();
     if (bodyNameEdit_) bodyNameEdit_->clear();
     if (bodyColorEdit_) bodyColorEdit_->clear();
-    if (preview_) preview_->setVisible(false);
+    if (preview_) {
+        preview_->clear();
+        preview_->setActivePlane(planeCombo_ ? planeCombo_->currentText() : QStringLiteral("XY"));
+        preview_->setVisible(true);
+    }
     updateWorkspaceUi();
     updateDocTable();
     updateBodyCombos();
@@ -1686,10 +1703,11 @@ void WrightCadPanel::exportDocument()
 
 void WrightCadPanel::refreshPreview()
 {
-    if (docId_.isEmpty() || !preview_) return;
-    if (bodies_.empty()) {
-        preview_->setVisible(false);
-        if (previewMetaLabel_) previewMetaLabel_->setText(QStringLiteral("No geometry yet"));
+    if (!preview_) return;
+    if (docId_.isEmpty() || bodies_.empty()) {
+        preview_->clear();
+        preview_->setVisible(true);
+        if (previewMetaLabel_) previewMetaLabel_->setText(QStringLiteral("Reference planes · no geometry yet"));
         return;
     }
     const QString previewFormat = (exportFormatCombo_ && exportFormatCombo_->findText(QStringLiteral("stl")) >= 0)
