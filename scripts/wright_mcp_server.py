@@ -2,11 +2,11 @@
 """Wright MDE Super-Agent MCP bridge (stdio).
 
 Exposes the Wright kernel RPC surface to any MCP-capable agent in the local
-environment.  Every allowlisted RPC (264 methods: workspace, CRUD, semantic
+environment.  Every allowlisted RPC (271 methods: workspace, CRUD, semantic
 graph, VCS, Git, terminal/jobs, debugger, CI/CD, artifacts, policy,
-compliance, agents, swarm, RDE, creative NLE, CAD 3D, Frontier assurance)
-is available as a generated `wright_<method>` MCP tool, plus ergonomic
-aliases and a generic `wright_rpc` escape hatch.
+compliance, agents, swarm, mega-swarm, RDE, creative NLE, CAD 3D, Frontier
+assurance) is available as a generated `wright_<method>` MCP tool, plus
+ergonomic aliases and a generic `wright_rpc` escape hatch.
 
 Wire security: reads the local kernel bootstrap token from `<socket>.token`
 in memory only (regular file, current UID, mode 0600). The token is never
@@ -169,6 +169,13 @@ ALLOWED_METHODS = [
     "mde_twin_simulate",
     "mde_twin_upsert_corridor",
     "mde_twin_upsert_node",
+    "mega_swarm_cancel",
+    "mega_swarm_claim",
+    "mega_swarm_complete",
+    "mega_swarm_create",
+    "mega_swarm_delegate",
+    "mega_swarm_list",
+    "mega_swarm_status",
     "modality_history",
     "modality_list",
     "modality_status",
@@ -465,9 +472,20 @@ _GUIDE_TEXT = (
     "wright_set_workspace to open/provision a workspace, wright_read_file/wright_update_file for "
     "premise-gated source edits, wright_search_workspace/wright_search_capabilities to find local "
     "code and PATH tools, wright_run_command or wright_shell_spawn/wright_job_* for bounded shell "
-    "work, and wright_list_rpc_methods + wright_rpc for any of the remaining kernel RPCs. All "
-    "actions are locally audited; paths are confined to the active workspace, credential-vault "
-    "RPCs are intentionally not exposed, and destructive/policy gates still apply."
+    "work, and wright_list_rpc_methods + wright_rpc for any of the remaining kernel RPCs. "
+    "Hierarchical Mega-Swarm delegation: as a Frontier Agent, create a swarm run with "
+    "wright_mega_swarm_create (agent_id, goal, and bounded max_depth and max_workers), then "
+    "delegate precise subtasks with wright_mega_swarm_delegate (run_id, parent_task_id, role, "
+    "mission, optional disjoint file_scope and depends_on). Each delegate may itself call "
+    "wright_mega_swarm_delegate for deeper sub-delegation up to max_depth, assigning disjoint "
+    "file_scope to avoid write conflicts. Delegates call wright_mega_swarm_claim to take the next "
+    "ready task, then wright_mega_swarm_complete with success and summary. After all children of "
+    "a delegated task complete, the parent task becomes claimable again so the delegating agent "
+    "can synthesize results. Use wright_mega_swarm_status, wright_mega_swarm_list, and "
+    "wright_mega_swarm_cancel to monitor and contain runs. All calls remain RBAC- and "
+    "audit-governed and workspace-confined. All actions are locally audited; paths are confined "
+    "to the active workspace, credential-vault RPCs are intentionally not exposed, and "
+    "destructive/policy gates still apply."
 )
 
 _GUIDE_SCHEMA = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -564,6 +582,59 @@ _FRIENDLY_SPECS: dict[str, dict[str, Any]] = {
             "timeout_ms": {"type": "integer", "description": "Command timeout in milliseconds (default 30000)."},
             "workspace_root": {"type": "string"},
         }, ["command"]),
+    },
+    "wright_mega_swarm_create": {
+        "description": "Create a hierarchical Mega-Swarm delegation run for a goal, bounded by max_depth and max_workers. Returns run_json plus the root task that the Frontier Agent can delegate from.",
+        "inputSchema": _object_schema({
+            "agent_id": {"type": "string", "description": "Caller/Frontier agent id that owns the run."},
+            "goal": {"type": "string", "description": "Top-level goal for the swarm run."},
+            "max_depth": {"type": "integer", "minimum": 0, "description": "Maximum recursive delegation depth (optional)."},
+            "max_workers": {"type": "integer", "minimum": 0, "description": "Maximum concurrent workers for the run (optional)."},
+        }, ["agent_id", "goal"]),
+    },
+    "wright_mega_swarm_delegate": {
+        "description": "Delegate a precise subtask from a parent task in a Mega-Swarm run; delegates may recursively delegate deeper subtasks up to max_depth using disjoint file_scope.",
+        "inputSchema": _object_schema({
+            "run_id": {"type": "string", "description": "Swarm run id."},
+            "parent_task_id": {"type": "string", "description": "Task id the new subtask is delegated from."},
+            "role": {"type": "string", "description": "Role assigned to the delegate worker."},
+            "mission": {"type": "string", "description": "Precise mission for the delegate."},
+            "file_scope": {"type": "array", "items": {"type": "string"}, "description": "Optional workspace paths this subtask is confined to (kept disjoint from siblings)."},
+            "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Optional task ids that must complete before this subtask becomes ready."},
+        }, ["run_id", "parent_task_id", "role", "mission"]),
+    },
+    "wright_mega_swarm_claim": {
+        "description": "Claim the next ready task in a Mega-Swarm run for the calling agent; returns the claimed task (or none if nothing is ready).",
+        "inputSchema": _object_schema({
+            "agent_id": {"type": "string", "description": "Agent id claiming work."},
+            "run_id": {"type": "string", "description": "Optional swarm run id to restrict claiming to one run."},
+        }, ["agent_id"]),
+    },
+    "wright_mega_swarm_complete": {
+        "description": "Complete a claimed Mega-Swarm task with success status and a summary; once all children of a delegated parent task complete, the parent becomes claimable again for synthesis.",
+        "inputSchema": _object_schema({
+            "task_id": {"type": "string", "description": "Claimed task id to complete."},
+            "agent_id": {"type": "string", "description": "Agent id completing the task."},
+            "success": {"type": "boolean", "description": "Whether the task succeeded."},
+            "summary": {"type": "string", "description": "Outcome summary for the parent/delegating agent."},
+        }, ["task_id", "agent_id", "success", "summary"]),
+    },
+    "wright_mega_swarm_status": {
+        "description": "Return status for a Mega-Swarm run; when run_id is omitted, returns status for all runs as implemented by the kernel.",
+        "inputSchema": _object_schema({
+            "run_id": {"type": "string", "description": "Optional swarm run id; omit for all-run status."},
+        }),
+    },
+    "wright_mega_swarm_list": {
+        "description": "List Mega-Swarm delegation runs known to the Wright kernel.",
+        "inputSchema": _object_schema({}),
+    },
+    "wright_mega_swarm_cancel": {
+        "description": "Cancel a Mega-Swarm run to contain further delegation and claims.",
+        "inputSchema": _object_schema({
+            "run_id": {"type": "string", "description": "Swarm run id to cancel."},
+            "reason": {"type": "string", "description": "Optional human-readable cancellation reason."},
+        }, ["run_id"]),
     },
 }
 

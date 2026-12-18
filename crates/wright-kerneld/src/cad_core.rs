@@ -3432,8 +3432,19 @@ fn export_off_text(merged: &CadMesh) -> String {
     out
 }
 
-fn export_gltf_text(doc: &CadDocument, merged: &CadMesh) -> Result<String, CadError> {
-    let mut positions = Vec::with_capacity(merged.vertex_count() * 12);
+fn export_gltf_text(
+    doc: &CadDocument,
+    merged: &CadMesh,
+    tri_colors: &[[u8; 3]],
+) -> Result<String, CadError> {
+    if tri_colors.len() != merged.triangles.len() {
+        return Err(CadError::new(
+            "INTEGRITY_ERROR",
+            "glTF vertex color count does not match triangles",
+        ));
+    }
+    let vertex_count = merged.vertex_count();
+    let mut positions = Vec::with_capacity(vertex_count * 12);
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for v in &merged.vertices {
@@ -3458,11 +3469,45 @@ fn export_gltf_text(doc: &CadDocument, merged: &CadMesh) -> Result<String, CadEr
             indices.extend_from_slice(&idx.to_le_bytes());
         }
     }
+    let mut vertex_colors: Vec<[f32; 3]> = vec![[0.353, 0.663, 0.902]; vertex_count];
+    let mut assigned: Vec<bool> = vec![false; vertex_count];
+    for (ti, t) in merged.triangles.iter().enumerate() {
+        let rgb = tri_colors[ti];
+        let color = [
+            rgb[0] as f32 / 255.0,
+            rgb[1] as f32 / 255.0,
+            rgb[2] as f32 / 255.0,
+        ];
+        for &idx in t {
+            let vi = usize::try_from(idx).map_err(|_| {
+                CadError::new("INTEGRITY_ERROR", "glTF triangle vertex index overflow")
+            })?;
+            if vi >= vertex_count {
+                return Err(CadError::new(
+                    "INTEGRITY_ERROR",
+                    "glTF triangle vertex index out of range",
+                ));
+            }
+            if !assigned[vi] {
+                vertex_colors[vi] = color;
+                assigned[vi] = true;
+            }
+        }
+    }
+    let mut color_bytes = Vec::with_capacity(vertex_count * 12);
+    for color in &vertex_colors {
+        for component in color {
+            color_bytes.extend_from_slice(&component.to_le_bytes());
+        }
+    }
     let pos_len = positions.len() as u64;
     let idx_len = indices.len() as u64;
-    let mut buffer = Vec::with_capacity(positions.len() + indices.len());
+    let color_len = color_bytes.len() as u64;
+    let color_offset = pos_len + idx_len;
+    let mut buffer = Vec::with_capacity(positions.len() + indices.len() + color_bytes.len());
     buffer.extend_from_slice(&positions);
     buffer.extend_from_slice(&indices);
+    buffer.extend_from_slice(&color_bytes);
     let uri = format!(
         "data:application/octet-stream;base64,{}",
         base64_encode(&buffer)
@@ -3503,7 +3548,10 @@ fn export_gltf_text(doc: &CadDocument, merged: &CadMesh) -> Result<String, CadEr
                     Json::Array(vec![Json::Object(vec![
                         (
                             "attributes".into(),
-                            Json::Object(vec![("POSITION".into(), Json::Uint(0))]),
+                            Json::Object(vec![
+                                ("POSITION".into(), Json::Uint(0)),
+                                ("COLOR_0".into(), Json::Uint(2)),
+                            ]),
                         ),
                         ("indices".into(), Json::Uint(1)),
                         ("mode".into(), Json::Uint(4)),
@@ -3534,6 +3582,13 @@ fn export_gltf_text(doc: &CadDocument, merged: &CadMesh) -> Result<String, CadEr
                     ("byteLength".into(), Json::Uint(idx_len)),
                     ("target".into(), Json::Uint(34963)),
                 ]),
+                Json::Object(vec![
+                    ("buffer".into(), Json::Uint(0)),
+                    ("byteOffset".into(), Json::Uint(color_offset)),
+                    ("byteLength".into(), Json::Uint(color_len)),
+                    ("byteStride".into(), Json::Uint(12)),
+                    ("target".into(), Json::Uint(34962)),
+                ]),
             ]),
         ),
         (
@@ -3552,6 +3607,12 @@ fn export_gltf_text(doc: &CadDocument, merged: &CadMesh) -> Result<String, CadEr
                     ("componentType".into(), Json::Uint(5125)),
                     ("count".into(), Json::Uint((merged.triangle_count() * 3) as u64)),
                     ("type".into(), Json::Str("SCALAR".into())),
+                ]),
+                Json::Object(vec![
+                    ("bufferView".into(), Json::Uint(2)),
+                    ("componentType".into(), Json::Uint(5126)),
+                    ("count".into(), Json::Uint(vertex_count as u64)),
+                    ("type".into(), Json::Str("VEC3".into())),
                 ]),
             ]),
         ),
@@ -3648,7 +3709,7 @@ pub fn export_cad_document(
             ));
         }
     };
-    let need_colors = ext == "wcpv";
+    let need_colors = ext == "wcpv" || ext == "gltf";
     let default_name = format!("{}.{}", doc.doc_id, ext);
     let file_name = match output_name {
         Some(n) => validate_output_filename(n, &[ext], "output_name")?,
@@ -3729,7 +3790,7 @@ pub fn export_cad_document(
         }
         "ply" => export_ply_text(&doc, &merged).into_bytes(),
         "off" => export_off_text(&merged).into_bytes(),
-        "gltf" => export_gltf_text(&doc, &merged)?.into_bytes(),
+        "gltf" => export_gltf_text(&doc, &merged, &tri_colors)?.into_bytes(),
         "wcpv" => export_wcpv_binary(&merged, &tri_colors)?,
         _ => unreachable!(),
     };
@@ -3909,6 +3970,41 @@ mod tests {
 
     fn approx(a: f64, b: f64, rel: f64) -> bool {
         (a - b).abs() <= b.abs().max(1.0) * rel
+    }
+
+    fn decode_base64(input: &str) -> Vec<u8> {
+        let mut values = Vec::with_capacity(input.len());
+        for b in input.bytes() {
+            if b == b'=' {
+                break;
+            }
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                other => panic!("invalid base64 byte {other}"),
+            };
+            values.push(v);
+        }
+        let mut out = Vec::with_capacity(values.len() / 4 * 3);
+        for chunk in values.chunks(4) {
+            match chunk {
+                [a, b] => out.push((*a << 2) | (*b >> 4)),
+                [a, b, c] => {
+                    out.push((*a << 2) | (*b >> 4));
+                    out.push((*b << 4) | (*c >> 2));
+                }
+                [a, b, c, d] => {
+                    out.push((*a << 2) | (*b >> 4));
+                    out.push((*b << 4) | (*c >> 2));
+                    out.push((*c << 6) | *d);
+                }
+                _ => panic!("invalid base64 chunk length"),
+            }
+        }
+        out
     }
 
     #[test]
@@ -4389,7 +4485,104 @@ mod tests {
         assert!(field(fields, "asset", "gltf").is_ok());
         assert!(gltf_text.contains("\"version\":\"2.0\""));
         assert!(gltf_text.contains("data:application/octet-stream;base64,"));
+        assert!(gltf_text.contains("\"COLOR_0\":2"));
         assert_eq!(gltf.triangle_count, measured.total_triangles as u32);
+        let Json::Array(buffers) = field(fields, "buffers", "gltf").expect("buffers") else {
+            panic!("gltf buffers must be array");
+        };
+        assert_eq!(buffers.len(), 1);
+        let buffer_fields = json_obj(&buffers[0], "gltf.buffers[0]").expect("buffer object");
+        let buffer_len = j_u64(
+            field(buffer_fields, "byteLength", "gltf.buffers[0]").expect("byteLength"),
+            "gltf.buffers[0].byteLength",
+        )
+        .expect("byteLength u64");
+        let uri = j_str(
+            field(buffer_fields, "uri", "gltf.buffers[0]").expect("uri"),
+            "gltf.buffers[0].uri",
+        )
+        .expect("uri string");
+        let payload = uri
+            .strip_prefix("data:application/octet-stream;base64,")
+            .expect("gltf buffer uri prefix");
+        let decoded = decode_base64(payload);
+        assert_eq!(decoded.len() as u64, buffer_len);
+
+        let Json::Array(buffer_views) =
+            field(fields, "bufferViews", "gltf").expect("bufferViews")
+        else {
+            panic!("gltf bufferViews must be array");
+        };
+        assert_eq!(buffer_views.len(), 3);
+        let color_view = json_obj(&buffer_views[2], "gltf.bufferViews[2]")
+            .expect("color bufferView object");
+        let color_offset = j_u64(
+            field(color_view, "byteOffset", "gltf.bufferViews[2]").expect("byteOffset"),
+            "gltf.bufferViews[2].byteOffset",
+        )
+        .expect("color byteOffset");
+        let color_len = j_u64(
+            field(color_view, "byteLength", "gltf.bufferViews[2]").expect("byteLength"),
+            "gltf.bufferViews[2].byteLength",
+        )
+        .expect("color byteLength");
+        assert_eq!(color_len, gltf.vertex_count as u64 * 12);
+        assert_eq!(color_offset + color_len, buffer_len);
+
+        let Json::Array(accessors) =
+            field(fields, "accessors", "gltf").expect("accessors")
+        else {
+            panic!("gltf accessors must be array");
+        };
+        assert_eq!(accessors.len(), 3);
+        let color_accessor = json_obj(&accessors[2], "gltf.accessors[2]")
+            .expect("color accessor object");
+        assert_eq!(
+            j_u64(
+                field(color_accessor, "bufferView", "gltf.accessors[2]").expect("bufferView"),
+                "gltf.accessors[2].bufferView",
+            )
+            .expect("color bufferView index"),
+            2
+        );
+        assert_eq!(
+            j_u64(
+                field(color_accessor, "componentType", "gltf.accessors[2]")
+                    .expect("componentType"),
+                "gltf.accessors[2].componentType",
+            )
+            .expect("color componentType"),
+            5126
+        );
+        assert_eq!(
+            j_u64(
+                field(color_accessor, "count", "gltf.accessors[2]").expect("count"),
+                "gltf.accessors[2].count",
+            )
+            .expect("color count"),
+            gltf.vertex_count as u64
+        );
+        assert_eq!(
+            j_str(
+                field(color_accessor, "type", "gltf.accessors[2]").expect("type"),
+                "gltf.accessors[2].type",
+            )
+            .expect("color type"),
+            "VEC3"
+        );
+
+        let expected_rgb = [17.0_f32 / 255.0, 34.0_f32 / 255.0, 51.0_f32 / 255.0];
+        let expected_bytes: Vec<u8> = expected_rgb
+            .iter()
+            .flat_map(|component| component.to_le_bytes())
+            .collect();
+        let color_section =
+            &decoded[color_offset as usize..(color_offset + color_len) as usize];
+        let recolored_vertices = color_section
+            .chunks_exact(12)
+            .filter(|chunk| *chunk == expected_bytes.as_slice())
+            .count();
+        assert_eq!(recolored_vertices, 8, "expected 8 #112233 vertices in COLOR_0");
 
         let err = apply_cad_op(
             &root,

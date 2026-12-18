@@ -22,6 +22,7 @@ pub mod maia_ir;
 pub mod mde_federation;
 pub mod mde_policy;
 pub mod mde_twin;
+pub mod mega_swarm;
 pub mod mesh_tls;
 pub mod modalities;
 pub mod oss_adaptive_env;

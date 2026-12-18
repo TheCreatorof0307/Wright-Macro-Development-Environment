@@ -327,7 +327,8 @@ daemon (`lib.rs` declares them all).
 - **Exchange coverage:** native import of OBJ, STL, PLY, plus OFF,
   glTF/GLB, FBX, DAE, 3DS, X, and BLEND through the Assimp fallback; native
   export of STL (ASCII and compact binary `stlb`), OBJ, PLY, OFF, and
-  glTF 2.0 (embedded base64 buffer), with all-bodies or selected-body export.
+  glTF 2.0 (embedded base64 buffer with per-body `COLOR_0` vertex colors),
+  with all-bodies or selected-body export.
 - **Efficiency & world envelope:** up to 512 bodies, 200,000 triangles,
   300,000 vertices, 2 MB document manifests, and 128-instance patterns per
   document; exports merge selected bodies in one linear pass; CAD Studio
@@ -399,11 +400,12 @@ to the child process `PATH` so systemd-launched desktop sessions work.
 Wright automatically turns any MCP-capable agent in the environment into a
 Wright Super Agent by attaching its full local tool surface over stdio MCP:
 
-- `scripts/wright_mcp_server.py` — stdlib-only MCP server exposing **277 tools**:
-  all 264 allowlisted Wright kernel RPCs (workspace confinement/CRUD,
+- `scripts/wright_mcp_server.py` — stdlib-only MCP server exposing **284 tools**:
+  all 271 allowlisted Wright kernel RPCs (workspace confinement/CRUD,
   AST/semantic graph, VCS/Git, terminal/job supervisor, debugger, CI/CD,
-  artifacts, policy, compliance, agent/swarm/quorum/RDE flows, Creative NLE,
-  CAD 3D, Frontier assurance and telemetry) as `wright_<method>` tools, plus
+  artifacts, policy, compliance, agent/swarm/quorum/RDE flows, hierarchical
+  Mega-Swarm delegation, Creative NLE, CAD 3D, Frontier assurance and
+  telemetry) as `wright_<method>` tools, plus
   ergonomic aliases (`wright_set_workspace`, `wright_read_file`,
   `wright_write_file`, `wright_update_file`, `wright_search_workspace`,
   `wright_run_command`, `wright_health`, `wright_rpc`,
@@ -415,6 +417,15 @@ Wright Super Agent by attaching its full local tool surface over stdio MCP:
   on normal launch. The local OpenCode harness is verified attached:
   `✓ wright-super-agent connected` (`opencode mcp list`), and the MCP
   namespace is live in-session with 277 tools.
+- **Hierarchical Mega-Swarm delegation:** `mega_swarm_create` (bounded run
+  with `max_depth` and `max_workers`), `mega_swarm_delegate` (recursive
+  subtask creation with role, mission, disjoint `file_scope`, dependencies),
+  `mega_swarm_claim`, `mega_swarm_complete`, `mega_swarm_status`,
+  `mega_swarm_list`, and `mega_swarm_cancel`. A Frontier Agent creates and
+  delegates; delegates can delegate further subagents up to the run depth and
+  worker ceilings; completed children bubble their parent task back to
+  `PENDING` for synthesis; claims are deterministic (shallowest ready task
+  first) and every transition is audited.
 - Security: the server reads `<socket>.token` in memory only (0600, own UID,
   never logged or returned), omits credential-vault/principal/kill-switch/test
   RPCs from its allowlist, and all calls remain subject to kernel RBAC,

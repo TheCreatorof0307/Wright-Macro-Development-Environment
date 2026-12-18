@@ -97,6 +97,7 @@ use wright_kerneld::resource_lease::{
 use wright_kerneld::ring1_core::{
     OptimizerPlan, OptimizerTaskHint, Ring1Core, Ring1StatusSnapshot, run_internal_ring1_worker,
 };
+use wright_kerneld::mega_swarm::{MegaSwarmError, MegaSwarmManager};
 use wright_kerneld::shm_mux::ShmMux;
 use wright_kerneld::shm_simd::{
     SHM_ARENA_BYTES, SHM_MAC_DIR_REQ, SHM_REQ_OFFSET, SHM_RESP_OFFSET, SHM_SLOT_PAYLOAD_CAP,
@@ -585,6 +586,7 @@ struct SharedKernelContext {
     ring1: Arc<Ring1Core>,
     quorum: Arc<QuorumManager>,
     swarm_pipeline: Arc<SwarmPipelineManager>,
+    mega_swarm: MegaSwarmManager,
     maia_ir: MaiaIrManager,
     modalities: ModalityManager,
     sync_mesh: SyncMeshManager,
@@ -793,6 +795,7 @@ impl SharedKernelContext {
                 ring1,
                 quorum,
                 swarm_pipeline,
+                mega_swarm: MegaSwarmManager::new(),
                 maia_ir: MaiaIrManager::new(),
                 modalities: ModalityManager::new(),
                 sync_mesh: SyncMeshManager::new(),
@@ -1586,6 +1589,38 @@ fn domain_error_response(code: &str, message: impl Into<String>, ns: u64) -> Msg
     ])
 }
 
+
+fn mega_swarm_err_to_msg(err: MegaSwarmError, ns: u64) -> MsgValue {
+    let MegaSwarmError { code, message } = err;
+    domain_error_response(&code, message, ns)
+}
+
+fn parse_opt_u32_param(params: &[(MsgValue, MsgValue)], key: &str, default: u32) -> Result<u32, String> {
+    match map_get(params, key) {
+        None | Some(MsgValue::Nil) => Ok(default),
+        Some(value) => match as_u64(Some(value)) {
+            Some(n) if n <= u64::from(u32::MAX) => Ok(n as u32),
+            _ => Err(format!("'{key}' must be an unsigned 32-bit integer")),
+        },
+    }
+}
+
+fn parse_string_array_param(value: Option<&MsgValue>, key: &str) -> Result<Vec<String>, String> {
+    match value {
+        None | Some(MsgValue::Nil) => Ok(Vec::new()),
+        Some(MsgValue::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match as_str(Some(item)) {
+                    Some(text) => out.push(text.to_string()),
+                    None => return Err(format!("'{key}' must contain only strings")),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(format!("'{key}' must be an array of strings")),
+    }
+}
 fn creative_asset_msg(a: &creative_suite::MediaAsset) -> MsgValue {
     MsgValue::Map(vec![
         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
@@ -2769,6 +2804,8 @@ const MUTATING_RPC_AUDIT_ALLOWLIST: &[&str] = &[
     "creative_media_ingest", "creative_media_derive", "creative_project_create", "creative_project_save",
     "creative_project_apply", "creative_project_render", "creative_image_effect", "creative_audio_process",
     "cad_doc_create", "cad_doc_save", "cad_doc_apply", "cad_doc_export",
+    "mega_swarm_create", "mega_swarm_delegate", "mega_swarm_claim", "mega_swarm_complete",
+    "mega_swarm_cancel",
 ];
 
 /// Mutating/execution RPCs blocked whenever the workspace kill switch is armed.
@@ -2785,7 +2822,9 @@ const KILL_SWITCH_BLOCKED_METHODS: &[&str] = &[
     "surface_kill", "crud_create", "crud_update", "crud_rename", "crud_delete",
     "crud_restore", "cicd_load_spec", "cicd_run_start", "cicd_cancel", "cicd_kill",
     "cicd_rollback", "quorum_propose", "quorum_attest", "quorum_commit", "quorum_abort_committing",
-    "swarm_pipeline_run", "swarm_pipeline_cancel", "vcs_overlay_put", "vcs_overlay_merge_nway", "maia_ir_register_node",
+    "swarm_pipeline_run", "swarm_pipeline_cancel",
+    "mega_swarm_create", "mega_swarm_delegate", "mega_swarm_claim", "mega_swarm_complete", "mega_swarm_cancel",
+    "vcs_overlay_put", "vcs_overlay_merge_nway", "maia_ir_register_node",
     "maia_ir_register_edge", "modality_switch", "artifact_upsert", "artifact_delete", "artifact_review",
     "policy_matrix_set_override", "policy_matrix_remove_override", "scheduled_task_upsert", "scheduled_task_set_enabled", "compliance_evidence_pack",
     "oss_nls_execute", "oss_kinematic_rebalance", "oss_kinematic_adapt_firmware", "oss_target_register", "oss_target_remove",
@@ -16023,6 +16062,229 @@ fn dispatch_rpc_inner(
                 }
             }
         }
+        // =====================================================================
+        // Hierarchical Mega-Swarm delegation (Frontier Agent → recursive delegates)
+        // =====================================================================
+        "mega_swarm_create" => {
+            let (Some(agent_id), Some(goal)) = (
+                as_str(map_get(params, "agent_id")),
+                as_str(map_get(params, "goal")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'agent_id' or 'goal'", ns), ns);
+            };
+            let max_depth = match parse_opt_u32_param(params, "max_depth", 2) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(msg, ns), ns);
+                }
+            };
+            let max_workers = match parse_opt_u32_param(params, "max_workers", 32) {
+                Ok(v) => v,
+                Err(msg) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(msg, ns), ns);
+                }
+            };
+            match state.shared.mega_swarm.create_run(agent_id, goal, max_depth, max_workers) {
+                Ok(run) => {
+                    let root_json = run
+                        .tasks
+                        .get(&run.root_task_id)
+                        .map(|task| task.to_json_string())
+                        .unwrap_or_default();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("run_id".into()), MsgValue::Str(run.run_id.clone())),
+                        (MsgValue::Str("root_task_id".into()), MsgValue::Str(run.root_task_id.clone())),
+                        (MsgValue::Str("status".into()), MsgValue::Str(run.status().to_string())),
+                        (MsgValue::Str("run_json".into()), MsgValue::Str(run.to_json_string())),
+                        (MsgValue::Str("root_task_json".into()), MsgValue::Str(root_json)),
+                    ])
+                }
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (mega_swarm_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "mega_swarm_delegate" => {
+            let (Some(run_id), Some(parent_task_id), Some(role), Some(mission)) = (
+                as_str(map_get(params, "run_id")),
+                as_str(map_get(params, "parent_task_id")),
+                as_str(map_get(params, "role")),
+                as_str(map_get(params, "mission")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    err_response("missing 'run_id', 'parent_task_id', 'role' or 'mission'", ns),
+                    ns,
+                );
+            };
+            let file_scope = match parse_string_array_param(map_get(params, "file_scope"), "file_scope") {
+                Ok(v) => v,
+                Err(msg) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(msg, ns), ns);
+                }
+            };
+            let depends_on = match parse_string_array_param(map_get(params, "depends_on"), "depends_on") {
+                Ok(v) => v,
+                Err(msg) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response(msg, ns), ns);
+                }
+            };
+            match state.shared.mega_swarm.delegate_task(
+                run_id,
+                parent_task_id,
+                role,
+                mission,
+                file_scope,
+                depends_on,
+            ) {
+                Ok(task) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("run_id".into()), MsgValue::Str(run_id.to_string())),
+                    (MsgValue::Str("task_id".into()), MsgValue::Str(task.task_id.clone())),
+                    (MsgValue::Str("task_json".into()), MsgValue::Str(task.to_json_string())),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (mega_swarm_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "mega_swarm_claim" => {
+            let Some(agent_id) = as_str(map_get(params, "agent_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'agent_id'", ns), ns);
+            };
+            let run_filter = match map_get(params, "run_id") {
+                None | Some(MsgValue::Nil) => None,
+                Some(MsgValue::Str(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("'run_id' must be a string", ns), ns);
+                }
+            };
+            match state.shared.mega_swarm.claim_next(agent_id, run_filter) {
+                Ok(Some(task)) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("claimed".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("task_id".into()), MsgValue::Str(task.task_id.clone())),
+                    (MsgValue::Str("task_json".into()), MsgValue::Str(task.to_json_string())),
+                ]),
+                Ok(None) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("claimed".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("task_id".into()), MsgValue::Nil),
+                    (MsgValue::Str("task_json".into()), MsgValue::Nil),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (mega_swarm_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "mega_swarm_complete" => {
+            let (Some(task_id), Some(agent_id), Some(summary)) = (
+                as_str(map_get(params, "task_id")),
+                as_str(map_get(params, "agent_id")),
+                as_str(map_get(params, "summary")),
+            ) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'task_id', 'agent_id' or 'summary'", ns), ns);
+            };
+            let success = match map_get(params, "success") {
+                Some(MsgValue::Bool(v)) => *v,
+                _ => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("missing boolean 'success'", ns), ns);
+                }
+            };
+            match state.shared.mega_swarm.complete_task(task_id, agent_id, success, summary) {
+                Ok(task) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("task_id".into()), MsgValue::Str(task.task_id.clone())),
+                    (MsgValue::Str("task_json".into()), MsgValue::Str(task.to_json_string())),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (mega_swarm_err_to_msg(e, ns), ns);
+                }
+            }
+        }
+        "mega_swarm_status" => {
+            match map_get(params, "run_id") {
+                Some(MsgValue::Str(run_id)) if !run_id.trim().is_empty() => {
+                    match state.shared.mega_swarm.get_run(run_id) {
+                        Ok(run) => MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                            (MsgValue::Str("run_id".into()), MsgValue::Str(run.run_id.clone())),
+                            (MsgValue::Str("status".into()), MsgValue::Str(run.status().to_string())),
+                            (MsgValue::Str("run_json".into()), MsgValue::Str(run.to_json_string())),
+                        ]),
+                        Err(e) => {
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            return (mega_swarm_err_to_msg(e, ns), ns);
+                        }
+                    }
+                }
+                None | Some(MsgValue::Nil) | Some(MsgValue::Str(_)) => {
+                    let runs = state.shared.mega_swarm.list_runs();
+                    let count = runs.len();
+                    let runs_json = state.shared.mega_swarm.list_json_string();
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                        (MsgValue::Str("info".into()), MsgValue::Str("run_id omitted; returning all runs".into())),
+                        (MsgValue::Str("count".into()), MsgValue::Uint(count as u64)),
+                        (MsgValue::Str("runs_json".into()), MsgValue::Str(runs_json)),
+                    ])
+                }
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("'run_id' must be a string", ns), ns);
+                }
+            }
+        }
+        "mega_swarm_list" => {
+            let runs = state.shared.mega_swarm.list_runs();
+            let count = runs.len();
+            let runs_json = state.shared.mega_swarm.list_json_string();
+            MsgValue::Map(vec![
+                (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                (MsgValue::Str("count".into()), MsgValue::Uint(count as u64)),
+                (MsgValue::Str("runs_json".into()), MsgValue::Str(runs_json)),
+            ])
+        }
+        "mega_swarm_cancel" => {
+            let Some(run_id) = as_str(map_get(params, "run_id")) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (err_response("missing 'run_id'", ns), ns);
+            };
+            let reason = match map_get(params, "reason") {
+                None | Some(MsgValue::Nil) => "cancelled",
+                Some(MsgValue::Str(s)) => s.as_str(),
+                Some(_) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (err_response("'reason' must be a string", ns), ns);
+                }
+            };
+            match state.shared.mega_swarm.cancel_run(run_id, reason) {
+                Ok(run) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("run_id".into()), MsgValue::Str(run.run_id.clone())),
+                    (MsgValue::Str("status".into()), MsgValue::Str(run.status().to_string())),
+                    (MsgValue::Str("run_json".into()), MsgValue::Str(run.to_json_string())),
+                ]),
+                Err(e) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (mega_swarm_err_to_msg(e, ns), ns);
+                }
+            }
+        }
         "cad_status" => {
             let Some(ws) = as_str(map_get(params, "workspace_root")) else {
                 let ns = t0.elapsed().as_nanos() as u64;
@@ -17711,6 +17973,13 @@ fn classify_rpc_lane(req: &MsgValue) -> RpcLane {
                 | "swarm_pipeline_status"
                 | "swarm_pipeline_list"
                 | "swarm_pipeline_cancel"
+                | "mega_swarm_create"
+                | "mega_swarm_delegate"
+                | "mega_swarm_claim"
+                | "mega_swarm_complete"
+                | "mega_swarm_status"
+                | "mega_swarm_list"
+                | "mega_swarm_cancel"
         )
     {
         RpcLane::FastControl
