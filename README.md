@@ -264,8 +264,9 @@ daemon (`lib.rs` declares them all).
   ingest, timeline projects, edits, renders, audio/image processing and
   sealed render receipts), `cad_core.rs` (authenticated CAD documents,
   8 primitives, extrude/revolve sketches, CSG booleans, transforms,
-  duplicate/mirror/pattern operations, mesh import/export, measurement and
-  mesh hashing), `compliance.rs` (compliance status/evidence-pack state),
+  duplicate/mirror/pattern operations, format-agnostic mesh import including
+  SketchUp SKP via the pure-Rust `openskp` parser with millimetre
+  normalization, mesh export, measurement and mesh hashing), `compliance.rs` (compliance status/evidence-pack state),
   `frontier_crypto_policy.rs` (CNSA 2.0 / CSfC suite policy, CBOM,
   negotiation), `frontier_mils_policy.rs` (lattice MAC, IEC 62443, ARINC
   653, covert barriers, data diodes, RTB), `frontier_ddil_maia.rs` (BPv7
@@ -328,11 +329,19 @@ daemon (`lib.rs` declares them all).
   (translate / rotate / scale); duplicate; mirror X/Y/Z (in-place or copy);
   linear patterns (2–128 instances with per-step translation); body rename,
   recolor, and delete (`rename_body`, `set_body_color`, `delete_body`).
-- **Exchange coverage:** native import of OBJ, STL, PLY, plus OFF,
-  glTF/GLB, FBX, DAE, 3DS, X, and BLEND through the Assimp fallback; native
-  export of STL (ASCII and compact binary `stlb`), OBJ, PLY, OFF, and
-  glTF 2.0 (embedded base64 buffer with per-body `COLOR_0` vertex colors),
-  with all-bodies or selected-body export.
+- **Exchange coverage:** one format-agnostic import path for files or
+  asset directories (a SketchUp OBJ export folder with its MTL and textures
+  resolves to its single mesh): native import of OBJ, STL, PLY, plus SKP
+  (pure-Rust `openskp`), OFF, glTF/GLB, FBX, DAE, 3DS, X, and BLEND through
+  the Assimp fallback; source units are normalized to millimetres (an
+  explicit `source_units` wins, SketchUp OBJ headers are honored, SKP is
+  metres converted to mm and rotated from glTF Y-up to SketchUp Z-up);
+  native export of STL (ASCII and compact binary `stlb`), OBJ, PLY, OFF,
+  and glTF 2.0 (embedded base64 buffer with per-body `COLOR_0` vertex
+  colors), with all-bodies or selected-body export.
+- **Drag and drop:** files or folders dropped on the main window or the CAD
+  Studio import directly - mesh formats and mesh asset directories into the
+  active CAD document, everything else into the editor viewport.
 - **Efficiency & world envelope:** up to 512 bodies, 200,000 triangles,
   300,000 vertices, 2 MB document manifests, and 128-instance patterns per
   document; exports merge selected bodies in one linear pass; CAD Studio

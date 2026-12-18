@@ -7,7 +7,10 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDir>
+#include <QDirIterator>
 #include <QDoubleSpinBox>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -23,6 +26,7 @@
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMimeData>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
@@ -32,6 +36,7 @@
 #include <QStyle>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <atomic>
@@ -198,15 +203,80 @@ WrightCadPanel::WrightCadPanel(wright::ipc::WrightKernelClient* client, QWidget*
 {
     setObjectName(QStringLiteral("WrightCadPanel"));
     setAttribute(Qt::WA_StyledBackground, true);
+    setAcceptDrops(true);
     buildUi();
     applyPanelStyle();
     resetWorkspaceState();
 }
 
+bool WrightCadPanel::isMeshImportPath(const QString& path)
+{
+    static const QStringList kMeshExtensions = {
+        QStringLiteral("obj"),   QStringLiteral("stl"),  QStringLiteral("ply"),
+        QStringLiteral("off"),   QStringLiteral("gltf"), QStringLiteral("glb"),
+        QStringLiteral("fbx"),   QStringLiteral("dae"),  QStringLiteral("3ds"),
+        QStringLiteral("x"),     QStringLiteral("blend"), QStringLiteral("skp"),
+    };
+    const QFileInfo info(path);
+    if (info.isDir()) {
+        // The kernel resolves a directory to its single supported mesh file.
+        int matches = 0;
+        int seen = 0;
+        QDirIterator it(info.absoluteFilePath(), QDir::Files | QDir::NoSymLinks);
+        while (it.hasNext() && seen < 4096) {
+            const QString entry = it.next();
+            ++seen;
+            if (kMeshExtensions.contains(QFileInfo(entry).suffix().toLower())) ++matches;
+        }
+        return matches == 1;
+    }
+    return kMeshExtensions.contains(info.suffix().toLower());
+}
+
+void WrightCadPanel::importMeshFromPath(const QString& path)
+{
+    if (path.isEmpty()) return;
+    if (importPathEdit_) importPathEdit_->setText(path);
+    importMesh();
+}
+
+void WrightCadPanel::dragEnterEvent(QDragEnterEvent* event)
+{
+    const QMimeData* mime = event->mimeData();
+    if (!mime || !mime->hasUrls()) {
+        event->ignore();
+        return;
+    }
+    for (const QUrl& url : mime->urls()) {
+        if (url.isLocalFile() && isMeshImportPath(url.toLocalFile())) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
+    event->ignore();
+}
+
+void WrightCadPanel::dropEvent(QDropEvent* event)
+{
+    QStringList paths;
+    if (event->mimeData()) {
+        for (const QUrl& url : event->mimeData()->urls()) {
+            if (!url.isLocalFile()) continue;
+            const QString path = url.toLocalFile();
+            if (isMeshImportPath(path)) paths << path;
+        }
+    }
+    if (paths.isEmpty()) {
+        event->ignore();
+        return;
+    }
+    event->acceptProposedAction();
+    for (const QString& path : paths) importMeshFromPath(path);
+}
+
 void WrightCadPanel::setClient(wright::ipc::WrightKernelClient* client)
 {
-    client_ = client;
-    if (!workspaceRoot_.isEmpty() && client_) refresh();
+    client_ = client;    if (!workspaceRoot_.isEmpty() && client_) refresh();
 }
 
 void WrightCadPanel::setWorkspaceRoot(const QString& root)

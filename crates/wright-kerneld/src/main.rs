@@ -27780,6 +27780,124 @@ print("H4_ALL_CHECKS_PASSED")
         stop.store(true, Ordering::SeqCst);
         handle.join().expect("server join");
     }
+
+    #[test]
+    fn test_p4_real_skp_and_obj_directory_import_end_to_end() {
+        let skp_sample = std::env::var("WRIGHT_SKP_SAMPLE").ok();
+        let obj_sample = std::env::var("WRIGHT_OBJ_SAMPLE").ok();
+        if skp_sample.is_none() && obj_sample.is_none() {
+            return;
+        }
+        let sb = H21Sandbox::new("p4_real_import");
+        let (sock, shared, stop, handle) = spawn_h21_server(&sb, "p4_real_import");
+        let ws_str = sb.root.to_string_lossy().into_owned();
+        let tok = shared.rbac.bootstrap_operator_token();
+        let mut client = UnixStream::connect(&sock).expect("connect kernel");
+        let call = |cli: &mut UnixStream, mut fields: Vec<(MsgValue, MsgValue)>| -> MsgValue {
+            fields.push((
+                MsgValue::Str("session_token".into()),
+                MsgValue::Str(tok.clone()),
+            ));
+            let MsgValue::Map(m) = rpc_call(cli, &MsgValue::Map(fields)) else {
+                panic!("expected map RPC response");
+            };
+            MsgValue::Map(m)
+        };
+        let created = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("cad_doc_create".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("name".into()), MsgValue::Str("Real Import".into())),
+            ],
+        );
+        let MsgValue::Map(cm) = created else { panic!("create map") };
+        assert_eq!(map_get(&cm, "ok"), Some(&MsgValue::Bool(true)), "{cm:?}");
+        let doc_id = as_str(map_get(&cm, "doc_id")).expect("doc_id").to_string();
+
+        let import = |cli: &mut UnixStream, path: &str, name: &str| -> MsgValue {
+            let op = format!(
+                r#"{{"op":"import_mesh","source_path":{},"name":{}}}"#,
+                serde_like_str(path),
+                serde_like_str(name)
+            );
+            call(
+                cli,
+                vec![
+                    (MsgValue::Str("method".into()), MsgValue::Str("cad_doc_apply".into())),
+                    (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                    (MsgValue::Str("doc_id".into()), MsgValue::Str(doc_id.clone())),
+                    (MsgValue::Str("op_json".into()), MsgValue::Str(op)),
+                ],
+            )
+        };
+
+        if let Some(path) = skp_sample {
+            let resp = import(&mut client, &path, "ShipSkp");
+            let MsgValue::Map(im) = resp else { panic!("skp import map") };
+            assert_eq!(map_get(&im, "ok"), Some(&MsgValue::Bool(true)), "{im:?}");
+            println!("REAL_IMPORT skp ok path={path}");
+        }
+        if let Some(path) = obj_sample {
+            let resp = import(&mut client, &path, "ShipObjDir");
+            let MsgValue::Map(im) = resp else { panic!("obj dir import map") };
+            assert_eq!(map_get(&im, "ok"), Some(&MsgValue::Bool(true)), "{im:?}");
+            println!("REAL_IMPORT obj_dir ok path={path}");
+        }
+
+        let measured = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("cad_doc_measure".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("doc_id".into()), MsgValue::Str(doc_id.clone())),
+            ],
+        );
+        let MsgValue::Map(mm) = measured else { panic!("measure map") };
+        assert_eq!(map_get(&mm, "ok"), Some(&MsgValue::Bool(true)), "{mm:?}");
+        let mjson = as_str(map_get(&mm, "measurements_json")).expect("measurements_json");
+        println!("REAL_MEASURE {mjson}");
+        assert!(mjson.contains("\"body_count\""), "{mjson}");
+
+        let exported = call(
+            &mut client,
+            vec![
+                (MsgValue::Str("method".into()), MsgValue::Str("cad_doc_export".into())),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws_str.clone())),
+                (MsgValue::Str("doc_id".into()), MsgValue::Str(doc_id.clone())),
+                (MsgValue::Str("format".into()), MsgValue::Str("obj".into())),
+                (MsgValue::Str("output_name".into()), MsgValue::Str("real-import.obj".into())),
+            ],
+        );
+        let MsgValue::Map(em) = exported else { panic!("export map") };
+        assert_eq!(map_get(&em, "ok"), Some(&MsgValue::Bool(true)), "{em:?}");
+        let out = as_str(map_get(&em, "output_path")).expect("output_path");
+        let md = fs::metadata(out).expect("exported file exists");
+        println!("REAL_EXPORT {out} bytes={}", md.len());
+        assert!(md.len() > 0);
+
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("server join");
+    }
+
+    fn serde_like_str(value: &str) -> String {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('"');
+        for ch in value.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
 }
 
 impl SharedKernelContext {

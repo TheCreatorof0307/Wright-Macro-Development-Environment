@@ -2456,7 +2456,130 @@ fn parse_ply_ascii(raw: &[u8]) -> Result<CadMesh, CadError> {
     Ok(mesh)
 }
 
-fn import_mesh_file(root: &Path, source_path: &Path) -> Result<CadMesh, CadError> {
+fn unit_scale_to_mm(unit: &str) -> Result<f64, CadError> {
+    match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => Ok(1.0),
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => Ok(10.0),
+        "m" | "meter" | "meters" | "metre" | "metres" => Ok(1000.0),
+        "in" | "inch" | "inches" => Ok(25.4),
+        "ft" | "foot" | "feet" => Ok(304.8),
+        "yd" | "yard" | "yards" => Ok(914.4),
+        other => Err(CadError::new(
+            "INVALID_ARGUMENT",
+            format!("unsupported source_units `{other}` (expected mm|cm|m|inches|feet|yards)"),
+        )),
+    }
+}
+
+/// SketchUp's OBJ exporter declares units in a header comment, for example
+/// `# File units = inches`. Only an explicit declaration is honored; absent
+/// one, callers must pass `source_units` (default millimetres).
+fn detect_obj_units(text: &str) -> Option<&'static str> {
+    for line in text.lines().take(64) {
+        let lower = line.to_ascii_lowercase();
+        let Some(rest) = lower.trim_start_matches('#').trim().strip_prefix("file units =") else {
+            continue;
+        };
+        let declared = rest.trim();
+        return match declared {
+            "inches" | "inch" => Some("inches"),
+            "feet" | "foot" => Some("feet"),
+            "yards" | "yard" => Some("yards"),
+            "millimeters" | "millimetres" | "mm" => Some("mm"),
+            "centimeters" | "centimetres" | "cm" => Some("cm"),
+            "meters" | "metres" | "m" => Some("m"),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn scale_mesh_vertices(mesh: &mut CadMesh, scale: f64) {
+    if scale == 1.0 {
+        return;
+    }
+    for v in &mut mesh.vertices {
+        v[0] *= scale;
+        v[1] *= scale;
+        v[2] *= scale;
+    }
+}
+
+/// Every mesh extension the CAD importer understands, shared by directory
+/// resolution and status reporting.
+const MESH_IMPORT_EXTENSIONS: &[&str] = &[
+    "obj", "stl", "ply", "off", "gltf", "glb", "fbx", "dae", "3ds", "x", "blend", "skp",
+];
+
+/// Resolves a directory-shaped import (for example a SketchUp OBJ export with
+/// its MTL and texture folder) to its single supported mesh file.
+fn resolve_import_source(source_path: &Path) -> Result<PathBuf, CadError> {
+    let md = fs::symlink_metadata(source_path)
+        .map_err(|e| CadError::new("INVALID_ARGUMENT", format!("stat import source: {e}")))?;
+    if md.file_type().is_symlink() {
+        return Err(CadError::new("INVALID_ARGUMENT", "symlink import sources are rejected"));
+    }
+    if !md.is_dir() {
+        return Ok(source_path.to_path_buf());
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let entries = fs::read_dir(source_path)
+        .map_err(|e| CadError::new("INVALID_ARGUMENT", format!("read import directory: {e}")))?;
+    for (i, entry) in entries.enumerate() {
+        if i >= 4096 {
+            return Err(CadError::new(
+                "LIMIT_EXCEEDED",
+                "import directory has too many entries",
+            ));
+        }
+        let entry = entry.map_err(|e| CadError::new("INVALID_ARGUMENT", format!("read dir entry: {e}")))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| CadError::new("INVALID_ARGUMENT", format!("stat dir entry: {e}")))?;
+        let path = entry.path();
+        let supported = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| {
+                let lower = e.to_ascii_lowercase();
+                MESH_IMPORT_EXTENSIONS.contains(&lower.as_str())
+            })
+            .unwrap_or(false);
+        if supported && ft.is_file() {
+            candidates.push(path);
+        }
+    }
+    match candidates.len() {
+        1 => Ok(candidates.pop().expect("one candidate")),
+        0 => Err(CadError::new(
+            "INVALID_ARGUMENT",
+            "import directory contains no supported mesh file",
+        )),
+        n => {
+            candidates.sort();
+            let sample: Vec<String> = candidates
+                .iter()
+                .take(5)
+                .map(|c| c.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                .collect();
+            Err(CadError::new(
+                "INVALID_ARGUMENT",
+                format!(
+                    "import directory is ambiguous: {n} supported mesh files ({}); pass the file explicitly",
+                    sample.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+fn import_mesh_file(
+    root: &Path,
+    source_path: &Path,
+    source_units: Option<&str>,
+) -> Result<CadMesh, CadError> {
+    let source_path = resolve_import_source(source_path)?;
+    let source_path = source_path.as_path();
     let text = source_path.to_string_lossy();
     if text.to_ascii_lowercase().contains("/.wright")
         || text.to_ascii_lowercase().contains("credential")
@@ -2485,23 +2608,44 @@ fn import_mesh_file(root: &Path, source_path: &Path) -> Result<CadMesh, CadError
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    match ext.as_str() {
+    let (mut mesh, native_units) = match ext.as_str() {
         "obj" => {
             let raw = read_bounded_private_file(&src, 128 * 1024 * 1024)
                 .map_err(|e| CadError::new("INVALID_ARGUMENT", e.message))?;
             let text = std::str::from_utf8(&raw)
                 .map_err(|_| CadError::new("INVALID_ARGUMENT", "OBJ must be UTF-8"))?;
-            parse_obj_mesh(text)
+            let units = detect_obj_units(text).unwrap_or("mm");
+            (parse_obj_mesh(text)?, units)
         }
         "stl" => {
             let raw = read_bounded_private_file(&src, 128 * 1024 * 1024)
                 .map_err(|e| CadError::new("INVALID_ARGUMENT", e.message))?;
-            parse_stl_mesh(&raw)
+            (parse_stl_mesh(&raw)?, "mm")
         }
         "ply" => {
             let raw = read_bounded_private_file(&src, 128 * 1024 * 1024)
                 .map_err(|e| CadError::new("INVALID_ARGUMENT", e.message))?;
-            parse_ply_ascii(&raw)
+            (parse_ply_ascii(&raw)?, "mm")
+        }
+        "skp" => {
+            // SketchUp models are read by the pure-Rust `openskp` parser and
+            // baked into a world-space scene, then handed to the validated OBJ
+            // importer. The scene is metres in glTF's Y-up frame; rotate to
+            // SketchUp's native Z-up frame here and let the shared unit step
+            // below convert metres to millimetres.
+            let file = openskp::SkpFile::open(&src).map_err(|e| {
+                CadError::new("INVALID_ARGUMENT", format!("SketchUp open failed: {e}"))
+            })?;
+            let options = openskp::ParseOptions::default();
+            let scene = file.build_scene(&options).map_err(|e| {
+                CadError::new("INVALID_ARGUMENT", format!("SketchUp parse failed: {e}"))
+            })?;
+            let obj_text = openskp::to_obj(&scene, "");
+            let mut mesh = parse_obj_mesh(&obj_text)?;
+            for v in &mut mesh.vertices {
+                *v = [v[0], -v[2], v[1]];
+            }
+            (mesh, "m")
         }
         "gltf" | "glb" | "fbx" | "dae" | "3ds" | "x" | "blend" | "off" => {
             let tmp_dir = cad_dir(root, Some("meshes"))?;
@@ -2535,13 +2679,18 @@ fn import_mesh_file(root: &Path, source_path: &Path) -> Result<CadMesh, CadError
             let raw = raw.map_err(|e| CadError::new("INVALID_ARGUMENT", e.message))?;
             let text = std::str::from_utf8(&raw)
                 .map_err(|_| CadError::new("INVALID_ARGUMENT", "assimp OBJ output not UTF-8"))?;
-            parse_obj_mesh(text)
+            (parse_obj_mesh(text)?, "mm")
         }
-        _ => Err(CadError::new(
-            "INVALID_ARGUMENT",
-            format!("unsupported CAD import extension `.{ext}`"),
-        )),
-    }
+        _ => {
+            return Err(CadError::new(
+                "INVALID_ARGUMENT",
+                format!("unsupported CAD import extension `.{ext}`"),
+            ))
+        }
+    };
+    let units = source_units.unwrap_or(native_units);
+    scale_mesh_vertices(&mut mesh, unit_scale_to_mm(units)?);
+    Ok(mesh)
 }
 
 fn manta_world_bridge_path() -> PathBuf {
@@ -2800,7 +2949,7 @@ pub fn apply_cad_op(
         }
         "import_mesh" => {
             for (k, _) in fields {
-                if !["op", "source_path", "name", "color"].contains(&k.as_str()) {
+                if !["op", "source_path", "name", "color", "source_units"].contains(&k.as_str()) {
                     return Err(CadError::new("INVALID_ARGUMENT", format!("cad_op: unknown field `{k}`")));
                 }
             }
@@ -2813,7 +2962,18 @@ pub fn apply_cad_op(
                     Json::Str(s) => Some(s.as_str()),
                     _ => None,
                 });
-            let mesh = import_mesh_file(&root, Path::new(source_path))?;
+            let source_units = fields
+                .iter()
+                .find(|(k, _)| k == "source_units")
+                .map(|(_, v)| match v {
+                    Json::Str(s) => Ok(s.as_str()),
+                    _ => Err(CadError::new(
+                        "INVALID_ARGUMENT",
+                        "cad_op.source_units must be a string",
+                    )),
+                })
+                .transpose()?;
+            let mesh = import_mesh_file(&root, Path::new(source_path), source_units)?;
             append_body_with_mesh(&root, &mut doc, name, color, &mesh)?;
         }
         "transform_body" => {
@@ -3924,6 +4084,7 @@ pub fn cad_status(workspace_root: &Path) -> Result<CadStatus, CadError> {
             "3ds".into(),
             "x".into(),
             "blend".into(),
+            "skp".into(),
         ],
         primitives: vec![
             "box".into(),
@@ -4312,6 +4473,52 @@ mod tests {
         let err = export_cad_document(&root, "cad-missing", None, "obj", None)
             .expect_err("missing doc");
         assert_eq!(err.code, "NOT_FOUND");
+    }
+
+    #[test]
+    fn skp_import_rejects_invalid_files_and_imports_external_sample_when_configured() {
+        let root = scratch();
+        let bad = root.join("bad.skp");
+        fs::write(&bad, b"not a sketchup model").expect("write bogus skp");
+        let err = import_mesh_file(&root, &bad, None).expect_err("bogus skp must fail");
+        assert_eq!(err.code, "INVALID_ARGUMENT", "{err}");
+
+        // Opt-in real-world check: WRIGHT_SKP_SAMPLE=/path/to/model.skp cargo test ...
+        let Ok(sample) = std::env::var("WRIGHT_SKP_SAMPLE") else {
+            return;
+        };
+        let sample = PathBuf::from(sample);
+        if !sample.is_file() {
+            return;
+        }
+        let mesh = import_mesh_file(&root, &sample, None).expect("import external skp sample");
+        assert!(!mesh.vertices.is_empty(), "skp sample produced no vertices");
+        assert!(!mesh.triangles.is_empty(), "skp sample produced no triangles");
+    }
+
+    #[test]
+    fn directory_and_unit_aware_import_scales_to_mm() {
+        let root = scratch();
+        let dir = root.join("export_dir");
+        fs::create_dir_all(&dir).expect("mkdir export dir");
+        let obj = dir.join("part.obj");
+        fs::write(
+            &obj,
+            b"v 0 0 0\nv 10 0 0\nv 0 10 0\nf 1 2 3\n# File units = inches\n",
+        )
+        .expect("write obj");
+        let mesh = import_mesh_file(&root, &dir, None).expect("directory import");
+        assert!(
+            approx(mesh.bounds().unwrap().size()[0], 254.0, 1e-9),
+            "inches must scale to mm: {}",
+            mesh.bounds().unwrap().size()[0]
+        );
+        let mesh_mm = import_mesh_file(&root, &obj, Some("mm")).expect("explicit mm");
+        assert!(approx(mesh_mm.bounds().unwrap().size()[0], 10.0, 1e-9));
+        assert!(import_mesh_file(&root, &obj, Some("furlongs")).is_err());
+        fs::write(dir.join("second.stl"), b"solid x\nendsolid x\n").expect("write stl");
+        let err = import_mesh_file(&root, &dir, None).expect_err("ambiguous dir");
+        assert_eq!(err.code, "INVALID_ARGUMENT", "{err}");
     }
 
     #[test]

@@ -85,6 +85,14 @@ public:
     void setClient(wright::ipc::WrightKernelClient* client);
     void setWorkspaceRoot(const QString& root);
 
+    /// True when `path` is something the CAD importer accepts: a supported
+    /// mesh file, or a directory containing exactly one supported mesh file
+    /// (the kernel resolves directories).
+    [[nodiscard]] static bool isMeshImportPath(const QString& path);
+    /// Import `path` into the active CAD document. The path is kept in the
+    /// import field when no document is ready yet.
+    void importMeshFromPath(const QString& path);
+
     [[nodiscard]] QString statusText() const { return statusText_; }
     [[nodiscard]] bool isBusy() const { return pendingCount_ > 0; }
     [[nodiscard]] QString docId() const { return docId_; }
@@ -98,6 +106,10 @@ public:
 
 signals:
     void statusMessage(const QString& message, bool isError);
+
+protected:
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
 
 public slots:
     void refresh();

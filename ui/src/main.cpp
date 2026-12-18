@@ -20,6 +20,10 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QMimeData>
+#include <QUrl>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -3003,6 +3007,7 @@ WrightMainWindow::WrightMainWindow(
     windowId_ = QStringLiteral("win_%1").arg(sWindowSeq.fetch_add(1, std::memory_order_relaxed));
     setWindowTitle(QStringLiteral("Wright MDE v4.1.0"));
     setWindowFlag(Qt::FramelessWindowHint, true);
+    setAcceptDrops(true);
     qApp->installEventFilter(this);
     setWindowIcon(icons::loadBrandIcon());
     if (const QScreen* screen = QGuiApplication::primaryScreen()) {
@@ -7554,6 +7559,69 @@ void WrightMainWindow::showCreativeWindow() {
     creativeDialog_->show();
     creativeDialog_->raise();
     creativeDialog_->activateWindow();
+}
+
+void WrightMainWindow::dragEnterEvent(QDragEnterEvent* event)
+{
+    const QMimeData* mime = event->mimeData();
+    if (!mime || !mime->hasUrls()) {
+        event->ignore();
+        return;
+    }
+    for (const QUrl& url : mime->urls()) {
+        if (url.isLocalFile()) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
+    event->ignore();
+}
+
+void WrightMainWindow::dragMoveEvent(QDragMoveEvent* event)
+{
+    const QMimeData* mime = event->mimeData();
+    if (!mime || !mime->hasUrls()) {
+        event->ignore();
+        return;
+    }
+    for (const QUrl& url : mime->urls()) {
+        if (url.isLocalFile()) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
+    event->ignore();
+}
+
+void WrightMainWindow::dropEvent(QDropEvent* event)
+{
+    QStringList meshPaths;
+    QStringList filePaths;
+    if (event->mimeData()) {
+        for (const QUrl& url : event->mimeData()->urls()) {
+            if (!url.isLocalFile()) continue;
+            const QString path = url.toLocalFile();
+            if (wright::cad::WrightCadPanel::isMeshImportPath(path)) {
+                meshPaths << path;
+            } else if (!QFileInfo(path).isDir()) {
+                filePaths << path;
+            }
+        }
+    }
+    if (meshPaths.isEmpty() && filePaths.isEmpty()) {
+        event->ignore();
+        return;
+    }
+    event->acceptProposedAction();
+    if (!meshPaths.isEmpty()) {
+        showCadWindow();
+        if (cadPanel_) {
+            for (const QString& path : meshPaths) cadPanel_->importMeshFromPath(path);
+        }
+    }
+    for (const QString& path : filePaths) {
+        (void)openFileInViewport(path, false);
+    }
 }
 
 void WrightMainWindow::showCadWindow() {

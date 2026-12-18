@@ -13,5 +13,6 @@ path = "src/lib.rs"
 [dependencies]
 libc = "0.2"
 memmap2 = "0.9"
+openskp = "1.11"
 rusqlite = "0.31"
 sha2 = "0.10"
