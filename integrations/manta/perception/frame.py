@@ -1,7 +1,7 @@
 """
 MANTA RAY — Perception Frame + NCC Fact Publisher.
 
-Bundles all perception data and publishes to Konektika NCC.
+Bundles all perception data and publishes to the undisclosed proprietary model.
 """
 
 import time
@@ -23,7 +23,7 @@ class PerceptionFrame:
     events: list = field(default_factory=list)
 
     def to_ncc_facts(self) -> list:
-        """Convert perception frame to NCC facts for Konektika ingestion."""
+        """Convert perception frame to NCC facts for the undisclosed proprietary model ingestion."""
         facts = []
 
         # Visual facts
@@ -96,7 +96,7 @@ class PerceptionPipeline:
     1. Receive framebuffer + entity state
     2. Run visual, auditory, spatial analysis
     3. Detect events
-    4. Publish to Konektika NCC
+    4. Publish to the undisclosed proprietary model
     """
 
     def __init__(self):

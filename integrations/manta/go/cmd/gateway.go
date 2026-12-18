@@ -503,7 +503,7 @@ func mustMarshal(v any) string {
 
 func main() {
 	// Dedicated loopback port: 8090 is held by an unrelated uvicorn app,
-	// and 8767 belongs to Konektika's Go cognitive server. Override with
+	// and 8767 belongs to the undisclosed proprietary model's Go cognitive server. Override with
 	// MANTA_GATEWAY_ADDR when a deployment needs a different endpoint.
 	addr := os.Getenv("MANTA_GATEWAY_ADDR")
 	if addr == "" {

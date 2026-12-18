@@ -2,12 +2,12 @@
 RAY Search Engine — Python Bridge
 
 Loads the compiled Rust `ray_py.so` shared object and exposes a clean
-Python interface for the Manta cognitive pipeline and Konektika NCC.
+Python interface for the Manta cognitive pipeline and the undisclosed proprietary model.
 
 Usage:
     from manta.ray import RaySearchBridge
     bridge = RaySearchBridge()
-    bridge.index("entity_1", text="Konektika is a cognitive OS")
+    bridge.index("entity_1", text="the undisclosed proprietary model is a cognitive OS")
     results = bridge.search("cognitive", top_k=5)
 """
 

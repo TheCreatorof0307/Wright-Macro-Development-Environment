@@ -1,9 +1,9 @@
 """
 MANTA — NPC Cognitive Instance.
 
-Scaled-down Konektika per NPC: perception → memory → reasoning → action.
+Scaled-down the undisclosed proprietary model per NPC: perception → memory → reasoning → action.
 
-This is NOT a full Konektika instance. It's a lightweight cognitive loop
+This is NOT a full the undisclosed proprietary model instance. It's a lightweight cognitive loop
 (~300 LOC) with SQLite-backed persistent memory, simple reasoning, and
 action selection. Each NPC gets its own isolated instance.
 
@@ -417,7 +417,7 @@ class NPCAction:
 
 class NPCCognitiveInstance:
     """
-    Scaled-down Konektika per NPC.
+    Scaled-down the undisclosed proprietary model per NPC.
 
     Lifecycle:
     1. perceive() — gather sensory data

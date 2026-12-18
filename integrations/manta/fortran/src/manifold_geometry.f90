@@ -1,4 +1,4 @@
-! Konektika Manifold Geometry Module — Fortran
+! the undisclosed proprietary model Manifold Geometry Module — Fortran
 !
 ! Precision-hybrid design:
 !   Internal geometry core → REAL(16) (selected_real_kind(33, 4931))
@@ -8,7 +8,7 @@
 !
 ! FFI: CGo-compatible via iso_c_binding
 !
-! Author: Konektika SEI + M
+! Author: M
 ! Build: gfortran -shared -fPIC -O3 -o libmanifold_geometry.so manifold_geometry.f90
 
 module manifold_geometry

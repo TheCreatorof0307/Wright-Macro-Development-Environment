@@ -20,7 +20,7 @@ import sqlite3
 sys.path.insert(0, os.path.expanduser("~/.local/lib/python3.14/site-packages"))
 
 from manta.ecs.entity import World
-from manta.cognitive.feedback_loop import NCCFact, KonektikaCognitiveState, WorldModification, CognitiveWorldInjector
+from manta.cognitive.feedback_loop import NCCFact, ModelCognitiveState, WorldModification, CognitiveWorldInjector
 from manta.cognitive.mcp_client import MCPClient
 
 
@@ -39,7 +39,7 @@ def main():
         mcp = MCPClient()
         mcp_available = mcp.connect(timeout=10.0)
         if mcp_available:
-            print(f"[OK] MCP server is running: {mcp._server_info.get('serverInfo', {}).get('name', 'Konektika')}")
+            print(f"[OK] MCP server is running: {mcp._server_info.get('serverInfo', {}).get('name', 'the undisclosed proprietary model')}")
             mcp.close()
         else:
             print("[SKIP] MCP server not running — testing with SQLite fallback only")
@@ -50,7 +50,7 @@ def main():
         print("[INFO] Running in FALLBACK-ONLY mode. AC1 and AC5 will be verified against fallback path.")
 
     # Set up test database for fallback path
-    test_db = "/tmp/manta-p67-konektika.db"
+    test_db = "/tmp/manta-p67-model.db"
     if os.path.exists(test_db):
         os.remove(test_db)
 
@@ -215,7 +215,7 @@ def main():
     ]
     world_events = [{"type": "crystal_spawned"}]
 
-    cognitive = KonektikaCognitiveState(
+    cognitive = ModelCognitiveState(
         mood=0.6, curiosity=0.8, stress=0.1,
         social_engagement=0.7, moral_alignment=0.7,
     )
@@ -256,7 +256,7 @@ def main():
         world_events = [{"type": "tick_passed"}]
 
         progress = tick / 20.0
-        cognitive = KonektikaCognitiveState(
+        cognitive = ModelCognitiveState(
             mood=-0.3 + progress * 0.8,
             curiosity=0.5 + progress * 0.4,
             stress=0.8 - progress * 0.6,
@@ -269,7 +269,7 @@ def main():
         cumulative_facts += result["facts_published"]
         cumulative_spawned += result["entities_spawned"]
 
-    moods = [r["konektika_state"]["mood"] for r in cycle_results]
+    moods = [r["model_state"]["mood"] for r in cycle_results]
     mood_trend = moods[-1] - moods[0] if len(moods) >= 2 else 0
 
     assert cumulative_facts > 0, "AC7 FAILED: no facts in closed loop"
@@ -294,7 +294,7 @@ def main():
     bridge3.connect()
 
     world3 = World()
-    cognitive3 = KonektikaCognitiveState(mood=0.5, curiosity=0.5)
+    cognitive3 = ModelCognitiveState(mood=0.5, curiosity=0.5)
     bridge3.full_cycle(world3, tick=0, npc_actions=[], world_events=[],
                         cognitive=cognitive3)
 

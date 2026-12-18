@@ -5,9 +5,9 @@
  * - Entities → ASCII characters positioned in space
  * - Connections → lines between entities
  * - Spatial hash → adjacency visualization
- * - Output: ASCII perception map for Konektika cognitive pipeline
+ * - Output: ASCII perception map for the undisclosed proprietary model cognitive pipeline
  *
- * This matches how Konektika "sees" — not as pixels, but as
+ * This matches how the undisclosed proprietary model "sees" — not as pixels, but as
  * connected entities in a relational graph.
  */
 

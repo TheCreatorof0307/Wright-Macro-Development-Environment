@@ -1,7 +1,7 @@
 use manta_ray::{CognitiveQuery, Entity, RayEngine};
 
 fn main() {
-    println!("RAY Engine v1.0 - Konektika Sovereign Search");
+    println!("RAY Engine v1.0 - the undisclosed proprietary model Sovereign Search");
 
     let mut engine = RayEngine::new();
 

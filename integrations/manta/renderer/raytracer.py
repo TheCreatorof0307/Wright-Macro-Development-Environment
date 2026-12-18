@@ -2,7 +2,7 @@
 MANTA RAY — CPU Ray Tracer.
 
 Simple CPU ray tracer for 3D perception training.
-Not for pretty pictures — for Konektika to learn spatial relationships,
+Not for pretty pictures — for the undisclosed proprietary model to learn spatial relationships,
 depth perception, occlusion, and material properties.
 """
 
@@ -155,7 +155,7 @@ class Light:
 class RayTracer:
     """
     CPU ray tracer for perceptual training.
-    Not photorealistic — designed to give Konektika spatial understanding.
+    Not photorealistic — designed to give the undisclosed proprietary model spatial understanding.
     """
 
     def __init__(self, width: int = 160, height: int = 120,

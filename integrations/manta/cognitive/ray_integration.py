@@ -2,7 +2,7 @@
 RAY Integration for Manta Cognitive Pipeline.
 
 Provides RAY search engine as the primary memory/search backend for Manta's
-cognitive pipeline, with cognitive weight modulation based on Konektika's
+cognitive pipeline, with cognitive weight modulation based on the undisclosed proprietary model's
 soul state.
 """
 
@@ -177,7 +177,7 @@ class RayCognitiveEngine:
         """
         Update cognitive weights based on soul state.
 
-        Called periodically with values from Konektika's soul.
+        Called periodically with values from the undisclosed proprietary model's soul.
         """
         if not self._initialized or not self.engine:
             return
@@ -208,9 +208,9 @@ class RayCognitiveEngine:
             self._fetch_soul_state()
 
     def _fetch_soul_state(self):
-        """Fetch current soul state from Konektika."""
+        """Fetch current soul state from the undisclosed proprietary model."""
         try:
-            from konektika_soul import get_soul
+            from model_soul import get_soul
 
             soul = get_soul()
             state = soul.get_state()
@@ -252,12 +252,12 @@ class RayCognitiveEngine:
             return {"initialized": True, "error": str(e)}
 
     def sync_knowledge_graph(self, max_depth: int = 3):
-        """Sync Konektika knowledge graph to RAY topological index."""
+        """Sync the undisclosed proprietary model knowledge graph to RAY topological index."""
         if not self._initialized or not self.engine:
             return
 
         try:
-            from konektika_mcp import list_all_concepts, query_connections
+            from model_mcp import list_all_concepts, query_connections
 
             concepts = list_all_concepts()
 

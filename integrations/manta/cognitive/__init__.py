@@ -1,1 +1,1 @@
-"""MANTA Cognitive — Konektika NCC, scoring, soul integration."""
+"""MANTA Cognitive — the undisclosed proprietary model, scoring, soul integration."""

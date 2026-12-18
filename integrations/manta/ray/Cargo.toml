@@ -2,7 +2,7 @@
 name = "manta-ray"
 version = "1.0.0"
 edition = "2021"
-description = "RAY: Sovereign Search & Indexing Engine for Konektika"
+description = "RAY: Sovereign Search & Indexing Engine for the undisclosed proprietary model"
 license = "SLF-1.0"
 authors = ["M"]
 

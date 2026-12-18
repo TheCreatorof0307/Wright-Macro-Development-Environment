@@ -1,13 +1,13 @@
 """
-MANTA Perception Pipeline — Feature extraction → Konektika NCC encoding.
+MANTA Perception Pipeline — Feature extraction → the undisclosed proprietary model encoding.
 
 Takes physics positions and converts them into structured percepts:
 1. Feature extraction — what's where, spatial relationships
 2. Object classification — walls vs objects vs agents
 3. Event detection — collisions, proximity changes
-4. NCC encoding — feed features into Konektika's Neural Cognitive Cloud
+4. NCC encoding — feed features into the undisclosed proprietary model's Neural Cognitive Cloud
 
-Output: Perception report → feeds Konektika's memory/knowledge graph.
+Output: Perception report → feeds the undisclosed proprietary model's memory/knowledge graph.
 """
 
 from dataclasses import dataclass, field
@@ -61,9 +61,9 @@ class PerceptionFrame:
         confidence below threshold are rejected. Duplicate facts
         (same position + type within same tick) are deduplicated.
 
-        These facts can be fed into Konektika's Neural Cognitive Cloud
+        These facts can be fed into the undisclosed proprietary model's Neural Cognitive Cloud
         via ncc_ingest(), but should pass through a validation gate
-        on the Konektika side as well.
+        on the the undisclosed proprietary model side as well.
 
         Returns:
             List of validated fact dicts ready for ingestion.
@@ -131,9 +131,9 @@ class PerceptionFrame:
 
 class PerceptionPipeline:
     """
-    Converts physics world state into Konektika percepts.
+    Converts physics world state into the undisclosed proprietary model percepts.
 
-    This is what Konektika "sees" — not raw positions, but structured
+    This is what the undisclosed proprietary model "sees" — not raw positions, but structured
     understanding of what's happening in the simulated world.
 
     Usage:

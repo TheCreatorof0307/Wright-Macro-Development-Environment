@@ -1,8 +1,8 @@
 """
-MANTA Phase 6 Integration Test — Konektika↔Manta Feedback Loop.
+MANTA Phase 6 Integration Test — the undisclosed proprietary model↔Manta Feedback Loop.
 
 Tests:
-1. NCCFactPublisher publishes to Konektika DB (with safety gates)
+1. NCCFactPublisher publishes to the undisclosed proprietary model DB (with safety gates)
 2. CognitiveWorldInjector generates world modifications from cognitive state
 3. CognitiveFeedbackBridge runs full bidirectional cycle
 4. Closed-loop: facts published → cognition changes → world modified → new facts
@@ -19,22 +19,22 @@ sys.path.insert(0, os.path.expanduser("~/.local/lib/python3.14/site-packages"))
 from manta.ecs.entity import World, Entity
 from manta.cognitive.feedback_loop import (
     NCCFact, NCCFactPublisher, CognitiveWorldInjector,
-    CognitiveFeedbackBridge, KonektikaCognitiveState, WorldModification,
+    CognitiveFeedbackBridge, ModelCognitiveState, WorldModification,
 )
 
 
 def main():
     print("=" * 60)
     print("MANTA Phase 6 Integration Test")
-    print("Konektika ↔ Manta Feedback Loop")
+    print("the undisclosed proprietary model ↔ Manta Feedback Loop")
     print("=" * 60)
 
     # Clean slate
-    test_db = "/tmp/manta-p6-konektika.db"
+    test_db = "/tmp/manta-p6-model.db"
     if os.path.exists(test_db):
         os.remove(test_db)
 
-    # Create minimal Konektika DB schema
+    # Create minimal the undisclosed proprietary model DB schema
     conn = sqlite3.connect(test_db)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS memories (
@@ -62,7 +62,7 @@ def main():
     # Unit 1: NCCFactPublisher — basic publish
     unit_total += 1
     pub = NCCFactPublisher(test_db)
-    assert pub.connect(), "Failed to connect to Konektika DB"
+    assert pub.connect(), "Failed to connect to the undisclosed proprietary model DB"
     fact1 = NCCFact(
         fact="Manta NPC 0 successfully cooperate (reward=0.40)",
         category="learning",
@@ -135,7 +135,7 @@ def main():
     # Unit 6: CognitiveWorldInjector — generate modifications from happy state
     unit_total += 1
     injector = CognitiveWorldInjector(rng_seed=42)
-    happy_state = KonektikaCognitiveState(
+    happy_state = ModelCognitiveState(
         mood=0.8, curiosity=0.9, social_engagement=0.8,
         moral_alignment=0.8, stress=0.1,
     )
@@ -155,7 +155,7 @@ def main():
     # Unit 7: CognitiveWorldInjector — stressed state
     unit_total += 1
     injector2 = CognitiveWorldInjector(rng_seed=42)
-    stressed_state = KonektikaCognitiveState(
+    stressed_state = ModelCognitiveState(
         mood=-0.5, stress=0.9, curiosity=0.1,
         social_engagement=0.2, moral_alignment=0.2,
     )
@@ -203,10 +203,10 @@ def main():
           f"(tags: {tags})")
     unit_passed += 1
 
-    # Unit 9: KonektikaCognitiveState → WorldModification reasoning
+    # Unit 9: ModelCognitiveState → WorldModification reasoning
     unit_total += 1
     injector3 = CognitiveWorldInjector(rng_seed=99)
-    ncc_spike = KonektikaCognitiveState(
+    ncc_spike = ModelCognitiveState(
         mood=0.5, curiosity=0.5, stress=0.5,
         social_engagement=0.5, moral_alignment=0.5,
         ncc_activation={"learning": 15, "social": 8},  # High NCC activation
@@ -221,7 +221,7 @@ def main():
 
     # Unit 10: CognitiveFeedbackBridge — full cycle
     unit_total += 1
-    bridge = CognitiveFeedbackBridge(konektika_db=test_db)
+    bridge = CognitiveFeedbackBridge(model_db=test_db)
     assert bridge.connect(), "Bridge failed to connect"
 
     world = World()
@@ -233,7 +233,7 @@ def main():
         {"type": "crystal_spawned"},
     ]
 
-    cognitive = KonektikaCognitiveState(
+    cognitive = ModelCognitiveState(
         mood=0.6, curiosity=0.8, stress=0.1,
         social_engagement=0.7, moral_alignment=0.7,
     )
@@ -243,7 +243,7 @@ def main():
     assert result["facts_published"] > 0, "No facts published in cycle"
     assert result["entities_spawned"] >= 0, "Entity spawn count invalid"
     assert result["cycle"] == 1, "Cycle count wrong"
-    assert result["konektika_state"]["mood"] == 0.6, "Konektika state not tracked"
+    assert result["model_state"]["mood"] == 0.6, "the undisclosed proprietary model state not tracked"
     print(f"  [PASS] CognitiveFeedbackBridge: full cycle (facts={result['facts_published']}, "
           f"spawned={result['entities_spawned']})")
     unit_passed += 1
@@ -254,7 +254,7 @@ def main():
     print(f"\n--- Integration Test: 20-Tick Closed Loop ---")
 
     world = World()
-    bridge2 = CognitiveFeedbackBridge(konektika_db=test_db)
+    bridge2 = CognitiveFeedbackBridge(model_db=test_db)
     bridge2.connect()
 
     cycle_results = []
@@ -274,9 +274,9 @@ def main():
             {"type": "tick_passed"},
         ]
 
-        # Derive cognitive state that improves over time (Konektika learning from Manta)
+        # Derive cognitive state that improves over time (the undisclosed proprietary model learning from Manta)
         progress = tick / 20.0
-        cognitive = KonektikaCognitiveState(
+        cognitive = ModelCognitiveState(
             mood=-0.3 + progress * 0.8,  # Mood improves: -0.3 → 0.5
             curiosity=0.5 + progress * 0.4,  # Curiosity increases
             stress=0.8 - progress * 0.6,  # Stress decreases
@@ -296,7 +296,7 @@ def main():
     print(f"Total entities spawned: {cumulative_spawned}")
 
     # Check mood trajectory (should improve over time)
-    moods = [r["konektika_state"]["mood"] for r in cycle_results]
+    moods = [r["model_state"]["mood"] for r in cycle_results]
     mood_trend = moods[-1] - moods[0] if len(moods) >= 2 else 0
     print(f"Mood trajectory: {moods[0]:.2f} → {moods[-1]:.2f} (Δ={mood_trend:+.2f})")
 
@@ -315,10 +315,10 @@ def main():
     print(f"  [PASS] {cumulative_facts} facts published across 20 cycles")
     assertions_passed += 1
 
-    # 2. Entities spawned from Konektika cognition
+    # 2. Entities spawned from the undisclosed proprietary model cognition
     assertions_total += 1
-    assert cumulative_spawned > 0, "No entities spawned from Konektika"
-    print(f"  [PASS] {cumulative_spawned} entities spawned from Konektika cognition")
+    assert cumulative_spawned > 0, "No entities spawned from the undisclosed proprietary model"
+    print(f"  [PASS] {cumulative_spawned} entities spawned from the undisclosed proprietary model cognition")
     assertions_passed += 1
 
     # 3. Mood improved over time (closed-loop effect)
@@ -333,22 +333,22 @@ def main():
     print(f"  [PASS] World has {entity_count} entities")
     assertions_passed += 1
 
-    # 5. Facts are in Konektika DB (persistent)
+    # 5. Facts are in the undisclosed proprietary model DB (persistent)
     assertions_total += 1
     conn = sqlite3.connect(test_db)
     cursor = conn.execute("SELECT COUNT(*) FROM memories")
     db_count = cursor.fetchone()[0]
     conn.close()
     assert db_count >= 10, f"DB should have at least 10 facts, got {db_count}"
-    print(f"  [PASS] {db_count} facts persisted in Konektika DB")
+    print(f"  [PASS] {db_count} facts persisted in the undisclosed proprietary model DB")
     assertions_passed += 1
 
     # 6. Different cognitive states produce different modifications
     assertions_total += 1
     injector = CognitiveWorldInjector(rng_seed=42)
-    state_a = KonektikaCognitiveState(mood=0.8, curiosity=0.9, stress=0.1,
+    state_a = ModelCognitiveState(mood=0.8, curiosity=0.9, stress=0.1,
                                        social_engagement=0.8, moral_alignment=0.8)
-    state_b = KonektikaCognitiveState(mood=-0.5, curiosity=0.1, stress=0.9,
+    state_b = ModelCognitiveState(mood=-0.5, curiosity=0.1, stress=0.9,
                                        social_engagement=0.2, moral_alignment=0.2)
     mods_a = injector.generate_modifications(state_a, {})
     mods_b = injector.generate_modifications(state_b, {})
@@ -370,12 +370,12 @@ def main():
 
     # 8. Rate limiting works (max 100 facts per tick)
     assertions_total += 1
-    bridge3 = CognitiveFeedbackBridge(konektika_db=test_db)
+    bridge3 = CognitiveFeedbackBridge(model_db=test_db)
     bridge3.connect()
     # Send 150 facts in one tick
     many_actions = [{"npc_id": str(i), "action": "test", "success": True, "reward": 0.5}
                     for i in range(150)]
-    result = bridge3.manta_to_konektika(tick=100, npc_actions=many_actions, world_events=[])
+    result = bridge3.manta_to_model(tick=100, npc_actions=many_actions, world_events=[])
     assert result <= 100, f"Rate limiting failed: {result} facts in one tick (max 100)"
     print(f"  [PASS] Rate limiting: {result}/150 facts (max 100)")
     assertions_passed += 1

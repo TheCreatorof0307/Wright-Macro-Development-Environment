@@ -4,9 +4,9 @@ MANTA Scoring Engine — Outcomes → Rewards → Learning.
 Phase 4: Connects NPC action outcomes to reward signals, which drive
 reinforcement learning in pattern strengths and memory confidence.
 
-This is a lightweight Manta-native scoring layer. It mirrors Konektika's
+This is a lightweight Manta-native scoring layer. It mirrors the undisclosed proprietary model's
 complex scoring concepts (Lyapunov stability, entropy, complexity) but
-runs locally without requiring full Konektika infrastructure.
+runs locally without requiring full the undisclosed proprietary model infrastructure.
 
 Architecture:
   1. OutcomeTracker — Evaluates action success/failure post-hoc
@@ -452,13 +452,13 @@ class LearningEngine:
 
 
 # ──────────────────────────────────────────────────────────────
-# COMPLEXITY MONITOR (Simplified Konektika scoring)
+# COMPLEXITY MONITOR (Simplified the undisclosed proprietary model scoring)
 # ──────────────────────────────────────────────────────────────
 
 class ComplexityMonitor:
     """
     Tracks behavioral complexity using simplified versions of
-    Konektika's complex scoring metrics.
+    the undisclosed proprietary model's complex scoring metrics.
 
     Metrics:
     - Entropy: Diversity of actions (Shannon entropy)

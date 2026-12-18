@@ -244,12 +244,12 @@ class SaveSystem:
 
 
 # ──────────────────────────────────────────────────────────────
-# LIGHTING + EVENTS FROM KONEKTIKA INJECTION
+# LIGHTING + EVENTS FROM MODEL INJECTION
 # ──────────────────────────────────────────────────────────────
 
 @dataclass
 class LightConfig:
-    """Lighting configuration from Konektika cognitive state."""
+    """Lighting configuration from the undisclosed proprietary model cognitive state."""
     ambient: float = 0.3
     warmth: float = 0.5  # 0=cool, 1=warm
     brightness: float = 1.0
@@ -259,16 +259,16 @@ class LightConfig:
 
 @dataclass
 class WorldEvent:
-    """Event triggered by Konektika cognitive state."""
+    """Event triggered by the undisclosed proprietary model cognitive state."""
     type: str  # insight_manifestation, mood_shift, encounter, etc.
     intensity: float = 1.0
     category: str = ""
     params: dict = field(default_factory=dict)
 
 
-class KonektikaLightingEvents:
+class ModelLightingEvents:
     """
-    Reads world._manta_meta for Konektika-injected lighting and events.
+    Reads world._manta_meta for model-injected lighting and events.
     Applies lighting changes to the renderer, triggers event bus events.
     """
 
@@ -320,11 +320,11 @@ class KonektikaLightingEvents:
                 )
                 self.pending_events.append(evt)
                 if self.event_bus:
-                    self.event_bus.emit("konektika_event", {
+                    self.event_bus.emit("the model_event", {
                         "type": evt.type,
                         "intensity": evt.intensity,
                         "category": evt.category,
-                    }, source="konektika_injection")
+                    }, source="model_injection")
             # Clear pending events after processing
             meta["_pending_events"] = []
             changed = True

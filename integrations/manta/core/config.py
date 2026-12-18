@@ -93,7 +93,7 @@ class Config:
     def __post_init__(self):
         # Set cognitive DB path if not specified
         if not self.cognitive.db_path:
-            self.cognitive.db_path = os.path.expanduser("~/.qwen/konektika.db")
+            self.cognitive.db_path = os.path.expanduser("~/.manta/model.db")
 
     def save(self, path: str):
         """Save config to JSON file."""

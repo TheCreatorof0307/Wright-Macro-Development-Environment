@@ -3,12 +3,12 @@
 Manta-Ray Headless Simulation Runner - Continuous Sensory Grounding Engine.
 
 Runs the Manta-Ray ECS world simulation in headless background mode, feeding
-real-time physical and agent perceptions into Konektika's Neural Cognitive
+real-time physical and agent perceptions into the undisclosed proprietary model's Neural Cognitive
 Cloud through the governed MCP channel (MCPCognitiveBridge).
 
 Every verified perception cycle appends a witnessed-evidence entry to a
-local JSONL simulation ledger. Konektika's developmental state is never
-written directly: the MCP bridge is the only path into Konektika, and the
+local JSONL simulation ledger. the undisclosed proprietary model's developmental state is never
+written directly: the MCP bridge is the only path into the undisclosed proprietary model, and the
 SQLite fallback publisher is explicitly disabled (RULES.md Mandate 5).
 
 Usage:
@@ -42,7 +42,7 @@ if os.path.exists(LOCAL_PKGS) and LOCAL_PKGS not in sys.path:
 from manta.ecs.entity import (  # noqa: E402
     World, Transform, Velocity, Agent, Perception, BehaviorState,
 )
-from manta.cognitive.feedback_loop import KonektikaCognitiveState  # noqa: E402
+from manta.cognitive.feedback_loop import ModelCognitiveState  # noqa: E402
 from manta.cognitive.mcp_integration import MCPCognitiveBridge  # noqa: E402
 
 logging.basicConfig(
@@ -104,19 +104,19 @@ class HeadlessMantaSimulator:
         """Connect the governed MCP channel; never fall back to direct SQLite.
 
         MCPFactPublisher would otherwise instantiate NCCFactPublisher, which
-        writes straight into Konektika's database whenever MCP is unavailable.
+        writes straight into the undisclosed proprietary model's database whenever MCP is unavailable.
         Disabling that fallback keeps every fact on the governed path, and the
-        runner refuses to start rather than bypass Konektika's governance
+        runner refuses to start rather than bypass the undisclosed proprietary model's governance
         proxy (RULES.md Mandate 5).
         """
         self.bridge.mcp_publisher._fallback_publisher = None
         try:
             if self.bridge.connect():
-                log.info("MCP Cognitive Bridge connected to governed Konektika MCP")
+                log.info("MCP Cognitive Bridge connected to governed the undisclosed proprietary model MCP")
                 return
         except Exception as e:
             log.warning(f"MCP bridge connection error: {e}")
-        raise RuntimeError("Konektika MCP bridge unavailable; refusing to run ungoverned")
+        raise RuntimeError("the undisclosed proprietary model MCP bridge unavailable; refusing to run ungoverned")
 
     def _step_ecs(self, dt: float):
         """Step ECS physics and agent positions within bounded boundaries."""
@@ -170,8 +170,8 @@ class HeadlessMantaSimulator:
         """Append one witnessed-evidence entry to the local JSONL ledger.
 
         This is a local simulation journal only. It carries no stage level and
-        never touches Konektika's developmental tables; the governed MCP bridge
-        above is the sole channel into Konektika.
+        never touches the undisclosed proprietary model's developmental tables; the governed MCP bridge
+        above is the sole channel into the undisclosed proprietary model.
         """
         try:
             entry = {
@@ -239,7 +239,7 @@ class HeadlessMantaSimulator:
                 world_events = self._generate_world_events()
 
                 # 3. Read current cognitive state
-                cognitive = KonektikaCognitiveState(
+                cognitive = ModelCognitiveState(
                     mood=min(1.0, max(-1.0, math.sin(self.tick_count * 0.05) * 0.4 + 0.3)),
                     curiosity=0.75,
                     stress=0.15,

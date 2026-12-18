@@ -2,7 +2,7 @@
 MANTA — The Real World Perception/Gaming Engine
 v0.2.0 — Full Implementation
 
-Konektika's imagination space and simulation sandbox.
+the undisclosed proprietary model's imagination space and simulation sandbox.
 CPU-only, polyglot architecture, software rendering.
 
 Architecture:

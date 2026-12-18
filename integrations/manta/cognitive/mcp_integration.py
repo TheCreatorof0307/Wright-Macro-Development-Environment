@@ -2,7 +2,7 @@
 MANTA Phase 6.7 — MCP-Backed Cognitive Feedback Loop.
 
 Wraps the Phase 6 feedback loop with live MCP communication.
-Instead of direct SQLite writes, facts are published via Konektika's
+Instead of direct SQLite writes, facts are published via the undisclosed proprietary model's
 MCP tools: ncc_ingest and save_memory.
 
 Acceptance criteria (8):
@@ -27,7 +27,7 @@ from .feedback_loop import (
     NCCFactPublisher,
     CognitiveWorldInjector,
     CognitiveFeedbackBridge,
-    KonektikaCognitiveState,
+    ModelCognitiveState,
     WorldModification,
 )
 from .mcp_client import MCPClient
@@ -36,7 +36,7 @@ from .mcp_client import MCPClient
 @dataclass
 class MCPFactPublisher:
     """
-    Publishes Manta facts to Konektika via live MCP subprocess.
+    Publishes Manta facts to the undisclosed proprietary model via live MCP subprocess.
 
     Replaces NCCFactPublisher's direct SQLite writes with MCP tool calls.
     Same safety gates (confidence, dedup, rate limit, length) but
@@ -176,7 +176,7 @@ class MCPCognitiveBridge:
         self.injector = CognitiveWorldInjector(max_world_entities=max_world_entities)
         self.npc_scoring = None
         self.cycle_count = 0
-        self.last_konektika_state = KonektikaCognitiveState()
+        self.last_model_state = ModelCognitiveState()
         self.max_world_entities = max_world_entities
 
     def connect(self) -> bool:
@@ -186,9 +186,9 @@ class MCPCognitiveBridge:
     def connected(self) -> bool:
         return self.mcp_publisher.connected
 
-    def manta_to_konektika(self, tick: int, npc_actions: list[dict],
+    def manta_to_model(self, tick: int, npc_actions: list[dict],
                            world_events: list[dict]) -> int:
-        """AC5: Send Manta data to Konektika via MCP (with fallback)."""
+        """AC5: Send Manta data to the undisclosed proprietary model via MCP (with fallback)."""
         facts = []
 
         for npc in npc_actions:
@@ -219,12 +219,12 @@ class MCPCognitiveBridge:
 
         return self.mcp_publisher.publish_batch(facts)
 
-    def konektika_to_manta(self, world, cognitive: Optional[KonektikaCognitiveState] = None) -> list:
-        """Apply Konektika cognitive state to Manta world."""
+    def model_to_manta(self, world, cognitive: Optional[ModelCognitiveState] = None) -> list:
+        """Apply the undisclosed proprietary model cognitive state to Manta world."""
         if cognitive is None:
-            cognitive = self._read_konektika_state()
+            cognitive = self._read_model_state()
 
-        self.last_konektika_state = cognitive
+        self.last_model_state = cognitive
         modifications = self.injector.generate_modifications(
             cognitive, self._get_world_state(world)
         )
@@ -232,25 +232,25 @@ class MCPCognitiveBridge:
 
     def full_cycle(self, world, tick: int, npc_actions: list[dict],
                    world_events: list[dict],
-                   cognitive: Optional[KonektikaCognitiveState] = None) -> dict:
-        """AC6: Run complete Manta-Konektika feedback cycle via MCP."""
+                   cognitive: Optional[ModelCognitiveState] = None) -> dict:
+        """AC6: Run complete Manta-the undisclosed proprietary model feedback cycle via MCP."""
         self.cycle_count += 1
 
-        facts_published = self.manta_to_konektika(tick, npc_actions, world_events)
-        spawned = self.konektika_to_manta(world, cognitive)
+        facts_published = self.manta_to_model(tick, npc_actions, world_events)
+        spawned = self.model_to_manta(world, cognitive)
 
         return {
             "tick": tick,
             "cycle": self.cycle_count,
             "facts_published": facts_published,
             "entities_spawned": len(spawned),
-            "konektika_state": self.last_konektika_state.__dict__,
+            "model_state": self.last_model_state.__dict__,
             "mcp_connected": self.mcp_publisher.mcp.connected if self.mcp_publisher.mcp else False,
         }
 
-    def _read_konektika_state(self) -> KonektikaCognitiveState:
+    def _read_model_state(self) -> ModelCognitiveState:
         """Read cognitive state via MCP if connected, else use defaults."""
-        state = KonektikaCognitiveState()
+        state = ModelCognitiveState()
 
         if self.mcp_publisher.mcp and self.mcp_publisher.mcp.connected:
             try:
@@ -271,8 +271,8 @@ class MCPCognitiveBridge:
             bridge = CognitiveFeedbackBridge.__new__(CognitiveFeedbackBridge)
             bridge.publisher = self.mcp_publisher._fallback_publisher
             bridge.connected = self.mcp_publisher._fallback_publisher.connected
-            if hasattr(bridge, '_read_konektika_state'):
-                state = bridge._read_konektika_state()
+            if hasattr(bridge, '_read_model_state'):
+                state = bridge._read_model_state()
 
         return state
 

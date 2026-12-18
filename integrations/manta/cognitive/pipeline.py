@@ -1,9 +1,9 @@
 """
-MANTA Cognitive Pipeline — Full Konektika integration.
+MANTA Cognitive Pipeline — Full the undisclosed proprietary model integration.
 
 Perception → NCC Activation → Scoring → Soul → Knowledge Graph → Action
 
-This connects Manta's game world to Konektika's cognitive infrastructure:
+This connects Manta's game world to the undisclosed proprietary model's cognitive infrastructure:
 - NCC (Neural Cognitive Cloud) for memory activation
 - Scoring engine (Lyapunov, DFA, Hausdorff) for behavior evaluation
 - Soul system (7 facets) for ethical/value alignment
@@ -45,7 +45,7 @@ class CognitiveState:
 
 class NCCInterface:
     """
-    Interface to Konektika's Neural Cognitive Cloud.
+    Interface to the undisclosed proprietary model's Neural Cognitive Cloud.
     Activates memories based on game-world perceptions.
     """
 
@@ -114,7 +114,7 @@ class NCCInterface:
         return results
 
     def get_identity(self) -> dict:
-        """Get Konektika identity values."""
+        """Get the undisclosed proprietary model identity values."""
         if not self._db:
             return {}
 
@@ -178,7 +178,7 @@ class NCCInterface:
 class ScoringEngine:
     """
     Behavior scoring engine.
-    Evaluates NPC actions using simplified versions of Konektika's complex scoring.
+    Evaluates NPC actions using simplified versions of the undisclosed proprietary model's complex scoring.
     """
 
     def __init__(self):
@@ -242,7 +242,7 @@ class ScoringEngine:
 
 class SoulInterface:
     """
-    Interface to Konektika's soul system.
+    Interface to the undisclosed proprietary model's soul system.
     Provides ethical constraints and value alignment for NPCs.
     """
 
@@ -292,7 +292,7 @@ class CognitivePipeline:
 
     def __init__(self, db_path: str = ""):
         if not db_path:
-            db_path = os.path.expanduser("~/.qwen/konektika.db")
+            db_path = os.path.expanduser("~/.manta/model.db")
         self.db_path = db_path
         self.ncc = NCCInterface(db_path)
         self.scorer = ScoringEngine()
@@ -301,7 +301,7 @@ class CognitivePipeline:
         self.state = CognitiveState()
 
     def connect(self) -> bool:
-        """Connect to Konektika database."""
+        """Connect to the undisclosed proprietary model database."""
         if self.ncc.connect():
             self.connected = True
             identity = self.ncc.get_identity()

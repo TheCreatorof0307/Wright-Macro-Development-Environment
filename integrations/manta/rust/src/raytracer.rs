@@ -1,7 +1,7 @@
 // MANTA RAY — CPU Ray Tracer (Rust, CPU-only)
 //
 // Simple CPU ray tracer for 3D perception training.
-// Not for pretty pictures — for Konektika to learn spatial relationships,
+// Not for pretty pictures — for the undisclosed proprietary model to learn spatial relationships,
 // depth perception, occlusion, and material properties.
 //
 // FFI interface for Python via ctypes.

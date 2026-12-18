@@ -1,6 +1,6 @@
 """
-MANTA Phase 6.7 — Konektika MCP Client.
-Lightweight JSON-RPC client that spawns konektika_mcp.py as a subprocess
+MANTA Phase 6.7 — the undisclosed proprietary model MCP Client.
+Lightweight JSON-RPC client that spawns model_mcp.py as a subprocess
 and communicates over stdio. Replaces direct SQLite writes with proper
 MCP tool calls (ncc_ingest, save_memory, add_connection).
 """
@@ -18,7 +18,7 @@ class MCPClient:
     """
     Minimal MCP JSON-RPC client over stdio subprocess.
 
-    Spawns konektika_mcp.py, sends initialize handshake, then
+    Spawns model_mcp.py, sends initialize handshake, then
     calls tools via the tools/call method.
     """
 
@@ -113,7 +113,7 @@ class MCPClient:
 
     def ncc_ingest(self, fact: str, category: str = "perception",
                    confidence: float = 0.8, timeout: float = 5.0) -> dict:
-        """Ingest a fact into Konektika's NCC."""
+        """Ingest a fact into the undisclosed proprietary model's NCC."""
         return self.call_tool("ncc_ingest", {
             "fact": fact,
             "category": category,
@@ -139,7 +139,7 @@ class MCPClient:
         }, timeout=timeout)
 
     def get_stats(self, timeout: float = 5.0) -> dict:
-        """Get Konektika stats via MCP."""
+        """Get the undisclosed proprietary model stats via MCP."""
         return self.call_tool("get_stats", {}, timeout=timeout)
 
     def health(self, timeout: float = 5.0) -> dict:

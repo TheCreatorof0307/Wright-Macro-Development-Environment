@@ -1,21 +1,21 @@
 """
-MANTA ↔ Konektika Feedback Loop — Phase 6.
+MANTA ↔ the undisclosed proprietary model Feedback Loop — Phase 6.
 
 Bidirectional connection:
-  Manta → Konektika: NCC facts (perception data) → Konektika memory/KG
-  Konektika → Manta: Cognitive state influences world (spawns, lighting, mood)
+  Manta → the undisclosed proprietary model: NCC facts (perception data) → the undisclosed proprietary model memory/KG
+  the undisclosed proprietary model → Manta: Cognitive state influences world (spawns, lighting, mood)
 
 This creates a closed loop where:
   1. Manta world generates perceptions
   2. Perceptions become NCC facts
-  3. Konektika ingests facts → updates memory/KG/soul
-  4. Konektika cognitive state → world modifications back in Manta
+  3. the undisclosed proprietary model ingests facts → updates memory/KG/soul
+  4. the undisclosed proprietary model cognitive state → world modifications back in Manta
   5. Modified world generates new perceptions → loop continues
 
 Architecture:
   CognitiveFeedbackBridge — orchestrates bidirectional flow
-  NCCFactPublisher      — publishes Manta facts to Konektika
-  CognitiveWorldInjector — injects Konektika cognition into Manta world
+  NCCFactPublisher      — publishes Manta facts to the undisclosed proprietary model
+  CognitiveWorldInjector — injects the undisclosed proprietary model cognition into Manta world
   WorldManipulator       — spawns entities, changes environment based on cognition
 """
 
@@ -35,7 +35,7 @@ from .dual_path import DualPathRouter
 from typing import Optional as OptionalType
 
 try:
-    from konektika_storage.python.manta_bridge import hot_ingest, hot_drain, hot_count, is_loaded as manta_bridge_loaded  # noqa: E402
+    from manta_bridge import hot_ingest, hot_drain, hot_count, is_loaded as manta_bridge_loaded  # noqa: E402
 except ImportError:
     def hot_ingest(confidence, tick, category, payload): return False
     def hot_drain(): return []
@@ -43,12 +43,12 @@ except ImportError:
     def manta_bridge_loaded(): return False
 
 # ──────────────────────────────────────────────────────────────
-# NCC FACT PUBLISHER (Manta → Konektika)
+# NCC FACT PUBLISHER (Manta → the undisclosed proprietary model)
 # ──────────────────────────────────────────────────────────────
 
 @dataclass
 class NCCFact:
-    """A single fact ready for Konektika ingestion."""
+    """A single fact ready for the undisclosed proprietary model ingestion."""
     fact: str
     category: str  # perception, social, learning, milestone, world_event
     confidence: float  # 0.0–1.0
@@ -60,8 +60,8 @@ class NCCFact:
 
 class NCCFactPublisher:
     """
-    Publishes Manta-generated facts to Konektika's NCC.
-    Uses direct SQLite writes to Konektika's database.
+    Publishes Manta-generated facts to the undisclosed proprietary model's NCC.
+    Uses direct SQLite writes to the undisclosed proprietary model's database.
 
     Safety gates:
     - Confidence threshold >= 0.5
@@ -80,10 +80,10 @@ class NCCFactPublisher:
     - Fact length limit (max 500 chars)
     """
 
-    def __init__(self, konektika_db: str = ""):
-        if not konektika_db:
-            konektika_db = os.path.expanduser("~/.qwen/konektika.db")
-        self.db_path = konektika_db
+    def __init__(self, model_db: str = ""):
+        if not model_db:
+            model_db = os.path.expanduser("~/.manta/model.db")
+        self.db_path = model_db
         self.conn: Optional[sqlite3.Connection] = None
         self.connected = False
 
@@ -131,7 +131,7 @@ class NCCFactPublisher:
         self.rejection_reasons: Counter = Counter()
 
     def connect(self) -> bool:
-        """Connect to Konektika database."""
+        """Connect to the undisclosed proprietary model database."""
         try:
             if os.path.exists(self.db_path):
                 self.conn = sqlite3.connect(self.db_path)
@@ -199,7 +199,7 @@ class NCCFactPublisher:
 
     def publish(self, fact: NCCFact) -> bool:
         """
-        Publish a fact to Konektika's NCC.
+        Publish a fact to the undisclosed proprietary model's NCC.
         Returns True if published, False if rejected by safety gates.
         """
         # Gate 1: Rate limiting
@@ -232,7 +232,7 @@ class NCCFactPublisher:
         if len(fact.fact) > 500:
             fact.fact = fact.fact[:497] + "..."
 
-        # Write to Konektika memories table
+        # Write to the undisclosed proprietary model memories table
         if not self.conn:
             return self._reject("no_connection")
 
@@ -333,7 +333,7 @@ class FileSinkPublisher:
 
 
 # ──────────────────────────────────────────────────────────────
-# COGNITIVE WORLD INJECTOR (Konektika → Manta)
+# COGNITIVE WORLD INJECTOR (the undisclosed proprietary model → Manta)
 # ──────────────────────────────────────────────────────────────
 
 @dataclass
@@ -341,13 +341,13 @@ class WorldModification:
     """A modification to apply to the Manta world."""
     type: str  # "spawn_entity", "change_lighting", "spawn_item", "change_mood", "trigger_event"
     params: dict = field(default_factory=dict)
-    reason: str = ""  # Why this modification was made (Konektika reasoning)
-    cognitive_state: dict = field(default_factory=dict)  # Konektika state that triggered this
+    reason: str = ""  # Why this modification was made (the undisclosed proprietary model reasoning)
+    cognitive_state: dict = field(default_factory=dict)  # the undisclosed proprietary model state that triggered this
 
 
 @dataclass
-class KonektikaCognitiveState:
-    """Simplified snapshot of Konektika's cognitive state."""
+class ModelCognitiveState:
+    """Simplified snapshot of the undisclosed proprietary model's cognitive state."""
     mood: float = 0.5  # -1.0 to 1.0
     stress: float = 0.0  # 0.0 to 1.0
     curiosity: float = 0.5  # 0.0 to 1.0
@@ -359,7 +359,7 @@ class KonektikaCognitiveState:
 
 class CognitiveWorldInjector:
     """
-    Translates Konektika cognitive state into Manta world modifications.
+    Translates the undisclosed proprietary model cognitive state into Manta world modifications.
 
     Rules:
     - Mood → ambient world effects (color tint, particle density)
@@ -376,10 +376,10 @@ class CognitiveWorldInjector:
         self._last_stress = 0.0
         self.max_world_entities = max_world_entities
 
-    def generate_modifications(self, cognitive: KonektikaCognitiveState,
+    def generate_modifications(self, cognitive: ModelCognitiveState,
                                world_state: dict) -> list[WorldModification]:
         """
-        Generate world modifications based on Konektika's cognitive state.
+        Generate world modifications based on the undisclosed proprietary model's cognitive state.
         """
         mods = []
 
@@ -389,7 +389,7 @@ class CognitiveWorldInjector:
             mods.append(WorldModification(
                 type="change_mood",
                 params={"mood": cognitive.mood, "delta": mood_delta},
-                reason=f"Konektika mood shifted: {self._last_mood:.2f} → {cognitive.mood:.2f}",
+                reason=f"the undisclosed proprietary model mood shifted: {self._last_mood:.2f} → {cognitive.mood:.2f}",
                 cognitive_state={"mood": cognitive.mood},
             ))
             self._last_mood = cognitive.mood
@@ -404,7 +404,7 @@ class CognitiveWorldInjector:
                     "y": self.rng.uniform(0.1, 0.9),
                     "value": round(cognitive.curiosity * 10),  # Higher curiosity = more valuable
                 },
-                reason=f"Konektika curiosity high ({cognitive.curiosity:.2f}) — spawning exploration incentive",
+                reason=f"the undisclosed proprietary model curiosity high ({cognitive.curiosity:.2f}) — spawning exploration incentive",
                 cognitive_state={"curiosity": cognitive.curiosity},
             ))
 
@@ -418,7 +418,7 @@ class CognitiveWorldInjector:
                     "x": self.rng.uniform(0.2, 0.8),
                     "y": self.rng.uniform(0.2, 0.8),
                 },
-                reason=f"Konektika stress increased ({stress_delta:+.2f}) — adding environmental challenge",
+                reason=f"the undisclosed proprietary model stress increased ({stress_delta:+.2f}) — adding environmental challenge",
                 cognitive_state={"stress": cognitive.stress},
             ))
             self._last_stress = cognitive.stress
@@ -427,7 +427,7 @@ class CognitiveWorldInjector:
             mods.append(WorldModification(
                 type="change_lighting",
                 params={"warmth": 0.7, "brightness": 0.8},
-                reason=f"Konektika stress decreased ({stress_delta:+.2f}) — calming environment",
+                reason=f"the undisclosed proprietary model stress decreased ({stress_delta:+.2f}) — calming environment",
                 cognitive_state={"stress": cognitive.stress},
             ))
             self._last_stress = cognitive.stress
@@ -442,7 +442,7 @@ class CognitiveWorldInjector:
                     "y": self.rng.uniform(0.1, 0.9),
                     "npc_archetype": self.rng.choice(["mentor", "rival", "ally", "stranger"]),
                 },
-                reason=f"Konektika social engagement high ({cognitive.social_engagement:.2f})",
+                reason=f"the undisclosed proprietary model social engagement high ({cognitive.social_engagement:.2f})",
                 cognitive_state={"social_engagement": cognitive.social_engagement},
             ))
 
@@ -456,7 +456,7 @@ class CognitiveWorldInjector:
                     "y": self.rng.uniform(0.1, 0.9),
                     "effect": "healing",
                 },
-                reason=f"Konektika moral alignment high ({cognitive.moral_alignment:.2f}) — spawning healing items",
+                reason=f"the undisclosed proprietary model moral alignment high ({cognitive.moral_alignment:.2f}) — spawning healing items",
                 cognitive_state={"moral_alignment": cognitive.moral_alignment},
             ))
         elif cognitive.moral_alignment < 0.3:
@@ -468,7 +468,7 @@ class CognitiveWorldInjector:
                     "y": self.rng.uniform(0.1, 0.9),
                     "effect": "test",
                 },
-                reason=f"Konektika moral alignment low ({cognitive.moral_alignment:.2f}) — spawning challenges",
+                reason=f"the undisclosed proprietary model moral alignment low ({cognitive.moral_alignment:.2f}) — spawning challenges",
                 cognitive_state={"moral_alignment": cognitive.moral_alignment},
             ))
 
@@ -570,27 +570,27 @@ class CognitiveWorldInjector:
 
 class CognitiveFeedbackBridge:
     """
-    Bidirectional bridge between Manta and Konektika.
+    Bidirectional bridge between Manta and the undisclosed proprietary model.
 
     Flow per tick:
-    1. Manta perception → NCC facts → Konektika memory
-    2. Konektika cognitive state → world modifications → Manta
+    1. Manta perception → NCC facts → the undisclosed proprietary model memory
+    2. the undisclosed proprietary model cognitive state → world modifications → Manta
     3. World changes → new perceptions → loop continues
 
-    This creates a genuinely coupled system where Konektika's cognition
+    This creates a genuinely coupled system where the undisclosed proprietary model's cognition
     directly influences the Manta world, and Manta's events shape
-    Konektika's memories and reasoning.
+    the undisclosed proprietary model's memories and reasoning.
     """
 
-    def __init__(self, konektika_db: str = "", npc_scoring=None,
+    def __init__(self, model_db: str = "", npc_scoring=None,
                  max_world_entities: int = 2000, dual_path: bool = True):
-        self.publisher = NCCFactPublisher(konektika_db)
+        self.publisher = NCCFactPublisher(model_db)
         self.injector = CognitiveWorldInjector(max_world_entities=max_world_entities)
         self.npc_scoring = npc_scoring
         self.router = DualPathRouter() if dual_path and manta_bridge_loaded() else None
         self.connected = False
         self.cycle_count = 0
-        self.last_konektika_state = KonektikaCognitiveState()
+        self.last_model_state = ModelCognitiveState()
         self.max_world_entities = max_world_entities
         self._total_spawned = 0
         self._hot_sent: int = 0
@@ -626,7 +626,7 @@ class CognitiveFeedbackBridge:
         """Drain the hot inbox (call e.g. every 10 ticks)."""
         return hot_drain()
 
-    def flush_hot_to_konektika(self) -> int:
+    def flush_hot_to_model(self) -> int:
         """Drain hot inbox, publish to DB or file sink."""
         facts = hot_drain()
         sink = self.publisher if self.connected else self.file_sink
@@ -653,15 +653,15 @@ class CognitiveFeedbackBridge:
         }
 
     def connect(self) -> bool:
-        """Connect to Konektika database."""
+        """Connect to the undisclosed proprietary model database."""
         result = self.publisher.connect()
         self.connected = result
         return result
 
-    def manta_to_konektika(self, tick: int, npc_actions: list[dict],
+    def manta_to_model(self, tick: int, npc_actions: list[dict],
                            world_events: list[dict]) -> int:
         """
-        Send Manta data to Konektika.
+        Send Manta data to the undisclosed proprietary model.
         Returns number of facts published.
         """
         facts = []
@@ -724,17 +724,17 @@ class CognitiveFeedbackBridge:
 
         return self._dual_publish_batch(facts)
 
-    def konektika_to_manta(self, world: World,
-                           cognitive: Optional[KonektikaCognitiveState] = None) -> list[Entity]:
+    def model_to_manta(self, world: World,
+                           cognitive: Optional[ModelCognitiveState] = None) -> list[Entity]:
         """
-        Apply Konektika cognitive state to Manta world.
+        Apply the undisclosed proprietary model cognitive state to Manta world.
         Returns list of spawned entities.
         """
         if cognitive is None:
-            # Derive cognitive state from Konektika DB if connected
-            cognitive = self._read_konektika_state()
+            # Derive cognitive state from the undisclosed proprietary model DB if connected
+            cognitive = self._read_model_state()
 
-        self.last_konektika_state = cognitive
+        self.last_model_state = cognitive
         modifications = self.injector.generate_modifications(
             cognitive, self._get_world_state(world)
         )
@@ -743,37 +743,37 @@ class CognitiveFeedbackBridge:
     def full_cycle(self, world: World, tick: int,
                    npc_actions: list[dict],
                    world_events: list[dict],
-                   cognitive: Optional[KonektikaCognitiveState] = None) -> dict:
+                   cognitive: Optional[ModelCognitiveState] = None) -> dict:
         """
-        Run a complete Manta↔Konektika feedback cycle.
-        1. Manta → Konektika (publish facts)
-        2. Konektika → Manta (modify world)
+        Run a complete Manta↔the undisclosed proprietary model feedback cycle.
+        1. Manta → the undisclosed proprietary model (publish facts)
+        2. the undisclosed proprietary model → Manta (modify world)
         """
         self.cycle_count += 1
 
-        # Step 1: Send Manta data to Konektika
-        facts_published = self.manta_to_konektika(tick, npc_actions, world_events)
+        # Step 1: Send Manta data to the undisclosed proprietary model
+        facts_published = self.manta_to_model(tick, npc_actions, world_events)
 
-        # Step 2: Apply Konektika cognition to world
-        spawned = self.konektika_to_manta(world, cognitive)
+        # Step 2: Apply the undisclosed proprietary model cognition to world
+        spawned = self.model_to_manta(world, cognitive)
 
         return {
             "tick": tick,
             "cycle": self.cycle_count,
             "facts_published": facts_published,
             "entities_spawned": len(spawned),
-            "konektika_state": self.last_konektika_state.__dict__,
+            "model_state": self.last_model_state.__dict__,
         }
 
-    def _read_konektika_state(self) -> KonektikaCognitiveState:
+    def _read_model_state(self) -> ModelCognitiveState:
         """
-        Read Konektika cognitive state from database.
+        Read the undisclosed proprietary model cognitive state from database.
 
-        Uses percentile-based scaling so thresholds adapt as Konektika grows.
-        As Konektika accumulates more memories and connections, the
+        Uses percentile-based scaling so thresholds adapt as the undisclosed proprietary model grows.
+        As the undisclosed proprietary model accumulates more memories and connections, the
         sensitivity scales proportionally rather than using fixed thresholds.
         """
-        state = KonektikaCognitiveState()
+        state = ModelCognitiveState()
 
         if not self.connected or not self.publisher.conn:
             return state

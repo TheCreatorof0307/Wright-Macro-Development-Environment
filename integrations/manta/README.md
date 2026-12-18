@@ -1,8 +1,8 @@
 # Manta-Ray World Model & Game Engine (integrated copy)
 
 This directory is a **copy** of Manta-Ray integrated into Wright MDE. The
-original tree (`~/konektika-unified/manta`) is never edited from here; all
-work happens on this copy.
+original source tree on M's machine is never edited from here; all work
+happens on this copy.
 
 - Copied: 2026-12-18, source tree of Manta-Ray (world model, physics, ECS,
   renderer, game engine).
@@ -26,11 +26,12 @@ work happens on this copy.
   (`MANTA_MCP_SERVER`).
 - The optional Rust RAY binding warning now goes to stderr instead of
   stdout, so `wright_world.py` emits clean JSON.
-
-Remaining references to the wider private stack are **optional integrations
-only**: `~/.qwen/konektika.db` (cognitive feedback storage) and
-`konektika_mcp.py` (MCP client; unset by default). They are inert on a
-machine without those paths.
+- All references to the underlying proprietary model were neutralized to
+  "undisclosed proprietary model" as M directed. Identifiers were renamed
+  consistently (`ModelCognitiveState`, `ModelLightingEvents`, `MANTA_GO_URL`,
+  `model_db`, ...), and the private storage/soul bridges are optional
+  fallbacks configured by environment (`MANTA_MODEL_DB`, `MANTA_MCP_SERVER`)
+  or module import; they are inert when unset.
 
 ## Using it
 

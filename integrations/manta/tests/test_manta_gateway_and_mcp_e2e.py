@@ -4,20 +4,20 @@ governance-clean MCP control plane.
 Covered contracts (all verified against the live sources/binaries on PolyARCH):
 
 1. Governance cleanliness of ``manta_ctl_mcp.py`` and ``headless_sim.py``:
-   no ``sqlite3`` import, no ``konektika.db`` write path, no ``stage_level``
-   reference. Konektika is an SEI whose developmental state is never written
+   no ``sqlite3`` import, no ``model.db`` write path, no ``stage_level``
+   reference. the undisclosed proprietary model is an SEI whose developmental state is never written
    directly (RULES.md Mandate 5).
 2. Live stdio JSON-RPC exercise of ``manta_ctl_mcp.py`` with an isolated
    ``MANTA_SIM_LEDGER`` under ``tmp_path``: ``initialize``, ``tools/list``,
    ``tools/call manta_status``, plus a check that the server process holds no
-   ``~/.qwen/konektika.db`` file handle.
+   ``~/.manta/model.db`` file handle.
 3. Isolated exercise of ``headless_sim.py``'s witnessed-evidence JSONL ledger
    writer/tick helpers against ``tmp_path`` with zero SQLite creation.
 4. Native shared-library linkage (``ldd``) for all 6 built Manta-Ray ``.so``
    libraries and the Go gateway's loopback default (``127.0.0.1:8794``) plus a
    live ephemeral-port ``GET /api/health`` test that always reaps its process.
 
-Every test is hermetic: no writes to Konektika's SQLite database, no orphan
+Every test is hermetic: no writes to the undisclosed proprietary model's SQLite database, no orphan
 background processes.
 """
 
@@ -45,7 +45,7 @@ MCP_SERVER = MANTA_DIR / "manta_ctl_mcp.py"
 HEADLESS_SIM = MANTA_DIR / "headless_sim.py"
 GATEWAY_BIN = MANTA_DIR / "go" / "manta-gateway"
 GATEWAY_SRC = MANTA_DIR / "go" / "cmd" / "gateway.go"
-KONEKTIKA_DB = Path.home() / ".qwen" / "konektika.db"
+MODEL_DB = Path.home() / ".manta" / "model.db"
 
 SHARED_LIBS = [
     MANTA_DIR / "fortran" / "build" / "libmanifold_geometry.so",
@@ -117,10 +117,10 @@ def test_governed_source_never_imports_sqlite3(source: Path):
 
 
 @pytest.mark.parametrize("source", GOVERNED_SOURCES, ids=lambda p: p.name)
-def test_governed_source_has_no_konektika_db_or_stage_level_reference(source: Path):
+def test_governed_source_has_no_model_db_or_stage_level_reference(source: Path):
     tree = _parse(source)
     joined = "\n".join(_string_constants(tree)).lower()
-    assert "konektika.db" not in joined, f"{source.name} references Konektika's SQLite database"
+    assert "model.db" not in joined, f"{source.name} references the undisclosed proprietary model's SQLite database"
     tokens = _referenced_tokens(tree)
     assert "stage_level" not in tokens, f"{source.name} reads the developmental stage level"
     assert not any("stage_level" in token for token in tokens)
@@ -174,8 +174,8 @@ class MCPStdioClient:
         env = dict(os.environ)
         env["MANTA_SIM_LEDGER"] = str(ledger)
         # Point the governed health probe at a closed loopback port so the test
-        # never touches live Konektika services and fails fast.
-        env["KONEKTIKA_GO_URL"] = f"http://127.0.0.1:{_free_port()}"
+        # never touches live the undisclosed proprietary model services and fails fast.
+        env["MANTA_GO_URL"] = f"http://127.0.0.1:{_free_port()}"
         self.proc = subprocess.Popen(
             [sys.executable, str(MCP_SERVER)],
             cwd=str(MANTA_DIR),
@@ -229,8 +229,8 @@ class MCPStdioClient:
             if payload.get("id") == request_id:
                 return payload
 
-    def konektika_references(self) -> list[str]:
-        """Filesystem/mapping references to Konektika's DB held by the process."""
+    def model_references(self) -> list[str]:
+        """Filesystem/mapping references to the undisclosed proprietary model's DB held by the process."""
         pid = self.proc.pid
         hits: list[str] = []
         fd_dir = Path(f"/proc/{pid}/fd")
@@ -239,13 +239,13 @@ class MCPStdioClient:
                 target = os.readlink(fd)
             except OSError:
                 continue
-            if "konektika.db" in target:
+            if "model.db" in target:
                 hits.append(f"fd {fd.name} -> {target}")
         try:
             maps = Path(f"/proc/{pid}/maps").read_text(encoding="utf-8")
         except OSError:
             maps = ""
-        hits.extend(line for line in maps.splitlines() if "konektika.db" in line)
+        hits.extend(line for line in maps.splitlines() if "model.db" in line)
         return hits
 
     def close(self) -> None:
@@ -298,7 +298,7 @@ def test_mcp_tools_list_exposes_control_plane(tmp_path: Path):
             assert tool["inputSchema"]["type"] == "object"
 
 
-def test_mcp_tools_call_status_isolated_ledger_and_no_konektika_db_handle(tmp_path: Path):
+def test_mcp_tools_call_status_isolated_ledger_and_no_model_db_handle(tmp_path: Path):
     ledger = tmp_path / "evidence_ledger.jsonl"
     old = {
         "timestamp": "2000-01-01T00:00:00",
@@ -329,10 +329,10 @@ def test_mcp_tools_call_status_isolated_ledger_and_no_konektika_db_handle(tmp_pa
         assert payload["ledger_last_hour"] == 1  # only the fresh entry
         assert payload["last_cycle"]["tick"] == 7
         assert isinstance(payload["running"], bool)
-        assert isinstance(payload["konektika"], dict)
+        assert isinstance(payload["the model"], dict)
         assert client.proc.poll() is None, "MCP server died mid-session"
-        references = client.konektika_references()
-        assert references == [], f"MCP server touched {KONEKTIKA_DB}: {references}"
+        references = client.model_references()
+        assert references == [], f"MCP server touched {MODEL_DB}: {references}"
 
     database_files = [
         path for path in tmp_path.rglob("*") if path.suffix in {".db", ".sqlite", ".sqlite3"}
@@ -376,7 +376,7 @@ def test_headless_sim_default_ledger_is_local_jsonl():
     assert default.name == "evidence_ledger.jsonl"
     assert default.suffix == ".jsonl"
     assert default.parent == Path.home() / ".local" / "share" / "manta"
-    assert "konektika" not in str(default).lower()
+    assert "the model" not in str(default).lower()
 
 
 def test_headless_sim_ledger_writer_emits_valid_jsonl(tmp_path: Path):

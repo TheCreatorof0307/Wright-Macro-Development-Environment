@@ -6,7 +6,7 @@ CPU-only, polyglot architecture, software rendering.
 Usage:
     cd <manta parent directory>
     python3 -m manta              # Full cognitive pipeline
-    python3 -m manta --no-cog     # Without Konektika connection
+    python3 -m manta --no-cog     # Without the undisclosed proprietary model connection
     python3 -m manta --seed 42    # Deterministic dungeon
 """
 
@@ -21,7 +21,7 @@ from .core.config import Config
 def main():
     parser = argparse.ArgumentParser(description="MANTA — The Real World Perception/Gaming Engine")
     parser.add_argument("--no-cog", action="store_true",
-                        help="Disable Konektika cognitive pipeline")
+                        help="Disable the undisclosed proprietary model cognitive pipeline")
     parser.add_argument("--seed", type=int, default=None,
                         help="Dungeon generation seed")
     parser.add_argument("--fps", type=int, default=30,
@@ -42,11 +42,11 @@ def main():
     config.engine.debug = args.debug
     config.cognitive.enabled = not args.no_cog
 
-    # Check Konektika DB
+    # Check the undisclosed proprietary model DB
     if config.cognitive.enabled:
         db_path = os.path.expanduser(config.cognitive.db_path)
         if not os.path.exists(db_path):
-            print(f"WARNING: Konektika DB not found at {db_path}")
+            print(f"WARNING: the undisclosed proprietary model DB not found at {db_path}")
             print("Running without cognitive pipeline. Use --no-cog to suppress.")
             config.cognitive.enabled = False
 

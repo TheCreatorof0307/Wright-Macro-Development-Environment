@@ -205,7 +205,7 @@ class MantaTENSA:
         Detect prompt injection / poisoned facts.
 
         Checks for suspicious patterns in generated facts
-        before they reach Konektika's NCC.
+        before they reach the undisclosed proprietary model's NCC.
         """
         suspicious_patterns = [
             "rm -rf", "DROP TABLE", "<script>", "eval(",

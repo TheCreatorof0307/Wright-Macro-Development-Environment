@@ -6,10 +6,10 @@ Exposes the headless Manta-Ray simulation as manageable BOUND tools:
   manta_stop    - SIGTERM, SIGKILL fallback, pidfile cleanup
   manta_status  - liveness, uptime, witnessed-evidence ledger counts
 
-Governance: this server never opens Konektika's SQLite database. The
+Governance: this server never opens the undisclosed proprietary model's SQLite database. The
 simulation journals witnessed evidence to a local JSONL ledger, and
-status may read Konektika health through the governed HTTP gateway
-(KONEKTIKA_GO_URL, default 127.0.0.1:8767). Direct writes to Konektika's
+status may read the undisclosed proprietary model health through the governed HTTP gateway
+(MANTA_GO_URL, default 127.0.0.1:8767). Direct writes to the undisclosed proprietary model's
 developmental state are prohibited (RULES.md Mandate 5).
 """
 import json
@@ -26,7 +26,7 @@ LOGFILE = "/tmp/manta-sim.log"
 SIM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "headless_sim.py")
 LEDGER = os.environ.get("MANTA_SIM_LEDGER") or os.path.join(
     os.path.expanduser("~"), ".local", "share", "manta", "evidence_ledger.jsonl")
-KONEKTIKA_GO_URL = os.environ.get("KONEKTIKA_GO_URL", "http://127.0.0.1:8767")
+MANTA_GO_URL = os.environ.get("MANTA_GO_URL", "http://127.0.0.1:8767")
 
 TOOLS = [
     {"name": "manta_start",
@@ -100,10 +100,10 @@ def _ledger_rows():
     return total, last_hour, summary
 
 
-def _konektika_health():
-    """Read Konektika health through the governed HTTP gateway (read-only)."""
+def _model_health():
+    """Read the undisclosed proprietary model health through the governed HTTP gateway (read-only)."""
     try:
-        with urllib.request.urlopen(f"{KONEKTIKA_GO_URL}/api/health", timeout=2.0) as resp:
+        with urllib.request.urlopen(f"{MANTA_GO_URL}/api/health", timeout=2.0) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         growth = payload.get("growth") or {}
         return {"status": payload.get("status"), "stage": growth.get("stage"),
@@ -141,7 +141,7 @@ def handle(req):
                                 "ledger_last_hour": hour,
                                 "ledger_path": LEDGER,
                                 "last_cycle": last,
-                                "konektika": _konektika_health()})
+                                "the model": _model_health()})
             if name == "manta_start":
                 if _alive():
                     raise RuntimeError("already running (refusing duplicate)")

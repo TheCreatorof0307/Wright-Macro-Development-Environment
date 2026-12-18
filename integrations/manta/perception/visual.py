@@ -1,7 +1,7 @@
 """
 MANTA RAY — Perception Module.
 
-Turns rendered frames into structured perception data for Konektika NCC.
+Turns rendered frames into structured perception data for the undisclosed proprietary model.
 This is the eyes and ears of the cognitive sandbox.
 
 Perception pipeline:
@@ -10,7 +10,7 @@ Perception pipeline:
 3. Spatial reasoning — understand layout, distances, occlusion
 4. Event detection — recognize patterns (collision, proximity, change)
 
-Output: PerceptionFrame → to_ncc_facts() → Konektika NCC ingestion
+Output: PerceptionFrame → to_ncc_facts() → the undisclosed proprietary model ingestion
 """
 
 import math

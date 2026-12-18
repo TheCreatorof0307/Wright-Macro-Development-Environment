@@ -19,14 +19,14 @@ from .core.polyglot_bridge import (
     BIT_PERCEPTION, BIT_BEHAVIOR_STATE,
 )
 from .core.subsystems import (
-    EventBus as GameEventBus, Event, SaveSystem, KonektikaLightingEvents, DebugInspector,
+    EventBus as GameEventBus, Event, SaveSystem, ModelLightingEvents, DebugInspector,
 )
 from .ecs.entity import World
 from .renderer.engine import Renderer, Camera
 from .physics.engine import PhysicsEngine
 from .ai.engine import Pathfinder
 from .cognitive.pipeline import CognitivePipeline, CognitiveState
-from .cognitive.feedback_loop import CognitiveFeedbackBridge, KonektikaCognitiveState
+from .cognitive.feedback_loop import CognitiveFeedbackBridge, ModelCognitiveState
 from .npc.npc_system import NPCSystem
 from .world.levels import DungeonGenerator, Level, TILES
 from .security.tensa import TENSA
@@ -36,16 +36,16 @@ from .input.handler import InputHandler
 from .perception import PerceptionPipeline, PerceptionFrame
 
 try:
-    from konektika_storage.python.manta_bridge import is_loaded as manta_bridge_loaded
+    from manta_bridge import is_loaded as manta_bridge_loaded
 except ImportError:
     def manta_bridge_loaded(): return False
 
 # Network endpoints, overridable per deployment.
 # MANTA_GATEWAY_URL points at the Manta-Ray Go telemetry gateway;
-# KONEKTIKA_GO_URL points at Konektika's Go-side HTTP services
+# MANTA_GO_URL points at the undisclosed proprietary model's Go-side HTTP services
 # (the governance proxy that owns /tts_sync).
 MANTA_GATEWAY_URL = os.environ.get("MANTA_GATEWAY_URL", "http://127.0.0.1:8794")
-KONEKTIKA_GO_URL = os.environ.get("KONEKTIKA_GO_URL", "http://127.0.0.1:8766")
+MANTA_GO_URL = os.environ.get("MANTA_GO_URL", "http://127.0.0.1:8766")
 
 
 class Game:
@@ -85,18 +85,18 @@ class Game:
                 db_path=self.config.cognitive.db_path
             )
 
-        # Konektika ↔ Manta feedback loop
+        # the undisclosed proprietary model ↔ Manta feedback loop
         self.feedback_bridge = None
         if self.config.cognitive.enabled:
             self.feedback_bridge = CognitiveFeedbackBridge(
-                konektika_db=self.config.cognitive.db_path,
+                model_db=self.config.cognitive.db_path,
                 npc_scoring=self.npc_system.scoring,
             )
 
         # Engine subsystems
         self.event_bus = GameEventBus()
         self.save_system = SaveSystem()
-        self.lighting_events = KonektikaLightingEvents(self.event_bus)
+        self.lighting_events = ModelLightingEvents(self.event_bus)
         self.debug = DebugInspector()
 
         # Rust pipeline (load distributor + data propagation)
@@ -125,12 +125,12 @@ class Game:
         # Build initial level
         self._build_level()
 
-        # Connect Konektika feedback bridge
+        # Connect the undisclosed proprietary model feedback bridge
         if self.feedback_bridge and not self.feedback_bridge.connected:
             if self.feedback_bridge.connect():
-                print(f"  Konektika feedback bridge: CONNECTED")
+                print(f"  the undisclosed proprietary model feedback bridge: CONNECTED")
             else:
-                print(f"  Konektika feedback bridge: OFFLINE (DB not found)")
+                print(f"  the undisclosed proprietary model feedback bridge: OFFLINE (DB not found)")
 
         # Initialize polyglot bridge (already done in __init__)
 
@@ -139,13 +139,13 @@ class Game:
 
         print("=" * 70)
         print("  MANTA — The Real World Perception/Gaming Engine")
-        print("  Konektika's Imagination Space")
+        print("  the undisclosed proprietary model's Imagination Space")
         print("=" * 70)
 
         if self.cognitive and self.cognitive.connected:
             mem_count = self.cognitive.ncc.get_memory_count()
             conn_count = self.cognitive.ncc.get_connection_count()
-            print(f"  Konektika connected: {mem_count} memories, {conn_count} connections")
+            print(f"  the undisclosed proprietary model connected: {mem_count} memories, {conn_count} connections")
         else:
             print("  Cognitive pipeline: OFFLINE")
 
@@ -280,7 +280,7 @@ class Game:
         if not handle:
             return None
 
-        # Apply Konektika lighting/events to world
+        # Apply the undisclosed proprietary model lighting/events to world
         self.lighting_events.apply_from_world(self.world)
 
         # Clear renderer
@@ -325,7 +325,7 @@ class Game:
         sdl2.clear_entities()
         sdl2.clear_lights()
 
-        # Apply Konektika lighting
+        # Apply the undisclosed proprietary model lighting
         self.lighting_events.apply_from_world(self.world)
         lighting = self.lighting_events.get_current_lighting()
 
@@ -516,9 +516,9 @@ class Game:
                 self._run_perception_cycle()
                 # Drain hot-path inbox every 10 ticks
                 if self.feedback_bridge and manta_bridge_loaded():
-                    self.feedback_bridge.flush_hot_to_konektika()
+                    self.feedback_bridge.flush_hot_to_model()
 
-            # Konektika feedback loop
+            # the undisclosed proprietary model feedback loop
             if self.feedback_bridge and self.feedback_bridge.connected and self.tick_count % 5 == 0:
                 self._run_feedback_cycle()
 
@@ -660,7 +660,7 @@ class Game:
                         fb.cells[y][x].fg_color = "yellow"
 
     def _run_feedback_cycle(self):
-        """Run Konektika ↔ Manta feedback cycle."""
+        """Run the undisclosed proprietary model ↔ Manta feedback cycle."""
         if not self.feedback_bridge:
             return
 
@@ -679,8 +679,8 @@ class Game:
         # World events (simplified)
         world_events = [{"type": "tick", "tick": self.tick_count}]
 
-        # Derive Konektika cognitive state from actual cognitive pipeline
-        cognitive = KonektikaCognitiveState()
+        # Derive the undisclosed proprietary model cognitive state from actual cognitive pipeline
+        cognitive = ModelCognitiveState()
         if self.cognitive and self.cognitive.connected:
             cognitive.mood = self.cognitive.state.moral_alignment
             cognitive.stress = 1.0 - self.cognitive.state.action_confidence
@@ -696,7 +696,7 @@ class Game:
         if self.config.cognitive.verbose and result["facts_published"] > 0:
             print(f"  [FEEDBACK] tick={self.tick_count} facts={result['facts_published']} "
                   f"spawned={result['entities_spawned']} "
-                  f"mood={result['konektika_state'].get('mood', 0):.2f}")
+                  f"mood={result['model_state'].get('mood', 0):.2f}")
 
     def _run_pipeline_cycle(self, frame_time_ms: float):
         """Run Rust load distributor pipeline: Perceive → Reason → Act → Learn."""
@@ -746,7 +746,7 @@ class Game:
             }).encode('utf-8')
             
             req = urllib.request.Request(
-                f"{KONEKTIKA_GO_URL}/tts_sync",
+                f"{MANTA_GO_URL}/tts_sync",
                 data=payload,
                 headers={"Content-Type": "application/json"},
                 method="POST"
@@ -771,7 +771,7 @@ class Game:
                 listener_pos=self._get_player_pos(),
             )
             facts = frame.to_ncc_facts()
-            # Feed to Konektika if connected
+            # Feed to the undisclosed proprietary model if connected
             if self.cognitive and self.cognitive.connected and facts:
                 # NCC ingestion would happen here via cognitive pipeline
                 pass

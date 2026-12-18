@@ -103,7 +103,7 @@ class RigidBody(Component):
 
 @dataclass
 class Agent(Component):
-    """Cognitive agent — connects to Konektika."""
+    """Cognitive agent — connects to the undisclosed proprietary model."""
     identity: str = ""
     mood: float = 0.5       # -1.0 to 1.0
     awareness: float = 0.0  # 0.0 to 1.0
