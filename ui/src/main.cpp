@@ -12598,6 +12598,17 @@ int main(int argc, char** argv) {
         return rc;
     }
 
+    // Auto-attach the Wright Super-Agent MCP bridge to any MCP-capable agent
+    // CLI present in this environment (OpenCode, Claude Code, Codex, Gemini).
+    // Runs only on normal operator UI launch; never during smoke/captures.
+    if (!qEnvironmentVariableIsSet("WRIGHT_DISABLE_MCP_AUTOCONFIG")) {
+        const QString scriptPath = QStringLiteral(WRIGHT_SOURCE_DIR "/scripts/wright_mcp_autoconfig.py");
+        if (QFileInfo::exists(scriptPath)) {
+            (void)QProcess::startDetached(QStringLiteral("/usr/bin/python3"),
+                                          {scriptPath, QStringLiteral("--quiet")});
+        }
+    }
+
     win.show();
     if (win.ensureKernelConnected(wright::settings::Store::instance().boolValue(
             QStringLiteral("kernel.daemonAutoSpawn"))) &&

@@ -355,6 +355,32 @@ approval. The GUI resolves `opencode` from `PATH` first and falls back to
 the user install at `~/.opencode/bin/opencode`, prepending its directory
 to the child process `PATH` so systemd-launched desktop sessions work.
 
+### Wright Super-Agent MCP bridge (auto-attach to local agents)
+
+Wright automatically turns any MCP-capable agent in the environment into a
+Wright Super Agent by attaching its full local tool surface over stdio MCP:
+
+- `scripts/wright_mcp_server.py` — stdlib-only MCP server exposing **277 tools**:
+  all 264 allowlisted Wright kernel RPCs (workspace confinement/CRUD,
+  AST/semantic graph, VCS/Git, terminal/job supervisor, debugger, CI/CD,
+  artifacts, policy, compliance, agent/swarm/quorum/RDE flows, Creative NLE,
+  CAD 3D, Frontier assurance and telemetry) as `wright_<method>` tools, plus
+  ergonomic aliases (`wright_set_workspace`, `wright_read_file`,
+  `wright_write_file`, `wright_update_file`, `wright_search_workspace`,
+  `wright_run_command`, `wright_health`, `wright_rpc`,
+  `wright_list_rpc_methods`, `wright_super_agent_guide`) and MCP server
+  instructions that teach agents the local workflow.
+- `scripts/wright_mcp_autoconfig.py` — detects installed agent CLIs and
+  registers the bridge through each agent's own CLI (OpenCode `mcp add
+  --global`, Claude Code, Codex, Gemini); the Wright UI runs it automatically
+  on normal launch. The local OpenCode harness is verified attached:
+  `✓ wright-super-agent connected` (`opencode mcp list`), and the MCP
+  namespace is live in-session with 277 tools.
+- Security: the server reads `<socket>.token` in memory only (0600, own UID,
+  never logged or returned), omits credential-vault/principal/kill-switch/test
+  RPCs from its allowlist, and all calls remain subject to kernel RBAC,
+  workspace confinement, premise gates, and local audit journaling.
+
 ### Workspace and isolated-kernel provisioning
 
 New workspaces are provisioned explicitly through the `workspace_provision`
@@ -578,7 +604,7 @@ ML-DSA-65 signatures via `wright-kerneld pq-sign`. `scripts/verify_release.py
 crates/wright-kerneld/   Rust daemon (75 modules, module map above)
 ui/                      Qt6 C++20 operator interface (studios + Frontier panel)
 oss-session/             Python session tools + pytest suites + launchers
-scripts/                 CI gate, release build/signing and verification
+scripts/                 CI gate, release build/signing, MCP Super-Agent bridge + autoconfig
 assets/                  Brand marks, backdrops, fonts, screenshots
 contracts/               C ABI contracts (crypto, MILS, DDIL/MAIA, audit, CDDRM)
 docs/                    Frontier docs, catastrophe program, Atelier Motion Film
