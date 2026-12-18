@@ -2693,18 +2693,28 @@ fn import_mesh_file(
     Ok(mesh)
 }
 
-fn manta_world_bridge_path() -> PathBuf {
+fn manta_world_bridge_path(workspace_root: &Path) -> PathBuf {
     if let Ok(path) = std::env::var("WRIGHT_MANTA_BRIDGE") {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/kira0".to_string());
-    PathBuf::from(home)
-        .join("konektika-unified")
+    // Prefer the Manta-Ray copy integrated into the workspace itself.
+    let integrated = workspace_root
+        .join("integrations")
         .join("manta")
-        .join("wright_world.py")
+        .join("wright_world.py");
+    if integrated.is_file() {
+        return integrated;
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home)
+            .join("konektika-unified")
+            .join("manta")
+            .join("wright_world.py"),
+        None => integrated,
+    }
 }
 
 fn apply_world_plan_json(
@@ -3034,7 +3044,7 @@ pub fn apply_cad_op_report(
                     "size_m must be in 20..=100",
                 ));
             }
-            let script = manta_world_bridge_path();
+            let script = manta_world_bridge_path(&root);
             if !script.is_file() {
                 return Err(CadError::new(
                     "TOOL_UNAVAILABLE",
@@ -5338,6 +5348,14 @@ mod tests {
         let err = apply_cad_op(&root, &doc.doc_id, r#"{"op":"generate_world","seed":1000001}"#)
             .expect_err("seed too large");
         assert_eq!(err.code, "INVALID_ARGUMENT");
+
+        if std::env::var("WRIGHT_MANTA_BRIDGE").is_err() {
+            let bridge_dir = root.join("integrations").join("manta");
+            fs::create_dir_all(&bridge_dir).expect("mkdir bridge dir");
+            let bridge = bridge_dir.join("wright_world.py");
+            fs::write(&bridge, b"#!/usr/bin/env python3\n").expect("write bridge");
+            assert_eq!(manta_world_bridge_path(&root), bridge);
+        }
         let err = apply_cad_op(&root, &doc.doc_id, r#"{"op":"generate_world","size_m":10.0}"#)
             .expect_err("size too small");
         assert_eq!(err.code, "INVALID_ARGUMENT");

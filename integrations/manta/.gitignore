@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+c/build/
+fortran/build/
+go/manta-gateway
+rust/target/
+ray/target/
+/*.mod

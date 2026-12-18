@@ -54,13 +54,29 @@ in `go/`.
 
 ## Verification
 
-- `wright_world.py --seed 42 --rooms 4 --size-m 80` emits a valid JSON plan
-  (31 bodies, keys `bodies`, `bounds_mm`, `corridors`, `generator`, `objects`,
-  `rooms`, `seed`, `size_m`, `source`).
-- `from manta.core.world_generator import WorldGenerator` and
-  `manta.core.physics_integration` import successfully from the copy.
-- Not yet verified: full multi-language build and the complete Manta test
-  suite inside this copy.
+Built and tested inside this copy on 2026-12-19 (PolyARCH, CPU-only, `-j 2`):
+
+- **Python:** `python3 -m pytest -q` -> `31 passed` (world generation, physics,
+  cognition, gateway/MCP end-to-end, shared-library dependency checks).
+- **Go:** `go build ./cmd` and `go test ./...` -> `ok manta-gateway/cmd`.
+- **C:** all four libraries build (`libmanta_renderer`, `libmanta_audio`,
+  `libmanta_compositor`, `libmanta_sdl2`).
+- **Fortran:** `libmanta_numerics` and `libmanifold_geometry` build.
+- **Rust:** `manta-ecs` and `manta-ray` release builds succeed (warnings only).
+- **Julia:** `MantaPhysics` loaded with the Fortran solver; a 100 ms free-fall
+  step gives velocity `-0.981 m/s` and a 49.5 mm drop (analytic 49.05 mm).
+
+Notes for builders: `go/go.mod` is required for the gateway; the two Rust
+manifests carry an empty `[workspace]` table so they stay standalone inside the
+Wright Cargo workspace. Build outputs are git-ignored.
+
+## Wright integration
+
+The kernel's CAD `generate_world` op resolves the bridge in this order:
+`WRIGHT_MANTA_BRIDGE` (explicit override), then
+`<workspace>/integrations/manta/wright_world.py` (this copy), then the legacy
+private checkout. Running Wright with the repository as the workspace uses the
+integrated engine with no extra configuration.
 
 ## License
 

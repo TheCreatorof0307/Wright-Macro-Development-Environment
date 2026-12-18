@@ -42,3 +42,5 @@ crate-type = ["lib", "cdylib"]
 [[bin]]
 name = "rayd"
 path = "src/main.rs"
+
+[workspace]
