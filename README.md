@@ -32,6 +32,10 @@ every step locally. Actual captures from the current UI:
 |---|---|
 | ![Wright welcome workspace with live kernel telemetry](assets/screenshots/atelier-welcome-telemetry.png) | ![Wright split editors over the kerneld workspace](assets/screenshots/atelier-split-editors.png) |
 
+| Pipeline Studio: staged bundle, live graph and terminal |
+|---|
+| ![Wright Pipeline Studio with a staged CI/CD bundle, semantic graph and persistent terminal](assets/screenshots/atelier-pipeline-studio.png) |
+
 ### Official Video
 
 [![Wright MDE — official film poster](assets/video/wright-flight-poster.jpg)](assets/video/Wright-Flight.mp4)
