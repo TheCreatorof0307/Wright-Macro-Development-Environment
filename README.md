@@ -36,6 +36,82 @@ every step locally. Actual captures from the current UI:
 |---|
 | ![Wright Pipeline Studio with a staged CI/CD bundle, semantic graph and persistent terminal](assets/screenshots/atelier-pipeline-studio.png) |
 
+### Every surface, explained
+
+**Editor surfaces** - one viewport per file, classified automatically by
+`ui/src/wright_surfaces.hpp`:
+
+| Surface | What it gives you |
+|---|---|
+| Code | Syntax-highlighted editor with AST spans, diagnostics and premise-gated saves |
+| Markdown | Editable Markdown with rendered preview |
+| HTML | Sandboxed preview: active markup, event handlers, dangerous URIs and remote/CSS loads are stripped |
+| PDF | Native Qt PDF document viewer (read-only) |
+| Image / SVG | Raster image and vector preview surfaces |
+| Data | Structured viewer for JSON, TOML and CSV |
+| 3D mesh | Mesh preview for the CAD and asset formats |
+| Binary | ELF64 and binary inspector: header, sections, symbols, hex |
+| Terminal | Persistent PTY shell in the dock, streamed diagnostics beside it |
+
+**Activity rail** - the left rail, grouped exactly as in the UI:
+
+| Group | Entry | What it opens |
+|---|---|---|
+| WORKSPACE | Explorer | Workspace tree with CRUD, optimistic concurrency and trash/restore |
+| WORKSPACE | AST Symbols | Active-buffer AST proximity (0-hop and 1-hop) |
+| WORKSPACE | Search | Bounded workspace search |
+| WORKSPACE | Git | Offline Git workbench: status, hunks, branches, log graph, blame |
+| WORKSPACE | Debug | GDB/MI3 debugger: breakpoints, stepping, registers |
+| DELIVERY | CI/CD | Air-gapped CI/CD DAG runs, releases and rollback |
+| DELIVERY | Artifacts | Signed artifact heads and reviews |
+| DELIVERY | Policy | Policy matrix and MDE policy posture |
+| DELIVERY | Tools | PATH capability inventory and tool tiers |
+| DELIVERY | OSS | Operator model, ecosystem and telemetry snapshots |
+| WINDOWS | OpenCode | Local OpenCode ACP agent in its own window |
+| WINDOWS | Creative | Creative Studio: video, audio and image processing |
+| WINDOWS | CAD 3D | Full 3D CAD studio (see the CAD Studio section) |
+| WINDOWS | Frontier | Frontier Assurance: crypto, MILS, DDIL, audit, CDDRM, governance |
+| WINDOWS | Agents | Agent chat and proposals in its own window |
+| WINDOWS | Swarm | Frontier Mega-Swarm deck |
+| WINDOWS | Compliance | Compliance controls and evidence |
+| WINDOWS | Settings | Settings (`Ctrl+,`) |
+| VIEW | Terminal | Focus the Terminal panel (``Ctrl+` ``) |
+| VIEW | Inspector | Focus the Graph/Inspector panel (`Ctrl+B`) |
+| VIEW | System Probe | Run the system integrity probe |
+
+**Dock panels** - every panel the dock layout can host:
+
+| Panel | Explainer |
+|---|---|
+| Welcome | Landing surface with project/file shortcuts, workspace signals and live telemetry |
+| Explorer | Workspace tree and file operations |
+| AST | Syntax tree of the active buffer with proximity highlights |
+| Graph | Semantic graph: N-hop FFI, find references, AST audit |
+| Swarm | Mega-Swarm runs: DAG topology, containment, quorum and frontier posture |
+| VCS | WrightVCS snapshots, diffs and commit history |
+| Synth | Deterministic AST synthesis: transform, target symbol, guarded patch |
+| Stage | Patch staging with premise verification before apply |
+| RDE / MDE | Session authority and development-environment panels |
+| Git | Git workbench |
+| Debug | Debugger console |
+| Pipe | WrightPipeline seven-stage DAG: observe, plan, execute, synthesize, verify, stage, commit |
+| CI/CD | CI/CD run and release control |
+| Terminal | Persistent interactive shell |
+| Diagnostics | Compiler and language-server diagnostics |
+| Search | Workspace search results |
+| Artifacts | Artifact ledger |
+| Policy | Policy posture and rule resolution |
+| Compliance | Compliance status and evidence packs |
+| Tools | Tool inventory |
+| OSS | OSS fabric, ecosystem and telemetry |
+| Agents | Agent chat/proposals |
+| Kernel | Kernel session and telemetry readout |
+
+The command header carries the workspace chip, command palette (`Ctrl+K`),
+save, and the live SHM round-trip figure; the status bar carries kernel
+identity, transport/op timing, graph status, cursor position and the security
+posture.
+
 ### Official Video
 
 [![Wright MDE — official film poster](assets/video/wright-flight-poster.jpg)](assets/video/Wright-Flight.mp4)
