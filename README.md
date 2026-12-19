@@ -112,6 +112,68 @@ save, and the live SHM round-trip figure; the status bar carries kernel
 identity, transport/op timing, graph status, cursor position and the security
 posture.
 
+### Surface gallery - one section per picture
+
+Real captures of individual surfaces, cropped from the current UI.
+
+#### Code editor
+![Code editor](assets/screenshots/surfaces/editor-code.png)
+Syntax-highlighted editing with AST spans, diagnostics and premise-gated
+saves; splits horizontally or vertically.
+
+#### Markdown
+![Markdown surface](assets/screenshots/surfaces/surface-markdown.png)
+Editable Markdown with rendered preview and view/split/HTML mode switches.
+
+#### HTML sandbox
+![HTML sandbox](assets/screenshots/surfaces/surface-html.png)
+Local DOM preview with active markup, event handlers, unsafe links and
+remote/CSS loads stripped; blocked links are reported in the header.
+
+#### PDF
+![PDF surface](assets/screenshots/surfaces/surface-pdf.png)
+Native Qt PDF viewing with page navigation and fit modes.
+
+#### SVG
+![SVG surface](assets/screenshots/surfaces/surface-svg.png)
+Vector preview for diagrams and assets.
+
+#### ELF64 / binary inspector
+![ELF64 inspector](assets/screenshots/surfaces/surface-elf.png)
+Header, section table, symbols and hex navigation for binaries.
+
+#### 3D CAD viewport
+![CAD viewport](assets/screenshots/surfaces/surface-cad.png)
+Orbit/perspective mesh view with grid, planes and live bounds/volume
+measurement.
+
+#### Explorer
+![Explorer panel](assets/screenshots/surfaces/panel-explorer.png)
+Workspace tree with CRUD, optimistic concurrency and trash/restore.
+
+#### Semantic graph
+![Semantic graph panel](assets/screenshots/surfaces/panel-graph.png)
+N-hop FFI crossings, symbol references and AST audit results for the
+workspace.
+
+#### Pipeline Studio
+![Pipeline studio panel](assets/screenshots/surfaces/panel-pipeline.png)
+Seven-stage WrightPipeline with a staged bundle awaiting approval, per-stage
+timing and the staged file's SHA-256.
+
+#### Inspector telemetry
+![Inspector telemetry panel](assets/screenshots/surfaces/panel-inspector-telemetry.png)
+Live kernel telemetry: thermal/throttle state, RAM, kernel and UI RSS, SHM
+ring CRC32C and binary integrity.
+
+#### Terminal
+![Terminal panel](assets/screenshots/surfaces/panel-terminal.png)
+Persistent PTY shell with restart/kill/clear beside streamed diagnostics.
+
+The remaining surface kinds (data views, image, mesh, and the studio windows)
+do not have a clean current capture yet; these twelve are taken from the
+running UI.
+
 ### Official Video
 
 [![Wright MDE — official film poster](assets/video/wright-flight-poster.jpg)](assets/video/Wright-Flight.mp4)
