@@ -112,67 +112,59 @@ save, and the live SHM round-trip figure; the status bar carries kernel
 identity, transport/op timing, graph status, cursor position and the security
 posture.
 
-### Surface gallery - one section per picture
+### Milestone gallery - one section per capture
 
-Real captures of individual surfaces, cropped from the current UI.
+Full-window captures from the current UI across the milestone surfaces.
 
-#### Code editor
-![Code editor](assets/screenshots/surfaces/editor-code.png)
-Syntax-highlighted editing with AST spans, diagnostics and premise-gated
-saves; splits horizontally or vertically.
+#### Code intelligence
+![Code intelligence](assets/screenshots/showcase/code-intelligence.png)
+Tier-A AST and cross-FFI intelligence with autocomplete, hover, peek, wave
+underlines, `Ctrl+.` quarantine quick-fix and the Tier-B LSP multiplexer.
 
-#### Markdown
-![Markdown surface](assets/screenshots/surfaces/surface-markdown.png)
-Editable Markdown with rendered preview and view/split/HTML mode switches.
+#### Debugger and VT100 terminal
+![Debugger and VT100](assets/screenshots/showcase/debug-vt100.png)
+GDB/MI3 breakpoints, stepping and registers beside a true VT100 grid with
+multi-cursor editing and an async pipeline.
 
-#### HTML sandbox
-![HTML sandbox](assets/screenshots/surfaces/surface-html.png)
-Local DOM preview with active markup, event handlers, unsafe links and
-remote/CSS loads stripped; blocked links are reported in the header.
+#### Git workbench and search
+![Git workbench and search](assets/screenshots/showcase/git-search.png)
+Visual Git hunks, blame and commit flow next to workspace search with
+quarantined replace and JSON keymaps.
 
-#### PDF
-![PDF surface](assets/screenshots/surfaces/surface-pdf.png)
-Native Qt PDF viewing with page navigation and fit modes.
+#### RDE mux and RBAC
+![RDE mux and RBAC](assets/screenshots/showcase/rde-mux-rbac.png)
+K=16 SHM mux, tier-based RBAC denials, the BLAKE3 audit trail and agnostic
+shell profiles.
 
-#### SVG
-![SVG surface](assets/screenshots/surfaces/surface-svg.png)
-Vector preview for diagrams and assets.
+#### Atomic surfaces, CRUD and CI/CD
+![Atomic surfaces, CRUD and CI/CD](assets/screenshots/showcase/atomic-crud-cicd.png)
+Atomic open/close/force-kill with no orphaned windows, Explorer CRUD with
+optimistic concurrency and trash restore, and the CI/CD panel's DAG,
+provenance, rollback and premise blocks.
 
-#### ELF64 / binary inspector
-![ELF64 inspector](assets/screenshots/surfaces/surface-elf.png)
-Header, section table, symbols and hex navigation for binaries.
+#### Superkernel: bus, leases, swarm and Ring 1
+![Superkernel surfaces](assets/screenshots/showcase/superkernel-swarm.png)
+Zero-poll eventfd bus wakeups, 10-actor Swarm Merkle-AST merge/conflict,
+hardware leases, and an isolated Ring 1 that survives panics.
 
-#### 3D CAD viewport
-![CAD viewport](assets/screenshots/surfaces/surface-cad.png)
-Orbit/perspective mesh view with grid, planes and live bounds/volume
-measurement.
+#### Swarm pipeline, quorum and optimizer
+![Swarm pipeline and optimizer](assets/screenshots/showcase/swarm-quorum-optimizer.png)
+DAG containment status, a committed quorum, and the thermal-clamp optimizer.
 
-#### Explorer
-![Explorer panel](assets/screenshots/surfaces/panel-explorer.png)
-Workspace tree with CRUD, optimistic concurrency and trash/restore.
+#### Daily-driver hardening
+![Daily driver](assets/screenshots/showcase/daily-driver.png)
+v2.0.0 parity surface: async indexing, locked Explorer geometry, persistent
+shell, encrypted binary guard, readable AST, workspace-check diagnostics and
+the spaces path pipeline.
 
-#### Semantic graph
-![Semantic graph panel](assets/screenshots/surfaces/panel-graph.png)
-N-hop FFI crossings, symbol references and AST audit results for the
-workspace.
+#### Frontier assurance preview
+![Frontier preview](assets/screenshots/showcase/frontier-preview.png)
+The Frontier Assurance studio: crypto, MILS, DDIL, audit and governance
+posture.
 
-#### Pipeline Studio
-![Pipeline studio panel](assets/screenshots/surfaces/panel-pipeline.png)
-Seven-stage WrightPipeline with a staged bundle awaiting approval, per-stage
-timing and the staged file's SHA-256.
-
-#### Inspector telemetry
-![Inspector telemetry panel](assets/screenshots/surfaces/panel-inspector-telemetry.png)
-Live kernel telemetry: thermal/throttle state, RAM, kernel and UI RSS, SHM
-ring CRC32C and binary integrity.
-
-#### Terminal
-![Terminal panel](assets/screenshots/surfaces/panel-terminal.png)
-Persistent PTY shell with restart/kill/clear beside streamed diagnostics.
-
-The remaining surface kinds (data views, image, mesh, and the studio windows)
-do not have a clean current capture yet; these twelve are taken from the
-running UI.
+#### MDE frontier deck
+![MDE frontier deck](assets/screenshots/showcase/frontier-deck.png)
+The MDE frontier deck with live kernel telemetry and workspace signals.
 
 ### Official Video
 
