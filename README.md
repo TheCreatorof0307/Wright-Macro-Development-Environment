@@ -411,7 +411,8 @@ level.
 | Macro (default) | 2 | 8 | 128 | explicit only | no | no | no | no |
 | Hyper | 3 | 12 | 256 | explicit only | yes | yes | no | no |
 | Frontier | 4 | 16 | 512 | explicit only | yes | yes | yes | yes |
-| Titan | 5 | 32 | 1024 | explicit only | yes | yes | yes | yes |
+| Extreme | 5 | 32 | 1024 | explicit only | yes | yes | yes | yes |
+| Titan | 6 | 64 | 2048 | explicit only | yes | yes | yes | yes |
 
 - **Macro is exactly the pre-Effort-Profile behavior.** Leaving the default
   untouched preserves on-demand indexing, on-demand LSP and the original
@@ -424,9 +425,10 @@ level.
 - **Eager parser engine** constructs the tree-sitter parser and AST query
   engine when the workspace opens.
 - **Graph pre-index on open** runs the semantic index synchronously during
-  `set_workspace_root`. The UI allows up to 120 s for that call on Frontier
-  and Titan and keeps the normal 3 s timeout on lower profiles; other clients
-  should allow a longer RPC timeout for those two profiles on large repos.
+  `set_workspace_root`. The UI allows up to 120 s for that call on Frontier,
+  Extreme and Titan and keeps the normal 3 s timeout on lower profiles; other
+  clients should allow a longer RPC timeout for those three profiles on large
+  repos.
 - **Preload grammars** loads every integrity-verified grammar shared library
   discovered under `data/grammars/` (and the system grammar dirs) into the
   parser registry. Failures are ignored per grammar.
@@ -435,11 +437,11 @@ Where profiles are stored and changed:
 
 - **Settings panel:** `Effort -> Effort Profile` (schema-driven
   `effort.profile`).
-- **View menu:** `View -> Effort Profile -> Micro ... Titan`.
+- **View menu:** `View -> Effort Profile -> Micro ... Extreme, Titan`.
 - **Status bar:** shows `Effort: <Profile>` with the description and the
   unchanged-safety-ceiling note in its tooltip.
 - **CLI:** `wright-kerneld effort status [--json]` and
-  `wright-kerneld effort set <micro|meso|macro|hyper|frontier|titan> [--json]`.
+  `wright-kerneld effort set <micro|meso|macro|hyper|frontier|extreme|titan> [--json]`.
 - **RPC:** `effort_status` (Tier 0, read-only) and `effort_set_profile`
   (Tier 3, operator-only, audited like other mutations and excluded from the
   MCP bridge allowlist so agents cannot change the operator's preference).
@@ -592,7 +594,7 @@ tamper-evident receipt chain.
   temporal deadlines), `oss_cognitive_scheduler.rs` (thermal- and
   pressure-adaptive scheduling decisions), `oss_kinematics.rs` (adaptive
   kinematic primitives from live host pressure).
-- **Runtime core:** `effort.rs` (free Effort Profiles Micro-Titan:
+- **Runtime core:** `effort.rs` (free Effort Profiles Micro through Titan:
   profile table, strict parsing, fail-closed persistence and the
   performance-only knob set; safety ceilings are structurally outside the
   knob struct), `supervisor.rs` (process supervision, PTY job ring,
@@ -768,7 +770,7 @@ Global flags: `--socket <path>`, `--json`.
 | `graph <index\|nhop\|refs>` | Query the semantic workspace graph |
 | `premise check --path <file> --before <file> --after <file>` | Validate a patch against the premise rules |
 | `effort status` | Show the active Effort Profile, its knobs and the safety-ceiling invariant |
-| `effort set <profile>` | Set the operator Effort Profile (`micro`, `meso`, `macro`, `hyper`, `frontier`, `titan`) and persist it |
+| `effort set <profile>` | Set the operator Effort Profile (`micro`, `meso`, `macro`, `hyper`, `frontier`, `extreme`, `titan`) and persist it |
 | `enroll-principal --actor <id> --role <role> --tier <0..3>` | Enroll a signed local actor principal (`--secret-out` or `--ack-print-secret`) |
 | `revoke-principal --principal-id <prn_...>` | Revoke a principal (through the daemon, or `--offline`) |
 | `compliance status --workspace <dir>` | Evaluate compliance controls and audit head (exit codes distinguish FAIL / NOT_CONFIGURED) |
@@ -991,12 +993,14 @@ branches, task-id tie-break) and every transition is audited.
 - The UI enforces an idle memory budget (`VmRSS < 160 MiB`) in its smoke
   harness; when a build exceeds it the gate reports the measured value
   instead of passing.
-- Frontier and Titan intentionally trade latency and memory for
+- Frontier, Extreme and Titan intentionally trade latency and memory for
   precomputation: synchronous workspace graph indexing during
   `set_workspace_root` can outlast the default 3 s client timeout on large
   repositories, larger graph/buffer caches retain more kernel heap, and
   grammar preloading keeps every verified grammar shared library mapped.
-  Lower profiles trade those savings for recomputation on demand.
+  Lower profiles trade those savings for recomputation on demand. Extreme
+  targets sustained heavy projects; Titan targets large workstations and
+  extensive work.
 
 ---
 
@@ -1219,7 +1223,7 @@ endpoint or agent CLI.
 | **Kernel / daemon** | `wright-kerneld`, the Rust process that owns state, policy and execution |
 | **RPC** | A method call over the framed MessagePack protocol on the Unix socket |
 | **Tier 0-3** | RBAC capability tiers: Observe, Propose, Execute, Commit |
-| **Effort Profile** | Free operator preference (Micro, Meso, Macro, Hyper, Frontier, Titan) controlling cache retention and proactive indexing/watcher/LSP/grammar precomputation; never a paid tier, permission or safety relaxation |
+| **Effort Profile** | Free operator preference (Micro, Meso, Macro, Hyper, Frontier, Extreme, Titan) controlling cache retention and proactive indexing/watcher/LSP/grammar precomputation; never a paid tier, permission or safety relaxation |
 | **SHM arena** | Sealed shared-memory segment (memfd) for the low-latency transport path |
 | **Session** | An authenticated, scoped, revocable capability token minted by `rde_session_open` |
 | **Workspace** | A bounded directory opened by the operator; the unit of state, confinement and provisioning |

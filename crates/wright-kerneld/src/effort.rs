@@ -31,7 +31,7 @@ pub const SAFETY_CEILING: &str = "RBAC, premise gates, workspace confinement, au
 the sovereignty kill switch, sandbox checks and incremental-index correctness are identical at every \
 Effort Profile";
 
-/// The six operator-neutrally selected effort levels, lowest to highest.
+/// The seven operator-neutrally selected effort levels, lowest to highest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffortProfile {
     Micro,
@@ -39,6 +39,7 @@ pub enum EffortProfile {
     Macro,
     Hyper,
     Frontier,
+    Extreme,
     Titan,
 }
 
@@ -70,12 +71,13 @@ impl Default for EffortProfile {
 }
 
 impl EffortProfile {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Micro,
         Self::Meso,
         Self::Macro,
         Self::Hyper,
         Self::Frontier,
+        Self::Extreme,
         Self::Titan,
     ];
 
@@ -87,6 +89,7 @@ impl EffortProfile {
             "macro" => Some(Self::Macro),
             "hyper" => Some(Self::Hyper),
             "frontier" => Some(Self::Frontier),
+            "extreme" => Some(Self::Extreme),
             "titan" => Some(Self::Titan),
             _ => None,
         }
@@ -100,6 +103,7 @@ impl EffortProfile {
             Self::Macro => "macro",
             Self::Hyper => "hyper",
             Self::Frontier => "frontier",
+            Self::Extreme => "extreme",
             Self::Titan => "titan",
         }
     }
@@ -111,6 +115,7 @@ impl EffortProfile {
             Self::Macro => "Macro",
             Self::Hyper => "Hyper",
             Self::Frontier => "Frontier",
+            Self::Extreme => "Extreme",
             Self::Titan => "Titan",
         }
     }
@@ -134,17 +139,22 @@ impl EffortProfile {
                  parser/AST engines on workspace open and keeps larger caches."
             }
             Self::Frontier => {
-                "Maximum precomputation. Everything in Hyper plus synchronous semantic-graph \
+                "Full precomputation. Everything in Hyper plus synchronous semantic-graph \
                  pre-indexing on workspace open and every verified grammar library preloaded."
             }
+            Self::Extreme => {
+                "Extreme precomputation for sustained heavy projects. Everything in Frontier plus \
+                 larger graph and buffer caches (32 graphs and 1024 buffers per worker)."
+            }
             Self::Titan => {
-                "Everything on with maximum graph and buffer retention. Efficiency is not \
-                 prioritized; hard safety ceilings remain unchanged."
+                "Titan is for large workstations and extensive work. Everything on with maximal \
+                 graph and buffer retention (64 graphs and 2048 buffers per worker). Efficiency \
+                 is not prioritized; hard safety ceilings remain unchanged."
             }
         }
     }
 
-    /// Monotonic ladder position (Micro=0 .. Titan=5).
+    /// Monotonic ladder position (Micro=0 .. Titan=6).
     pub fn rank(self) -> u8 {
         match self {
             Self::Micro => 0,
@@ -152,7 +162,8 @@ impl EffortProfile {
             Self::Macro => 2,
             Self::Hyper => 3,
             Self::Frontier => 4,
-            Self::Titan => 5,
+            Self::Extreme => 5,
+            Self::Titan => 6,
         }
     }
 
@@ -209,9 +220,18 @@ impl EffortProfile {
                 eager_graph_index_on_open: true,
                 preload_all_grammars: true,
             },
-            Self::Titan => EffortKnobs {
+            Self::Extreme => EffortKnobs {
                 semantic_graph_cache_slots: 32,
                 buffer_cache_slots: 1024,
+                tier_b_lsp_enabled: true,
+                auto_watch_workspace: true,
+                eager_engine_init: true,
+                eager_graph_index_on_open: true,
+                preload_all_grammars: true,
+            },
+            Self::Titan => EffortKnobs {
+                semantic_graph_cache_slots: 64,
+                buffer_cache_slots: 2048,
                 tier_b_lsp_enabled: true,
                 auto_watch_workspace: true,
                 eager_engine_init: true,
@@ -447,7 +467,7 @@ mod tests {
             prev_graphs = knobs.semantic_graph_cache_slots;
             prev_buffers = knobs.buffer_cache_slots;
         }
-        assert_eq!(EffortProfile::from_rank(6), None);
+        assert_eq!(EffortProfile::from_rank(7), None);
     }
 
     #[test]
@@ -461,7 +481,15 @@ mod tests {
         assert!(!knobs.eager_graph_index_on_open);
         assert!(!knobs.preload_all_grammars);
         assert!(!EffortProfile::Micro.knobs().tier_b_lsp_enabled);
+        assert!(EffortProfile::Extreme.knobs().eager_graph_index_on_open);
+        assert_eq!(
+            EffortProfile::Extreme.knobs().semantic_graph_cache_slots,
+            32
+        );
+        assert_eq!(EffortProfile::Extreme.knobs().buffer_cache_slots, 1024);
         assert!(EffortProfile::Titan.knobs().eager_graph_index_on_open);
+        assert_eq!(EffortProfile::Titan.knobs().semantic_graph_cache_slots, 64);
+        assert_eq!(EffortProfile::Titan.knobs().buffer_cache_slots, 2048);
         assert!(SAFETY_CEILING.contains("RBAC"));
     }
 

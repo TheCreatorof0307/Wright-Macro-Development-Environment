@@ -3722,7 +3722,7 @@ fn dispatch_rpc_inner(
                         (
                             MsgValue::Str("error".into()),
                             MsgValue::Str(format!(
-                                "unknown effort profile '{raw}'; expected one of: micro, meso, macro, hyper, frontier, titan"
+                                "unknown effort profile '{raw}'; expected one of: micro, meso, macro, hyper, frontier, extreme, titan"
                             )),
                         ),
                         (
@@ -21845,8 +21845,8 @@ mod tests {
         assert_eq!(as_str(map_get(&set, "profile")), Some("titan"));
         assert_eq!(map_get(&set, "changed"), Some(&MsgValue::Bool(true)));
         assert_eq!(worker.shared.effort_profile(), EffortProfile::Titan);
-        assert_eq!(worker.shared.effort_knobs().semantic_graph_cache_slots, 32);
-        assert_eq!(worker.shared.effort_knobs().buffer_cache_slots, 1024);
+        assert_eq!(worker.shared.effort_knobs().semantic_graph_cache_slots, 64);
+        assert_eq!(worker.shared.effort_knobs().buffer_cache_slots, 2048);
         assert!(worker.shared.effort_knobs().eager_graph_index_on_open);
 
         let bad = m22_dispatch(

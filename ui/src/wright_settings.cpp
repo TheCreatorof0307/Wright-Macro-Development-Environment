@@ -533,11 +533,13 @@ Store::Store() {
                        "default (today's behavior). Hyper = auto-watches the workspace, eagerly "
                        "initializes parser engines and enlarges caches. Frontier = adds "
                        "synchronous semantic-graph pre-indexing on workspace open and preloads "
-                       "all verified grammars. Titan = everything on with maximum caches. "
-                       "RBAC, premise gates, workspace confinement, audit and the kill switch "
-                       "are identical at every profile."),
+                       "all verified grammars. Extreme = larger heavy-project caches. Titan = "
+                       "everything on with maximum caches for large workstations and extensive "
+                       "work. RBAC, premise gates, workspace confinement, audit and the kill "
+                       "switch are identical at every profile."),
         {QStringLiteral("Micro"), QStringLiteral("Meso"), QStringLiteral("Macro"),
-         QStringLiteral("Hyper"), QStringLiteral("Frontier"), QStringLiteral("Titan")},
+         QStringLiteral("Hyper"), QStringLiteral("Frontier"), QStringLiteral("Extreme"),
+         QStringLiteral("Titan")},
         QStringLiteral("Macro"), 3));
 
     defs_.push_back(boolDef(

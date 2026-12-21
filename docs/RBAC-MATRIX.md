@@ -48,8 +48,8 @@ not a substitute for the source mapping.
 | Durable state and security administration | `crud_create`, `crud_update`, `crud_delete`, `crud_restore`, `set_workspace_root`, `workspace_provision`, `vcs_commit`, `git_commit_verified`, `agent_provider_set_credential`, `agent_provider_get_credential`, `rde_principal_enroll`, `rde_principal_revoke`, `mde_policy_kill_switch`, `rde_session_revoke` | `Tier3Commit` |
 | Effort Profile preference | `effort_status` (read-only) / `effort_set_profile` (operator preference update, audited, excluded from the MCP bridge allowlist) | `Tier0Observe` / `Tier3Commit` |
 
-Effort Profiles (`Micro`, `Meso`, `Macro`, `Hyper`, `Frontier`, `Titan`) are
-a free operator preference for cache retention and proactive
+Effort Profiles (`Micro`, `Meso`, `Macro`, `Hyper`, `Frontier`, `Extreme`,
+`Titan`) are a free operator preference for cache retention and proactive
 indexing/watcher/LSP/grammar precomputation. They grant no permissions and
 relax no safety check: RBAC, premise gates, workspace confinement, audit
 integrity, the kill switch and sandbox checks are enforced identically at

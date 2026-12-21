@@ -218,7 +218,7 @@ fn build_effort_request(args: &[String]) -> Result<MsgValue, String> {
         )])),
         Some("set") => {
             let profile = args.get(1).ok_or_else(|| {
-                "usage: wright-kerneld effort set <micro|meso|macro|hyper|frontier|titan>"
+                "usage: wright-kerneld effort set <micro|meso|macro|hyper|frontier|extreme|titan>"
                     .to_string()
             })?;
             Ok(MsgValue::Map(vec![
@@ -1680,7 +1680,7 @@ fn print_usage() {
            wright-kerneld enroll-principal --actor <id> --role <role> --tier <0..3> [--secret-out <0600-path> | --ack-print-secret] [--principals-db <path>] [--json]\n\
            wright-kerneld revoke-principal --principal-id <prn_...> [--reason <text>] [--offline] [--principals-db <path>] [--socket <path>] [--json]\n\
            wright-kerneld graph <index|nhop|refs> [args...] [--workspace <dir>] [--socket <path>] [--json]\n\
-           wright-kerneld effort <status|set <micro|meso|macro|hyper|frontier|titan>> [--socket <path>] [--json]\n\
+           wright-kerneld effort <status|set <micro|meso|macro|hyper|frontier|extreme|titan>> [--socket <path>] [--json]\n\
            wright-kerneld premise check --path <file> --before <file> --after <file> [--query <sexpr>] [--socket <path>] [--json]\n\
            wright-kerneld compliance status --workspace <dir> [--socket <path>] [--json]\n\
            wright-kerneld compliance evidence-pack --workspace <dir> --confirm [--socket <path>] [--json]\n\

@@ -3440,7 +3440,7 @@ WrightMainWindow::WrightMainWindow(
     effortMenu->setObjectName(QStringLiteral("viewEffortMenu"));
     {
         static const char* const kEffortProfiles[] = {
-            "Micro", "Meso", "Macro", "Hyper", "Frontier", "Titan"};
+            "Micro", "Meso", "Macro", "Hyper", "Frontier", "Extreme", "Titan"};
         for (const char* rawName : kEffortProfiles) {
             const QString name = QString::fromLatin1(rawName);
             auto* act = effortMenu->addAction(name);
@@ -6213,6 +6213,7 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
         }
         const int effortTimeoutMs =
             (effortProfileLabel_ == QStringLiteral("Frontier") ||
+             effortProfileLabel_ == QStringLiteral("Extreme") ||
              effortProfileLabel_ == QStringLiteral("Titan"))
                 ? 120000
                 : 3000;
@@ -7137,7 +7138,7 @@ void WrightMainWindow::refreshEffortStatus() {
 
 void WrightMainWindow::syncEffortUi() {
     static const char* const kEffortProfiles[] = {
-        "Micro", "Meso", "Macro", "Hyper", "Frontier", "Titan"};
+        "Micro", "Meso", "Macro", "Hyper", "Frontier", "Extreme", "Titan"};
     for (const char* rawName : kEffortProfiles) {
         const QString name = QString::fromLatin1(rawName);
         if (auto* act = findChild<QAction*>(QStringLiteral("effortProfileAct_") + name)) {
