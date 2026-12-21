@@ -4,7 +4,7 @@
   <img src="assets/mallard-company-cover.png" alt="Mallard Company" width="100%">
 </p>
 
-<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Human-Use License 1.0</p>
+<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Wright Human-Use License 1.0</p>
 
 Wright MDE is a local-first development and operations environment built
 from three cooperating parts:
@@ -1191,11 +1191,20 @@ SECURITY.md              Security reporting and posture notes
 
 ## License
 
-Human-Use License 1.0 (HUL-1.0) - see [`LICENSE`](LICENSE). Copyright (c) 2026 Marius Chua.
+**Wright Human-Use License (WHUL) v1.0** - a custom, source-available
+license by Marius Chua (Mallard Company). See [`LICENSE`](LICENSE) for the
+full terms.
 
-This is a source-available license, not an OSI-approved open source license: it
-grants broad rights for human use but prohibits using the Software for AI
-training, evaluation or dataset creation without the Copyright Holder's prior
-written permission, and a total ban on the Prohibited Entities listed in
-Schedule A of `LICENSE` (OpenAI, Google/Alphabet/DeepMind, Anthropic and
-NVIDIA, with affiliates).
+- **Free for human use:** read, run, modify and share the Software for
+  human software work, research, teaching and internal business operations -
+  with attribution and the same license on any derivative work.
+- **No AI use:** the Software may not be used to train, pre-train, fine-tune,
+  align, distil, evaluate, benchmark, scrape or generate datasets for AI
+  systems without prior written permission.
+- **Total ban:** OpenAI (and affiliates), Google/Alphabet/Google AI/DeepMind,
+  Anthropic, and NVIDIA (with subsidiaries, successors and common-control
+  entities) may not use the Software for any purpose whatsoever.
+- **Not OSI open source:** these restrictions make it a source-available
+  license, not an OSI-approved open-source license.
+- **Not legal advice:** have qualified counsel review the terms for your
+  jurisdiction before relying on them commercially.
