@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,6 +25,10 @@ use wright_kerneld::crud::{
     crud_update, emit_crud_bus_event,
 };
 use wright_kerneld::debugger::DebuggerManager;
+use wright_kerneld::effort::{
+    EffortKnobs, EffortProfile, SAFETY_CEILING, load_profile_file, resolve_profile_file,
+    save_profile_file,
+};
 use wright_kerneld::surfaces::{
     SurfaceCaller, SurfaceKind, SurfaceOpenSpec, SurfaceRecord, SurfaceRegistry,
     SurfaceResourcePatch,
@@ -605,17 +609,34 @@ struct SharedKernelContext {
     debugger: DebuggerManager,
     job_owners: Mutex<HashMap<u64, (String, String)>>,
     debug_owners: Mutex<HashMap<String, (String, String)>>,
+    effort_profile: AtomicU8,
+    effort_profile_file: Option<PathBuf>,
 }
 
 impl SharedKernelContext {
+    #[cfg(test)]
     fn load(
         db_path: PathBuf,
         premise_path: &Path,
         confirm_secret: [u8; 32],
         shm: Option<Arc<ShmArena>>,
     ) -> Result<Arc<Self>, String> {
+        Self::load_with_effort_profile(db_path, premise_path, confirm_secret, shm, None)
+    }
+
+    fn load_with_effort_profile(
+        db_path: PathBuf,
+        premise_path: &Path,
+        confirm_secret: [u8; 32],
+        shm: Option<Arc<ShmArena>>,
+        effort_profile_file: Option<PathBuf>,
+    ) -> Result<Arc<Self>, String> {
         #[cfg(test)]
         ensure_test_machine_anchor();
+        let effort_profile = effort_profile_file
+            .as_deref()
+            .and_then(load_profile_file)
+            .unwrap_or_default();
         let caps_cache = load_caps_cache(&db_path);
         let registry_summary = read_registry_summary_ro(&db_path).unwrap_or_default();
         let indexed_tools_cached = if registry_summary.unique_tools > 0 {
@@ -814,8 +835,28 @@ impl SharedKernelContext {
                 debugger: DebuggerManager::new(),
                 job_owners: Mutex::new(HashMap::new()),
                 debug_owners: Mutex::new(HashMap::new()),
+                effort_profile: AtomicU8::new(effort_profile.rank()),
+                effort_profile_file,
             }
         }))
+    }
+
+    fn effort_profile(&self) -> EffortProfile {
+        EffortProfile::from_rank(self.effort_profile.load(Ordering::Acquire))
+            .unwrap_or_default()
+    }
+
+    fn effort_knobs(&self) -> EffortKnobs {
+        self.effort_profile().knobs()
+    }
+
+    fn set_effort_profile(&self, profile: EffortProfile) -> Result<(), String> {
+        if let Some(path) = self.effort_profile_file.as_deref() {
+            save_profile_file(path, profile)?;
+        }
+        self.effort_profile
+            .store(profile.rank(), Ordering::Release);
+        Ok(())
     }
 
     fn evaluate_sentinel_stateful(
@@ -1346,12 +1387,42 @@ impl KernelWorkerState {
             let _ = self.ensure_ast_engine()?;
             let eng = self.ast_engine.as_mut().expect("initialized");
             let (graph, _stats) = SemanticGraph::index_workspace(&canon, eng)?;
-            if self.semantic_graphs.len() >= 8 {
+            let cap = self
+                .shared
+                .effort_knobs()
+                .semantic_graph_cache_slots
+                .max(1);
+            if self.semantic_graphs.len() >= cap {
                 self.semantic_graphs.clear();
             }
             self.semantic_graphs.insert(canon.clone(), (gen_now, graph));
         }
         Ok(&self.semantic_graphs.get(&canon).expect("inserted").1)
+    }
+
+    /// Apply high-effort proactive work after the operator selects a workspace.
+    /// Only performance/precomputation knobs are consulted; no safety decision
+    /// is ever made or relaxed here.
+    fn warm_workspace_for_effort(&mut self, canon: &Path) {
+        let knobs = self.shared.effort_knobs();
+        if knobs.auto_watch_workspace {
+            if let Some(ref watcher) = self.shared.watcher {
+                let _ = watcher.watch_workspace(canon);
+            }
+        }
+        if knobs.eager_engine_init {
+            let _ = self.ensure_parser();
+            let _ = self.ensure_ast_engine();
+            if knobs.preload_all_grammars {
+                if let Some(parser) = self.parser.as_mut() {
+                    let _ = parser.preload_all_grammars();
+                }
+            }
+        }
+        if knobs.eager_graph_index_on_open {
+            let canon_text = canon.to_string_lossy().into_owned();
+            let _ = self.get_or_index_graph(&canon_text);
+        }
     }
 
     fn get_or_parse_ast(&mut self, path_str: &str) -> Result<(&str, &[CachedAstSpan]), String> {
@@ -1389,7 +1460,8 @@ impl KernelWorkerState {
             } else {
                 None
             };
-            if self.buffer_cache.len() >= 128 {
+            let cap = self.shared.effort_knobs().buffer_cache_slots.max(1);
+            if self.buffer_cache.len() >= cap {
                 self.buffer_cache.clear();
             }
             self.buffer_cache.insert(
@@ -3061,7 +3133,7 @@ const MUTATING_RPC_AUDIT_ALLOWLIST: &[&str] = &[
     "workspace_object_link", "workspace_object_comment_add", "workspace_objects_export",
     "workspace_objects_import",
     "mega_swarm_create", "mega_swarm_delegate", "mega_swarm_claim", "mega_swarm_complete",
-    "mega_swarm_cancel",
+    "mega_swarm_cancel", "effort_set_profile",
 ];
 
 /// Mutating/execution RPCs blocked whenever the workspace kill switch is armed.
@@ -3318,6 +3390,110 @@ fn kill_switch_blocks_rpc(
     None
 }
 
+fn effort_knobs_to_msg(knobs: EffortKnobs) -> MsgValue {
+    MsgValue::Map(vec![
+        (
+            MsgValue::Str("semantic_graph_cache_slots".into()),
+            MsgValue::Uint(knobs.semantic_graph_cache_slots as u64),
+        ),
+        (
+            MsgValue::Str("buffer_cache_slots".into()),
+            MsgValue::Uint(knobs.buffer_cache_slots as u64),
+        ),
+        (
+            MsgValue::Str("tier_b_lsp_enabled".into()),
+            MsgValue::Bool(knobs.tier_b_lsp_enabled),
+        ),
+        (
+            MsgValue::Str("auto_watch_workspace".into()),
+            MsgValue::Bool(knobs.auto_watch_workspace),
+        ),
+        (
+            MsgValue::Str("eager_engine_init".into()),
+            MsgValue::Bool(knobs.eager_engine_init),
+        ),
+        (
+            MsgValue::Str("eager_graph_index_on_open".into()),
+            MsgValue::Bool(knobs.eager_graph_index_on_open),
+        ),
+        (
+            MsgValue::Str("preload_all_grammars".into()),
+            MsgValue::Bool(knobs.preload_all_grammars),
+        ),
+    ])
+}
+
+fn effort_profile_entry(profile: EffortProfile) -> MsgValue {
+    MsgValue::Map(vec![
+        (
+            MsgValue::Str("name".into()),
+            MsgValue::Str(profile.as_str().into()),
+        ),
+        (
+            MsgValue::Str("label".into()),
+            MsgValue::Str(profile.label().into()),
+        ),
+        (
+            MsgValue::Str("rank".into()),
+            MsgValue::Uint(u64::from(profile.rank())),
+        ),
+        (
+            MsgValue::Str("description".into()),
+            MsgValue::Str(profile.description().into()),
+        ),
+        (
+            MsgValue::Str("knobs".into()),
+            effort_knobs_to_msg(profile.knobs()),
+        ),
+    ])
+}
+
+fn effort_status_response(shared: &SharedKernelContext, changed: bool) -> MsgValue {
+    let profile = shared.effort_profile();
+    MsgValue::Map(vec![
+        (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+        (
+            MsgValue::Str("profile".into()),
+            MsgValue::Str(profile.as_str().into()),
+        ),
+        (
+            MsgValue::Str("label".into()),
+            MsgValue::Str(profile.label().into()),
+        ),
+        (
+            MsgValue::Str("rank".into()),
+            MsgValue::Uint(u64::from(profile.rank())),
+        ),
+        (
+            MsgValue::Str("description".into()),
+            MsgValue::Str(profile.description().into()),
+        ),
+        (
+            MsgValue::Str("knobs".into()),
+            effort_knobs_to_msg(profile.knobs()),
+        ),
+        (
+            MsgValue::Str("profiles".into()),
+            MsgValue::Array(
+                EffortProfile::ALL
+                    .iter()
+                    .copied()
+                    .map(effort_profile_entry)
+                    .collect(),
+            ),
+        ),
+        (
+            MsgValue::Str("safety_ceiling".into()),
+            MsgValue::Str(SAFETY_CEILING.into()),
+        ),
+        (
+            MsgValue::Str("persisted".into()),
+            MsgValue::Bool(shared.effort_profile_file.is_some()),
+        ),
+        (MsgValue::Str("changed".into()), MsgValue::Bool(changed)),
+    ])
+}
+
 fn dispatch_rpc(
     req: &MsgValue,
     state: &mut KernelWorkerState,
@@ -3513,6 +3689,58 @@ fn dispatch_rpc_inner(
         "__test_heavy_block" => {
             std::thread::sleep(Duration::from_millis(200));
             MsgValue::Map(vec![(MsgValue::Str("ok".into()), MsgValue::Bool(true))])
+        }
+        "effort_status" => effort_status_response(state.shared.as_ref(), false),
+        "effort_set_profile" => {
+            let raw = as_str(map_get(params, "profile"))
+                .or_else(|| as_str(map_get(params, "effort_profile")))
+                .unwrap_or("");
+            let Some(profile) = EffortProfile::parse(raw) else {
+                let ns = t0.elapsed().as_nanos() as u64;
+                return (
+                    MsgValue::Map(vec![
+                        (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                        (
+                            MsgValue::Str("code".into()),
+                            MsgValue::Str("INVALID_EFFORT_PROFILE".into()),
+                        ),
+                        (
+                            MsgValue::Str("error".into()),
+                            MsgValue::Str(format!(
+                                "unknown effort profile '{raw}'; expected one of: micro, meso, macro, hyper, frontier, titan"
+                            )),
+                        ),
+                        (
+                            MsgValue::Str("kernel_us".into()),
+                            MsgValue::Uint(ns / 1000),
+                        ),
+                        (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                    ]),
+                    ns,
+                );
+            };
+            match state.shared.set_effort_profile(profile) {
+                Ok(()) => effort_status_response(state.shared.as_ref(), true),
+                Err(err) => {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    return (
+                        MsgValue::Map(vec![
+                            (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                            (
+                                MsgValue::Str("code".into()),
+                                MsgValue::Str("EFFORT_PROFILE_PERSIST_FAILED".into()),
+                            ),
+                            (MsgValue::Str("error".into()), MsgValue::Str(err)),
+                            (
+                                MsgValue::Str("kernel_us".into()),
+                                MsgValue::Uint(ns / 1000),
+                            ),
+                            (MsgValue::Str("kernel_ns".into()), MsgValue::Uint(ns)),
+                        ]),
+                        ns,
+                    );
+                }
+            }
         }
         "ping" => {
             // Fast control telemetry is atomic-only. Graph invalidation/reparsing belongs to
@@ -4216,6 +4444,7 @@ fn dispatch_rpc_inner(
                 }
                 lock_or_recover(&state.shared.lsp_mux, &state.shared.lock_poison_recoveries)
                     .trust_workspace(&canon);
+                state.warm_workspace_for_effort(&canon);
                 MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
                     (MsgValue::Str("recovered_transactions".into()), MsgValue::Uint(0)),
@@ -6960,7 +7189,8 @@ fn dispatch_rpc_inner(
             let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
             let col = as_u64(map_get(params, "col")).unwrap_or(1) as u32;
             let prefix_opt = as_str(map_get(params, "prefix"));
-            let use_lsp = matches!(map_get(params, "use_lsp"), Some(MsgValue::Bool(true)));
+            let use_lsp = matches!(map_get(params, "use_lsp"), Some(MsgValue::Bool(true)))
+                && state.shared.effort_knobs().tier_b_lsp_enabled;
 
             if let Some(ref ws) = ws_opt {
                 let _ = state.get_or_index_graph(&ws.to_string_lossy());
@@ -18594,6 +18824,7 @@ fn classify_rpc_lane(req: &MsgValue) -> RpcLane {
         || matches!(
             method,
             "ping"
+                | "effort_status"
                 | "validate_premise"
                 | "validate_premise_ast"
                 | "list_shell_profiles"
@@ -19573,7 +19804,14 @@ fn main() {
             None
         }
     };
-    let shared = match SharedKernelContext::load(db_path, &premise_path, ephemeral_secret(), shm) {
+    let effort_profile_file = resolve_profile_file(&sock_path, sock_path == default_socket_path());
+    let shared = match SharedKernelContext::load_with_effort_profile(
+        db_path,
+        &premise_path,
+        ephemeral_secret(),
+        shm,
+        effort_profile_file,
+    ) {
         Ok(shared) => shared,
         Err(e) => {
             eprintln!("daemon failed closed during startup: {e}");
@@ -21539,6 +21777,80 @@ mod tests {
             MsgValue::Map(m) => m,
             other => panic!("expected Map response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_effort_profiles_rpc_rbac_and_knobs() {
+        let sb = M22Sandbox::new("effort");
+        let mut worker = m22_make_worker(&sb);
+
+        let initial = m22_dispatch(
+            &mut worker,
+            vec![("method", MsgValue::Str("effort_status".into()))],
+        );
+        assert_eq!(map_get(&initial, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&initial, "profile")), Some("macro"));
+        assert_eq!(as_str(map_get(&initial, "label")), Some("Macro"));
+        assert_eq!(map_get(&initial, "changed"), Some(&MsgValue::Bool(false)));
+        assert_eq!(
+            as_str(map_get(&initial, "safety_ceiling"))
+                .is_some_and(|s| s.contains("identical at every Effort Profile")),
+            true
+        );
+
+        let set = m22_dispatch(
+            &mut worker,
+            vec![
+                ("method", MsgValue::Str("effort_set_profile".into())),
+                ("profile", MsgValue::Str("TITAN".into())),
+            ],
+        );
+        assert_eq!(map_get(&set, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&set, "profile")), Some("titan"));
+        assert_eq!(map_get(&set, "changed"), Some(&MsgValue::Bool(true)));
+        assert_eq!(worker.shared.effort_profile(), EffortProfile::Titan);
+        assert_eq!(worker.shared.effort_knobs().semantic_graph_cache_slots, 32);
+        assert_eq!(worker.shared.effort_knobs().buffer_cache_slots, 1024);
+        assert!(worker.shared.effort_knobs().eager_graph_index_on_open);
+
+        let bad = m22_dispatch(
+            &mut worker,
+            vec![
+                ("method", MsgValue::Str("effort_set_profile".into())),
+                ("profile", MsgValue::Str("ultra".into())),
+            ],
+        );
+        assert_eq!(map_get(&bad, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&bad, "code")), Some("INVALID_EFFORT_PROFILE"));
+        assert_eq!(worker.shared.effort_profile(), EffortProfile::Titan);
+
+        let obs = worker
+            .shared
+            .rbac
+            .open_session("effort-reader", "ReadOnlyObserver", 0, "reader", false)
+            .expect("read-only session");
+        let read = m22_dispatch(
+            &mut worker,
+            vec![
+                ("method", MsgValue::Str("effort_status".into())),
+                ("session_token", MsgValue::Str(obs.session_token.clone())),
+            ],
+        );
+        assert_eq!(map_get(&read, "ok"), Some(&MsgValue::Bool(true)));
+        assert_eq!(as_str(map_get(&read, "profile")), Some("titan"));
+
+        let denied = m22_dispatch(
+            &mut worker,
+            vec![
+                ("method", MsgValue::Str("effort_set_profile".into())),
+                ("session_token", MsgValue::Str(obs.session_token)),
+                ("profile", MsgValue::Str("micro".into())),
+            ],
+        );
+        assert_eq!(map_get(&denied, "ok"), Some(&MsgValue::Bool(false)));
+        assert_eq!(as_str(map_get(&denied, "code")), Some("POLICY_BLOCKED"));
+        assert_eq!(worker.shared.effort_profile(), EffortProfile::Titan);
+        worker.shared.supervisor.shutdown_all();
     }
 
     #[test]

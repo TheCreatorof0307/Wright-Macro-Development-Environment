@@ -1321,6 +1321,7 @@ public:
     [[nodiscard]] wright::intel::PeekDefinitionOverlay* peekOverlay() const { return peekOverlay_; }
     [[nodiscard]] wright::intel::QuickFixPopup* quickFixPopup() const { return quickFixPopup_; }
     [[nodiscard]] const QString& lspStatusSummary() const { return lspStatusSummary_; }
+    [[nodiscard]] const QString& effortProfileLabel() const { return effortProfileLabel_; }
 
     void triggerCompletion(bool explicitInvoke = true, const QString& triggerChar = QString());
     void triggerHoverInfo();
@@ -1329,6 +1330,9 @@ public:
     void triggerQuickFix();
     void refreshActiveDiagnostics();
     void refreshLspStatus();
+    void refreshEffortStatus();
+    bool applyEffortProfile(const QString& profile, bool fromSettings);
+    void syncEffortUi();
     void runWorkspaceCheck();
     void closeCleanTabsForWorkspace(const QString& previousWorkspace);
     void toggleInlineBlame();
@@ -1476,6 +1480,7 @@ private:
     QLabel* statusOpSeg_{nullptr};
     QLabel* statusGraphSeg_{nullptr};
     QLabel* statusCursorSeg_{nullptr};
+    QLabel* statusEffortSeg_{nullptr};
     QLabel* statusSecuritySeg_{nullptr};
 
     QAction* saveAct_{nullptr};
@@ -1507,6 +1512,9 @@ private:
     wright::intel::PeekDefinitionOverlay* peekOverlay_{nullptr};
     wright::intel::QuickFixPopup* quickFixPopup_{nullptr};
     QString lspStatusSummary_{QStringLiteral("Tier A native")};
+    QString effortProfileLabel_{QStringLiteral("Macro")};
+    QString effortProfileDetail_;
+    bool effortSyncInProgress_{false};
 
     QElapsedTimer stallDispatchTimer_;
     bool stallWatchdogInstalled_{false};

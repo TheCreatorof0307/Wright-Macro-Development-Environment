@@ -59,7 +59,7 @@ flowchart LR
 
 | Component | Path | Language | Size (tokei) |
 |---|---|---|---|
-| Kernel daemon | `crates/wright-kerneld/src` | Rust (edition 2024) | 80 `.rs` files; 77 modules declared in `lib.rs`; 166k lines (154k code) |
+| Kernel daemon | `crates/wright-kerneld/src` | Rust (edition 2024) | 81 `.rs` files; 78 modules declared in `lib.rs`; 167k lines (155k code) |
 | Operator UI | `ui/src` | C++20 / Qt6 | 44 `.cpp` + 41 `.hpp`; 93k lines (84k code) |
 | Session toolbox | `oss-session/` | Python 3 stdlib | 14 tools plus pytest suites and launchers |
 | Automation | `scripts/` | Python / shell | CI gate, release signing/verification, MCP bridge, backup, memory audit |
@@ -73,20 +73,21 @@ OpenAPI-style metadata, release manifests and CI gate all read it.
 1. [The Atelier (the UI in pictures)](#the-atelier)
 2. [Quick start](#quick-start)
 3. [How it works](#how-it-works)
-4. [Capabilities](#capabilities)
-5. [The kernel module map](#wright-kerneld-module-map)
-6. [Frontier studios in detail](#frontier-studios-in-detail)
-7. [Operator surfaces: CLI, UI, environment](#operator-surfaces)
-8. [Agent surfaces and the MCP bridge](#agent-surfaces-and-the-mcp-bridge)
-9. [Security model](#security-model)
-10. [Backup, verify, restore](#backup-verify-and-restore)
-11. [Testing and verification](#testing-and-verification)
-12. [Build, dependencies, run](#build-dependencies-run)
-13. [CI/CD and releases](#cicd-and-releases)
-14. [Troubleshooting and FAQ](#troubleshooting-and-faq)
-15. [Glossary](#glossary)
-16. [Repository layout](#repository-layout)
-17. [License](#license)
+4. [Effort Profiles](#effort-profiles)
+5. [Capabilities](#capabilities)
+6. [The kernel module map](#wright-kerneld-module-map)
+7. [Frontier studios in detail](#frontier-studios-in-detail)
+8. [Operator surfaces: CLI, UI, environment](#operator-surfaces)
+9. [Agent surfaces and the MCP bridge](#agent-surfaces-and-the-mcp-bridge)
+10. [Security model](#security-model)
+11. [Backup, verify, restore](#backup-verify-and-restore)
+12. [Testing and verification](#testing-and-verification)
+13. [Build, dependencies, run](#build-dependencies-run)
+14. [CI/CD and releases](#cicd-and-releases)
+15. [Troubleshooting and FAQ](#troubleshooting-and-faq)
+16. [Glossary](#glossary)
+17. [Repository layout](#repository-layout)
+18. [License](#license)
 
 ---
 
@@ -393,6 +394,66 @@ peer mesh when explicitly enabled) are listed in
 
 ---
 
+## Effort Profiles
+
+Effort Profiles are a **free operator preference** - not a paid tier and not
+a permission level - describing how much proactive computation Wright
+performs on the operator's behalf. The environment's capability set and
+correctness gates never change with the profile: RBAC, premise gates,
+workspace confinement, audit-chain integrity, the sovereignty kill switch,
+sandbox checks and incremental-index correctness are identical at every
+level.
+
+| Profile | Rank | Semantic graphs per worker | Buffers per worker | Tier-B LSP | Auto-watch on open | Eager parser engine | Graph pre-index on open | Preload grammars |
+|---|---|---|---|---|---|---|---|---|
+| Micro | 0 | 1 | 32 | off | no | no | no | no |
+| Meso | 1 | 2 | 64 | explicit only | no | no | no | no |
+| Macro (default) | 2 | 8 | 128 | explicit only | no | no | no | no |
+| Hyper | 3 | 12 | 256 | explicit only | yes | yes | no | no |
+| Frontier | 4 | 16 | 512 | explicit only | yes | yes | yes | yes |
+| Titan | 5 | 32 | 1024 | explicit only | yes | yes | yes | yes |
+
+- **Macro is exactly the pre-Effort-Profile behavior.** Leaving the default
+  untouched preserves on-demand indexing, on-demand LSP and the original
+  cache sizes.
+- **Tier-B LSP** still requires an explicit `use_lsp=true` request and a
+  trusted workspace whenever it is enabled; Micro disables Tier-B spawning
+  entirely and answers from in-process Tier-A intelligence only.
+- **Auto-watch on open** attaches the inotify watcher to the active workspace
+  when `set_workspace_root` selects it.
+- **Eager parser engine** constructs the tree-sitter parser and AST query
+  engine when the workspace opens.
+- **Graph pre-index on open** runs the semantic index synchronously during
+  `set_workspace_root`. The UI allows up to 120 s for that call on Frontier
+  and Titan and keeps the normal 3 s timeout on lower profiles; other clients
+  should allow a longer RPC timeout for those two profiles on large repos.
+- **Preload grammars** loads every integrity-verified grammar shared library
+  discovered under `data/grammars/` (and the system grammar dirs) into the
+  parser registry. Failures are ignored per grammar.
+
+Where profiles are stored and changed:
+
+- **Settings panel:** `Effort -> Effort Profile` (schema-driven
+  `effort.profile`).
+- **View menu:** `View -> Effort Profile -> Micro ... Titan`.
+- **Status bar:** shows `Effort: <Profile>` with the description and the
+  unchanged-safety-ceiling note in its tooltip.
+- **CLI:** `wright-kerneld effort status [--json]` and
+  `wright-kerneld effort set <micro|meso|macro|hyper|frontier|titan> [--json]`.
+- **RPC:** `effort_status` (Tier 0, read-only) and `effort_set_profile`
+  (Tier 3, operator-only, audited like other mutations and excluded from the
+  MCP bridge allowlist so agents cannot change the operator's preference).
+- **Persistence:** `$XDG_CONFIG_HOME/wright-sde/effort-profile` (a plain
+  lowercase profile name, `0600`, written atomically via temp file + rename),
+  falling back to `$HOME/.config/wright-sde/effort-profile`. Override with
+  `WRIGHT_EFFORT_PROFILE_FILE`. Daemons on custom or isolated sockets use
+  `<socket>.effort-profile` instead, so tests and sandboxes never read or
+  write the operator's preference.
+- **Fail-closed loading:** a missing, symlinked, oversized, unreadable or
+  unknown profile file falls back to `Macro`.
+
+---
+
 ## Capabilities
 
 ### Code intelligence and the editor
@@ -403,8 +464,9 @@ peer mesh when explicitly enabled) are listed in
 - **Semantic graph** (`semantic.rs`): scans a workspace into `SymbolDef`
   and `RefSite` records, builds adjacency by symbol name and file, and
   answers N-hop proximity, find-references, FFI-crossing and AST-audit
-  queries. The graph is cached per workspace (up to 8 roots) and rebuilt
-  when the file generation changes.
+  queries. The graph is cached per workspace (up to 8 roots at the default
+  Macro Effort Profile; the cap scales with the selected profile) and is
+  rebuilt when the file generation changes.
 - **AST query engine** (`AstQueryEngine`): tree-sitter queries for symbol
   spans, diagnostics and premise checks; used by the Synth/Stage/AST panels.
 - **Code intelligence panel** (Tier A): autocomplete, hover, peek, wave
@@ -503,7 +565,7 @@ tamper-evident receipt chain.
 
 ## `wright-kerneld` module map
 
-77 modules are declared in `lib.rs` (80 `.rs` files in `src/` including
+78 modules are declared in `lib.rs` (81 `.rs` files in `src/` including
 `lib.rs` and `main.rs`). Grouped by job:
 
 - **Governance & policy:** `mde_policy.rs` (compliance proofs; rule
@@ -530,7 +592,10 @@ tamper-evident receipt chain.
   temporal deadlines), `oss_cognitive_scheduler.rs` (thermal- and
   pressure-adaptive scheduling decisions), `oss_kinematics.rs` (adaptive
   kinematic primitives from live host pressure).
-- **Runtime core:** `supervisor.rs` (process supervision, PTY job ring,
+- **Runtime core:** `effort.rs` (free Effort Profiles Micro-Titan:
+  profile table, strict parsing, fail-closed persistence and the
+  performance-only knob set; safety ceilings are structurally outside the
+  knob struct), `supervisor.rs` (process supervision, PTY job ring,
   shell-profile discovery), `surfaces.rs` (Ring 0 transactional surface
   registry and deterministic resource reaper), `shm_mux.rs` (bounded K=16
   SHM arena multiplexer), `shm_simd.rs` (SIMD frame helpers and MACs),
@@ -702,6 +767,8 @@ Global flags: `--socket <path>`, `--json`.
 | `vcs <init\|snapshot\|diff\|commit\|log\|restore\|merge\|git-export\|git-import\|attest\|reanchor\|reanchor-local>` | WrightVCS operations; `reanchor-local` runs without a daemon |
 | `graph <index\|nhop\|refs>` | Query the semantic workspace graph |
 | `premise check --path <file> --before <file> --after <file>` | Validate a patch against the premise rules |
+| `effort status` | Show the active Effort Profile, its knobs and the safety-ceiling invariant |
+| `effort set <profile>` | Set the operator Effort Profile (`micro`, `meso`, `macro`, `hyper`, `frontier`, `titan`) and persist it |
 | `enroll-principal --actor <id> --role <role> --tier <0..3>` | Enroll a signed local actor principal (`--secret-out` or `--ack-print-secret`) |
 | `revoke-principal --principal-id <prn_...>` | Revoke a principal (through the daemon, or `--offline`) |
 | `compliance status --workspace <dir>` | Evaluate compliance controls and audit head (exit codes distinguish FAIL / NOT_CONFIGURED) |
@@ -726,6 +793,7 @@ Daemon flags (no subcommand): `--index-only`, `--reindex`, `--once`,
 | `WRIGHT_SDE_DB_PATH` | kernel | Override the capability database path |
 | `WRIGHT_SDE_PREMISE_PATH` | kernel | Override the premise-rules path |
 | `WRIGHT_SDE_VAULT_PATH` | kernel | Override the credential vault path |
+| `WRIGHT_EFFORT_PROFILE_FILE` | kernel | Override the persisted Effort Profile file (default `$XDG_CONFIG_HOME/wright-sde/effort-profile`; isolated sockets use `<socket>.effort-profile`) |
 | `WRIGHT_SESSION_TOKEN` | CLI, clients | Session token for privileged RPCs |
 | `WRIGHT_ENABLE_AGENTS` | kernel | Enables the agent surface (the UI sets it for its own spawned test daemons) |
 | `WRIGHT_MANTA_BRIDGE` | kernel (CAD) | Override the Manta world-bridge script; default is `<workspace>/integrations/manta/wright_world.py` |
@@ -923,6 +991,12 @@ branches, task-id tie-break) and every transition is audited.
 - The UI enforces an idle memory budget (`VmRSS < 160 MiB`) in its smoke
   harness; when a build exceeds it the gate reports the measured value
   instead of passing.
+- Frontier and Titan intentionally trade latency and memory for
+  precomputation: synchronous workspace graph indexing during
+  `set_workspace_root` can outlast the default 3 s client timeout on large
+  repositories, larger graph/buffer caches retain more kernel heap, and
+  grammar preloading keeps every verified grammar shared library mapped.
+  Lower profiles trade those savings for recomputation on demand.
 
 ---
 
@@ -973,7 +1047,8 @@ cd oss-session && python3 -m pytest -q
 
 - **Rust tests** cover every kernel module (thousands of assertions):
   ledger/policy/RBAC hashing, workspace objects, CAD, creative suite,
-  semantic graph, confinement, CI/CD, PQ, etc. Integration tests in
+  semantic graph, Effort Profiles (parse/knobs/persistence/safety ceiling),
+  confinement, CI/CD, PQ, etc. Integration tests in
   `crates/wright-kerneld/tests/` cover cross-engine determinism and
   air-gap contracts. A dedicated
   [`memory_audit.rs`](crates/wright-kerneld/tests/memory_audit.rs) test
@@ -1144,6 +1219,7 @@ endpoint or agent CLI.
 | **Kernel / daemon** | `wright-kerneld`, the Rust process that owns state, policy and execution |
 | **RPC** | A method call over the framed MessagePack protocol on the Unix socket |
 | **Tier 0-3** | RBAC capability tiers: Observe, Propose, Execute, Commit |
+| **Effort Profile** | Free operator preference (Micro, Meso, Macro, Hyper, Frontier, Titan) controlling cache retention and proactive indexing/watcher/LSP/grammar precomputation; never a paid tier, permission or safety relaxation |
 | **SHM arena** | Sealed shared-memory segment (memfd) for the low-latency transport path |
 | **Session** | An authenticated, scoped, revocable capability token minted by `rde_session_open` |
 | **Workspace** | A bounded directory opened by the operator; the unit of state, confinement and provisioning |
@@ -1163,7 +1239,7 @@ endpoint or agent CLI.
 ## Repository layout
 
 ```text
-crates/wright-kerneld/   Rust daemon (80 src files, 77 modules; module map above)
+crates/wright-kerneld/   Rust daemon (81 src files, 78 modules; module map above)
   src/                   daemon implementation
   tests/                 integration tests (determinism, memory audit, frontier e2e)
   build.rs               pkg-config verification of system dependencies

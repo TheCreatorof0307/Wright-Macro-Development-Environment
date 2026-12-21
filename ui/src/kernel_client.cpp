@@ -4750,6 +4750,52 @@ LspStatusResult WrightKernelClient::lspStatus(int timeoutMs) {
         });
 }
 
+EffortStatusResult WrightKernelClient::effortStatus(int timeoutMs) {
+    QString err;
+    MsgMap reqMap{{MsgValue::fromStr("method"), MsgValue::fromStr("effort_status")}};
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<EffortStatusResult>(
+        resp, err, "effort_status", [](const MsgMap& m, EffortStatusResult& res) {
+            res.profile = asQString(mapFind(m, QStringLiteral("profile")));
+            res.label = asQString(mapFind(m, QStringLiteral("label")));
+            res.description = asQString(mapFind(m, QStringLiteral("description")));
+            res.safetyCeiling = asQString(mapFind(m, QStringLiteral("safety_ceiling")));
+            res.persisted = asBool(mapFind(m, QStringLiteral("persisted")));
+            res.changed = asBool(mapFind(m, QStringLiteral("changed")));
+            if (const auto* pv = mapFind(m, QStringLiteral("profiles"))) {
+                if (const auto* arr = std::get_if<MsgArray>(&pv->data)) {
+                    for (const auto& entry : *arr) {
+                        const auto* pm = std::get_if<MsgMap>(&entry.data);
+                        if (!pm) continue;
+                        EffortProfileInfo info;
+                        info.name = asQString(mapFind(*pm, QStringLiteral("name")));
+                        info.label = asQString(mapFind(*pm, QStringLiteral("label")));
+                        info.description = asQString(mapFind(*pm, QStringLiteral("description")));
+                        res.profiles.push_back(std::move(info));
+                    }
+                }
+            }
+        });
+}
+
+EffortStatusResult WrightKernelClient::effortSetProfile(const QString& profile, int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("effort_set_profile")},
+        {MsgValue::fromStr("profile"), MsgValue(profile)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<EffortStatusResult>(
+        resp, err, "effort_set_profile", [](const MsgMap& m, EffortStatusResult& res) {
+            res.profile = asQString(mapFind(m, QStringLiteral("profile")));
+            res.label = asQString(mapFind(m, QStringLiteral("label")));
+            res.description = asQString(mapFind(m, QStringLiteral("description")));
+            res.safetyCeiling = asQString(mapFind(m, QStringLiteral("safety_ceiling")));
+            res.persisted = asBool(mapFind(m, QStringLiteral("persisted")));
+            res.changed = asBool(mapFind(m, QStringLiteral("changed")));
+        });
+}
+
 // ============================================================================
 // M20 Native GDB/MI3 Debugger RPCs
 // ============================================================================

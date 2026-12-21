@@ -524,6 +524,22 @@ Store::Store() {
                        "silently later."),
         true));
 
+    defs_.push_back(choiceDef(
+        QStringLiteral("effort.profile"), QStringLiteral("Effort"),
+        QStringLiteral("Effort Profile"),
+        QStringLiteral("Free preference for how much the environment precomputes and keeps "
+                       "warm; not a paid tier and not a permission. Micro = leanest (Tier-A "
+                       "intelligence only, smallest caches). Meso = light. Macro = balanced "
+                       "default (today's behavior). Hyper = auto-watches the workspace, eagerly "
+                       "initializes parser engines and enlarges caches. Frontier = adds "
+                       "synchronous semantic-graph pre-indexing on workspace open and preloads "
+                       "all verified grammars. Titan = everything on with maximum caches. "
+                       "RBAC, premise gates, workspace confinement, audit and the kill switch "
+                       "are identical at every profile."),
+        {QStringLiteral("Micro"), QStringLiteral("Meso"), QStringLiteral("Macro"),
+         QStringLiteral("Hyper"), QStringLiteral("Frontier"), QStringLiteral("Titan")},
+        QStringLiteral("Macro"), 3));
+
     defs_.push_back(boolDef(
         QStringLiteral("shortcuts.terminalPassThrough"), QStringLiteral("Keyboard & Shortcuts"),
         QStringLiteral("Pass Ctrl/Meta/Alt chords to the terminal program"),

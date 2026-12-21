@@ -3204,6 +3204,12 @@ WrightMainWindow::WrightMainWindow(
     statusCursorSeg_ = new QLabel(this);
     statusCursorSeg_->setTextFormat(Qt::PlainText);
     statusCursorSeg_->setObjectName(QStringLiteral("StatusSegment"));
+    statusEffortSeg_ = new QLabel(this);
+    statusEffortSeg_->setTextFormat(Qt::PlainText);
+    statusEffortSeg_->setObjectName(QStringLiteral("StatusSegment"));
+    statusEffortSeg_->setText(QStringLiteral("Effort: %1").arg(effortProfileLabel_));
+    statusEffortSeg_->setToolTip(QStringLiteral("Effort Profile: free operator preference for proactive "
+                                                "environment work; safety ceilings are identical at every profile"));
     statusSecuritySeg_ = new QLabel(this);
     statusSecuritySeg_->setTextFormat(Qt::PlainText);
     statusSecuritySeg_->setObjectName(QStringLiteral("StatusSegment"));
@@ -3213,6 +3219,7 @@ WrightMainWindow::WrightMainWindow(
     statusBar()->addWidget(statusTransportSeg_);
     statusBar()->addWidget(statusOpSeg_);
     statusBar()->addWidget(statusGraphSeg_, 1);
+    statusBar()->addPermanentWidget(statusEffortSeg_);
     statusBar()->addPermanentWidget(statusCursorSeg_);
     statusBar()->addPermanentWidget(statusSecuritySeg_);
 
@@ -3429,6 +3436,23 @@ WrightMainWindow::WrightMainWindow(
         viewMenu->addSeparator();
     }
 
+    auto* effortMenu = viewMenu->addMenu(QStringLiteral("Effort Profile"));
+    effortMenu->setObjectName(QStringLiteral("viewEffortMenu"));
+    {
+        static const char* const kEffortProfiles[] = {
+            "Micro", "Meso", "Macro", "Hyper", "Frontier", "Titan"};
+        for (const char* rawName : kEffortProfiles) {
+            const QString name = QString::fromLatin1(rawName);
+            auto* act = effortMenu->addAction(name);
+            act->setObjectName(QStringLiteral("effortProfileAct_") + name);
+            act->setCheckable(true);
+            act->setChecked(name == effortProfileLabel_);
+            connect(act, &QAction::triggered, this, [this, name]() {
+                (void)applyEffortProfile(name, false);
+            });
+        }
+    }
+    viewMenu->addSeparator();
     auto* settingsAct = viewMenu->addAction(QStringLiteral("Settings..."));
     settingsAct->setObjectName(QStringLiteral("viewSettingsAct"));
     settingsAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
@@ -3512,6 +3536,13 @@ WrightMainWindow::WrightMainWindow(
                     if (auto* act = findChild<QAction*>(QStringLiteral("viewStatusBarAct"))) {
                         const QSignalBlocker guard(act);
                         act->setChecked(value.toBool());
+                    }
+                } else if (key == QLatin1String("effort.profile")) {
+                    if (!effortSyncInProgress_) {
+                        const QString wanted = value.toString();
+                        if (wanted != effortProfileLabel_) {
+                            (void)applyEffortProfile(wanted, true);
+                        }
                     }
                 }
             });
@@ -5872,6 +5903,7 @@ bool WrightMainWindow::connectKernel() {
     transportRttUs_ = client_.pingP50RttUs();
     attachBusWake();
     refreshLspStatus();
+    refreshEffortStatus();
     updateStatusBar(transportKernelUs_, transportRttUs_);
     ptyCtrl_->appendKernelEvent(
         QStringLiteral("Connected to wright-kerneld v%1 (%2, %3 unique tools / %4 dup PATH dirs skipped, p50 RTT=%5 µs)")
@@ -6179,7 +6211,12 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
                            true);
             }
         }
-        (void)client_.setWorkspaceRootOnKernel(workspaceRoot_);
+        const int effortTimeoutMs =
+            (effortProfileLabel_ == QStringLiteral("Frontier") ||
+             effortProfileLabel_ == QStringLiteral("Titan"))
+                ? 120000
+                : 3000;
+        (void)client_.setWorkspaceRootOnKernel(workspaceRoot_, effortTimeoutMs);
         if (ptyCtrl_ && !ptyCtrl_->isShellActive()) {
             ptyCtrl_->scheduleInteractiveShellStart();
         }
@@ -7077,6 +7114,91 @@ void WrightMainWindow::refreshLspStatus() {
                             : QStringLiteral("Tier A · %1").arg(installedNames.join(QStringLiteral(", ")));
 }
 
+void WrightMainWindow::refreshEffortStatus() {
+    if (!client_.isConnected()) {
+        updateStatusBar(transportKernelUs_, transportRttUs_);
+        return;
+    }
+    const auto st = client_.effortStatus();
+    if (!st.ok) {
+        updateStatusBar(transportKernelUs_, transportRttUs_);
+        return;
+    }
+    effortProfileLabel_ = st.label.isEmpty() ? st.profile : st.label;
+    if (!effortProfileLabel_.isEmpty()) {
+        effortProfileLabel_[0] = effortProfileLabel_[0].toUpper();
+    }
+    effortProfileDetail_ = st.description;
+    if (!st.safetyCeiling.isEmpty()) {
+        effortProfileDetail_ += QStringLiteral("\n") + st.safetyCeiling;
+    }
+    syncEffortUi();
+}
+
+void WrightMainWindow::syncEffortUi() {
+    static const char* const kEffortProfiles[] = {
+        "Micro", "Meso", "Macro", "Hyper", "Frontier", "Titan"};
+    for (const char* rawName : kEffortProfiles) {
+        const QString name = QString::fromLatin1(rawName);
+        if (auto* act = findChild<QAction*>(QStringLiteral("effortProfileAct_") + name)) {
+            const QSignalBlocker guard(act);
+            act->setChecked(name == effortProfileLabel_);
+        }
+    }
+    auto& store = wright::settings::Store::instance();
+    if (store.stringValue(QStringLiteral("effort.profile")) != effortProfileLabel_) {
+        effortSyncInProgress_ = true;
+        store.setValue(QStringLiteral("effort.profile"), effortProfileLabel_);
+        effortSyncInProgress_ = false;
+    }
+    updateStatusBar(transportKernelUs_, transportRttUs_);
+}
+
+bool WrightMainWindow::applyEffortProfile(const QString& profile, bool fromSettings) {
+    if (!client_.isConnected()) {
+        if (fromSettings) {
+            effortSyncInProgress_ = true;
+            wright::settings::Store::instance().setValue(
+                QStringLiteral("effort.profile"), effortProfileLabel_);
+            effortSyncInProgress_ = false;
+        }
+        syncEffortUi();
+        showBanner(QStringLiteral("Effort profile requires a connected kernel."), true);
+        return false;
+    }
+    const auto st = client_.effortSetProfile(profile, 15000);
+    if (!st.ok || st.profile.isEmpty()) {
+        if (fromSettings) {
+            effortSyncInProgress_ = true;
+            wright::settings::Store::instance().setValue(
+                QStringLiteral("effort.profile"), effortProfileLabel_);
+            effortSyncInProgress_ = false;
+        }
+        syncEffortUi();
+        showBanner(QStringLiteral("Effort profile rejected: %1")
+                       .arg(st.error.isEmpty() ? QStringLiteral("kernel error") : st.error),
+                   true);
+        return false;
+    }
+    effortProfileLabel_ = st.label.isEmpty() ? profile : st.label;
+    if (!effortProfileLabel_.isEmpty()) {
+        effortProfileLabel_[0] = effortProfileLabel_[0].toUpper();
+    }
+    effortProfileDetail_ = st.description;
+    if (!st.safetyCeiling.isEmpty()) {
+        effortProfileDetail_ += QStringLiteral("\n") + st.safetyCeiling;
+    }
+    if (!fromSettings) {
+        effortSyncInProgress_ = true;
+        wright::settings::Store::instance().setValue(
+            QStringLiteral("effort.profile"), effortProfileLabel_);
+        effortSyncInProgress_ = false;
+    }
+    syncEffortUi();
+    statusBar()->showMessage(QStringLiteral("Effort profile: %1").arg(effortProfileLabel_), 4000);
+    return true;
+}
+
 ipc::ProximityResult WrightMainWindow::refreshProximity(const QString& path, uint32_t byteOffset) {
     const auto prox = client_.queryProximity(path, byteOffset);
     auto* cv = codeView();
@@ -7169,6 +7291,14 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
         statusCursorSeg_->setText(QStringLiteral("Ready · UTF-8"));
     }
 
+    if (statusEffortSeg_) {
+        statusEffortSeg_->setText(connected ? QStringLiteral("Effort: %1").arg(effortProfileLabel_)
+                                            : QStringLiteral("Effort: —"));
+        if (!effortProfileDetail_.isEmpty()) {
+            statusEffortSeg_->setToolTip(effortProfileDetail_);
+        }
+    }
+
     const QString compactAgent = WRIGHT_ENABLE_AGENTS
                                      ? QStringLiteral("SeccompBPF")
                                      : QStringLiteral("Air-gapped");
@@ -7176,14 +7306,14 @@ void WrightMainWindow::updateStatusBar(uint64_t transportKernelUs, uint64_t tran
     statusSecuritySeg_->setToolTip(QStringLiteral("Active Code Intelligence: %1 | Agents: %2").arg(lspStatusSummary_, agentState));
 
     statusSummaryText_ =
-        QStringLiteral("Wright MDE v4.1.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9")
+        QStringLiteral("Wright MDE v4.1.0 (Kernel v%1) | %2 | Kernel: %3 us | RTT: %4 us | Graph: %5f/%6s | Tools: %7 | LSP: %8 | Agents: %9 | Effort: %10")
             .arg(kernelVersion_, transport)
             .arg(transportKernelUs)
             .arg(transportRttUs)
             .arg(graphFiles_)
             .arg(graphSymbols_)
             .arg(indexedTools_)
-            .arg(lspStatusSummary_, agentState);
+            .arg(lspStatusSummary_, agentState, effortProfileLabel_);
     commandHeader_->setConnectionState(
         connected,
         transport,

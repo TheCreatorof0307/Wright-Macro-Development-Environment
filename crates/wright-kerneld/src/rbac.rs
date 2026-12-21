@@ -1601,7 +1601,8 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "oss_bound_invoke_local"
         | "agent_provider_set_credential"
         | "agent_provider_clear_credential"
-        | "agent_provider_get_credential" => Some(RdeTier::Tier3Commit),
+        | "agent_provider_get_credential"
+        | "effort_set_profile" => Some(RdeTier::Tier3Commit),
 
         // Tier 2: bounded execution, debugger control, surface lifecycle, synthesis plugins,
         // CI execution, SwarmPipeline DAG orchestration, and subordinate session minting.
@@ -1709,6 +1710,7 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         // Tier 0: strictly read-only inspection, ping, SHM negotiation, self-session close
         // (ownership or Tier 3 enforced in handler), event bus polling, telemetry, and listings.
         "ping"
+        | "effort_status"
         | "negotiate_shm"
         | "agent_providers_list"
         | "agent_vault_status"

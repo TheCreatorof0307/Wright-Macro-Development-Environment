@@ -11,6 +11,7 @@ const CLI_SUBCOMMANDS: &[&str] = &[
     "vcs",
     "graph",
     "premise",
+    "effort",
     "enroll-principal",
     "revoke-principal",
     "compliance",
@@ -204,7 +205,36 @@ fn build_request(pos: &[String]) -> Result<MsgValue, String> {
         "vcs" => build_vcs_request(&pos[1..]),
         "graph" => build_graph_request(&pos[1..]),
         "premise" => build_premise_request(&pos[1..]),
+        "effort" => build_effort_request(&pos[1..]),
         other => Err(format!("unknown subcommand '{other}'")),
+    }
+}
+
+fn build_effort_request(args: &[String]) -> Result<MsgValue, String> {
+    match args.first().map(String::as_str) {
+        None | Some("status") => Ok(MsgValue::Map(vec![(
+            MsgValue::Str("method".into()),
+            MsgValue::Str("effort_status".into()),
+        )])),
+        Some("set") => {
+            let profile = args.get(1).ok_or_else(|| {
+                "usage: wright-kerneld effort set <micro|meso|macro|hyper|frontier|titan>"
+                    .to_string()
+            })?;
+            Ok(MsgValue::Map(vec![
+                (
+                    MsgValue::Str("method".into()),
+                    MsgValue::Str("effort_set_profile".into()),
+                ),
+                (
+                    MsgValue::Str("profile".into()),
+                    MsgValue::Str(profile.clone()),
+                ),
+            ]))
+        }
+        Some(other) => Err(format!(
+            "unknown effort subcommand '{other}'; usage: wright-kerneld effort <status|set <profile>>"
+        )),
     }
 }
 
@@ -1545,6 +1575,13 @@ fn print_human(resp: &MsgValue) {
     if let Some(ver) = as_str(val_get(resp, "version")) {
         println!("version={ver}");
     }
+    if let Some(profile) = as_str(val_get(resp, "profile")) {
+        let label = as_str(val_get(resp, "label")).unwrap_or(profile);
+        println!("effort_profile={profile} ({label})");
+    }
+    if let Some(description) = as_str(val_get(resp, "description")) {
+        println!("description={description}");
+    }
     if let Some(op_hash) = as_str(val_get(resp, "op_hash")) {
         println!("op_hash={op_hash}");
     }
@@ -1643,6 +1680,7 @@ fn print_usage() {
            wright-kerneld enroll-principal --actor <id> --role <role> --tier <0..3> [--secret-out <0600-path> | --ack-print-secret] [--principals-db <path>] [--json]\n\
            wright-kerneld revoke-principal --principal-id <prn_...> [--reason <text>] [--offline] [--principals-db <path>] [--socket <path>] [--json]\n\
            wright-kerneld graph <index|nhop|refs> [args...] [--workspace <dir>] [--socket <path>] [--json]\n\
+           wright-kerneld effort <status|set <micro|meso|macro|hyper|frontier|titan>> [--socket <path>] [--json]\n\
            wright-kerneld premise check --path <file> --before <file> --after <file> [--query <sexpr>] [--socket <path>] [--json]\n\
            wright-kerneld compliance status --workspace <dir> [--socket <path>] [--json]\n\
            wright-kerneld compliance evidence-pack --workspace <dir> --confirm [--socket <path>] [--json]\n\

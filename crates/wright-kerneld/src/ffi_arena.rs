@@ -873,6 +873,20 @@ impl GrammarRegistry {
         langs
     }
 
+    /// Load every discovered, integrity-verified grammar shared library.
+    /// Used only by high Effort Profiles (Frontier/Titan); failures are
+    /// ignored so one unloadable grammar never blocks the others.
+    pub fn preload_all(&mut self) -> usize {
+        let names: Vec<String> = self.discovered.keys().cloned().collect();
+        let mut loaded = 0usize;
+        for name in names {
+            if self.load_language(&name).is_some() {
+                loaded += 1;
+            }
+        }
+        loaded
+    }
+
     pub fn load_language(&mut self, lang_name: &str) -> Option<*const TSLanguage> {
         if let Some(cached) = self.loaded.get(lang_name) {
             return Some(cached.lang);
@@ -1026,6 +1040,11 @@ impl UniversalParser {
 
     pub fn discovered_languages(&self) -> Vec<String> {
         self.registry.discovered_languages()
+    }
+
+    /// Preload every verified grammar shared library into the parser registry.
+    pub fn preload_all_grammars(&mut self) -> usize {
+        self.registry.preload_all()
     }
 
     pub fn parse_tree(

@@ -6,6 +6,7 @@ pub mod compliance;
 pub mod creative_suite;
 pub mod crud;
 pub mod debugger;
+pub mod effort;
 pub mod ffi_arena;
 pub mod flight_recorder;
 pub mod frontier_audit_assurance;

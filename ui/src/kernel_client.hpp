@@ -872,6 +872,24 @@ struct LspStatusResult {
     QString error;
 };
 
+struct EffortProfileInfo {
+    QString name;
+    QString label;
+    QString description;
+};
+
+struct EffortStatusResult {
+    bool ok{false};
+    QString profile;
+    QString label;
+    QString description;
+    QString safetyCeiling;
+    bool persisted{false};
+    bool changed{false};
+    std::vector<EffortProfileInfo> profiles;
+    QString error;
+};
+
 // M20 Flagship Major Upgrade: GDB/MI3 Debugger, Visual Git Workbench, Workspace Search/Replace
 struct DebugBreakpointInfo {
     bool ok{false};
@@ -1526,6 +1544,12 @@ public:
         uint32_t line,
         int timeoutMs = 5000);
     [[nodiscard]] LspStatusResult lspStatus(int timeoutMs = 3000);
+
+    // Free operator-selected Effort Profiles (Micro..Titan).
+    [[nodiscard]] EffortStatusResult effortStatus(int timeoutMs = 3000);
+    [[nodiscard]] EffortStatusResult effortSetProfile(
+        const QString& profile,
+        int timeoutMs = 10000);
 
     // M20 Native GDB/MI3 Debugger (6 RPCs)
     [[nodiscard]] DebugLaunchResult debugLaunch(
