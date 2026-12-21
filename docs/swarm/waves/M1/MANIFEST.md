@@ -7,8 +7,8 @@ Repo root: `wright-sde` (MDE-only)
 ## Topology (22 agents)
 
 - 4 flat implementation pods (own model `opencode-go/deepseek-v4.1-flash`)
-- 3 verification commands (own-model commander + 3 free Savant workers each = 12 agents)
-- 6 flat audit/design pods (free Savant `opencode-go/subq-savant-1.4-free#max`)
+- 3 verification commands (own-model commander + 3 free-tier workers each = 12 agents)
+- 6 flat audit/design pods (free-tier worker model)
 
 No pod may run cargo/cmake builds or test suites, run git add/commit/push, edit files outside its write scope, use `rm -rf`, or read/print secrets. All implementers are separated from verifiers. Reports live at `docs/swarm/waves/M1/reports/<ID>.md` (use repo-relative paths only).
 
@@ -23,15 +23,15 @@ No pod may run cargo/cmake builds or test suites, run git add/commit/push, edit 
 
 ## Verification commands (hierarchical: commander + 3 workers)
 
-| Command | Commander model | Workers (Savant #max) | Report |
+| Command | Commander model | Workers (free-tier #max) | Report |
 |---|---|---|---|
 | C1 Security & Fail-Closed Command | deepseek-v4.1-flash | 3 read-only auditors: (W1) R2 path confinement/VCS/CRUD/audit reader; (W2) R3 sensor/lease + R12 sealed stores/hooks; (W3) R1 kill-switch/audit attach/principals in stable files | `reports/C1.md` |
 | C2 UI & Async Command | deepseek-v4.1-flash | 3 read-only auditors: (W1) R4 settings/docking; (W2) R5 terminal + R4 main.cpp integration; (W3) R6 async cancel/epoch/SHM + UI callers | `reports/C2.md` |
-| C3 Compile & Verification Readiness Command | deepseek-v4.1-flash | 3 read-only Savant auditors: (W1) kernel API call-site scan excluding `main.rs`; (W2) tests/catastrophe harness + verification matrix gaps; (W3) CDDRM drafts/contracts/mainline Diagnostics contract | `reports/C3.md` |
+| C3 Compile & Verification Readiness Command | deepseek-v4.1-flash | 3 read-only auditors: (W1) kernel API call-site scan excluding `main.rs`; (W2) tests/catastrophe harness + verification matrix gaps; (W3) CDDRM drafts/contracts/mainline Diagnostics contract | `reports/C3.md` |
 
-Commanders must spawn exactly 3 workers in parallel with disjoint read-only missions using `opencode-go/subq-savant-1.4-free#max` (fallback `opencode-go/subq-savant-1.4-free`), wait for all three results, synthesize findings with file:line evidence and severity, and write their command report. Auditors must not edit code or read `crates/wright-kerneld/src/main.rs` while K1 edits it.
+Commanders must spawn exactly 3 workers in parallel with disjoint read-only missions using the free-tier worker model, wait for all three results, synthesize findings with file:line evidence and severity, and write their command report. Auditors must not edit code or read `crates/wright-kerneld/src/main.rs` while K1 edits it.
 
-## Flat audit/design pods (free Savant #max)
+## Flat audit/design pods (free-tier worker model)
 
 | ID | Write scope | Mission | Report |
 |---|---|---|---|

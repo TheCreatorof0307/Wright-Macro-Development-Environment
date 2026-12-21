@@ -20,7 +20,6 @@ Versions follow the SDE -> RDE -> MDE lineage; the newest section is on top.
 - Create codeql.yml
 - run all workflows on the self-hosted runner (full system library set present on PolyARCH)
 - derive CHANGELOG from git history
-- How this was built with SubQ Savant (long-context development record)
 - full lifecycle graph (boot -> bring-up -> subsystems -> secure-boot gate -> desktop -> bridge -> governance)
 - MDE-only lifecycle graph + SDE->RDE->MDE evolution graph with canonical definitions
 - journey bullets use canonical SDE/RDE/MDE definitions
