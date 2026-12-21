@@ -1193,16 +1193,25 @@ SECURITY.md              Security reporting and posture notes
 
 **Human-Use Public License (HUPL) v1.0** - a general-purpose, reusable
 source license format by Marius Chua (Mallard Company). See [`LICENSE`](LICENSE)
-for the full terms, and the "How to adopt" note for using it in other
-projects.
+for the full terms (about 1,400 lines; 26 articles, schedules and
+annexes) and Annex E for using it in other projects.
 
-- **Like MIT for human users:** use, copy, modify, merge, publish,
-  distribute, sublicense and sell copies for software development,
-  research, education, personal and internal business use, with notice
-  retention and the same license on derivatives.
+- **Free for humans and SMEs:** use, copy, modify, merge, publish,
+  distribute and prepare derivative works for human software development,
+  research, education, personal projects and internal business operations,
+  with notice retention and the same license on distributed derivatives.
 - **No AI Use:** the Software (and its outputs/derivatives) may not be used
   to train, pre-train, fine-tune, align, distil, evaluate, benchmark,
   scrape or ingest data into AI systems without prior written permission.
+- **Commercial use is limited to SMEs:** any Business Entity that sells,
+  licenses, distributes for a fee, or directly earns money from the Software
+  may do so only while it is below the applicable SME business threshold for
+  its jurisdiction (Schedule B: e.g. EU fewer than 250 employees and
+  turnover <= EUR 50M or balance sheet <= EUR 43M; default fewer than 250
+  employees and under USD 10M annual revenue). Larger businesses need a
+  written Commercial License from the Copyright Holder, may not split or use
+  affiliates to stay under the threshold, and must stop commercial use or
+  obtain a license within 30 days after crossing the threshold.
 - **Total, irrevocable ban and disinheritance of rights:** the Prohibited
   Entities in Schedule A (OpenAI, Google/Alphabet/Google AI/DeepMind,
   Anthropic, NVIDIA, with affiliates, subsidiaries, successors and
