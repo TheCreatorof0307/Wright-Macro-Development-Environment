@@ -527,16 +527,17 @@ Store::Store() {
     defs_.push_back(choiceDef(
         QStringLiteral("effort.profile"), QStringLiteral("Effort"),
         QStringLiteral("Effort Profile"),
-        QStringLiteral("Free preference for how much the environment precomputes and keeps "
-                       "warm; not a paid tier and not a permission. Micro = leanest (Tier-A "
-                       "intelligence only, smallest caches). Meso = light. Macro = balanced "
-                       "default (today's behavior). Hyper = auto-watches the workspace, eagerly "
-                       "initializes parser engines and enlarges caches. Frontier = adds "
-                       "synchronous semantic-graph pre-indexing on workspace open and preloads "
-                       "all verified grammars. Extreme = larger heavy-project caches. Titan = "
-                       "everything on with maximum caches for large workstations and extensive "
-                       "work. RBAC, premise gates, workspace confinement, audit and the kill "
-                       "switch are identical at every profile."),
+        QStringLiteral("Free preference for how much the environment allocates and precomputes; "
+                       "not a paid tier and not a permission. Micro = 1 fast + 1 heavy worker, "
+                       "smallest queues/caches. Meso = 2 fast + 1 heavy. Macro = balanced default "
+                       "(2 + 2). Hyper = 2 fast + 3 heavy, auto-watch and eager parser engine. "
+                       "Frontier = 3 + 3 plus graph pre-index on open and all verified grammars "
+                       "preloaded. Extreme = 3 fast + 4 heavy with deeper queues and larger caches. "
+                       "Titan = 4 + 4, deepest queues and maximum caches for large workstations and "
+                       "extensive work. Tier-B LSP stays available at every profile and queues "
+                       "behind the heavy lane. Worker/queue layout applies on daemon restart; "
+                       "cache and precompute changes are live. RBAC, premise gates, workspace "
+                       "confinement, audit and the kill switch are identical at every profile."),
         {QStringLiteral("Micro"), QStringLiteral("Meso"), QStringLiteral("Macro"),
          QStringLiteral("Hyper"), QStringLiteral("Frontier"), QStringLiteral("Extreme"),
          QStringLiteral("Titan")},

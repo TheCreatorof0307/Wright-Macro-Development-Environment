@@ -48,12 +48,19 @@ pub enum EffortProfile {
 /// audit or correctness behavior may be expressed here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EffortKnobs {
-    /// Semantic graphs retained per worker before the cache resets.
+    /// FastControl lane worker threads spawned by the daemon.
+    pub fast_worker_threads: usize,
+    /// HeavyIo lane worker threads spawned by the daemon (each owns its own
+    /// parser, AST engine and semantic-graph caches).
+    pub heavy_worker_threads: usize,
+    /// Bounded FastControl queue depth (backpressure/queue space).
+    pub fast_queue_depth: usize,
+    /// Bounded HeavyIo queue depth (backpressure/queue space).
+    pub heavy_queue_depth: usize,
+    /// Semantic graphs retained per heavy worker before the cache resets.
     pub semantic_graph_cache_slots: usize,
-    /// Parsed buffer entries retained per worker before the cache resets.
+    /// Parsed buffer entries retained per heavy worker before the cache resets.
     pub buffer_cache_slots: usize,
-    /// Whether an explicit `intel_complete ... use_lsp=true` may spawn Tier-B LSP.
-    pub tier_b_lsp_enabled: bool,
     /// Whether selecting a workspace also starts the inotify watcher for it.
     pub auto_watch_workspace: bool,
     /// Whether selecting a workspace pre-initializes parser/AST engines.
@@ -123,33 +130,40 @@ impl EffortProfile {
     pub fn description(self) -> &'static str {
         match self {
             Self::Micro => {
-                "Leanest footprint. Tier-A code intelligence only (no Tier-B LSP spawn), no \
-                 automatic workspace watcher, smallest graph and buffer caches."
+                "Leanest resource allocation: one fast and one heavy worker with the smallest \
+                 queues and caches, no watcher or precomputation. Tier-B LSP remains available \
+                 on explicit request and queues behind the single heavy worker."
             }
             Self::Meso => {
-                "Light footprint. Tier-B LSP remains available on explicit request, no automatic \
-                 workspace watcher, small graph and buffer caches."
+                "Light resource allocation: two fast workers and one heavy worker with modest \
+                 queues and caches, no watcher or precomputation. Tier-B LSP requests queue \
+                 behind the heavy worker."
             }
             Self::Macro => {
-                "Balanced default. Today's behavior: on-demand indexing and explicit Tier-B LSP, \
-                 8 semantic graphs and 128 buffers per worker, no automatic watcher."
+                "Balanced default. Today's behavior: two fast and two heavy workers, on-demand \
+                 indexing and explicit Tier-B LSP, 8 semantic graphs and 128 buffers per heavy \
+                 worker, no automatic watcher."
             }
             Self::Hyper => {
-                "High effort. Automatically watches the active workspace, eagerly initializes \
-                 parser/AST engines on workspace open and keeps larger caches."
+                "High effort: adds a third heavy worker, larger queues and caches, automatic \
+                 workspace watching and eager parser/AST initialization. Tier-B LSP and other \
+                 heavy requests can use more worker concurrency."
             }
             Self::Frontier => {
-                "Full precomputation. Everything in Hyper plus synchronous semantic-graph \
-                 pre-indexing on workspace open and every verified grammar library preloaded."
+                "Full precomputation: three fast and three heavy workers, larger queues and \
+                 caches, synchronous semantic-graph pre-indexing on workspace open and every \
+                 verified grammar library preloaded."
             }
             Self::Extreme => {
-                "Extreme precomputation for sustained heavy projects. Everything in Frontier plus \
-                 larger graph and buffer caches (32 graphs and 1024 buffers per worker)."
+                "Extreme allocation for sustained heavy projects: three fast and four heavy \
+                 workers, deeper queues, 32 graphs and 1024 buffers per heavy worker, with all \
+                 precomputation enabled."
             }
             Self::Titan => {
-                "Titan is for large workstations and extensive work. Everything on with maximal \
-                 graph and buffer retention (64 graphs and 2048 buffers per worker). Efficiency \
-                 is not prioritized; hard safety ceilings remain unchanged."
+                "Titan is for large workstations and extensive work: four fast and four heavy \
+                 workers, the deepest queues, 64 graphs and 2048 buffers per heavy worker, \
+                 everything on. Efficiency is not prioritized; hard safety ceilings remain \
+                 unchanged."
             }
         }
     }
@@ -176,63 +190,84 @@ impl EffortProfile {
     pub fn knobs(self) -> EffortKnobs {
         match self {
             Self::Micro => EffortKnobs {
+                fast_worker_threads: 1,
+                heavy_worker_threads: 1,
+                fast_queue_depth: 32,
+                heavy_queue_depth: 8,
                 semantic_graph_cache_slots: 1,
                 buffer_cache_slots: 32,
-                tier_b_lsp_enabled: false,
                 auto_watch_workspace: false,
                 eager_engine_init: false,
                 eager_graph_index_on_open: false,
                 preload_all_grammars: false,
             },
             Self::Meso => EffortKnobs {
+                fast_worker_threads: 2,
+                heavy_worker_threads: 1,
+                fast_queue_depth: 64,
+                heavy_queue_depth: 16,
                 semantic_graph_cache_slots: 2,
                 buffer_cache_slots: 64,
-                tier_b_lsp_enabled: true,
                 auto_watch_workspace: false,
                 eager_engine_init: false,
                 eager_graph_index_on_open: false,
                 preload_all_grammars: false,
             },
             Self::Macro => EffortKnobs {
+                fast_worker_threads: 2,
+                heavy_worker_threads: 2,
+                fast_queue_depth: 256,
+                heavy_queue_depth: 32,
                 semantic_graph_cache_slots: 8,
                 buffer_cache_slots: 128,
-                tier_b_lsp_enabled: true,
                 auto_watch_workspace: false,
                 eager_engine_init: false,
                 eager_graph_index_on_open: false,
                 preload_all_grammars: false,
             },
             Self::Hyper => EffortKnobs {
+                fast_worker_threads: 2,
+                heavy_worker_threads: 3,
+                fast_queue_depth: 256,
+                heavy_queue_depth: 48,
                 semantic_graph_cache_slots: 12,
                 buffer_cache_slots: 256,
-                tier_b_lsp_enabled: true,
                 auto_watch_workspace: true,
                 eager_engine_init: true,
                 eager_graph_index_on_open: false,
                 preload_all_grammars: false,
             },
             Self::Frontier => EffortKnobs {
+                fast_worker_threads: 3,
+                heavy_worker_threads: 3,
+                fast_queue_depth: 512,
+                heavy_queue_depth: 64,
                 semantic_graph_cache_slots: 16,
                 buffer_cache_slots: 512,
-                tier_b_lsp_enabled: true,
                 auto_watch_workspace: true,
                 eager_engine_init: true,
                 eager_graph_index_on_open: true,
                 preload_all_grammars: true,
             },
             Self::Extreme => EffortKnobs {
+                fast_worker_threads: 3,
+                heavy_worker_threads: 4,
+                fast_queue_depth: 512,
+                heavy_queue_depth: 96,
                 semantic_graph_cache_slots: 32,
                 buffer_cache_slots: 1024,
-                tier_b_lsp_enabled: true,
                 auto_watch_workspace: true,
                 eager_engine_init: true,
                 eager_graph_index_on_open: true,
                 preload_all_grammars: true,
             },
             Self::Titan => EffortKnobs {
+                fast_worker_threads: 4,
+                heavy_worker_threads: 4,
+                fast_queue_depth: 1024,
+                heavy_queue_depth: 128,
                 semantic_graph_cache_slots: 64,
                 buffer_cache_slots: 2048,
-                tier_b_lsp_enabled: true,
                 auto_watch_workspace: true,
                 eager_engine_init: true,
                 eager_graph_index_on_open: true,
@@ -452,6 +487,10 @@ mod tests {
     #[test]
     fn ladder_ranks_and_cache_knobs_are_monotonic() {
         let mut prev_rank = 0u8;
+        let mut prev_fast = 0usize;
+        let mut prev_heavy = 0usize;
+        let mut prev_fast_q = 0usize;
+        let mut prev_heavy_q = 0usize;
         let mut prev_graphs = 0usize;
         let mut prev_buffers = 0usize;
         for (idx, profile) in EffortProfile::ALL.iter().copied().enumerate() {
@@ -461,9 +500,17 @@ mod tests {
                 assert!(profile.rank() > prev_rank);
             }
             let knobs = profile.knobs();
+            assert!(knobs.fast_worker_threads >= prev_fast);
+            assert!(knobs.heavy_worker_threads >= prev_heavy);
+            assert!(knobs.fast_queue_depth >= prev_fast_q);
+            assert!(knobs.heavy_queue_depth >= prev_heavy_q);
             assert!(knobs.semantic_graph_cache_slots >= prev_graphs);
             assert!(knobs.buffer_cache_slots >= prev_buffers);
             prev_rank = profile.rank();
+            prev_fast = knobs.fast_worker_threads;
+            prev_heavy = knobs.heavy_worker_threads;
+            prev_fast_q = knobs.fast_queue_depth;
+            prev_heavy_q = knobs.heavy_queue_depth;
             prev_graphs = knobs.semantic_graph_cache_slots;
             prev_buffers = knobs.buffer_cache_slots;
         }
@@ -473,14 +520,19 @@ mod tests {
     #[test]
     fn macro_preserves_the_legacy_hardcoded_behavior() {
         let knobs = EffortProfile::Macro.knobs();
+        assert_eq!(knobs.fast_worker_threads, 2);
+        assert_eq!(knobs.heavy_worker_threads, 2);
+        assert_eq!(knobs.fast_queue_depth, 256);
+        assert_eq!(knobs.heavy_queue_depth, 32);
         assert_eq!(knobs.semantic_graph_cache_slots, 8);
         assert_eq!(knobs.buffer_cache_slots, 128);
-        assert!(knobs.tier_b_lsp_enabled);
         assert!(!knobs.auto_watch_workspace);
         assert!(!knobs.eager_engine_init);
         assert!(!knobs.eager_graph_index_on_open);
         assert!(!knobs.preload_all_grammars);
-        assert!(!EffortProfile::Micro.knobs().tier_b_lsp_enabled);
+        assert_eq!(EffortProfile::Micro.knobs().fast_worker_threads, 1);
+        assert_eq!(EffortProfile::Micro.knobs().heavy_worker_threads, 1);
+        assert_eq!(EffortProfile::Meso.knobs().heavy_worker_threads, 1);
         assert!(EffortProfile::Extreme.knobs().eager_graph_index_on_open);
         assert_eq!(
             EffortProfile::Extreme.knobs().semantic_graph_cache_slots,

@@ -886,6 +886,7 @@ struct EffortStatusResult {
     QString safetyCeiling;
     bool persisted{false};
     bool changed{false};
+    bool restartRequired{false};
     std::vector<EffortProfileInfo> profiles;
     QString error;
 };

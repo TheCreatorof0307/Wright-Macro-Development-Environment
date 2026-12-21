@@ -7133,6 +7133,9 @@ void WrightMainWindow::refreshEffortStatus() {
     if (!st.safetyCeiling.isEmpty()) {
         effortProfileDetail_ += QStringLiteral("\n") + st.safetyCeiling;
     }
+    if (st.restartRequired) {
+        effortProfileDetail_ += QStringLiteral("\nWorker/queue layout applies on the next daemon start.");
+    }
     syncEffortUi();
 }
 
@@ -7189,6 +7192,9 @@ bool WrightMainWindow::applyEffortProfile(const QString& profile, bool fromSetti
     if (!st.safetyCeiling.isEmpty()) {
         effortProfileDetail_ += QStringLiteral("\n") + st.safetyCeiling;
     }
+    if (st.restartRequired) {
+        effortProfileDetail_ += QStringLiteral("\nWorker/queue layout applies on the next daemon start.");
+    }
     if (!fromSettings) {
         effortSyncInProgress_ = true;
         wright::settings::Store::instance().setValue(
@@ -7196,7 +7202,12 @@ bool WrightMainWindow::applyEffortProfile(const QString& profile, bool fromSetti
         effortSyncInProgress_ = false;
     }
     syncEffortUi();
-    statusBar()->showMessage(QStringLiteral("Effort profile: %1").arg(effortProfileLabel_), 4000);
+    statusBar()->showMessage(
+        st.restartRequired
+            ? QStringLiteral("Effort profile: %1 (worker/queue layout applies on daemon restart)")
+                  .arg(effortProfileLabel_)
+            : QStringLiteral("Effort profile: %1").arg(effortProfileLabel_),
+        st.restartRequired ? 8000 : 4000);
     return true;
 }
 

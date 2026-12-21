@@ -610,6 +610,7 @@ struct SharedKernelContext {
     job_owners: Mutex<HashMap<u64, (String, String)>>,
     debug_owners: Mutex<HashMap<String, (String, String)>>,
     effort_profile: AtomicU8,
+    boot_effort_profile: EffortProfile,
     effort_profile_file: Option<PathBuf>,
 }
 
@@ -836,6 +837,7 @@ impl SharedKernelContext {
                 job_owners: Mutex::new(HashMap::new()),
                 debug_owners: Mutex::new(HashMap::new()),
                 effort_profile: AtomicU8::new(effort_profile.rank()),
+                boot_effort_profile: effort_profile,
                 effort_profile_file,
             }
         }))
@@ -3408,16 +3410,28 @@ fn kill_switch_blocks_rpc(
 fn effort_knobs_to_msg(knobs: EffortKnobs) -> MsgValue {
     MsgValue::Map(vec![
         (
+            MsgValue::Str("fast_worker_threads".into()),
+            MsgValue::Uint(knobs.fast_worker_threads as u64),
+        ),
+        (
+            MsgValue::Str("heavy_worker_threads".into()),
+            MsgValue::Uint(knobs.heavy_worker_threads as u64),
+        ),
+        (
+            MsgValue::Str("fast_queue_depth".into()),
+            MsgValue::Uint(knobs.fast_queue_depth as u64),
+        ),
+        (
+            MsgValue::Str("heavy_queue_depth".into()),
+            MsgValue::Uint(knobs.heavy_queue_depth as u64),
+        ),
+        (
             MsgValue::Str("semantic_graph_cache_slots".into()),
             MsgValue::Uint(knobs.semantic_graph_cache_slots as u64),
         ),
         (
             MsgValue::Str("buffer_cache_slots".into()),
             MsgValue::Uint(knobs.buffer_cache_slots as u64),
-        ),
-        (
-            MsgValue::Str("tier_b_lsp_enabled".into()),
-            MsgValue::Bool(knobs.tier_b_lsp_enabled),
         ),
         (
             MsgValue::Str("auto_watch_workspace".into()),
@@ -3434,6 +3448,27 @@ fn effort_knobs_to_msg(knobs: EffortKnobs) -> MsgValue {
         (
             MsgValue::Str("preload_all_grammars".into()),
             MsgValue::Bool(knobs.preload_all_grammars),
+        ),
+    ])
+}
+
+fn effort_worker_layout_to_msg(knobs: EffortKnobs) -> MsgValue {
+    MsgValue::Map(vec![
+        (
+            MsgValue::Str("fast_workers".into()),
+            MsgValue::Uint(knobs.fast_worker_threads as u64),
+        ),
+        (
+            MsgValue::Str("heavy_workers".into()),
+            MsgValue::Uint(knobs.heavy_worker_threads as u64),
+        ),
+        (
+            MsgValue::Str("fast_queue_depth".into()),
+            MsgValue::Uint(knobs.fast_queue_depth as u64),
+        ),
+        (
+            MsgValue::Str("heavy_queue_depth".into()),
+            MsgValue::Uint(knobs.heavy_queue_depth as u64),
         ),
     ])
 }
@@ -3465,6 +3500,14 @@ fn effort_profile_entry(profile: EffortProfile) -> MsgValue {
 
 fn effort_status_response(shared: &SharedKernelContext, changed: bool) -> MsgValue {
     let profile = shared.effort_profile();
+    let boot = shared.boot_effort_profile;
+    let current_knobs = profile.knobs();
+    let boot_knobs = boot.knobs();
+    let topology_restart_required = current_knobs.fast_worker_threads
+        != boot_knobs.fast_worker_threads
+        || current_knobs.heavy_worker_threads != boot_knobs.heavy_worker_threads
+        || current_knobs.fast_queue_depth != boot_knobs.fast_queue_depth
+        || current_knobs.heavy_queue_depth != boot_knobs.heavy_queue_depth;
     MsgValue::Map(vec![
         (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
         (
@@ -3480,12 +3523,24 @@ fn effort_status_response(shared: &SharedKernelContext, changed: bool) -> MsgVal
             MsgValue::Uint(u64::from(profile.rank())),
         ),
         (
+            MsgValue::Str("boot_profile".into()),
+            MsgValue::Str(boot.as_str().into()),
+        ),
+        (
+            MsgValue::Str("worker_layout".into()),
+            effort_worker_layout_to_msg(boot_knobs),
+        ),
+        (
+            MsgValue::Str("worker_topology_restart_required".into()),
+            MsgValue::Bool(topology_restart_required),
+        ),
+        (
             MsgValue::Str("description".into()),
             MsgValue::Str(profile.description().into()),
         ),
         (
             MsgValue::Str("knobs".into()),
-            effort_knobs_to_msg(profile.knobs()),
+            effort_knobs_to_msg(current_knobs),
         ),
         (
             MsgValue::Str("profiles".into()),
@@ -7204,8 +7259,7 @@ fn dispatch_rpc_inner(
             let line = as_u64(map_get(params, "line")).unwrap_or(1) as u32;
             let col = as_u64(map_get(params, "col")).unwrap_or(1) as u32;
             let prefix_opt = as_str(map_get(params, "prefix"));
-            let use_lsp = matches!(map_get(params, "use_lsp"), Some(MsgValue::Bool(true)))
-                && state.shared.effort_knobs().tier_b_lsp_enabled;
+            let use_lsp = matches!(map_get(params, "use_lsp"), Some(MsgValue::Bool(true)));
 
             if let Some(ref ws) = ws_opt {
                 let _ = state.get_or_index_graph(&ws.to_string_lossy());
@@ -19213,8 +19267,16 @@ fn serve_uds_with_stop(
     listener.set_nonblocking(true)?;
 
     let (wake_read_fd, wake_write_fd) = create_nonblocking_wakeup_pipe()?;
-    let (tx_fast, rx_fast) = mpsc::sync_channel::<RpcTask>(256);
-    let (tx_heavy, rx_heavy) = mpsc::sync_channel::<RpcTask>(32);
+    // Worker/queue topology is allocated from the profile active when the
+    // daemon starts. Lower profiles queue heavy work behind fewer workers
+    // instead of disabling features; higher profiles add concurrency/memory.
+    let boot_knobs = shared.effort_knobs();
+    let fast_workers = boot_knobs.fast_worker_threads.clamp(1, 8);
+    let heavy_workers = boot_knobs.heavy_worker_threads.clamp(1, 8);
+    let fast_queue_depth = boot_knobs.fast_queue_depth.clamp(1, 4096);
+    let heavy_queue_depth = boot_knobs.heavy_queue_depth.clamp(1, 4096);
+    let (tx_fast, rx_fast) = mpsc::sync_channel::<RpcTask>(fast_queue_depth);
+    let (tx_heavy, rx_heavy) = mpsc::sync_channel::<RpcTask>(heavy_queue_depth);
     let (tx_done, rx_done) = mpsc::channel::<RpcDone>();
 
     // Spawn all workers before publishing the bootstrap token: clients treat
@@ -19225,7 +19287,7 @@ fn serve_uds_with_stop(
     let shm_handle = spawn_shm_worker(Arc::clone(&shared));
     let mut worker_handles = spawn_lane_workers(
         "wright-fast",
-        2,
+        fast_workers,
         Arc::new(Mutex::new(rx_fast)),
         tx_done.clone(),
         wake_write_fd.as_raw_fd(),
@@ -19233,7 +19295,7 @@ fn serve_uds_with_stop(
     );
     worker_handles.extend(spawn_lane_workers(
         "wright-heavy",
-        2,
+        heavy_workers,
         Arc::new(Mutex::new(rx_heavy)),
         tx_done.clone(),
         wake_write_fd.as_raw_fd(),
@@ -21829,6 +21891,12 @@ mod tests {
         assert_eq!(as_str(map_get(&initial, "label")), Some("Macro"));
         assert_eq!(map_get(&initial, "changed"), Some(&MsgValue::Bool(false)));
         assert_eq!(
+            map_get(&initial, "worker_topology_restart_required"),
+            Some(&MsgValue::Bool(false))
+        );
+        assert_eq!(worker.shared.effort_knobs().fast_worker_threads, 2);
+        assert_eq!(worker.shared.effort_knobs().heavy_worker_threads, 2);
+        assert_eq!(
             as_str(map_get(&initial, "safety_ceiling"))
                 .is_some_and(|s| s.contains("identical at every Effort Profile")),
             true
@@ -21845,6 +21913,9 @@ mod tests {
         assert_eq!(as_str(map_get(&set, "profile")), Some("titan"));
         assert_eq!(map_get(&set, "changed"), Some(&MsgValue::Bool(true)));
         assert_eq!(worker.shared.effort_profile(), EffortProfile::Titan);
+        assert_eq!(map_get(&set, "worker_topology_restart_required"), Some(&MsgValue::Bool(true)));
+        assert_eq!(worker.shared.effort_knobs().fast_worker_threads, 4);
+        assert_eq!(worker.shared.effort_knobs().heavy_worker_threads, 4);
         assert_eq!(worker.shared.effort_knobs().semantic_graph_cache_slots, 64);
         assert_eq!(worker.shared.effort_knobs().buffer_cache_slots, 2048);
         assert!(worker.shared.effort_knobs().eager_graph_index_on_open);

@@ -4762,6 +4762,8 @@ EffortStatusResult WrightKernelClient::effortStatus(int timeoutMs) {
             res.safetyCeiling = asQString(mapFind(m, QStringLiteral("safety_ceiling")));
             res.persisted = asBool(mapFind(m, QStringLiteral("persisted")));
             res.changed = asBool(mapFind(m, QStringLiteral("changed")));
+            res.restartRequired =
+                asBool(mapFind(m, QStringLiteral("worker_topology_restart_required")));
             if (const auto* pv = mapFind(m, QStringLiteral("profiles"))) {
                 if (const auto* arr = std::get_if<MsgArray>(&pv->data)) {
                     for (const auto& entry : *arr) {
@@ -4793,6 +4795,8 @@ EffortStatusResult WrightKernelClient::effortSetProfile(const QString& profile, 
             res.safetyCeiling = asQString(mapFind(m, QStringLiteral("safety_ceiling")));
             res.persisted = asBool(mapFind(m, QStringLiteral("persisted")));
             res.changed = asBool(mapFind(m, QStringLiteral("changed")));
+            res.restartRequired =
+                asBool(mapFind(m, QStringLiteral("worker_topology_restart_required")));
         });
 }
 

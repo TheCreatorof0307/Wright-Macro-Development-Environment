@@ -62,7 +62,7 @@ flowchart LR
 | Kernel daemon | `crates/wright-kerneld/src` | Rust (edition 2024) | 81 `.rs` files; 78 modules declared in `lib.rs`; 167k lines (155k code) |
 | Operator UI | `ui/src` | C++20 / Qt6 | 44 `.cpp` + 41 `.hpp`; 93k lines (84k code) |
 | Session toolbox | `oss-session/` | Python 3 stdlib | 14 tools plus pytest suites and launchers |
-| Automation | `scripts/` | Python / shell | CI gate, release signing/verification, MCP bridge, backup, memory audit |
+| Automation | `scripts/` | Python / shell | CI gate, release signing/verification, MCP bridge, backup, memory audit, effort-profile audit |
 | Tests | `crates/wright-kerneld/tests`, `tests/` | Rust / Python | integration suites, safety suite, catastrophe harness |
 
 `VERSION` (`4.1.0`) is the single release identity; the kernel, UI title,
@@ -397,29 +397,55 @@ peer mesh when explicitly enabled) are listed in
 ## Effort Profiles
 
 Effort Profiles are a **free operator preference** - not a paid tier and not
-a permission level - describing how much proactive computation Wright
-performs on the operator's behalf. The environment's capability set and
-correctness gates never change with the profile: RBAC, premise gates,
-workspace confinement, audit-chain integrity, the sovereignty kill switch,
-sandbox checks and incremental-index correctness are identical at every
-level.
+a permission level - describing how much of the machine's CPU, worker
+concurrency, queue depth, memory and proactive precomputation Wright
+allocates to operator work. The environment's capability set and correctness
+gates never change with the profile: RBAC, premise gates, workspace
+confinement, audit-chain integrity, the sovereignty kill switch, sandbox
+checks and incremental-index correctness are identical at every level.
 
-| Profile | Rank | Semantic graphs per worker | Buffers per worker | Tier-B LSP | Auto-watch on open | Eager parser engine | Graph pre-index on open | Preload grammars |
-|---|---|---|---|---|---|---|---|---|
-| Micro | 0 | 1 | 32 | off | no | no | no | no |
-| Meso | 1 | 2 | 64 | explicit only | no | no | no | no |
-| Macro (default) | 2 | 8 | 128 | explicit only | no | no | no | no |
-| Hyper | 3 | 12 | 256 | explicit only | yes | yes | no | no |
-| Frontier | 4 | 16 | 512 | explicit only | yes | yes | yes | yes |
-| Extreme | 5 | 32 | 1024 | explicit only | yes | yes | yes | yes |
-| Titan | 6 | 64 | 2048 | explicit only | yes | yes | yes | yes |
+**Worker, queue and cache allocation** (each heavy worker owns its own
+parser, AST engine, semantic-graph cache and buffer cache):
 
-- **Macro is exactly the pre-Effort-Profile behavior.** Leaving the default
-  untouched preserves on-demand indexing, on-demand LSP and the original
-  cache sizes.
+| Profile | Rank | Fast workers | Heavy workers | Fast queue | Heavy queue | Graphs per heavy worker | Buffers per heavy worker |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Micro | 0 | 1 | 1 | 32 | 8 | 1 | 32 |
+| Meso | 1 | 2 | 1 | 64 | 16 | 2 | 64 |
+| Macro (default) | 2 | 2 | 2 | 256 | 32 | 8 | 128 |
+| Hyper | 3 | 2 | 3 | 256 | 48 | 12 | 256 |
+| Frontier | 4 | 3 | 3 | 512 | 64 | 16 | 512 |
+| Extreme | 5 | 3 | 4 | 512 | 96 | 32 | 1024 |
+| Titan | 6 | 4 | 4 | 1024 | 128 | 64 | 2048 |
+
+**Proactive work allocation:**
+
+| Profile | Auto-watch on open | Eager parser/AST engine | Graph pre-index on open | Preload grammars |
+|---|---|---|---|---|
+| Micro | no | no | no | no |
+| Meso | no | no | no | no |
+| Macro (default) | no | no | no | no |
+| Hyper | yes | yes | no | no |
+| Frontier | yes | yes | yes | yes |
+| Extreme | yes | yes | yes | yes |
+| Titan | yes | yes | yes | yes |
+
+- **Macro is exactly the pre-Effort-Profile behavior.** Two fast and two
+  heavy workers, 256/32 queues, 8 semantic graphs and 128 buffers per heavy
+  worker, on-demand indexing and explicit Tier-B LSP.
+- **Queueing, never disabling.** Every profile keeps Tier-B LSP and all
+  features available. Lower profiles queue optional and heavy requests behind
+  fewer workers and smaller bounded queues; requests remain viable but wait
+  their turn. Higher profiles add worker concurrency and queue depth, letting
+  heavy work, LSP queries and precomputation run in parallel.
+- **Fast path stays microsecond-scale.** `ping` is dispatched inline on the
+  accept loop and is never queued behind heavy work; the profile changes
+  optional/resource-heavy work, not fast-path RPC latency.
+- **Worker/queue topology is read at daemon startup.** Changing profile via
+  Settings, the CLI or RPC applies cache, LSP-queue and precompute changes
+  live; a changed worker/queue layout reports `worker_topology_restart_required`
+  and takes effect on the next daemon start.
 - **Tier-B LSP** still requires an explicit `use_lsp=true` request and a
-  trusted workspace whenever it is enabled; Micro disables Tier-B spawning
-  entirely and answers from in-process Tier-A intelligence only.
+  trusted workspace at every profile. It is never disabled by a profile.
 - **Auto-watch on open** attaches the inotify watcher to the active workspace
   when `set_workspace_root` selects it.
 - **Eager parser engine** constructs the tree-sitter parser and AST query
@@ -433,6 +459,78 @@ level.
   discovered under `data/grammars/` (and the system grammar dirs) into the
   parser registry. Failures are ignored per grammar.
 
+### Measured resource allocation and explicit benefits
+
+Measured on 2026-12-21 on the PolyARCH reference workstation (`i5-10210U`,
+4 cores / 8 threads, 23 GiB RAM, CPU-only), release `wright-kerneld`, workspace
+`/home/kira0/wright-sde`, one fresh isolated daemon per profile, with
+`scripts/wright_effort_audit.py` (rerun it with `--json <path>` for fresh
+numbers). VmHWM equalled VmRSS at every sample point; idle ping is the kernel
+execution time from 200 sequential pings over one persistent UDS connection.
+
+| Profile | Threads | Idle ping p50 / p99 (kernel) | Startup RSS | Workspace open | RSS after open | First graph query | RSS after first | Second graph query | RSS after second |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Micro | 6 | 2.48 / 5.47 µs | 29.92 MiB | 2.21 ms | 30.69 MiB | 7,487 ms | 173.23 MiB | 0.89 ms | 173.23 MiB |
+| Meso | 7 | 2.29 / 13.25 µs | 30.02 MiB | 1.73 ms | 30.79 MiB | 7,445 ms | 173.34 MiB | 0.74 ms | 173.34 MiB |
+| Macro | 8 | 1.20 / 3.94 µs | 30.10 MiB | 1.37 ms | 31.05 MiB | 7,651 ms | 173.73 MiB | 7,151 ms | 300.64 MiB |
+| Hyper | 9 | 2.07 / 13.75 µs | 30.07 MiB | 46.08 ms | 31.03 MiB | 8,139 ms | 173.44 MiB | 7,028 ms | 300.54 MiB |
+| Frontier | 10 | 0.85 / 2.64 µs | 30.07 MiB | 5,505 ms | 174.03 MiB | 5,697 ms | 301.25 MiB | 5,451 ms | 409.92 MiB |
+| Extreme | 11 | 1.18 / 2.95 µs | 30.27 MiB | 5,881 ms | 174.43 MiB | 5,469 ms | 301.54 MiB | 5,242 ms | 409.95 MiB |
+| Titan | 12 | 0.95 / 4.36 µs | 30.20 MiB | 6,380 ms | 174.45 MiB | 7,969 ms | 301.36 MiB | 7,505 ms | 428.21 MiB |
+
+**Explicit benefits and trade-offs per profile:**
+
+- **Micro** - 1 fast + 1 heavy worker, 32/8 queue depth, 1 graph / 32 buffers
+  per heavy worker. Lowest thread and cache allocation; the single heavy
+  worker serializes graph indexing and Tier-B LSP so heavy requests queue,
+  which keeps the measured warm graph footprint at ~173 MiB and the second
+  identical query at 0.89 ms. No watcher or precompute; first graph request
+  pays the ~7.5 s index cost and ~143 MiB.
+- **Meso** - 2 fast + 1 heavy worker, 64/16 queues, 2 graphs / 64 buffers.
+  Adds a second fast-control worker for concurrent control-plane RPCs while
+  keeping the single-heavy-worker ~173 MiB warm graph footprint and queued
+  heavy work; no watcher or precompute.
+- **Macro (default)** - 2 fast + 2 heavy workers, 256/32 queues, 8 graphs /
+  128 buffers. Exact legacy behavior and default parity. Two heavy workers
+  run heavy requests concurrently; each touched heavy worker caches its own
+  graph copy, which can double graph memory (~173 -> ~301 MiB observed after
+  the second worker served a query).
+- **Hyper** - 2 fast + 3 heavy workers, 256/48 queues, 12 graphs / 256
+  buffers, auto-watch on open and eager parser/AST initialization. Costs
+  ~46 ms and slightly larger live state on workspace open; avoids explicit
+  watcher setup and first-use parser initialization, and adds a third heavy
+  worker for concurrent LSP/heavy work (measured 300.5 MiB once two heavy
+  workers had cached graphs).
+- **Frontier** - 3 fast + 3 heavy workers, 512/64 queues, 16 graphs / 512
+  buffers, synchronous graph pre-index on open and all verified grammars
+  preloaded. Moves the graph-index cost to workspace open (5.5 s, +143 MiB
+  -> 174 MiB before queries) and pre-warms one heavy worker plus the grammar
+  registry; three heavy workers scale graph memory with each worker that
+  serves a graph request (409.9 MiB observed after all three workers were
+  used).
+- **Extreme** - 3 fast + 4 heavy workers, 512/96 queues, 32 graphs / 1024
+  buffers, all precompute on. Adds a fourth heavy concurrency slot and doubles
+  graph/buffer retention for sustained heavy projects at the same warm-open
+  cost as Frontier (~5.9 s, 174.4 MiB); per-worker graph copies mean memory
+  scales with the number of heavy workers that touch the graph.
+- **Titan** - 4 fast + 4 heavy workers, 1024/128 queues, 64 graphs / 2048
+  buffers, all precompute on. Deepest queues and maximum worker/cache
+  retention for large workstations and extensive work; startup measured
+  12 threads, 30.2 MiB RSS, workspace open 6.38 s to 174.5 MiB, and 428.2 MiB
+  after three heavy workers cached graphs. Efficiency is not prioritized;
+  hard safety ceilings remain unchanged.
+
+Interpretation notes: each heavy worker owns an independent parser, AST
+engine, semantic-graph cache and buffer cache, so a cold graph load on this
+workspace costs ~5.5-8.1 s and ~127-143 MiB per worker, and higher worker
+counts multiply possible steady memory. Lower profiles never disable
+features: they queue heavy work (including Tier-B LSP) behind fewer workers
+with smaller bounded queues. The inline `ping` fast path stays at
+microsecond-scale kernel time at every profile (0.85-2.48 µs p50 measured),
+independent of worker allocation or queued heavy work. `set_workspace_root`
+is the open measurement; `Effort` topology changes apply on the next daemon
+start, while cache/precompute changes apply live.
+
 Where profiles are stored and changed:
 
 - **Settings panel:** `Effort -> Effort Profile` (schema-driven
@@ -445,6 +543,9 @@ Where profiles are stored and changed:
 - **RPC:** `effort_status` (Tier 0, read-only) and `effort_set_profile`
   (Tier 3, operator-only, audited like other mutations and excluded from the
   MCP bridge allowlist so agents cannot change the operator's preference).
+- **Returned layout:** `effort_status` reports `knobs`, `worker_layout`
+  (active fast/heavy worker and queue counts), `boot_profile` and
+  `worker_topology_restart_required`.
 - **Persistence:** `$XDG_CONFIG_HOME/wright-sde/effort-profile` (a plain
   lowercase profile name, `0600`, written atomically via temp file + rename),
   falling back to `$HOME/.config/wright-sde/effort-profile`. Override with
@@ -1000,7 +1101,12 @@ branches, task-id tie-break) and every transition is audited.
   grammar preloading keeps every verified grammar shared library mapped.
   Lower profiles trade those savings for recomputation on demand. Extreme
   targets sustained heavy projects; Titan targets large workstations and
-  extensive work.
+  extensive work. Each heavy worker owns an independent parser/AST/semantic
+  graph cache, so higher worker counts multiply possible graph and buffer
+  memory when multiple workers serve graph requests.
+- Worker/queue layout changes apply on the next daemon start; cache slots and
+  proactive precompute knobs apply live on profile change (`worker_topology_restart_required`
+  reports the difference).
 
 ---
 
@@ -1075,6 +1181,16 @@ cd oss-session && python3 -m pytest -q
   ```bash
   python3 scripts/wright_mem_audit.py --workspace /home/kira0/wright-sde \
       --json /tmp/mem_audit.json --check
+  ```
+- **The Effort Profile audit script** (`scripts/wright_effort_audit.py`)
+  starts one isolated daemon per profile, opens a workspace, and records
+  startup RSS, workspace-open time and RSS, peak VmHWM, and first/second
+  semantic-graph query boundaries:
+
+  ```bash
+  python3 scripts/wright_effort_audit.py \
+      --workspace /home/kira0/wright-sde \
+      --json /tmp/opencode/effort-profile-audit.json
   ```
 - **Catastrophe harness** (`tests/catastrophe/`): permanent regression
   seeds and matrix-consistency checks for destructive scenarios.
@@ -1250,7 +1366,7 @@ crates/wright-kerneld/   Rust daemon (81 src files, 78 modules; module map above
 ui/                      Qt6 C++20 operator interface (44 cpp + 41 hpp)
   src/                   UI panels, surfaces, kernel client, tests
 scripts/                 CI gate, release/verify/reproducibility, MCP bridge/autoconfig,
-                         backup, memory audit, monograph compiler
+                         backup, memory audit, effort-profile audit, monograph compiler
 oss-session/             Python session toolbox, pytest suites, launchers, examples
 integrations/manta/      integrated Manta-Ray engine copy (world model, physics, ECS, renderer)
 assets/                  Brand marks, backdrops, fonts, screenshots, video
