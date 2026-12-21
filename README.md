@@ -4,7 +4,7 @@
   <img src="assets/mallard-company-cover.png" alt="Mallard Company" width="100%">
 </p>
 
-<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Human-Use Public License (HUPL) 1.0</p>
+<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Human-Use Public License 1.1 (Draft 1)</p>
 
 Wright MDE is a local-first development and operations environment built
 from three cooperating parts:
@@ -1267,38 +1267,37 @@ SECURITY.md              Security reporting and posture notes
 
 ## License
 
-**Human-Use Public License (HUPL) v1.0** - a general-purpose, reusable
-source license format by Marius Chua (Mallard Company). See [`LICENSE`](LICENSE)
-for the full terms (about 1,400 lines; 26 articles, schedules and
-annexes) and Annex E for using it in other projects.
+**Human-Use Public License 1.1, Draft 1 (HUPL 1.1)** by Marius Chua (Mallard
+Company) - see [`LICENSE`](LICENSE) for the full terms (1,756 lines; 26
+articles and Schedules A-E; identifier `LicenseRef-HUPL-1.1-draft.1`). The
+author and adopter guide is in
+[`docs/HUPL-1.1-ADOPTION.md`](docs/HUPL-1.1-ADOPTION.md).
 
-- **Free for humans and SMEs:** use, copy, modify, merge, publish,
-  distribute and prepare derivative works for human software development,
-  research, education, personal projects and internal business operations,
-  with notice retention and the same license on distributed derivatives.
-- **No AI Use:** the Software (and its outputs/derivatives) may not be used
-  to train, pre-train, fine-tune, align, distil, evaluate, benchmark,
-  scrape or ingest data into AI systems without prior written permission.
-- **Commercial use is limited to SMEs:** any Business Entity that sells,
-  licenses, distributes for a fee, or directly earns money from the Software
-  may do so only while it is below the applicable SME business threshold for
-  its jurisdiction (Schedule B: e.g. EU fewer than 250 employees and
-  turnover <= EUR 50M or balance sheet <= EUR 43M; default fewer than 250
-  employees and under USD 10M annual revenue). Larger businesses need a
-  written Commercial License from the Copyright Holder, may not split or use
-  affiliates to stay under the threshold, and must stop commercial use or
-  obtain a license within 30 days after crossing the threshold.
-- **Total, irrevocable ban and disinheritance of rights:** the Prohibited
-  Entities in Schedule A (OpenAI, Google/Alphabet/Google AI/DeepMind,
-  Anthropic, NVIDIA, with affiliates, subsidiaries, successors and
-  common-control entities) **and Prohibited Persons** - anyone connected,
-  related or working with them (officers, employees, contractors,
-  consultants, advisors, family/household members, intermediaries,
-  nominees) - are completely banned and disinherited of any right to use
-  the Software in any way, shape, form, clause or situation. The ban is
-  perpetual, non-waivable and survives termination, assignment and
-  re-licensing.
-- **Not OSI open source:** these restrictions make it a source-available
-  license, not an OSI-approved open-source license.
-- **Not legal advice:** have qualified counsel review the terms for your
-  jurisdiction before relying on them commercially.
+HUPL 1.1 is source-available. Eligible users may run, study, copy, modify and
+redistribute the software under the included terms.
+
+- **Ordinary customers** may use products from the listed companies without
+  losing eligibility on that basis alone. Product use gives the supplier no
+  rights to the project.
+- **Complete exclusion** applies to the OpenAI, Alphabet/Google, Anthropic and
+  NVIDIA groups, the other businesses defined in Article 5, and current
+  insiders, shareholders and ambassadors. They receive no rights under HUPL,
+  even for personal or unpaid use. You may not use the software for them.
+- **Share ownership** includes any direct or beneficial holding, even a
+  fraction of a share. Pooled-fund exposure alone, a past role alone or a
+  family or household connection alone does not trigger the ban.
+- **AI Use** requires prior written permission. Section 4.9 permits limited
+  human-directed assistance under specific conditions. The exclusion always
+  applies, including when a provider offers zero retention.
+- **Commercial use** is available to qualifying SMEs. Other businesses need a
+  commercial license unless the transition in section 8.10 applies. Eligible
+  organisations of any size may use the software for general internal
+  operations under sections 8.6-8.7.
+- **Redistribution** requires the license, notices and attribution.
+  Distributed covered derivatives must retain the applicable HUPL terms.
+  Identify any modifications.
+
+Read the full [`LICENSE`](LICENSE) for the conditions, exclusions and examples.
+The license controls if this summary differs. This draft is source-available,
+not OSI open source, and is not legal advice; have qualified counsel review
+the terms for your jurisdiction before relying on them commercially.

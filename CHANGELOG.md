@@ -5,6 +5,7 @@ Versions follow the SDE -> RDE -> MDE lineage; the newest section is on top.
 
 ## Unreleased
 
+- fix(policy): allow `workspace_provision` to initialize a brand-new workspace whose sealed policy and sensor stores do not exist yet, instead of letting the fail-closed kill-switch precheck block the only RPC that can create them; provisioning still rejects tampered/uninitialized stores and daemon-wide latches still apply
 - Effort Profiles (`Micro`, `Meso`, `Macro`, `Hyper`, `Frontier`, `Titan`): free operator preference for how much proactive work the environment performs (no paid tiers; no permission or correctness-gate changes at any profile; default `Macro` preserves prior behavior)
 - Kernel `effort` module and RPCs: `effort_status` (Tier 0) and `effort_set_profile` (Tier 3, audited, excluded from the MCP bridge allowlist); profile persistence at `$XDG_CONFIG_HOME/wright-sde/effort-profile` (fail-closed load, isolated `<socket>.effort-profile` for custom sockets, `WRIGHT_EFFORT_PROFILE_FILE` override)
 - Real Effort Profile knobs: per-worker semantic-graph and parsed-buffer cache sizes, Tier-B LSP availability (disabled at Micro), auto-watch on workspace open, eager parser/AST engine initialization, verified grammar preloading, and synchronous semantic-graph pre-index on workspace open (Frontier/Titan)
@@ -14,7 +15,8 @@ Versions follow the SDE -> RDE -> MDE lineage; the newest section is on top.
 - `workspace_objects` kernel engine and 13 MCP RPCs: unified local notes/tasks/projects object model (stable IDs, tags, wiki links, backlinks, comments, unified LIKE search) with BLAKE3-manifested Markdown+JSON+attachment export and transactional, conflict-checked, idempotent import; store is provisioned only via `workspace_provision`, WAL + `synchronous=FULL`, workspace-confined file links, and a 1,000-object round-trip test preserving 100% of links
 - Preserve remote initial commit as ancestor (tree superseded by MDE)
 - detailed README (architecture, kerneld module map, session tools, security model, build/test/run)
-- license: Human-Use Public License (HUPL) v1.0 (custom source-available; human use permitted, AI Use prohibited, total ban on Prohibited Entities and Prohibited Persons, commercial use restricted to SMEs below the applicable threshold or under a Commercial License)
+- License: HUPL 1.0 (custom source-available; human use permitted, AI Use prohibited, total ban on Prohibited Entities and Prohibited Persons, commercial use restricted to SMEs below the applicable threshold or under a Commercial License)
+- License: adopt the supplied HUPL 1.1 Draft 1 package (`LICENSE`, README summary, adoption guide at `docs/HUPL-1.1-ADOPTION.md`); ordinary customers stay eligible, complete exclusion covers listed groups and current insiders/shareholders/ambassadors, AI Use needs written permission with limited section 4.9 human-directed assistance, SMEs and general internal operations have defined commercial-use rules
 - README visuals (banner, Mermaid architecture + WOSB sequence) and plain-language concept explanations
 - Mallard Company logo in README header (assets/mallard-logo.png)
 - correct MDE expansion to Macro Development Environment
