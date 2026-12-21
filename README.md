@@ -1196,5 +1196,6 @@ Human-Use License 1.0 (HUL-1.0) - see [`LICENSE`](LICENSE). Copyright (c) 2026 M
 This is a source-available license, not an OSI-approved open source license: it
 grants broad rights for human use but prohibits using the Software for AI
 training, evaluation or dataset creation without the Copyright Holder's prior
-written permission, with explicit prohibitions on the named AI entities
-listed in Schedule A of `LICENSE`.
+written permission, and a total ban on the Prohibited Entities listed in
+Schedule A of `LICENSE` (OpenAI, Google/Alphabet/DeepMind, Anthropic and
+NVIDIA, with affiliates).

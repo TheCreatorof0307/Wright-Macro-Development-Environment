@@ -31,11 +31,11 @@ instruction-tune, reinforce, distill, evaluate, benchmark, scrape, ingest,
 extract data from, generate synthetic data from, or otherwise develop or
 improve an AI System.
 
-"Named AI Entities" means OpenAI (including OpenAI L.L.C., OpenAI OpCo
+"Prohibited Entities" means OpenAI (including OpenAI L.L.C., OpenAI OpCo
 L.L.C. and their affiliates), Google LLC and Alphabet Inc. (including
-Google AI, Google DeepMind and their affiliates), and Anthropic PBC and
-its affiliates, together with any successor or entity under common control
-with any of them.
+Google AI, Google DeepMind and their affiliates), Anthropic PBC and its
+affiliates, and NVIDIA Corporation and its affiliates, together with any
+successor or entity under common control with any of them.
 
 2. GRANT OF RIGHTS
 
@@ -61,9 +61,13 @@ terms of this license.
 any Training Use without the prior written permission of the Copyright
 Holder.
 
-(b) The Named AI Entities are expressly prohibited from any Training Use of
-the Software, and from copying, modifying, distributing, scraping or
-ingesting the Software for any purpose related to an AI System.
+(b) The Prohibited Entities are subject to a total and complete ban on use
+of the Software. Any Prohibited Entity is prohibited from using, copying,
+downloading, installing, modifying, distributing, scraping or ingesting
+the Software, in whole or in part, for any purpose whatsoever - commercial,
+internal, evaluation, research or personal - and from performing any
+Training Use with it. No grant of rights in this license extends to a
+Prohibited Entity; any such use is unauthorized.
 
 (c) You may not remove, obscure or alter any copyright, license or
 attribution notice in the Software.
@@ -113,8 +117,14 @@ consult qualified counsel for your jurisdiction.
 
 ---
 
-SCHEDULE A - NAMED AI ENTITIES
+SCHEDULE A - PROHIBITED ENTITIES (TOTAL AND COMPLETE BAN)
 
-- OpenAI (OpenAI L.L.C., OpenAI OpCo L.L.C. and affiliates)
+- OpenAI (OpenAI L.L.C., OpenAI OpCo L.L.C., OpenAI Foundation and affiliates)
 - Google LLC and Alphabet Inc. (Google AI, Google DeepMind and affiliates)
 - Anthropic PBC and affiliates
+- NVIDIA Corporation and affiliates
+
+For the avoidance of doubt, the ban applies to each Prohibited Entity together
+with its subsidiaries, parents, successors, and any entity under common
+control with it, and to any of their officers, employees, contractors or
+agents acting on their behalf.
