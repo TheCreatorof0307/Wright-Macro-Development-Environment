@@ -4558,6 +4558,7 @@ HoverInfo WrightKernelClient::intelHover(
     const QString& content,
     uint32_t line,
     uint32_t col,
+    bool useLsp,
     int timeoutMs) {
     QString err;
     MsgMap reqMap{
@@ -4566,6 +4567,7 @@ HoverInfo WrightKernelClient::intelHover(
         {MsgValue::fromStr("content"), MsgValue(content)},
         {MsgValue::fromStr("line"), MsgValue(static_cast<uint64_t>(line))},
         {MsgValue::fromStr("col"), MsgValue(static_cast<uint64_t>(col))},
+        {MsgValue::fromStr("use_lsp"), MsgValue(useLsp)},
     };
     if (!workspaceRoot.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
     const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
@@ -4590,6 +4592,7 @@ DefinitionResult WrightKernelClient::intelDefinition(
     const QString& content,
     uint32_t line,
     uint32_t col,
+    bool useLsp,
     int timeoutMs) {
     QString err;
     MsgMap reqMap{
@@ -4598,6 +4601,7 @@ DefinitionResult WrightKernelClient::intelDefinition(
         {MsgValue::fromStr("content"), MsgValue(content)},
         {MsgValue::fromStr("line"), MsgValue(static_cast<uint64_t>(line))},
         {MsgValue::fromStr("col"), MsgValue(static_cast<uint64_t>(col))},
+        {MsgValue::fromStr("use_lsp"), MsgValue(useLsp)},
     };
     if (!workspaceRoot.isEmpty()) reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
     const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
@@ -4657,15 +4661,21 @@ InlineDiagnosticsResult WrightKernelClient::intelDiagnostics(
     const QString& filePath,
     const QString& content,
     const QString& baselineContent,
+    bool useLsp,
+    const QString& workspaceRoot,
     int timeoutMs) {
     QString err;
     MsgMap reqMap{
         {MsgValue::fromStr("method"), MsgValue::fromStr("intel_diagnostics")},
         {MsgValue::fromStr("file_path"), MsgValue(filePath)},
         {MsgValue::fromStr("content"), MsgValue(content)},
+        {MsgValue::fromStr("use_lsp"), MsgValue(useLsp)},
     };
     if (!baselineContent.isEmpty()) {
         reqMap.emplace_back(MsgValue::fromStr("baseline_content"), MsgValue(baselineContent));
+    }
+    if (!workspaceRoot.isEmpty()) {
+        reqMap.emplace_back(MsgValue::fromStr("workspace_root"), MsgValue(workspaceRoot));
     }
     const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
     return parseIntelDiagnosticsResponse(resp, err);
@@ -4764,6 +4774,16 @@ EffortStatusResult WrightKernelClient::effortStatus(int timeoutMs) {
             res.changed = asBool(mapFind(m, QStringLiteral("changed")));
             res.restartRequired =
                 asBool(mapFind(m, QStringLiteral("worker_topology_restart_required")));
+            if (const auto* kv = mapFind(m, QStringLiteral("knobs"))) {
+                if (const auto* km = std::get_if<MsgMap>(&kv->data)) {
+                    res.workloadBudgetBytes =
+                        asUint(mapFind(*km, QStringLiteral("workload_budget_bytes")));
+                    res.uiWorkloadBudgetBytes =
+                        asUint(mapFind(*km, QStringLiteral("ui_workload_budget_bytes")));
+                    res.workloadMaxLeases =
+                        asUint(mapFind(*km, QStringLiteral("workload_max_leases")));
+                }
+            }
             if (const auto* pv = mapFind(m, QStringLiteral("profiles"))) {
                 if (const auto* arr = std::get_if<MsgArray>(&pv->data)) {
                     for (const auto& entry : *arr) {
@@ -4797,6 +4817,61 @@ EffortStatusResult WrightKernelClient::effortSetProfile(const QString& profile, 
             res.changed = asBool(mapFind(m, QStringLiteral("changed")));
             res.restartRequired =
                 asBool(mapFind(m, QStringLiteral("worker_topology_restart_required")));
+            if (const auto* kv = mapFind(m, QStringLiteral("knobs"))) {
+                if (const auto* km = std::get_if<MsgMap>(&kv->data)) {
+                    res.workloadBudgetBytes =
+                        asUint(mapFind(*km, QStringLiteral("workload_budget_bytes")));
+                    res.uiWorkloadBudgetBytes =
+                        asUint(mapFind(*km, QStringLiteral("ui_workload_budget_bytes")));
+                    res.workloadMaxLeases =
+                        asUint(mapFind(*km, QStringLiteral("workload_max_leases")));
+                }
+            }
+        });
+}
+
+WorkloadAllocateResult WrightKernelClient::workloadAllocate(
+    const QString& owner,
+    const QString& cls,
+    uint64_t bytes,
+    uint32_t priority,
+    uint64_t leaseTimeoutMs,
+    int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("workload_allocate")},
+        {MsgValue::fromStr("owner"), MsgValue(owner)},
+        {MsgValue::fromStr("class"), MsgValue(cls)},
+        {MsgValue::fromStr("bytes"), MsgValue(bytes)},
+        {MsgValue::fromStr("priority"), MsgValue(static_cast<uint64_t>(priority))},
+        {MsgValue::fromStr("timeout_ms"), MsgValue(leaseTimeoutMs)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<WorkloadAllocateResult>(
+        resp, err, "workload_allocate", [](const MsgMap& m, WorkloadAllocateResult& res) {
+            res.code = asQString(mapFind(m, QStringLiteral("code")));
+            res.leaseId = asQString(mapFind(m, QStringLiteral("lease_id")));
+            res.owner = asQString(mapFind(m, QStringLiteral("owner")));
+            res.cls = asQString(mapFind(m, QStringLiteral("class")));
+            res.bytes = asUint(mapFind(m, QStringLiteral("bytes")));
+            res.queueWaitMs = asUint(mapFind(m, QStringLiteral("queue_wait_ms")));
+            res.ledgerSeq = asUint(mapFind(m, QStringLiteral("ledger_seq")));
+            res.entryHash = asQString(mapFind(m, QStringLiteral("entry_hash")));
+        });
+}
+
+WorkloadReleaseResult WrightKernelClient::workloadRelease(const QString& leaseId, int timeoutMs) {
+    QString err;
+    MsgMap reqMap{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("workload_release")},
+        {MsgValue::fromStr("lease_id"), MsgValue(leaseId)},
+    };
+    const auto resp = callRpc(MsgValue(std::move(reqMap)), timeoutMs, err);
+    return parseRpcResponse<WorkloadReleaseResult>(
+        resp, err, "workload_release", [](const MsgMap& m, WorkloadReleaseResult& res) {
+            res.code = asQString(mapFind(m, QStringLiteral("code")));
+            res.ledgerSeq = asUint(mapFind(m, QStringLiteral("ledger_seq")));
+            res.entryHash = asQString(mapFind(m, QStringLiteral("entry_hash")));
         });
 }
 

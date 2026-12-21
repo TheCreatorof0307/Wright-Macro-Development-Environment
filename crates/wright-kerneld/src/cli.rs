@@ -12,6 +12,8 @@ const CLI_SUBCOMMANDS: &[&str] = &[
     "graph",
     "premise",
     "effort",
+    "workload",
+    "extension",
     "enroll-principal",
     "revoke-principal",
     "compliance",
@@ -206,6 +208,8 @@ fn build_request(pos: &[String]) -> Result<MsgValue, String> {
         "graph" => build_graph_request(&pos[1..]),
         "premise" => build_premise_request(&pos[1..]),
         "effort" => build_effort_request(&pos[1..]),
+        "workload" => build_workload_request(&pos[1..]),
+        "extension" => build_extension_request(&pos[1..]),
         other => Err(format!("unknown subcommand '{other}'")),
     }
 }
@@ -234,6 +238,141 @@ fn build_effort_request(args: &[String]) -> Result<MsgValue, String> {
         }
         Some(other) => Err(format!(
             "unknown effort subcommand '{other}'; usage: wright-kerneld effort <status|set <profile>>"
+        )),
+    }
+}
+
+fn build_workload_request(args: &[String]) -> Result<MsgValue, String> {
+    let Some(sub) = args.first() else {
+        return Err(
+            "usage: wright-kerneld workload <status|ledger|allocate|release>".to_string(),
+        );
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "status" => Ok(MsgValue::Map(vec![(
+            MsgValue::Str("method".into()),
+            MsgValue::Str("workload_status".into()),
+        )])),
+        "ledger" => {
+            let limit: u64 = take_opt(rest, "--limit")?
+                .unwrap_or("32")
+                .parse()
+                .map_err(|_| "invalid --limit integer".to_string())?;
+            Ok(MsgValue::Map(vec![
+                (
+                    MsgValue::Str("method".into()),
+                    MsgValue::Str("workload_ledger".into()),
+                ),
+                (MsgValue::Str("limit".into()), MsgValue::Uint(limit)),
+            ]))
+        }
+        "allocate" => {
+            let owner = take_opt(rest, "--owner")?.unwrap_or("cli");
+            let class = take_opt(rest, "--class")?.unwrap_or("generic");
+            let bytes: u64 = take_opt(rest, "--bytes")?
+                .ok_or_else(|| "workload allocate requires --bytes <n>".to_string())?
+                .parse()
+                .map_err(|_| "invalid --bytes integer".to_string())?;
+            let priority: u64 = take_opt(rest, "--priority")?
+                .unwrap_or("100")
+                .parse()
+                .map_err(|_| "invalid --priority integer".to_string())?;
+            let timeout_ms: u64 = take_opt(rest, "--timeout-ms")?
+                .unwrap_or("5000")
+                .parse()
+                .map_err(|_| "invalid --timeout-ms integer".to_string())?;
+            Ok(MsgValue::Map(vec![
+                (
+                    MsgValue::Str("method".into()),
+                    MsgValue::Str("workload_allocate".into()),
+                ),
+                (MsgValue::Str("owner".into()), MsgValue::Str(owner.into())),
+                (MsgValue::Str("class".into()), MsgValue::Str(class.into())),
+                (MsgValue::Str("bytes".into()), MsgValue::Uint(bytes)),
+                (MsgValue::Str("priority".into()), MsgValue::Uint(priority)),
+                (
+                    MsgValue::Str("timeout_ms".into()),
+                    MsgValue::Uint(timeout_ms),
+                ),
+            ]))
+        }
+        "release" => {
+            let lease = take_opt(rest, "--lease")?
+                .ok_or_else(|| "workload release requires --lease <lease_id>".to_string())?;
+            Ok(MsgValue::Map(vec![
+                (
+                    MsgValue::Str("method".into()),
+                    MsgValue::Str("workload_release".into()),
+                ),
+                (MsgValue::Str("lease_id".into()), MsgValue::Str(lease.into())),
+            ]))
+        }
+        other => Err(format!(
+            "unknown workload subcommand '{other}'; usage: wright-kerneld workload <status|ledger|allocate|release>"
+        )),
+    }
+}
+
+fn build_extension_request(args: &[String]) -> Result<MsgValue, String> {
+    let Some(sub) = args.first() else {
+        return Err("usage: wright-kerneld extension <list|run> [args...]".to_string());
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "list" => {
+            let ws = resolve_dir_arg(take_opt(rest, "--workspace")?);
+            Ok(MsgValue::Map(vec![
+                (
+                    MsgValue::Str("method".into()),
+                    MsgValue::Str("extension_list".into()),
+                ),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws)),
+            ]))
+        }
+        "run" => {
+            let pos = positional_after_flags(rest, &["--workspace", "--arg", "--timeout-ms"]);
+            let ext_id = pos
+                .first()
+                .ok_or_else(|| "usage: wright-kerneld extension run <extension_id> [--arg <value>]... [--workspace <dir>] [--timeout-ms <ms>]".to_string())?;
+            let ws = resolve_dir_arg(take_opt(rest, "--workspace")?);
+            let mut argv = Vec::new();
+            let mut i = 0usize;
+            while i < rest.len() {
+                if rest[i] == "--arg" {
+                    if let Some(v) = rest.get(i + 1) {
+                        argv.push(MsgValue::Str(v.clone()));
+                        i += 2;
+                        continue;
+                    }
+                    return Err("--arg requires a value".to_string());
+                }
+                i += 1;
+            }
+            let mut entries = vec![
+                (
+                    MsgValue::Str("method".into()),
+                    MsgValue::Str("extension_run".into()),
+                ),
+                (MsgValue::Str("workspace_root".into()), MsgValue::Str(ws)),
+                (
+                    MsgValue::Str("extension_id".into()),
+                    MsgValue::Str(ext_id.clone()),
+                ),
+            ];
+            if !argv.is_empty() {
+                entries.push((MsgValue::Str("args".into()), MsgValue::Array(argv)));
+            }
+            if let Some(t) = take_opt(rest, "--timeout-ms")? {
+                let v: u64 = t
+                    .parse()
+                    .map_err(|_| "invalid --timeout-ms integer".to_string())?;
+                entries.push((MsgValue::Str("timeout_ms".into()), MsgValue::Uint(v)));
+            }
+            Ok(MsgValue::Map(entries))
+        }
+        other => Err(format!(
+            "unknown extension subcommand '{other}'; usage: wright-kerneld extension <list|run>"
         )),
     }
 }
@@ -1582,6 +1721,87 @@ fn print_human(resp: &MsgValue) {
     if let Some(description) = as_str(val_get(resp, "description")) {
         println!("description={description}");
     }
+    if let Some(mode) = as_str(val_get(resp, "replication_mode")) {
+        let healthy = match val_get(resp, "healthy_replicas") {
+            Some(MsgValue::Uint(v)) => *v,
+            _ => 0,
+        };
+        let count = match val_get(resp, "replica_count") {
+            Some(MsgValue::Uint(v)) => *v,
+            _ => 0,
+        };
+        let quorum_ok = matches!(val_get(resp, "quorum_available"), Some(MsgValue::Bool(true)));
+        println!(
+            "workload_ledger={mode} replicas={healthy}/{count} quorum_available={quorum_ok}"
+        );
+        if let Some(MsgValue::Uint(seq)) = val_get(resp, "ledger_seq") {
+            let entries = match val_get(resp, "ledger_entries") {
+                Some(MsgValue::Uint(v)) => *v,
+                _ => 0,
+            };
+            let head = as_str(val_get(resp, "ledger_head_hash")).unwrap_or("");
+            println!("ledger_seq={seq} ledger_entries={entries} ledger_head_hash={head}");
+        }
+        if let (Some(MsgValue::Uint(active)), Some(MsgValue::Uint(budget))) =
+            (val_get(resp, "active_bytes"), val_get(resp, "budget_bytes"))
+        {
+            let leases = match val_get(resp, "active_leases") {
+                Some(MsgValue::Uint(v)) => *v,
+                _ => 0,
+            };
+            let waiting = match val_get(resp, "waiting_requests") {
+                Some(MsgValue::Uint(v)) => *v,
+                _ => 0,
+            };
+            println!(
+                "workload active_leases={leases} active_bytes={active} budget_bytes={budget} waiting_requests={waiting}"
+            );
+        }
+    }
+    if let Some(lease_id) = as_str(val_get(resp, "lease_id")) {
+        let seq = match val_get(resp, "ledger_seq") {
+            Some(MsgValue::Uint(v)) => v.to_string(),
+            _ => "-".to_string(),
+        };
+        let action = as_str(val_get(resp, "action")).unwrap_or("grant");
+        println!("lease_id={lease_id} action={action} ledger_seq={seq}");
+    }
+    if let Some(MsgValue::Array(extensions)) = val_get(resp, "extensions") {
+        for ext in extensions {
+            let id = as_str(val_get(ext, "id")).unwrap_or("");
+            let status = as_str(val_get(ext, "status")).unwrap_or("");
+            let name = as_str(val_get(ext, "name")).unwrap_or("");
+            let version = as_str(val_get(ext, "version")).unwrap_or("");
+            let fp = as_str(val_get(ext, "fingerprint")).unwrap_or("");
+            println!("extension {id} status={status} name={name} version={version} fingerprint={fp}");
+        }
+    }
+    if let Some(stdout) = as_str(val_get(resp, "stdout")) {
+        print!("{stdout}");
+    }
+    if let Some(stderr) = as_str(val_get(resp, "stderr")) {
+        eprint!("{stderr}");
+    }
+    if let Some(code) = as_str(val_get(resp, "code")) {
+        eprintln!("code: {code}");
+    }
+    if let Some(MsgValue::Array(records)) = val_get(resp, "records") {
+        for rec in records {
+            let seq = match val_get(rec, "seq") {
+                Some(MsgValue::Uint(v)) => v.to_string(),
+                _ => "?".to_string(),
+            };
+            let action = as_str(val_get(rec, "action")).unwrap_or("");
+            let lease_id = as_str(val_get(rec, "lease_id")).unwrap_or("");
+            let owner = as_str(val_get(rec, "owner")).unwrap_or("");
+            let class = as_str(val_get(rec, "class")).unwrap_or("");
+            let bytes = match val_get(rec, "bytes") {
+                Some(MsgValue::Uint(v)) => *v,
+                _ => 0,
+            };
+            println!("{seq} {action} {lease_id} owner={owner} class={class} bytes={bytes}");
+        }
+    }
     if let Some(op_hash) = as_str(val_get(resp, "op_hash")) {
         println!("op_hash={op_hash}");
     }
@@ -1681,6 +1901,8 @@ fn print_usage() {
            wright-kerneld revoke-principal --principal-id <prn_...> [--reason <text>] [--offline] [--principals-db <path>] [--socket <path>] [--json]\n\
            wright-kerneld graph <index|nhop|refs> [args...] [--workspace <dir>] [--socket <path>] [--json]\n\
            wright-kerneld effort <status|set <micro|meso|macro|hyper|frontier|extreme|titan>> [--socket <path>] [--json]\n\
+           wright-kerneld workload <status|ledger|allocate|release> [--limit <n>] [--owner <o>] [--class <c>] [--bytes <n>] [--priority <p>] [--timeout-ms <ms>] [--lease <id>] [--socket <path>] [--json]\n\
+           wright-kerneld extension <list|run <extension_id> [--arg <value>]...> [--workspace <dir>] [--timeout-ms <ms>] [--socket <path>] [--json]\n\
            wright-kerneld premise check --path <file> --before <file> --after <file> [--query <sexpr>] [--socket <path>] [--json]\n\
            wright-kerneld compliance status --workspace <dir> [--socket <path>] [--json]\n\
            wright-kerneld compliance evidence-pack --workspace <dir> --confirm [--socket <path>] [--json]\n\
@@ -2131,5 +2353,41 @@ mod tests {
         }
         let _ = fs::remove_dir(&key_dir);
         let _ = fs::remove_dir(&base);
+    }
+
+    #[test]
+    fn workload_cli_requests_build_and_reject_bad_usage() {
+        let st = build_workload_request(&args(&["status"])).expect("status");
+        assert_eq!(as_str(val_get(&st, "method")), Some("workload_status"));
+        let lg = build_workload_request(&args(&["ledger", "--limit", "12"])).expect("ledger");
+        assert_eq!(as_str(val_get(&lg, "method")), Some("workload_ledger"));
+        assert!(matches!(val_get(&lg, "limit"), Some(MsgValue::Uint(12))));
+        let alloc = build_workload_request(&args(&[
+            "allocate",
+            "--owner",
+            "ui",
+            "--class",
+            "panel",
+            "--bytes",
+            "4096",
+            "--priority",
+            "3",
+            "--timeout-ms",
+            "250",
+        ]))
+        .expect("allocate");
+        assert_eq!(
+            as_str(val_get(&alloc, "method")),
+            Some("workload_allocate")
+        );
+        assert!(matches!(val_get(&alloc, "bytes"), Some(MsgValue::Uint(4096))));
+        let rel = build_workload_request(&args(&["release", "--lease", "wl-1"])).expect("release");
+        assert_eq!(
+            as_str(val_get(&rel, "method")),
+            Some("workload_release")
+        );
+        assert!(build_workload_request(&args(&["allocate"])).is_err());
+        assert!(build_workload_request(&args(&["release"])).is_err());
+        assert!(build_workload_request(&args(&["bogus"])).is_err());
     }
 }

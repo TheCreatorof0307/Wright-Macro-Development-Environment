@@ -310,7 +310,24 @@ pub struct PipelineEngine {
 
 impl Default for PipelineEngine {
     fn default() -> Self {
-        Self::new(PathBuf::from("/home/kira0/wright-sde/data/capabilities.db"))
+        // Portable runtime data-dir resolution: explicit env, then XDG/data
+        // home, then the conventional repository-relative data directory.
+        let db = if let Ok(p) = std::env::var("WRIGHT_SDE_DB_PATH")
+            && !p.trim().is_empty()
+        {
+            PathBuf::from(p.trim())
+        } else if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            PathBuf::from(xdg.trim()).join("wright-sde/capabilities.db")
+        } else if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            PathBuf::from(home.trim()).join(".local/share/wright-sde/capabilities.db")
+        } else {
+            PathBuf::from("data/capabilities.db")
+        };
+        Self::new(db)
     }
 }
 

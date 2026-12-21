@@ -473,7 +473,7 @@ void WrightPolicyPanel::buildUi() {
         if (!targetKindCombo_ || !targetEdit_) return;
         const QString kind = targetKindCombo_->currentData().toString();
         if (kind == QLatin1String("FilePath")) {
-            targetEdit_->setPlaceholderText(QStringLiteral("e.g. /home/kira0/wright-sde/README.md"));
+            targetEdit_->setPlaceholderText(QStringLiteral("e.g. src/main.rs"));
         } else if (kind == QLatin1String("ToolCommand")) {
             targetEdit_->setPlaceholderText(QStringLiteral("e.g. git push origin main"));
         } else {

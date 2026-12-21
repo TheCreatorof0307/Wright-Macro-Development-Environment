@@ -16,6 +16,7 @@
 #include "wright_swarm_panel.hpp"
 
 #include "kernel_client.hpp"
+#include "wright_workload.hpp"
 #include "wright_docking.hpp"
 #include "wright_intel.hpp"
 #include "wright_surfaces.hpp"
@@ -1214,9 +1215,25 @@ public:
     void setWorkspaceRoot(const QString& root);
     bool openFileInViewport(const QString& path, bool splitRight = false);
     bool saveCurrentFile(const QString& commitMessage = QStringLiteral("Wright RDE verified save"));
-    [[nodiscard]] wright::rde::RdeSessionsPanel* rdePanel() const { return rdeSessionsPanel_; }
-    [[nodiscard]] wright::mde::WrightMdePanel* mdePanel() const { return mdePanel_; }
-    [[nodiscard]] wright::cicd::CiCdPanel* cicdPanel() const { return cicdPanel_; }
+    [[nodiscard]] wright::rde::RdeSessionsPanel* rdePanel() { return ensureRdePanel(); }
+    [[nodiscard]] wright::mde::WrightMdePanel* mdePanel() { return ensureMdePanel(); }
+    [[nodiscard]] wright::cicd::CiCdPanel* cicdPanel() { return ensureCicdPanel(); }
+    [[nodiscard]] UiWorkloadLedger& workloadLedger() { return workload_; }
+    wright::rde::RdeSessionsPanel* ensureRdePanel();
+    wright::mde::WrightMdePanel* ensureMdePanel();
+    wright::cicd::CiCdPanel* ensureCicdPanel();
+    wright::daily::WrightArtifactsPanel* ensureArtifactsPanel();
+    wright::daily::WrightPolicyPanel* ensurePolicyPanel();
+    wright::daily::WrightToolsPanel* ensureToolsPanel();
+    wright::oss::WrightOssPanel* ensureOssPanel();
+    AstProximityPanel* ensureAstPanel();
+    VcsPanel* ensureVcsPanel();
+    PatchStagingPanel* ensurePatchPanel();
+    SynthesisTelemetryPanel* ensureSynthesisPanel();
+    PipelineStudioPanel* ensurePipelinePanel();
+    wright::v2::DebuggerPanel* ensureDebuggerPanel();
+    wright::v2::GitWorkbenchPanel* ensureGitPanel();
+    wright::v2::WorkspaceSearchPanel* ensureSearchPanel();
 
     // M22 System 1 — Atomic Transactional Surface Lifecycle (Tabs, Panels & Detached Windows)
     QString openSurfaceAtomic(
@@ -1272,11 +1289,11 @@ public:
     [[nodiscard]] dock::DockWorkspaceHost* dockHost() const { return dockHost_; }
     [[nodiscard]] WelcomeSurface* welcomeSurface() const { return welcomeSurface_; }
     [[nodiscard]] ActivityRail* activityRail() const { return activityRail_; }
-    [[nodiscard]] wright::daily::WrightArtifactsPanel* artifactsPanel() const { return artifactsPanel_; }
-    [[nodiscard]] wright::daily::WrightPolicyPanel* policyPanel() const { return policyPanel_; }
+    [[nodiscard]] wright::daily::WrightArtifactsPanel* artifactsPanel() { return ensureArtifactsPanel(); }
+    [[nodiscard]] wright::daily::WrightPolicyPanel* policyPanel() { return ensurePolicyPanel(); }
     [[nodiscard]] wright::daily::WrightCompliancePanel* compliancePanel() const { return compliancePanel_; }
-    [[nodiscard]] wright::daily::WrightToolsPanel* toolsPanel() const { return toolsPanel_; }
-    [[nodiscard]] wright::oss::WrightOssPanel* ossPanel() const { return ossPanel_; }
+    [[nodiscard]] wright::daily::WrightToolsPanel* toolsPanel() { return ensureToolsPanel(); }
+    [[nodiscard]] wright::oss::WrightOssPanel* ossPanel() { return ensureOssPanel(); }
     [[nodiscard]] wright::swarm::WrightSwarmPanel* swarmPanel() const { return swarmPanel_; }
     wright::daily::WrightCompliancePanel* ensureCompliancePanel();
     wright::swarm::WrightSwarmPanel* ensureSwarmPanel();
@@ -1286,15 +1303,15 @@ public:
     bool openMarkdownPreviewTab(const QString& title, const QString& markdown);
     [[nodiscard]] CommandHeader* commandHeader() const { return commandHeader_; }
     [[nodiscard]] WorkspacePanel* workspacePanel() const { return workspacePanel_; }
-    [[nodiscard]] AstProximityPanel* astPanel() const { return astPanel_; }
+    [[nodiscard]] AstProximityPanel* astPanel() { return ensureAstPanel(); }
     [[nodiscard]] SemanticGraphPanel* semanticPanel() const { return semanticPanel_; }
-    [[nodiscard]] VcsPanel* vcsPanel() const { return vcsPanel_; }
-    [[nodiscard]] PatchStagingPanel* patchPanel() const { return patchPanel_; }
-    [[nodiscard]] SynthesisTelemetryPanel* synthesisPanel() const { return synthesisPanel_; }
-    [[nodiscard]] PipelineStudioPanel* pipelinePanel() const { return pipelinePanel_; }
-    [[nodiscard]] wright::v2::DebuggerPanel* debuggerPanel() const { return debuggerPanel_; }
-    [[nodiscard]] wright::v2::GitWorkbenchPanel* gitPanel() const { return gitPanel_; }
-    [[nodiscard]] wright::v2::WorkspaceSearchPanel* searchPanel() const { return searchPanel_; }
+    [[nodiscard]] VcsPanel* vcsPanel() { return ensureVcsPanel(); }
+    [[nodiscard]] PatchStagingPanel* patchPanel() { return ensurePatchPanel(); }
+    [[nodiscard]] SynthesisTelemetryPanel* synthesisPanel() { return ensureSynthesisPanel(); }
+    [[nodiscard]] PipelineStudioPanel* pipelinePanel() { return ensurePipelinePanel(); }
+    [[nodiscard]] wright::v2::DebuggerPanel* debuggerPanel() { return ensureDebuggerPanel(); }
+    [[nodiscard]] wright::v2::GitWorkbenchPanel* gitPanel() { return ensureGitPanel(); }
+    [[nodiscard]] wright::v2::WorkspaceSearchPanel* searchPanel() { return ensureSearchPanel(); }
     [[nodiscard]] wright::v2::KeymapManager& keymapManager() { return keymapMgr_; }
     [[nodiscard]] TerminalDiagnosticsController* ptyPanel() const { return ptyCtrl_; }
     [[nodiscard]] EditorTabPage* activeEditorPage() const;
@@ -1388,6 +1405,13 @@ private:
     void refreshWelcomeDashboard();
     void dispatchPaletteAction(const QString& actionId);
     [[nodiscard]] QString resolveWorkspacePath(const QString& path) const;
+    bool acquirePanelWorkloadLease(
+        const QString& panelId,
+        const QString& cls,
+        uint64_t bytes,
+        QWidget* host,
+        std::function<void()> unload);
+    void releasePanelWorkloadLease(const QString& panelId);
 public:
     [[nodiscard]] static QString findKernelBinaryPath();
 private:
@@ -1416,6 +1440,23 @@ private:
     QWidget* complianceHost_{nullptr};
     QWidget* swarmHost_{nullptr};
     QWidget* agentChatHost_{nullptr};
+    QWidget* mdeHost_{nullptr};
+    QWidget* cicdHost_{nullptr};
+    QWidget* artifactsHost_{nullptr};
+    QWidget* policyHost_{nullptr};
+    QWidget* toolsHost_{nullptr};
+    QWidget* ossHost_{nullptr};
+    QWidget* rdeHost_{nullptr};
+    QWidget* astHost_{nullptr};
+    QWidget* vcsHost_{nullptr};
+    QWidget* patchHost_{nullptr};
+    QWidget* synthesisHost_{nullptr};
+    QWidget* pipelineHost_{nullptr};
+    QWidget* debuggerHost_{nullptr};
+    QWidget* gitHost_{nullptr};
+    QWidget* searchHost_{nullptr};
+    UiWorkloadLedger workload_;
+    std::map<QString, uint64_t> uiPanelLeases_;
     QString kernelVersion_{QStringLiteral("unknown")};
     bool kernelConnecting_{false};
     QString kernelConnectError_;

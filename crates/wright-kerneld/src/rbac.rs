@@ -1605,8 +1605,12 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "effort_set_profile" => Some(RdeTier::Tier3Commit),
 
         // Tier 2: bounded execution, debugger control, surface lifecycle, synthesis plugins,
-        // CI execution, SwarmPipeline DAG orchestration, and subordinate session minting.
-        "job_spawn"
+        // CI execution, SwarmPipeline DAG orchestration, workload lease changes, extension
+        // execution, and subordinate session minting.
+        "workload_allocate"
+        | "workload_release"
+        | "extension_run"
+        | "job_spawn"
         | "shell_spawn"
         | "pipeline_start"
         | "pipeline_step"
@@ -1711,6 +1715,9 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         // (ownership or Tier 3 enforced in handler), event bus polling, telemetry, and listings.
         "ping"
         | "effort_status"
+        | "workload_status"
+        | "workload_ledger"
+        | "extension_list"
         | "negotiate_shm"
         | "agent_providers_list"
         | "agent_vault_status"

@@ -1,4 +1,6 @@
 #include "wright_oss_panel.hpp"
+#include <QCoreApplication>
+#include <QStringList>
 #include "wright_audit_sentinel_widget.hpp"
 #include "wright_compute_mesh_widget.hpp"
 #include "wright_konektika_immune_widget.hpp"
@@ -931,9 +933,25 @@ void WrightOssPanel::buildUi() {
                 }
             });
     connect(fabricWidget_, &wright::ui::WrightOssFabricWidget::launchNestedOssSessionRequested, this, [this]() {
-        const QString script = QStringLiteral("/home/kira0/wright-sde/oss-session/launch_nested_oss_session.sh");
-        if (!QFileInfo::exists(script)) {
-            fabricWidget_->setActionOutput(QStringLiteral("Launcher missing: %1").arg(script), true);
+        QString script = qEnvironmentVariable("WRIGHT_OSS_SESSION_LAUNCHER");
+        if (script.isEmpty()) {
+            const QString rel = QStringLiteral("oss-session/launch_nested_oss_session.sh");
+            QStringList candidates;
+            if (!workspaceRoot_.isEmpty()) candidates << QDir(workspaceRoot_).filePath(rel);
+            candidates << QDir::current().filePath(rel)
+                       << QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("../") + rel)
+                       << QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("../../") + rel);
+            for (const QString& candidate : candidates) {
+                if (QFileInfo::exists(candidate)) {
+                    script = QFileInfo(candidate).canonicalFilePath();
+                    break;
+                }
+            }
+        }
+        if (script.isEmpty() || !QFileInfo::exists(script)) {
+            fabricWidget_->setActionOutput(
+                QStringLiteral("Launcher missing: set WRIGHT_OSS_SESSION_LAUNCHER or run from the repository root"),
+                true);
             return;
         }
         qint64 pid = 0;
@@ -1432,13 +1450,23 @@ void WrightOssPanel::probeLiveEcosystem() {
 }
 
 void WrightOssPanel::launchLiveBareMetalOsVm() {
-    QString elfPath = QStringLiteral("/home/kira0/wright-oss/build/wright-oss.elf");
+    QString elfPath;
     if (targetsTable_) {
         const int row = targetsTable_->currentRow();
         if (row >= 0 && static_cast<std::size_t>(row) < lastTargets_.size() &&
             !lastTargets_[static_cast<std::size_t>(row)].kernelElfPath.isEmpty()) {
             elfPath = lastTargets_[static_cast<std::size_t>(row)].kernelElfPath;
         }
+    }
+    if (elfPath.isEmpty()) {
+        elfPath = qEnvironmentVariable("WRIGHT_OSS_ELF");
+    }
+    if (elfPath.isEmpty()) {
+        QString ossRoot = qEnvironmentVariable("WRIGHT_OSS_ROOT");
+        if (ossRoot.isEmpty()) {
+            ossRoot = QDir::homePath() + QStringLiteral("/wright-oss");
+        }
+        elfPath = QDir(ossRoot).filePath(QStringLiteral("build/wright-oss.elf"));
     }
     if (!QFileInfo::exists(elfPath)) {
         setErrorBanner(QStringLiteral("Bare-metal OSS kernel ELF not found: %1").arg(elfPath));

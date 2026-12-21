@@ -887,7 +887,32 @@ struct EffortStatusResult {
     bool persisted{false};
     bool changed{false};
     bool restartRequired{false};
+    uint64_t workloadBudgetBytes{0};
+    uint64_t uiWorkloadBudgetBytes{0};
+    uint64_t workloadMaxLeases{0};
     std::vector<EffortProfileInfo> profiles;
+    QString error;
+};
+
+// Workload Interconnect general-ledger leases (kernel domain: kernel:*, UI domain: ui:*).
+struct WorkloadAllocateResult {
+    bool ok{false};
+    QString code;
+    QString leaseId;
+    QString owner;
+    QString cls;
+    uint64_t bytes{0};
+    uint64_t queueWaitMs{0};
+    uint64_t ledgerSeq{0};
+    QString entryHash;
+    QString error;
+};
+
+struct WorkloadReleaseResult {
+    bool ok{false};
+    QString code;
+    uint64_t ledgerSeq{0};
+    QString entryHash;
     QString error;
 };
 
@@ -1524,6 +1549,7 @@ public:
         const QString& content,
         uint32_t line,
         uint32_t col,
+        bool useLsp = false,
         int timeoutMs = 5000);
     [[nodiscard]] DefinitionResult intelDefinition(
         const QString& workspaceRoot,
@@ -1531,12 +1557,15 @@ public:
         const QString& content,
         uint32_t line,
         uint32_t col,
+        bool useLsp = false,
         int timeoutMs = 5000);
     [[nodiscard]] InlineDiagnosticsResult intelDiagnostics(
         const QString& filePath,
         const QString& content,
         const QString& baselineContent = {},
-        int timeoutMs = 5000);
+        bool useLsp = false,
+        const QString& workspaceRoot = {},
+        int timeoutMs = 8000);
     [[nodiscard]] QuickFixesResult intelQuickFixes(
         const QString& workspaceRoot,
         const QString& filePath,
@@ -1551,6 +1580,16 @@ public:
     [[nodiscard]] EffortStatusResult effortSetProfile(
         const QString& profile,
         int timeoutMs = 10000);
+    [[nodiscard]] WorkloadAllocateResult workloadAllocate(
+        const QString& owner,
+        const QString& cls,
+        uint64_t bytes,
+        uint32_t priority = 100,
+        uint64_t leaseTimeoutMs = 5000,
+        int timeoutMs = 15000);
+    [[nodiscard]] WorkloadReleaseResult workloadRelease(
+        const QString& leaseId,
+        int timeoutMs = 5000);
 
     // M20 Native GDB/MI3 Debugger (6 RPCs)
     [[nodiscard]] DebugLaunchResult debugLaunch(

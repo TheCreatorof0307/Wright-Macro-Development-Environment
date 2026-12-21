@@ -117,12 +117,8 @@ impl AstQueryEngine {
             return Err("ts_parser_new failed".into());
         }
         let mut discovered = HashMap::new();
-        // Only scan pinned repo grammar directory (verified via SHA256SUMS) and root-owned system `/usr/lib`.
-        let dirs = vec![
-            PathBuf::from("/home/kira0/wright-sde/data/grammars"),
-            PathBuf::from("/usr/lib/python3.14/site-packages"),
-            PathBuf::from("/usr/lib"),
-        ];
+        // Runtime-resolved grammar dirs (verified via SHA256SUMS) and root-owned system `/usr/lib`.
+        let dirs = crate::ffi_arena::grammar_search_dirs();
 
         for d in dirs {
             if let Ok(rd) = fs::read_dir(&d) {
@@ -2499,9 +2495,13 @@ mod tests {
         // files=370 (symbols=8740, ref_edges=136353). The previous <100 was
         // set against a smaller workspace; 130 preserves ~87% tightening
         // versus the pre-F2 baseline of 1002, with headroom for growth.
+        // Re-baselined 2026-12-21 after adding workload_interconnect.rs,
+        // graph_cache.rs and extensions.rs: measured ffi_edges=133 on
+        // files=432 (symbols=11061, ref_edges=153883); 140 preserves ~86%
+        // tightening versus 1002.
         // When this trips, recount, classify the new edges in the
         // M11A_FFI_AUDIT printout, and justify any raise here in writing.
-        const REAL_WORKSPACE_FFI_BUDGET: usize = 130;
+        const REAL_WORKSPACE_FFI_BUDGET: usize = 140;
         assert!(
             stats.ffi_edges < REAL_WORKSPACE_FFI_BUDGET,
             "expected tightened genuine FFI count << 1002 (budget {REAL_WORKSPACE_FFI_BUDGET}), got {}",

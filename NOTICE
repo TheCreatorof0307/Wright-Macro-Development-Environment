@@ -1,0 +1,29 @@
+# NOTICE
+
+Wright MDE (Wright Macro Development Environment)
+Copyright (c) Mallard Company and contributors.
+
+This distribution is licensed under the **Human-Use Public License 1.1,
+Draft 1** (`LicenseRef-HUPL-1.1-draft.1`). The complete terms are in
+[`LICENSE`](LICENSE); the author/adopter guide is in
+[`docs/HUPL-1.1-ADOPTION.md`](docs/HUPL-1.1-ADOPTION.md).
+
+- **Source-available, not OSI open source.** HUPL 1.1 Draft 1 is a draft
+  source-available license, not an OSI-approved open-source license. It is
+  not legal advice; obtain qualified counsel for your jurisdiction before
+  commercial reliance.
+- **Commercial license and permission requests.** Requests for commercial
+  rights, AI-use permission (HUPL 1.1 section 4.12) or clarification of
+  eligibility should be sent privately to the project maintainer through the
+  private maintainer channel on the project's GitHub repository
+  (`TheCreatorof0307/Wright-Macro-Development-Environment`) or through the
+  distributor's documented private licensing contact. Do not include
+  confidential legal, financial or personal data in a public issue.
+- **Governing law.** This draft does not select a governing jurisdiction;
+  any jurisdiction or venue must be agreed in a signed permission or
+  commercial license.
+- **Third-party components.** Wright MDE links to or invokes system and
+  third-party components (including Qt 6, Rust crates, BLAKE3, Tree-sitter
+  grammars, Python packages and optional external agent CLIs/LSP servers).
+  Those components remain under their own licenses and are not relicensed by
+  HUPL 1.1.

@@ -69,6 +69,12 @@ pub struct EffortKnobs {
     pub eager_graph_index_on_open: bool,
     /// Whether parser setup preloads every verified grammar shared library.
     pub preload_all_grammars: bool,
+    /// Total live workload bytes admitted for the kernel domain.
+    pub workload_budget_bytes: u64,
+    /// Total live workload bytes admitted for the UI domain (`ui:*` owners).
+    pub ui_workload_budget_bytes: u64,
+    /// Maximum simultaneous workload leases admitted per domain.
+    pub workload_max_leases: usize,
 }
 
 impl Default for EffortProfile {
@@ -200,6 +206,9 @@ impl EffortProfile {
                 eager_engine_init: false,
                 eager_graph_index_on_open: false,
                 preload_all_grammars: false,
+                workload_budget_bytes: 128 * 1024 * 1024,
+                ui_workload_budget_bytes: 32 * 1024 * 1024,
+                workload_max_leases: 32,
             },
             Self::Meso => EffortKnobs {
                 fast_worker_threads: 2,
@@ -212,6 +221,9 @@ impl EffortProfile {
                 eager_engine_init: false,
                 eager_graph_index_on_open: false,
                 preload_all_grammars: false,
+                workload_budget_bytes: 192 * 1024 * 1024,
+                ui_workload_budget_bytes: 48 * 1024 * 1024,
+                workload_max_leases: 64,
             },
             Self::Macro => EffortKnobs {
                 fast_worker_threads: 2,
@@ -224,6 +236,9 @@ impl EffortProfile {
                 eager_engine_init: false,
                 eager_graph_index_on_open: false,
                 preload_all_grammars: false,
+                workload_budget_bytes: 256 * 1024 * 1024,
+                ui_workload_budget_bytes: 96 * 1024 * 1024,
+                workload_max_leases: 128,
             },
             Self::Hyper => EffortKnobs {
                 fast_worker_threads: 2,
@@ -236,6 +251,9 @@ impl EffortProfile {
                 eager_engine_init: true,
                 eager_graph_index_on_open: false,
                 preload_all_grammars: false,
+                workload_budget_bytes: 384 * 1024 * 1024,
+                ui_workload_budget_bytes: 128 * 1024 * 1024,
+                workload_max_leases: 192,
             },
             Self::Frontier => EffortKnobs {
                 fast_worker_threads: 3,
@@ -248,6 +266,9 @@ impl EffortProfile {
                 eager_engine_init: true,
                 eager_graph_index_on_open: true,
                 preload_all_grammars: true,
+                workload_budget_bytes: 512 * 1024 * 1024,
+                ui_workload_budget_bytes: 160 * 1024 * 1024,
+                workload_max_leases: 256,
             },
             Self::Extreme => EffortKnobs {
                 fast_worker_threads: 3,
@@ -260,6 +281,9 @@ impl EffortProfile {
                 eager_engine_init: true,
                 eager_graph_index_on_open: true,
                 preload_all_grammars: true,
+                workload_budget_bytes: 768 * 1024 * 1024,
+                ui_workload_budget_bytes: 224 * 1024 * 1024,
+                workload_max_leases: 384,
             },
             Self::Titan => EffortKnobs {
                 fast_worker_threads: 4,
@@ -272,6 +296,9 @@ impl EffortProfile {
                 eager_engine_init: true,
                 eager_graph_index_on_open: true,
                 preload_all_grammars: true,
+                workload_budget_bytes: 1024 * 1024 * 1024,
+                ui_workload_budget_bytes: 288 * 1024 * 1024,
+                workload_max_leases: 512,
             },
         }
     }

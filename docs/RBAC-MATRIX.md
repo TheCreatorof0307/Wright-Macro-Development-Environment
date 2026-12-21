@@ -47,6 +47,8 @@ not a substitute for the source mapping.
 | Bounded execution and orchestration | `job_spawn`, `shell_spawn`, `debug_command`, `cicd_run_start`, `swarm_pipeline_run`, `mega_swarm_create`, `agent_vault_unlock` | `Tier2Execute` |
 | Durable state and security administration | `crud_create`, `crud_update`, `crud_delete`, `crud_restore`, `set_workspace_root`, `workspace_provision`, `vcs_commit`, `git_commit_verified`, `agent_provider_set_credential`, `agent_provider_get_credential`, `rde_principal_enroll`, `rde_principal_revoke`, `mde_policy_kill_switch`, `rde_session_revoke` | `Tier3Commit` |
 | Effort Profile preference | `effort_status` (read-only) / `effort_set_profile` (operator preference update, audited, excluded from the MCP bridge allowlist) | `Tier0Observe` / `Tier3Commit` |
+| Workload ledger | `workload_status`, `workload_ledger` (read-only; replica health, chain validity, domain budgets, graph-cache stats) / `workload_allocate`, `workload_release` (audited, kill-switch blocked) | `Tier0Observe` / `Tier2Execute` |
+| Signed extensions | `extension_list` (discover/verify manifests without executing) / `extension_run` (verified trusted entry only; audited, kill-switch blocked, excluded from the MCP bridge allowlist) | `Tier0Observe` / `Tier2Execute` |
 
 Effort Profiles (`Micro`, `Meso`, `Macro`, `Hyper`, `Frontier`, `Extreme`,
 `Titan`) are a free operator preference for cache retention and proactive

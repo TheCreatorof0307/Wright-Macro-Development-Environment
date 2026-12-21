@@ -1,0 +1,16 @@
+{
+  "schema": "wright-extension-manifest-v1",
+  "id": "com.mallard.hello-viewer",
+  "name": "Hello Viewer",
+  "version": "1.0.0",
+  "api_version": 1,
+  "description": "Sample signed extension adding a viewer and command",
+  "publisher": "Mallard Company",
+  "permissions": [
+    "command",
+    "viewer"
+  ],
+  "entry_kind": "command",
+  "entry_exec": "run.sh",
+  "entry_hash": "9022e3613ba7e7fa098b7aa16e7592a85bb522d55c57cbe31241a9ea128981ff"
+}

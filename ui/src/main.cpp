@@ -86,17 +86,26 @@ public:
         layout_->setSpacing(0);
     }
     QWidget* ensureBuilt() {
-        if (!built_) {
-            built_ = true;
+        if (!builtWidget_) {
             QWidget* w = build_ ? build_() : nullptr;
             if (w) {
                 if (w->parentWidget() != this) w->setParent(this);
                 layout_->addWidget(w);
                 w->show();
                 builtWidget_ = w;
+                built_ = true;
             }
         }
         return builtWidget_;
+    }
+    void unload() {
+        if (builtWidget_) {
+            layout_->removeWidget(builtWidget_);
+            builtWidget_->hide();
+            delete builtWidget_;
+            builtWidget_ = nullptr;
+        }
+        built_ = false;
     }
 
 protected:
@@ -237,9 +246,40 @@ public:
                     if (key == QLatin1String("appearance.backdropTheme") ||
                         key == QLatin1String("appearance.atelierGlass") ||
                         key == QLatin1String("appearance.glassOpacityPct")) {
+                        if (key == QLatin1String("appearance.atelierGlass") &&
+                            !wright::settings::Store::instance().boolValue(
+                                QStringLiteral("appearance.atelierGlass"))) {
+                            clearSharedCache();
+                        }
                         update();
                     }
                 });
+    }
+
+    static void clearSharedCache() {
+        auto& entry = sharedCache();
+        entry.pixmap = QPixmap();
+        entry.size = QSize();
+        entry.dpr = 0.0;
+        entry.intensity = -1;
+        entry.theme.clear();
+    }
+
+    static void registerCacheCleanup() {
+        static bool registered = false;
+        if (!registered) {
+            registered = true;
+            // QPixmaps must not outlive QGuiApplication; clear the shared cache
+            // on shutdown so static destruction order cannot touch a dead QPA.
+            qAddPostRoutine([]() {
+                auto& entry = sharedCache();
+                entry.pixmap = QPixmap();
+                entry.size = QSize();
+                entry.dpr = 0.0;
+                entry.intensity = -1;
+                entry.theme.clear();
+            });
+        }
     }
 
 protected:
@@ -251,40 +291,51 @@ protected:
                 QStringLiteral("appearance.atelierGlass"))) {
             return;
         }
-        ensureCache();
+        const QPixmap& pixmap = ensureSharedCache();
         painter.setClipRect(dirty);
-        if (!cache_.isNull()) {
+        if (!pixmap.isNull()) {
             painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-            painter.drawPixmap(rect(), cache_);
+            painter.drawPixmap(rect(), pixmap);
         }
     }
 
 private:
-    void ensureCache() {
+    struct SharedCacheEntry {
+        QPixmap pixmap;
+        QSize size;
+        qreal dpr{0.0};
+        int intensity{-1};
+        QString theme;
+    };
+
+    static SharedCacheEntry& sharedCache() {
+        static SharedCacheEntry entry;
+        return entry;
+    }
+
+    const QPixmap& ensureSharedCache() {
+        registerCacheCleanup();
         const QSize logical = size();
         const qreal dpr = devicePixelRatioF();
         const int intensity =
             wright::settings::Store::instance().intValue(QStringLiteral("appearance.glassOpacityPct"));
         const QString theme =
             wright::settings::Store::instance().stringValue(QStringLiteral("appearance.backdropTheme"));
-        if (!cache_.isNull() && cacheSize_ == logical && qAbs(cacheDpr_ - dpr) < 0.01 &&
-            cacheIntensity_ == intensity && cacheTheme_ == theme) {
-            return;
+        auto& entry = sharedCache();
+        if (!entry.pixmap.isNull() && entry.size == logical && qAbs(entry.dpr - dpr) < 0.01 &&
+            entry.intensity == intensity && entry.theme == theme) {
+            return entry.pixmap;
         }
-        // Native-resolution cache: decode/draw at the window's physical pixel
-        // resolution so the full-resolution source textures stay crisp.
-        cache_ = makeAtelierBackdrop(logical, intensity, std::clamp(dpr, 1.0, 2.0));
-        cacheSize_ = logical;
-        cacheDpr_ = dpr;
-        cacheIntensity_ = intensity;
-        cacheTheme_ = theme;
+        // Native-resolution shared cache: decode/draw once at the active window's
+        // physical pixel resolution instead of keeping duplicate decoded copies
+        // per dialog or floating window.
+        entry.pixmap = makeAtelierBackdrop(logical, intensity, std::clamp(dpr, 1.0, 2.0));
+        entry.size = logical;
+        entry.dpr = dpr;
+        entry.intensity = intensity;
+        entry.theme = theme;
+        return entry.pixmap;
     }
-
-    QPixmap cache_;
-    QSize cacheSize_;
-    qreal cacheDpr_{0.0};
-    int cacheIntensity_{-1};
-    QString cacheTheme_;
 };
 
 /// Central root that keeps the backdrop covering the window behind the
@@ -3076,72 +3127,33 @@ WrightMainWindow::WrightMainWindow(
     // Instantiate core views and mount into BSP DockWorkspaceHost
     welcomeSurface_ = new WelcomeSurface(this);
     workspacePanel_ = new WorkspacePanel(client_, this);
-    astPanel_ = new AstProximityPanel(this);
     semanticPanel_ = new SemanticGraphPanel(client_, this);
-    vcsPanel_ = new VcsPanel(client_, this);
-    synthesisPanel_ = new SynthesisTelemetryPanel(client_, this);
-    pipelinePanel_ = new PipelineStudioPanel(client_, this);
-    pipelinePanel_->setSocketPath(socketPath_);
-    patchPanel_ = new PatchStagingPanel(client_, this);
-    debuggerPanel_ = new wright::v2::DebuggerPanel(client_, this);
-    gitPanel_ = new wright::v2::GitWorkbenchPanel(client_, this);
-    searchPanel_ = new wright::v2::WorkspaceSearchPanel(client_, this);
     ptyCtrl_ = new TerminalDiagnosticsController(client_, this);
-    rdeSessionsPanel_ = new wright::rde::RdeSessionsPanel(&client_, this);
-    connect(rdeSessionsPanel_, &wright::rde::RdeSessionsPanel::statusMessage, this, [this](const QString& msg, bool err) {
-        statusBar()->showMessage(msg, 5000); Q_UNUSED(err);
-    });
-    mdePanel_ = new wright::mde::WrightMdePanel(&client_, this);
-    connect(mdePanel_, &wright::mde::WrightMdePanel::statusMessage, this, [this](const QString& msg, bool err) {
-        showBanner(msg, err);
-        statusBar()->showMessage(msg, 5000);
-    });
-    cicdPanel_ = new wright::cicd::CiCdPanel(&client_, this);
-    cicdPanel_->setSocketPath(socketPath_);
-    connect(cicdPanel_, &wright::cicd::CiCdPanel::statusNotification, this, [this](const QString& msg, bool err) {
-        showBanner(msg, err);
-        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, err);
-    });
-    artifactsPanel_ = new wright::daily::WrightArtifactsPanel(&client_, this);
-    connect(artifactsPanel_, &wright::daily::WrightArtifactsPanel::statusMessage, this, [this](const QString& msg, bool err) {
-        if (err) showBanner(msg, true);
-        statusBar()->showMessage(msg, 5000);
-    });
-    connect(artifactsPanel_, &wright::daily::WrightArtifactsPanel::openArtifactInEditor, this,
-            [this](const QString& title, const QString& markdown) {
-                (void)openMarkdownPreviewTab(title, markdown);
-            });
-    policyPanel_ = new wright::daily::WrightPolicyPanel(&client_, this);
-    connect(policyPanel_, &wright::daily::WrightPolicyPanel::statusMessage, this, [this](const QString& msg, bool err) {
-        if (err) showBanner(msg, true);
-        statusBar()->showMessage(msg, 5000);
-    });
-    toolsPanel_ = new wright::daily::WrightToolsPanel(&client_, this);
-    connect(toolsPanel_, &wright::daily::WrightToolsPanel::statusMessage, this, [this](const QString& msg, bool err) {
-        if (err) showBanner(msg, true);
-        statusBar()->showMessage(msg, 5000);
-    });
-    connect(toolsPanel_, &wright::daily::WrightToolsPanel::attachToolToPrompt, this, [this](const QString& toolName) {
-        const QString tag = QStringLiteral("@tool:") + toolName;
-        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(QStringLiteral("Attached %1 to context").arg(tag), false);
-        statusBar()->showMessage(QStringLiteral("Attached %1").arg(tag), 4000);
-    });
-
     // Heavy inspector panels are built lazily on first visibility/use via
     // LazyPanelHost: users still get the full panel, but startup and
     // multi-window flows don't pay for hidden widget trees per window.
+    // Hosts exist immediately so dock registration/layout stays stable; the
+    // real panel constructor runs only when shown/accessed, after acquiring a
+    // workload-ledger lease from the kernel's UI domain budget.
     complianceHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureCompliancePanel(); }, this);
     swarmHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureSwarmPanel(); }, this);
     agentChatHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureAgentChatPanel(); }, this);
-    ossPanel_ = new wright::oss::WrightOssPanel(&client_, this);
-    connect(ossPanel_, &wright::oss::WrightOssPanel::statusMessage, this, [this](const QString& msg, bool err) {
-        if (err) showBanner(msg, true);
-        statusBar()->showMessage(msg, 5000);
-    });
-    connect(ossPanel_, &wright::oss::WrightOssPanel::layoutMorphRequested, this,
-            &WrightMainWindow::applyOssLayoutMorph);
-    connect(ossPanel_, &wright::oss::WrightOssPanel::nlsUiActionRequested, this,
-            &WrightMainWindow::handleOssNlsUiAction);
+    rdeHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureRdePanel(); }, this);
+    astHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureAstPanel(); }, this);
+    vcsHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureVcsPanel(); }, this);
+    patchHost_ = new LazyPanelHost([this]() -> QWidget* { return ensurePatchPanel(); }, this);
+    synthesisHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureSynthesisPanel(); }, this);
+    pipelineHost_ = new LazyPanelHost([this]() -> QWidget* { return ensurePipelinePanel(); }, this);
+    debuggerHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureDebuggerPanel(); }, this);
+    gitHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureGitPanel(); }, this);
+    searchHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureSearchPanel(); }, this);
+    mdeHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureMdePanel(); }, this);
+    cicdHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureCicdPanel(); }, this);
+    artifactsHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureArtifactsPanel(); }, this);
+    policyHost_ = new LazyPanelHost([this]() -> QWidget* { return ensurePolicyPanel(); }, this);
+    toolsHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureToolsPanel(); }, this);
+    ossHost_ = new LazyPanelHost([this]() -> QWidget* { return ensureOssPanel(); }, this);
+    workload_.bindClient(&client_);
 
     // Restore the operator's last dock layout; test windows always start from
     // the default and never persist.
@@ -3352,7 +3364,7 @@ WrightMainWindow::WrightMainWindow(
     workspaceSearchAct_ = editMenu->addAction(QStringLiteral("Workspace Search & Replace..."));
     connect(workspaceSearchAct_, &QAction::triggered, this, [this]() {
         (void)dockHost_->focusPanel(QStringLiteral("panel.search"));
-        searchPanel_->focusSearchInput();
+        if (auto* search = ensureSearchPanel()) search->focusSearchInput();
     });
     keymapsAct_ = editMenu->addAction(QStringLiteral("Keyboard Shortcuts..."));
     connect(keymapsAct_, &QAction::triggered, this, &WrightMainWindow::openKeymapEditor);
@@ -3604,24 +3616,34 @@ WrightMainWindow::WrightMainWindow(
     toggleBpAct_ = dbgMenu->addAction(QStringLiteral("Toggle Breakpoint"));
     connect(toggleBpAct_, &QAction::triggered, this, [this]() {
         if (auto* cv = codeView()) {
-            debuggerPanel_->toggleBreakpoint(cv->currentPath(), static_cast<uint32_t>(cv->cursorLine()));
+            if (auto* dbg = ensureDebuggerPanel()) {
+                dbg->toggleBreakpoint(cv->currentPath(), static_cast<uint32_t>(cv->cursorLine()));
+            }
         }
     });
     dbgContinueAct_ = dbgMenu->addAction(QStringLiteral("Launch / Continue"));
     connect(dbgContinueAct_, &QAction::triggered, this, [this]() {
         (void)dockHost_->focusPanel(QStringLiteral("panel.debug"));
-        debuggerPanel_->launchOrContinue();
+        if (auto* dbg = ensureDebuggerPanel()) dbg->launchOrContinue();
     });
     dbgOverAct_ = dbgMenu->addAction(QStringLiteral("Step Over"));
-    connect(dbgOverAct_, &QAction::triggered, debuggerPanel_, &wright::v2::DebuggerPanel::stepOver);
+    connect(dbgOverAct_, &QAction::triggered, this, [this]() {
+        if (auto* dbg = ensureDebuggerPanel()) dbg->stepOver();
+    });
     dbgIntoAct_ = dbgMenu->addAction(QStringLiteral("Step Into"));
-    connect(dbgIntoAct_, &QAction::triggered, debuggerPanel_, &wright::v2::DebuggerPanel::stepInto);
+    connect(dbgIntoAct_, &QAction::triggered, this, [this]() {
+        if (auto* dbg = ensureDebuggerPanel()) dbg->stepInto();
+    });
     auto* dbgOutAct = dbgMenu->addAction(QStringLiteral("Step Out"));
     dbgOutAct->setShortcut(QKeySequence(QStringLiteral("Shift+F11")));
-    connect(dbgOutAct, &QAction::triggered, debuggerPanel_, &wright::v2::DebuggerPanel::stepOut);
+    connect(dbgOutAct, &QAction::triggered, this, [this]() {
+        if (auto* dbg = ensureDebuggerPanel()) dbg->stepOut();
+    });
     auto* dbgStopAct = dbgMenu->addAction(QStringLiteral("Stop Debugger"));
     dbgStopAct->setShortcut(QKeySequence(QStringLiteral("Shift+F5")));
-    connect(dbgStopAct, &QAction::triggered, debuggerPanel_, &wright::v2::DebuggerPanel::stopSession);
+    connect(dbgStopAct, &QAction::triggered, this, [this]() {
+        if (auto* dbg = ensureDebuggerPanel()) dbg->stopSession();
+    });
 
     applyKeymapShortcuts();
 
@@ -3658,16 +3680,16 @@ WrightMainWindow::WrightMainWindow(
             else if (idx == 2 || idx >= 6) activityRail_->setBottomVisible(true);
             else activityRail_->setRightVisible(true);
             activityRail_->setActiveLeftIndex(idx);
-            if (idx == 5 && cicdPanel_) {
-                cicdPanel_->refreshAll();
-            } else if (idx == 6 && artifactsPanel_) {
-                artifactsPanel_->refresh();
-            } else if (idx == 7 && policyPanel_) {
-                policyPanel_->refresh();
-            } else if (idx == 8 && toolsPanel_) {
-                toolsPanel_->refresh();
-            } else if (idx == 9 && ossPanel_) {
-                ossPanel_->refresh();
+            if (idx == 5) {
+                if (auto* p = ensureCicdPanel()) p->refreshAll();
+            } else if (idx == 6) {
+                if (auto* p = ensureArtifactsPanel()) p->refresh();
+            } else if (idx == 7) {
+                if (auto* p = ensurePolicyPanel()) p->refresh();
+            } else if (idx == 8) {
+                if (auto* p = ensureToolsPanel()) p->refresh();
+            } else if (idx == 9) {
+                if (auto* p = ensureOssPanel()) p->refresh();
             }
         }
     });
@@ -3710,158 +3732,13 @@ WrightMainWindow::WrightMainWindow(
         }
     });
 
-    connect(astPanel_, &AstProximityPanel::spanActivated, this, [this](uint32_t byteOff) {
-        if (auto* cv = codeView()) {
-            const QString curPath = cv->currentPath();
-            if (!curPath.isEmpty()) {
-                recordNavigationPoint(
-                    curPath,
-                    static_cast<uint32_t>(cv->cursorLine()),
-                    static_cast<uint32_t>(cv->cursorColumn()));
-            }
-            const QByteArray utf8 = cv->toPlainText().toUtf8();
-            const qsizetype clamped = std::min<qsizetype>(static_cast<qsizetype>(byteOff), utf8.size());
-            const int charPos = static_cast<int>(QString::fromUtf8(utf8.left(clamped)).size());
-            QTextCursor c = cv->textCursor();
-            c.setPosition(charPos);
-            cv->setTextCursor(c);
-            cv->centerCursor();
-            if (!curPath.isEmpty()) {
-                recordNavigationPoint(
-                    curPath,
-                    static_cast<uint32_t>(cv->cursorLine()),
-                    static_cast<uint32_t>(cv->cursorColumn()));
-            }
-        }
-    });
-
     auto wireBanner = [this](const QString& msg, bool isError) {
         showBanner(msg, isError);
         ptyCtrl_->appendKernelEvent(msg, isError);
     };
     connect(workspacePanel_, &WorkspacePanel::statusNotification, this, wireBanner);
     connect(semanticPanel_, &SemanticGraphPanel::statusNotification, this, wireBanner);
-    connect(vcsPanel_, &VcsPanel::statusNotification, this, wireBanner);
     connect(ptyCtrl_, &TerminalDiagnosticsController::statusNotification, this, wireBanner);
-    connect(patchPanel_, &PatchStagingPanel::statusNotification, this, wireBanner);
-    connect(synthesisPanel_, &SynthesisTelemetryPanel::statusNotification, this, wireBanner);
-    connect(pipelinePanel_, &PipelineStudioPanel::statusNotification, this, wireBanner);
-    connect(debuggerPanel_, &wright::v2::DebuggerPanel::statusNotification, this, wireBanner);
-    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::statusNotification, this, wireBanner);
-    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::statusNotification, this, wireBanner);
-    connect(debuggerPanel_, &wright::v2::DebuggerPanel::breakpointsChanged, this, [this]() {
-        for (const QString& pid : openEditorPanelIds()) {
-            if (auto* page = editorPageForPanel(pid)) {
-                if (auto* cv = page->codeView()) {
-                    cv->setBreakpoints(debuggerPanel_->breakpointsForFile(cv->currentPath()));
-                }
-            }
-        }
-    });
-    connect(debuggerPanel_, &wright::v2::DebuggerPanel::stoppedAt, this, [this](const QString& file, uint32_t line, const QString&) {
-        if (!file.isEmpty() && line > 0) {
-            (void)navigateToLocation(file, line, 1);
-            if (auto* cv = codeView()) {
-                cv->setDebugActiveLine(line);
-            }
-        }
-    });
-    connect(debuggerPanel_, &wright::v2::DebuggerPanel::sessionEnded, this, [this]() {
-        for (const QString& pid : openEditorPanelIds()) {
-            if (auto* page = editorPageForPanel(pid)) {
-                if (auto* cv = page->codeView()) cv->setDebugActiveLine(0);
-            }
-        }
-    });
-    connect(debuggerPanel_, &wright::v2::DebuggerPanel::navigateRequested, this, [this](const QString& f, uint32_t ln, uint32_t col) {
-        (void)navigateToLocation(f, ln, col);
-    });
-    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::repoStateUpdated, this, [this](const std::vector<ipc::GitFileStatusItem>& files) {
-        workspacePanel_->setGitBadges(files);
-    });
-    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::blameRefreshRequested, this, [this]() {
-        if (auto* cv = codeView(); cv && cv->blameEnabled() && !workspaceRoot_.isEmpty()) {
-            const QString rel = QDir(workspaceRoot_).relativeFilePath(cv->currentPath());
-            const auto br = client_.gitBlame(workspaceRoot_, rel);
-            if (br.ok) cv->setGitBlameLines(br.lines, true);
-        }
-    });
-    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::navigateRequested, this, [this](const QString& f, uint32_t ln, uint32_t col) {
-        (void)navigateToLocation(f, ln, col);
-    });
-    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::bundleStaged, this,
-            [this](const ipc::QuarantinedPatchBundleResult& bundle, int filesTouched, int totalRepl) {
-                if (!bundle.items.empty()) {
-                    patchPanel_->stageQuarantinedPatch(bundle.items[0].patch);
-                }
-                if (bundle.rejectedCount > 0) {
-                    patchPanel_->lockApplyWithError(
-                        QStringLiteral("WORKSPACE_REPLACE_REJECTED (%1): Premise invariant violation")
-                            .arg(bundle.bundleId));
-                    showBanner(
-                        QStringLiteral("Replace quarantine blocked %1 file(s) due to Premise violation")
-                            .arg(bundle.rejectedCount),
-                        true);
-                } else {
-                    (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
-                    showBanner(
-                        QStringLiteral("Staged %1 replacements across %2 file(s) in quarantine (0 disk bytes mutated)")
-                            .arg(totalRepl)
-                            .arg(filesTouched),
-                        false);
-                }
-            });
-    connect(pipelinePanel_, &PipelineStudioPanel::operationCompleted, this,
-            [this](const QString& opName, uint64_t durationUs) {
-                recordOperationDuration(opName, durationUs);
-            });
-    connect(pipelinePanel_, &PipelineStudioPanel::bundleStaged, this,
-            [this](const ipc::QuarantinedPatchBundleResult& bundle) {
-                if (!bundle.items.empty()) {
-                    const auto& firstPatch = bundle.items[0].patch;
-                    if (!firstPatch.ok || !firstPatch.premiseOk || !firstPatch.typeCheckOk ||
-                        !firstPatch.violations.empty() || bundle.rejectedCount > 0) {
-                        QString msg = QStringLiteral("PIPELINE_BUNDLE_REJECTED (%1):").arg(bundle.bundleId);
-                        for (const auto& it : bundle.items) {
-                            for (const auto& v : it.patch.violations) {
-                                msg += QStringLiteral(" [%1] %2").arg(v.kind, v.detail);
-                            }
-                        }
-                        patchPanel_->lockApplyWithError(msg);
-                    } else {
-                        patchPanel_->stageQuarantinedPatch(firstPatch);
-                        hideBanner();
-                    }
-                    dockHost_->updatePanelBadge(
-                        QStringLiteral("panel.pipeline"),
-                        QString::number(bundle.items.size()));
-                }
-            });
-    connect(pipelinePanel_, &PipelineStudioPanel::bundleApplied, this,
-            [this](const QStringList& appliedPaths, const QString& snapHash) {
-                dockHost_->updatePanelBadge(QStringLiteral("panel.pipeline"), QString());
-                dockHost_->updatePanelBadge(QStringLiteral("panel.stage"), QString());
-                for (const QString& rel : appliedPaths) {
-                    const QString abs = resolveWorkspacePath(rel);
-                    if (auto* page = editorPageForPanel(QStringLiteral("editor:") + abs)) {
-                        if (auto* cv = page->codeView()) {
-                            ipc::OpenBufferResult tmp;
-                            (void)cv->loadBuffer(abs, client_, tmp);
-                        }
-                    }
-                }
-                if (QFileInfo::exists(workspaceRoot_ + QStringLiteral("/.wright/oplog.db"))) {
-                    (void)vcsPanel_->refreshLog();
-                }
-                (void)workspacePanel_->refreshWorkspace();
-                syncUiToActivePanel();
-                showBanner(
-                    QStringLiteral("Applied verified bundle (%1 file(s), snapshot=%2)")
-                        .arg(appliedPaths.size())
-                        .arg(snapHash.isEmpty() ? QStringLiteral("none") : snapHash.left(12)),
-                    false);
-            });
-
     connect(workspacePanel_, &WorkspacePanel::openFolderRequested, openWsAct, &QAction::trigger);
     connect(workspacePanel_, &WorkspacePanel::fileActivated, this, [this](const QString& absPath) {
         (void)openFileInViewport(absPath, false);
@@ -3913,7 +3790,7 @@ WrightMainWindow::WrightMainWindow(
         runWorkspaceCheck();
     });
     connect(ptyCtrl_, &TerminalDiagnosticsController::jobStarted, this, [this](uint64_t jobId) {
-        synthesisPanel_->setActiveJobId(jobId);
+        if (synthesisPanel_) synthesisPanel_->setActiveJobId(jobId);
     });
     connect(ptyCtrl_, &TerminalDiagnosticsController::diagnosticCountChanged, this, [this](int count) {
         dockHost_->updatePanelBadge(
@@ -3923,83 +3800,6 @@ WrightMainWindow::WrightMainWindow(
     connect(ptyCtrl_, &TerminalDiagnosticsController::focusTerminalRequested, this, [this]() {
         (void)dockHost_->focusPanel(QStringLiteral("panel.terminal"));
     });
-    connect(vcsPanel_, &VcsPanel::workspaceRestored, this, [this]() {
-        for (const QString& pid : openEditorPanelIds()) {
-            if (auto* page = editorPageForPanel(pid)) {
-                if (auto* cv = page->codeView(); cv && !cv->currentPath().isEmpty() && QFileInfo::exists(cv->currentPath())) {
-                    ipc::OpenBufferResult tmp;
-                    (void)cv->loadBuffer(cv->currentPath(), client_, tmp);
-                }
-            }
-        }
-        syncUiToActivePanel();
-        (void)workspacePanel_->refreshWorkspace();
-    });
-    connect(patchPanel_, &PatchStagingPanel::stagedCountChanged, this, [this](int count) {
-        dockHost_->updatePanelBadge(
-            QStringLiteral("panel.stage"),
-            count > 0 ? QStringLiteral("%1").arg(count) : QString());
-    });
-    connect(synthesisPanel_, &SynthesisTelemetryPanel::operationCompleted, this,
-            [this](const QString& opName, uint64_t durationUs) {
-                recordOperationDuration(opName, durationUs);
-            });
-    connect(synthesisPanel_, &SynthesisTelemetryPanel::patchQuarantined, this,
-            [this](const ipc::QuarantinedPatchResult& patch) {
-                if (!patch.ok || !patch.premiseOk || !patch.typeCheckOk || !patch.violations.empty()) {
-                    QString msg = QStringLiteral("SYNTH_QUARANTINE_REJECTED:");
-                    for (const auto& v : patch.violations) {
-                        msg += QStringLiteral(" [%1] %2").arg(v.kind, v.detail);
-                    }
-                    if (patch.violations.empty() && !patch.error.isEmpty()) {
-                        msg += QStringLiteral(" ") + patch.error;
-                    }
-                    patchPanel_->lockApplyWithError(msg);
-                    (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
-                    showBanner(msg, true);
-                    return;
-                }
-                patchPanel_->stageQuarantinedPatch(patch);
-                (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
-                showBanner(
-                    QStringLiteral("Staged quarantined patch %1 for %2 — review & click Save / Apply Verified")
-                        .arg(patch.patchId, patch.targetPath),
-                    false);
-            });
-    connect(patchPanel_, &PatchStagingPanel::applyCurrentRequested, this, [this]() {
-        (void)saveCurrentFile();
-    });
-    connect(patchPanel_, &PatchStagingPanel::applyQuarantinedRequested, this,
-            [this](const QString& targetPath, const QString& synthesizedContent) {
-                const QString absTarget = resolveWorkspacePath(targetPath);
-                if (QFileInfo::exists(absTarget)) {
-                    if (!openFileInViewport(absTarget, false)) {
-                        showBanner(QStringLiteral("Failed to open staged target: ") + absTarget, true);
-                        return;
-                    }
-                    if (auto* cv = codeView()) {
-                        cv->setPlainText(synthesizedContent);
-                        (void)saveCurrentFile(QStringLiteral("Wright RDE verified synthesis apply"));
-                    }
-                } else {
-                    const QString relPath = workspaceRoot_.isEmpty()
-                                                ? targetPath
-                                                : QDir(workspaceRoot_).relativeFilePath(absTarget);
-                    const auto tx = client_.applyVerifiedTransaction(
-                        workspaceRoot_,
-                        {ipc::TransactionFileWrite{relPath, synthesizedContent}},
-                        QStringLiteral("Wright RDE verified synthesis new file"),
-                        true);
-                    if (!tx.ok || !tx.applied) {
-                        showBanner(QStringLiteral("Staged new-file apply rejected: ") + tx.error, true);
-                        return;
-                    }
-                    (void)openFileInViewport(absTarget, false);
-                    (void)workspacePanel_->refreshWorkspace();
-                    showBanner(QStringLiteral("Applied verified synthesized file: ") + relPath, false);
-                }
-            });
-
     // M19 Clamped Child-Frame Code Intelligence Overlays (Wayland grab-safe, zero focus steal)
     completionPopup_ = new wright::intel::CompletionPopup(this);
     hoverCard_ = new wright::intel::HoverCard(this);
@@ -4029,7 +3829,7 @@ WrightMainWindow::WrightMainWindow(
     connect(quickFixPopup_, &wright::intel::QuickFixPopup::fixSelected, this,
             [this](const ipc::QuickFixAction& action) {
                 if (action.patch.has_value()) {
-                    patchPanel_->stageQuarantinedPatch(*action.patch);
+                    if (auto* stage = ensurePatchPanel()) stage->stageQuarantinedPatch(*action.patch);
                     (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
                     showBanner(
                         QStringLiteral("Quick-Fix staged in quarantine (0 disk bytes mutated): ") + action.title,
@@ -4068,6 +3868,559 @@ WrightMainWindow::WrightMainWindow(
 
     updateStatusBar(0, 0);
     refreshWelcomeDashboard();
+}
+
+bool WrightMainWindow::acquirePanelWorkloadLease(
+    const QString& panelId,
+    const QString& cls,
+    uint64_t bytes,
+    QWidget* host,
+    std::function<void()> unload) {
+    if (uiPanelLeases_.find(panelId) != uiPanelLeases_.end()) return true;
+    QString err;
+    const auto item = workload_.acquire(
+        QStringLiteral("ui:panel"),
+        cls,
+        bytes,
+        true,
+        [host]() { return host != nullptr && host->isVisible(); },
+        [this, panelId, unload = std::move(unload)]() mutable {
+            uiPanelLeases_.erase(panelId);
+            if (unload) unload();
+        },
+        5000,
+        &err);
+    if (!item) {
+        showBanner(QStringLiteral("WORKLOAD_QUEUE: %1 could not be admitted (%2)")
+                       .arg(panelId, err.isEmpty() ? QStringLiteral("budget full") : err),
+                   true);
+        return false;
+    }
+    uiPanelLeases_[panelId] = *item;
+    return true;
+}
+
+void WrightMainWindow::releasePanelWorkloadLease(const QString& panelId) {
+    const auto it = uiPanelLeases_.find(panelId);
+    if (it == uiPanelLeases_.end()) return;
+    workload_.release(it->second);
+    uiPanelLeases_.erase(it);
+}
+
+wright::rde::RdeSessionsPanel* WrightMainWindow::ensureRdePanel() {
+    if (rdeSessionsPanel_) return rdeSessionsPanel_;
+    auto unload = [this]() {
+        if (rdeSessionsPanel_) rdeSessionsPanel_->detachBusWakeNotifier();
+        if (rdeHost_) static_cast<LazyPanelHost*>(rdeHost_)->unload();
+        rdeSessionsPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.rde"), QStringLiteral("inspector"),
+                                   6ull * 1024 * 1024, rdeHost_, unload)) {
+        return nullptr;
+    }
+    rdeSessionsPanel_ = new wright::rde::RdeSessionsPanel(&client_, rdeHost_ ? rdeHost_ : this);
+    if (!workspaceRoot_.isEmpty()) rdeSessionsPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(rdeSessionsPanel_, &wright::rde::RdeSessionsPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        statusBar()->showMessage(msg, 5000); Q_UNUSED(err);
+    });
+    return rdeSessionsPanel_;
+}
+
+wright::mde::WrightMdePanel* WrightMainWindow::ensureMdePanel() {
+    if (mdePanel_) return mdePanel_;
+    auto unload = [this]() {
+        if (mdeHost_) static_cast<LazyPanelHost*>(mdeHost_)->unload();
+        mdePanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.mde"), QStringLiteral("inspector"),
+                                   8ull * 1024 * 1024, mdeHost_, unload)) {
+        return nullptr;
+    }
+    mdePanel_ = new wright::mde::WrightMdePanel(&client_, mdeHost_ ? mdeHost_ : this);
+    if (!workspaceRoot_.isEmpty()) mdePanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(mdePanel_, &wright::mde::WrightMdePanel::statusMessage, this, [this](const QString& msg, bool err) {
+        showBanner(msg, err);
+        statusBar()->showMessage(msg, 5000);
+    });
+    return mdePanel_;
+}
+
+wright::cicd::CiCdPanel* WrightMainWindow::ensureCicdPanel() {
+    if (cicdPanel_) return cicdPanel_;
+    auto unload = [this]() {
+        if (cicdPanel_) cicdPanel_->detachStageWakeNotifier();
+        if (cicdHost_) static_cast<LazyPanelHost*>(cicdHost_)->unload();
+        cicdPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.cicd"), QStringLiteral("inspector"),
+                                   4ull * 1024 * 1024, cicdHost_, unload)) {
+        return nullptr;
+    }
+    cicdPanel_ = new wright::cicd::CiCdPanel(&client_, cicdHost_ ? cicdHost_ : this);
+    cicdPanel_->setSocketPath(socketPath_);
+    if (!workspaceRoot_.isEmpty()) cicdPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(cicdPanel_, &wright::cicd::CiCdPanel::statusNotification, this, [this](const QString& msg, bool err) {
+        showBanner(msg, err);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, err);
+    });
+    return cicdPanel_;
+}
+
+wright::daily::WrightArtifactsPanel* WrightMainWindow::ensureArtifactsPanel() {
+    if (artifactsPanel_) return artifactsPanel_;
+    auto unload = [this]() {
+        if (artifactsHost_) static_cast<LazyPanelHost*>(artifactsHost_)->unload();
+        artifactsPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.artifacts"), QStringLiteral("tool"),
+                                   3ull * 1024 * 1024, artifactsHost_, unload)) {
+        return nullptr;
+    }
+    artifactsPanel_ = new wright::daily::WrightArtifactsPanel(&client_, artifactsHost_ ? artifactsHost_ : this);
+    if (!workspaceRoot_.isEmpty()) artifactsPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(artifactsPanel_, &wright::daily::WrightArtifactsPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        if (err) showBanner(msg, true);
+        statusBar()->showMessage(msg, 5000);
+    });
+    connect(artifactsPanel_, &wright::daily::WrightArtifactsPanel::openArtifactInEditor, this,
+            [this](const QString& title, const QString& markdown) {
+                (void)openMarkdownPreviewTab(title, markdown);
+            });
+    return artifactsPanel_;
+}
+
+wright::daily::WrightPolicyPanel* WrightMainWindow::ensurePolicyPanel() {
+    if (policyPanel_) return policyPanel_;
+    auto unload = [this]() {
+        if (policyHost_) static_cast<LazyPanelHost*>(policyHost_)->unload();
+        policyPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.policy"), QStringLiteral("tool"),
+                                   3ull * 1024 * 1024, policyHost_, unload)) {
+        return nullptr;
+    }
+    policyPanel_ = new wright::daily::WrightPolicyPanel(&client_, policyHost_ ? policyHost_ : this);
+    if (!workspaceRoot_.isEmpty()) policyPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(policyPanel_, &wright::daily::WrightPolicyPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        if (err) showBanner(msg, true);
+        statusBar()->showMessage(msg, 5000);
+    });
+    return policyPanel_;
+}
+
+wright::daily::WrightToolsPanel* WrightMainWindow::ensureToolsPanel() {
+    if (toolsPanel_) return toolsPanel_;
+    auto unload = [this]() {
+        if (toolsHost_) static_cast<LazyPanelHost*>(toolsHost_)->unload();
+        toolsPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.tools"), QStringLiteral("tool"),
+                                   2ull * 1024 * 1024, toolsHost_, unload)) {
+        return nullptr;
+    }
+    toolsPanel_ = new wright::daily::WrightToolsPanel(&client_, toolsHost_ ? toolsHost_ : this);
+    if (!workspaceRoot_.isEmpty()) toolsPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(toolsPanel_, &wright::daily::WrightToolsPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        if (err) showBanner(msg, true);
+        statusBar()->showMessage(msg, 5000);
+    });
+    connect(toolsPanel_, &wright::daily::WrightToolsPanel::attachToolToPrompt, this, [this](const QString& toolName) {
+        const QString tag = QStringLiteral("@tool:") + toolName;
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(QStringLiteral("Attached %1 to context").arg(tag), false);
+        statusBar()->showMessage(QStringLiteral("Attached %1").arg(tag), 4000);
+    });
+    return toolsPanel_;
+}
+
+wright::oss::WrightOssPanel* WrightMainWindow::ensureOssPanel() {
+    if (ossPanel_) return ossPanel_;
+    auto unload = [this]() {
+        if (ossHost_) static_cast<LazyPanelHost*>(ossHost_)->unload();
+        ossPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.oss"), QStringLiteral("tool"),
+                                   8ull * 1024 * 1024, ossHost_, unload)) {
+        return nullptr;
+    }
+    ossPanel_ = new wright::oss::WrightOssPanel(&client_, ossHost_ ? ossHost_ : this);
+    if (!workspaceRoot_.isEmpty()) ossPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(ossPanel_, &wright::oss::WrightOssPanel::statusMessage, this, [this](const QString& msg, bool err) {
+        if (err) showBanner(msg, true);
+        statusBar()->showMessage(msg, 5000);
+    });
+    connect(ossPanel_, &wright::oss::WrightOssPanel::layoutMorphRequested, this,
+            &WrightMainWindow::applyOssLayoutMorph);
+    connect(ossPanel_, &wright::oss::WrightOssPanel::nlsUiActionRequested, this,
+            &WrightMainWindow::handleOssNlsUiAction);
+    return ossPanel_;
+}
+
+AstProximityPanel* WrightMainWindow::ensureAstPanel() {
+    if (astPanel_) return astPanel_;
+    auto unload = [this]() {
+        if (astHost_) static_cast<LazyPanelHost*>(astHost_)->unload();
+        astPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.ast"), QStringLiteral("inspector"),
+                                   1024ull * 1024, astHost_, unload)) {
+        return nullptr;
+    }
+    astPanel_ = new AstProximityPanel(astHost_ ? astHost_ : this);
+    if (auto* cv = codeView(); cv && !cv->currentPath().isEmpty() && client_.isConnected()) {
+        (void)refreshProximity(cv->currentPath(), static_cast<uint32_t>(cv->cursorByteOffset()));
+    }
+    connect(astPanel_, &AstProximityPanel::spanActivated, this, [this](uint32_t byteOff) {
+        if (auto* cv = codeView()) {
+            const QString curPath = cv->currentPath();
+            if (!curPath.isEmpty()) {
+                recordNavigationPoint(
+                    curPath,
+                    static_cast<uint32_t>(cv->cursorLine()),
+                    static_cast<uint32_t>(cv->cursorColumn()));
+            }
+            const QByteArray utf8 = cv->toPlainText().toUtf8();
+            const qsizetype clamped = std::min<qsizetype>(static_cast<qsizetype>(byteOff), utf8.size());
+            const int charPos = static_cast<int>(QString::fromUtf8(utf8.left(clamped)).size());
+            QTextCursor c = cv->textCursor();
+            c.setPosition(charPos);
+            cv->setTextCursor(c);
+            cv->centerCursor();
+            if (!curPath.isEmpty()) {
+                recordNavigationPoint(
+                    curPath,
+                    static_cast<uint32_t>(cv->cursorLine()),
+                    static_cast<uint32_t>(cv->cursorColumn()));
+            }
+        }
+    });
+    return astPanel_;
+}
+
+VcsPanel* WrightMainWindow::ensureVcsPanel() {
+    if (vcsPanel_) return vcsPanel_;
+    auto unload = [this]() {
+        if (vcsHost_) static_cast<LazyPanelHost*>(vcsHost_)->unload();
+        vcsPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.vcs"), QStringLiteral("inspector"),
+                                   2ull * 1024 * 1024, vcsHost_, unload)) {
+        return nullptr;
+    }
+    vcsPanel_ = new VcsPanel(client_, vcsHost_ ? vcsHost_ : this);
+    if (!workspaceRoot_.isEmpty()) vcsPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(vcsPanel_, &VcsPanel::statusNotification, this, [this](const QString& msg, bool isError) {
+        showBanner(msg, isError);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, isError);
+    });
+    connect(vcsPanel_, &VcsPanel::workspaceRestored, this, [this]() {
+        for (const QString& pid : openEditorPanelIds()) {
+            if (auto* page = editorPageForPanel(pid)) {
+                if (auto* cv = page->codeView(); cv && !cv->currentPath().isEmpty() && QFileInfo::exists(cv->currentPath())) {
+                    ipc::OpenBufferResult tmp;
+                    (void)cv->loadBuffer(cv->currentPath(), client_, tmp);
+                }
+            }
+        }
+        syncUiToActivePanel();
+        (void)workspacePanel_->refreshWorkspace();
+    });
+    return vcsPanel_;
+}
+
+PatchStagingPanel* WrightMainWindow::ensurePatchPanel() {
+    if (patchPanel_) return patchPanel_;
+    auto unload = [this]() {
+        if (patchHost_) static_cast<LazyPanelHost*>(patchHost_)->unload();
+        patchPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.stage"), QStringLiteral("inspector"),
+                                   2ull * 1024 * 1024, patchHost_, unload)) {
+        return nullptr;
+    }
+    patchPanel_ = new PatchStagingPanel(client_, patchHost_ ? patchHost_ : this);
+    connect(patchPanel_, &PatchStagingPanel::statusNotification, this, [this](const QString& msg, bool isError) {
+        showBanner(msg, isError);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, isError);
+    });
+    connect(patchPanel_, &PatchStagingPanel::stagedCountChanged, this, [this](int count) {
+        dockHost_->updatePanelBadge(
+            QStringLiteral("panel.stage"),
+            count > 0 ? QStringLiteral("%1").arg(count) : QString());
+    });
+    connect(patchPanel_, &PatchStagingPanel::applyCurrentRequested, this, [this]() {
+        (void)saveCurrentFile();
+    });
+    connect(patchPanel_, &PatchStagingPanel::applyQuarantinedRequested, this,
+            [this](const QString& targetPath, const QString& synthesizedContent) {
+                const QString absTarget = resolveWorkspacePath(targetPath);
+                if (QFileInfo::exists(absTarget)) {
+                    if (!openFileInViewport(absTarget, false)) {
+                        showBanner(QStringLiteral("Failed to open staged target: ") + absTarget, true);
+                        return;
+                    }
+                    if (auto* cv = codeView()) {
+                        cv->setPlainText(synthesizedContent);
+                        (void)saveCurrentFile(QStringLiteral("Wright RDE verified synthesis apply"));
+                    }
+                } else {
+                    const QString relPath = workspaceRoot_.isEmpty()
+                                                ? targetPath
+                                                : QDir(workspaceRoot_).relativeFilePath(absTarget);
+                    const auto tx = client_.applyVerifiedTransaction(
+                        workspaceRoot_,
+                        {ipc::TransactionFileWrite{relPath, synthesizedContent}},
+                        QStringLiteral("Wright RDE verified synthesis new file"),
+                        true);
+                    if (!tx.ok || !tx.applied) {
+                        showBanner(QStringLiteral("Staged new-file apply rejected: ") + tx.error, true);
+                        return;
+                    }
+                    (void)openFileInViewport(absTarget, false);
+                    (void)workspacePanel_->refreshWorkspace();
+                    showBanner(QStringLiteral("Applied verified synthesized file: ") + relPath, false);
+                }
+            });
+    return patchPanel_;
+}
+
+SynthesisTelemetryPanel* WrightMainWindow::ensureSynthesisPanel() {
+    if (synthesisPanel_) return synthesisPanel_;
+    auto unload = [this]() {
+        if (synthesisHost_) static_cast<LazyPanelHost*>(synthesisHost_)->unload();
+        synthesisPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.synth"), QStringLiteral("inspector"),
+                                   2ull * 1024 * 1024, synthesisHost_, unload)) {
+        return nullptr;
+    }
+    synthesisPanel_ = new SynthesisTelemetryPanel(client_, synthesisHost_ ? synthesisHost_ : this);
+    if (!workspaceRoot_.isEmpty()) synthesisPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(synthesisPanel_, &SynthesisTelemetryPanel::statusNotification, this, [this](const QString& msg, bool isError) {
+        showBanner(msg, isError);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, isError);
+    });
+    connect(synthesisPanel_, &SynthesisTelemetryPanel::operationCompleted, this,
+            [this](const QString& opName, uint64_t durationUs) {
+                recordOperationDuration(opName, durationUs);
+            });
+    connect(synthesisPanel_, &SynthesisTelemetryPanel::patchQuarantined, this,
+            [this](const ipc::QuarantinedPatchResult& patch) {
+                if (!patch.ok || !patch.premiseOk || !patch.typeCheckOk || !patch.violations.empty()) {
+                    QString msg = QStringLiteral("SYNTH_QUARANTINE_REJECTED:");
+                    for (const auto& v : patch.violations) {
+                        msg += QStringLiteral(" [%1] %2").arg(v.kind, v.detail);
+                    }
+                    if (patch.violations.empty() && !patch.error.isEmpty()) {
+                        msg += QStringLiteral(" ") + patch.error;
+                    }
+                    if (auto* stage = ensurePatchPanel()) stage->lockApplyWithError(msg);
+                    (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
+                    showBanner(msg, true);
+                    return;
+                }
+                if (auto* stage = ensurePatchPanel()) stage->stageQuarantinedPatch(patch);
+                (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
+                showBanner(
+                    QStringLiteral("Staged quarantined patch %1 for %2 — review & click Save / Apply Verified")
+                        .arg(patch.patchId, patch.targetPath),
+                    false);
+            });
+    return synthesisPanel_;
+}
+
+PipelineStudioPanel* WrightMainWindow::ensurePipelinePanel() {
+    if (pipelinePanel_) return pipelinePanel_;
+    auto unload = [this]() {
+        if (pipelineHost_) static_cast<LazyPanelHost*>(pipelineHost_)->unload();
+        pipelinePanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.pipeline"), QStringLiteral("inspector"),
+                                   4ull * 1024 * 1024, pipelineHost_, unload)) {
+        return nullptr;
+    }
+    pipelinePanel_ = new PipelineStudioPanel(client_, pipelineHost_ ? pipelineHost_ : this);
+    pipelinePanel_->setSocketPath(socketPath_);
+    if (!workspaceRoot_.isEmpty()) pipelinePanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(pipelinePanel_, &PipelineStudioPanel::statusNotification, this, [this](const QString& msg, bool isError) {
+        showBanner(msg, isError);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, isError);
+    });
+    connect(pipelinePanel_, &PipelineStudioPanel::operationCompleted, this,
+            [this](const QString& opName, uint64_t durationUs) {
+                recordOperationDuration(opName, durationUs);
+            });
+    connect(pipelinePanel_, &PipelineStudioPanel::bundleStaged, this,
+            [this](const ipc::QuarantinedPatchBundleResult& bundle) {
+                if (!bundle.items.empty()) {
+                    const auto& firstPatch = bundle.items[0].patch;
+                    auto* stage = ensurePatchPanel();
+                    if (!stage) return;
+                    if (!firstPatch.ok || !firstPatch.premiseOk || !firstPatch.typeCheckOk ||
+                        !firstPatch.violations.empty() || bundle.rejectedCount > 0) {
+                        QString msg = QStringLiteral("PIPELINE_BUNDLE_REJECTED (%1):").arg(bundle.bundleId);
+                        for (const auto& it : bundle.items) {
+                            for (const auto& v : it.patch.violations) {
+                                msg += QStringLiteral(" [%1] %2").arg(v.kind, v.detail);
+                            }
+                        }
+                        stage->lockApplyWithError(msg);
+                    } else {
+                        stage->stageQuarantinedPatch(firstPatch);
+                        hideBanner();
+                    }
+                    dockHost_->updatePanelBadge(
+                        QStringLiteral("panel.pipeline"),
+                        QString::number(bundle.items.size()));
+                }
+            });
+    connect(pipelinePanel_, &PipelineStudioPanel::bundleApplied, this,
+            [this](const QStringList& appliedPaths, const QString& snapHash) {
+                dockHost_->updatePanelBadge(QStringLiteral("panel.pipeline"), QString());
+                dockHost_->updatePanelBadge(QStringLiteral("panel.stage"), QString());
+                for (const QString& rel : appliedPaths) {
+                    const QString abs = resolveWorkspacePath(rel);
+                    if (auto* page = editorPageForPanel(QStringLiteral("editor:") + abs)) {
+                        if (auto* cv = page->codeView()) {
+                            ipc::OpenBufferResult tmp;
+                            (void)cv->loadBuffer(abs, client_, tmp);
+                        }
+                    }
+                }
+                if (QFileInfo::exists(workspaceRoot_ + QStringLiteral("/.wright/oplog.db")) && vcsPanel_) {
+                    if (vcsPanel_) (void)vcsPanel_->refreshLog();
+                }
+                (void)workspacePanel_->refreshWorkspace();
+                syncUiToActivePanel();
+                showBanner(
+                    QStringLiteral("Applied verified bundle (%1 file(s), snapshot=%2)")
+                        .arg(appliedPaths.size())
+                        .arg(snapHash.isEmpty() ? QStringLiteral("none") : snapHash.left(12)),
+                    false);
+            });
+    return pipelinePanel_;
+}
+
+wright::v2::DebuggerPanel* WrightMainWindow::ensureDebuggerPanel() {
+    if (debuggerPanel_) return debuggerPanel_;
+    auto unload = [this]() {
+        if (debuggerPanel_) debuggerPanel_->stopSession();
+        if (debuggerHost_) static_cast<LazyPanelHost*>(debuggerHost_)->unload();
+        debuggerPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.debug"), QStringLiteral("inspector"),
+                                   2ull * 1024 * 1024, debuggerHost_, unload)) {
+        return nullptr;
+    }
+    debuggerPanel_ = new wright::v2::DebuggerPanel(client_, debuggerHost_ ? debuggerHost_ : this);
+    if (!workspaceRoot_.isEmpty()) debuggerPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::statusNotification, this, [this](const QString& msg, bool isError) {
+        showBanner(msg, isError);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, isError);
+    });
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::breakpointsChanged, this, [this]() {
+        for (const QString& pid : openEditorPanelIds()) {
+            if (auto* page = editorPageForPanel(pid)) {
+                if (auto* cv = page->codeView(); cv && debuggerPanel_) {
+                    cv->setBreakpoints(debuggerPanel_->breakpointsForFile(cv->currentPath()));
+                }
+            }
+        }
+    });
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::stoppedAt, this, [this](const QString& file, uint32_t line, const QString&) {
+        if (!file.isEmpty() && line > 0) {
+            (void)navigateToLocation(file, line, 1);
+            if (auto* cv = codeView()) {
+                cv->setDebugActiveLine(line);
+            }
+        }
+    });
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::sessionEnded, this, [this]() {
+        for (const QString& pid : openEditorPanelIds()) {
+            if (auto* page = editorPageForPanel(pid)) {
+                if (auto* cv = page->codeView()) cv->setDebugActiveLine(0);
+            }
+        }
+    });
+    connect(debuggerPanel_, &wright::v2::DebuggerPanel::navigateRequested, this, [this](const QString& f, uint32_t ln, uint32_t col) {
+        (void)navigateToLocation(f, ln, col);
+    });
+    return debuggerPanel_;
+}
+
+wright::v2::GitWorkbenchPanel* WrightMainWindow::ensureGitPanel() {
+    if (gitPanel_) return gitPanel_;
+    auto unload = [this]() {
+        if (gitHost_) static_cast<LazyPanelHost*>(gitHost_)->unload();
+        gitPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.git"), QStringLiteral("inspector"),
+                                   3ull * 1024 * 1024, gitHost_, unload)) {
+        return nullptr;
+    }
+    gitPanel_ = new wright::v2::GitWorkbenchPanel(client_, gitHost_ ? gitHost_ : this);
+    if (!workspaceRoot_.isEmpty()) gitPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::statusNotification, this, [this](const QString& msg, bool isError) {
+        showBanner(msg, isError);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, isError);
+    });
+    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::repoStateUpdated, this, [this](const std::vector<ipc::GitFileStatusItem>& files) {
+        workspacePanel_->setGitBadges(files);
+    });
+    connect(gitPanel_, &wright::v2::GitWorkbenchPanel::blameRefreshRequested, this, [this]() {
+        if (auto* cv = codeView(); cv && cv->blameEnabled() && !workspaceRoot_.isEmpty()) {
+            const QString rel = QDir(workspaceRoot_).relativeFilePath(cv->currentPath());
+            const auto br = client_.gitBlame(workspaceRoot_, rel);
+            if (br.ok) cv->setGitBlameLines(br.lines, true);
+        }
+    });
+    return gitPanel_;
+}
+
+wright::v2::WorkspaceSearchPanel* WrightMainWindow::ensureSearchPanel() {
+    if (searchPanel_) return searchPanel_;
+    auto unload = [this]() {
+        if (searchHost_) static_cast<LazyPanelHost*>(searchHost_)->unload();
+        searchPanel_ = nullptr;
+    };
+    if (!acquirePanelWorkloadLease(QStringLiteral("panel.search"), QStringLiteral("tool"),
+                                   2ull * 1024 * 1024, searchHost_, unload)) {
+        return nullptr;
+    }
+    searchPanel_ = new wright::v2::WorkspaceSearchPanel(client_, searchHost_ ? searchHost_ : this);
+    if (!workspaceRoot_.isEmpty()) searchPanel_->setWorkspaceRoot(workspaceRoot_);
+    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::statusNotification, this, [this](const QString& msg, bool isError) {
+        showBanner(msg, isError);
+        if (ptyCtrl_) ptyCtrl_->appendKernelEvent(msg, isError);
+    });
+    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::navigateRequested, this, [this](const QString& f, uint32_t ln, uint32_t col) {
+        (void)navigateToLocation(f, ln, col);
+    });
+    connect(searchPanel_, &wright::v2::WorkspaceSearchPanel::bundleStaged, this,
+            [this](const ipc::QuarantinedPatchBundleResult& bundle, int filesTouched, int totalRepl) {
+                auto* stage = ensurePatchPanel();
+                if (!bundle.items.empty() && stage) {
+                    stage->stageQuarantinedPatch(bundle.items[0].patch);
+                }
+                if (bundle.rejectedCount > 0) {
+                    if (stage) {
+                        stage->lockApplyWithError(
+                            QStringLiteral("WORKSPACE_REPLACE_REJECTED (%1): Premise invariant violation")
+                                .arg(bundle.bundleId));
+                    }
+                    showBanner(
+                        QStringLiteral("Replace quarantine blocked %1 file(s) due to Premise violation")
+                            .arg(bundle.rejectedCount),
+                        true);
+                } else {
+                    (void)dockHost_->focusPanel(QStringLiteral("panel.stage"));
+                    showBanner(
+                        QStringLiteral("Staged %1 replacements across %2 file(s) in quarantine (0 disk bytes mutated)")
+                            .arg(totalRepl)
+                            .arg(filesTouched),
+                        false);
+                }
+            });
+    return searchPanel_;
 }
 
 wright::daily::WrightCompliancePanel* WrightMainWindow::ensureCompliancePanel() {
@@ -4239,6 +4592,8 @@ WrightMainWindow::~WrightMainWindow() {
         app->removeEventFilter(this);
     }
     stoppingOwnedDaemon_ = true;
+    workload_.releaseAll();
+    uiPanelLeases_.clear();
     hide();
     detachBusWake();
     if (rdeSessionsPanel_) {
@@ -4318,7 +4673,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Explorer,
             QStringLiteral("Active Buffer AST Proximity (0-hop / 1-hop)"),
-            astPanel_,
+            astHost_,
         },
         false);
 
@@ -4360,7 +4715,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("WrightVCS (Merkle-AST + Attestation)"),
-            vcsPanel_,
+            vcsHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4373,7 +4728,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("Deterministic Synthesis & Integrity Probes"),
-            synthesisPanel_,
+            synthesisHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4386,7 +4741,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("Quarantined Patch Staging Gate"),
-            patchPanel_,
+            patchHost_,
         },
         false);
     // M21–M27 RdeSessionsPanel (instantiated once in constructor, reused across layout resets)
@@ -4400,7 +4755,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("M21-M27 Wright RDE: K=16 SHM mux, RBAC, Process-Isolated Ring 1, Quorum, Modalities, Maia IR & OSS Handoff"),
-            rdeSessionsPanel_,
+            rdeHost_,
         },
         false);
     // M28 Wright MDE Command Deck (Multi-Org Federation, Digital Twin Simulator & Sovereignty Proofs)
@@ -4414,7 +4769,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("M28 Wright MDE: Federated Org Provenance, Supply-Chain Digital Twin & Compliance Sovereignty Deck"),
-            mdePanel_,
+            mdeHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4427,7 +4782,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("Visual Git Workbench, Hunk Staging, Graph & Blame"),
-            gitPanel_,
+            gitHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4440,7 +4795,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("Native Air-Gapped GDB/MI3 Debugger"),
-            debuggerPanel_,
+            debuggerHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4453,7 +4808,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("Autonomous Synthesis DAG Pipeline & NMI Co-Processor Bridge"),
-            pipelinePanel_,
+            pipelineHost_,
         },
         false);
     // M22 Air-Gapped Sovereign CI/CD Panel (instantiated once in constructor, reused across layout resets)
@@ -4467,7 +4822,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Inspector,
             QStringLiteral("M22 Sovereign Air-Gapped CI/CD Engine (DAG, Provenance & Atomic Local CD)"),
-            cicdPanel_,
+            cicdHost_,
         },
         false);
 
@@ -4509,7 +4864,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Tool,
             QStringLiteral("Workspace Search & Quarantined Replace (Ctrl+Shift+F)"),
-            searchPanel_,
+            searchHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4522,7 +4877,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Tool,
             QStringLiteral("M29 Sealed Artifact Plane (ML-DSA-65 Plans, Reviews & Walkthroughs)"),
-            artifactsPanel_,
+            artifactsHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4535,7 +4890,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Tool,
             QStringLiteral("M29 Effective Policy-as-Data Resolver & Workspace Overrides"),
-            policyPanel_,
+            policyHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4561,7 +4916,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Tool,
             QStringLiteral("M29 Browsable Capability & Tool Inventory with Live Effective Grants"),
-            toolsPanel_,
+            toolsHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4574,7 +4929,7 @@ void WrightMainWindow::buildDefaultBspLayout() {
             false,
             dock::DockRole::Tool,
             QStringLiteral("M30 Operational Super System v5.0 Mission Deck (QEMU Bare-Metal Fleet + A/B OTA)"),
-            ossPanel_,
+            ossHost_,
         },
         false);
     dockHost_->addPanelToGroup(
@@ -4729,20 +5084,20 @@ void WrightMainWindow::handleOssNlsUiAction(const QString& action) {
     } else if (action.startsWith(QStringLiteral("search:"))) {
         const QString q = action.mid(7).trimmed();
         if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.search"));
-        if (searchPanel_ && !q.isEmpty()) searchPanel_->focusSearchInput();
+        if (auto* p = ensureSearchPanel(); p && !q.isEmpty()) p->focusSearchInput();
     } else if (action.startsWith(QStringLiteral("tools_search:"))) {
         const QString q = action.mid(13).trimmed();
         if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.tools"));
-        if (toolsPanel_) toolsPanel_->setSearchQueryAndRefresh(q);
+        if (auto* p = ensureToolsPanel()) p->setSearchQueryAndRefresh(q);
     } else if (action.startsWith(QStringLiteral("artifact_created:"))) {
         if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.artifacts"));
-        if (artifactsPanel_) artifactsPanel_->refresh();
+        if (auto* p = ensureArtifactsPanel()) p->refresh();
     } else if (action.startsWith(QStringLiteral("twin_shock:"))) {
         const QString target = action.mid(11).trimmed();
         if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.mde"));
-        if (mdePanel_) {
-            mdePanel_->selectTab(1);
-            if (!target.isEmpty()) mdePanel_->setShockTarget(target);
+        if (auto* p = ensureMdePanel()) {
+            p->selectTab(1);
+            if (!target.isEmpty()) p->setShockTarget(target);
         }
     }
 }
@@ -5428,10 +5783,10 @@ void WrightMainWindow::syncUiToActivePanel() {
         return;
     }
     if (openEditorPanelIds().empty()) {
-        astPanel_->clearView();
+        if (astPanel_) astPanel_->clearView();
         semanticPanel_->setActiveBuffer({}, {}, {});
         semanticPanel_->setCurrentLocation({}, 0);
-        synthesisPanel_->setActiveTarget({});
+        if (synthesisPanel_) synthesisPanel_->setActiveTarget({});
         commandHeader_->setSaveState(false, false);
         setWindowTitle(
             kernelVersion_ == QStringLiteral("unknown")
@@ -5457,13 +5812,13 @@ void WrightMainWindow::syncUiToActivePanel() {
                 false);
         }
         commandHeader_->setSaveState(surf->isEditable(), surf->isDirty());
-        astPanel_->clearView();
-        astPanel_->setFileSummary(QStringLiteral("%1 (%2)\nFormat-Agnostic Native Surface")
+        if (astPanel_) astPanel_->clearView();
+        if (astPanel_) astPanel_->setFileSummary(QStringLiteral("%1 (%2)\nFormat-Agnostic Native Surface")
                                       .arg(QFileInfo(absPath).fileName(), kindLbl));
         semanticPanel_->setActiveBuffer({}, {}, {});
         semanticPanel_->setCurrentLocation({}, 0);
-        synthesisPanel_->setActiveTarget({});
-        pipelinePanel_->setActiveTarget({});
+        if (synthesisPanel_) synthesisPanel_->setActiveTarget({});
+        if (pipelinePanel_) pipelinePanel_->setActiveTarget({});
         setWindowTitle(QStringLiteral("Wright MDE v4.1.0 (Kernel v%1) — %2%3%4")
                            .arg(kernelVersion_,
                                 absPath,
@@ -5476,7 +5831,7 @@ void WrightMainWindow::syncUiToActivePanel() {
     auto* cv = codeView();
     if (!cv || cv->currentPath().isEmpty()) {
         commandHeader_->setSaveState(false, false);
-        astPanel_->clearView();
+        if (astPanel_) astPanel_->clearView();
         return;
     }
     const QString absPath = cv->currentPath();
@@ -5494,15 +5849,17 @@ void WrightMainWindow::syncUiToActivePanel() {
                 false);
     }
     commandHeader_->setSaveState(!cv->isTruncatedReadOnly(), cv->isDirty());
-    astPanel_->setFileSummary(
-        QStringLiteral("%1\n%2 · %3 Ln · sha256:%4")
-            .arg(absPath, formatHumanBytes(cv->lastByteLen()))
-            .arg(cv->lastLineCount())
-            .arg(cv->lastSha256().isEmpty() ? QStringLiteral("-") : cv->lastSha256().left(16)));
+    if (astPanel_) {
+        astPanel_->setFileSummary(
+            QStringLiteral("%1\n%2 · %3 Ln · sha256:%4")
+                .arg(absPath, formatHumanBytes(cv->lastByteLen()))
+                .arg(cv->lastLineCount())
+                .arg(cv->lastSha256().isEmpty() ? QStringLiteral("-") : cv->lastSha256().left(16)));
+    }
     semanticPanel_->setActiveBuffer(absPath, cv->baselineContent(), cv->toPlainText());
     semanticPanel_->setCurrentLocation(absPath, cv->cursorByteOffset());
-    synthesisPanel_->setActiveTarget(absPath);
-    pipelinePanel_->setActiveTarget(absPath);
+    if (synthesisPanel_) synthesisPanel_->setActiveTarget(absPath);
+    if (pipelinePanel_) pipelinePanel_->setActiveTarget(absPath);
     if (!cv->isDirty() && !cv->isTruncatedReadOnly() && client_.isConnected()) {
         (void)refreshProximity(absPath, cv->cursorByteOffset());
     }
@@ -5904,6 +6261,21 @@ bool WrightMainWindow::connectKernel() {
     attachBusWake();
     refreshLspStatus();
     refreshEffortStatus();
+    // Reconcile workload-ledger leases for this daemon generation (first
+    // items pending from before connect, or all items after a daemon restart).
+    workload_.refreshBudget();
+    workload_.reconcile();
+    while (workload_.accountedBytes() > workload_.budget() && workload_.evictOneIdle()) {}
+    if (!uiPanelLeases_.contains(QStringLiteral("ui:backdrop"))) {
+        const uint64_t backdropBytes =
+            static_cast<uint64_t>(std::max(1, width())) *
+            static_cast<uint64_t>(std::max(1, height())) * 4ull;
+        if (auto lease = workload_.acquire(
+                QStringLiteral("ui:backdrop"), QStringLiteral("backdrop"), backdropBytes,
+                false, {}, {}, 1000)) {
+            uiPanelLeases_[QStringLiteral("ui:backdrop")] = *lease;
+        }
+    }
     updateStatusBar(transportKernelUs_, transportRttUs_);
     ptyCtrl_->appendKernelEvent(
         QStringLiteral("Connected to wright-kerneld v%1 (%2, %3 unique tools / %4 dup PATH dirs skipped, p50 RTT=%5 µs)")
@@ -6151,13 +6523,15 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
     commandHeader_->setWorkspaceRoot(workspaceRoot_);
     workspacePanel_->setWorkspaceRootAsync(workspaceRoot_, socketPath_);
     semanticPanel_->setWorkspaceRoot(workspaceRoot_);
-    vcsPanel_->setWorkspaceRoot(workspaceRoot_);
-    synthesisPanel_->setWorkspaceRoot(workspaceRoot_);
-    pipelinePanel_->setSocketPath(socketPath_);
-    pipelinePanel_->setWorkspaceRoot(workspaceRoot_);
-    debuggerPanel_->setWorkspaceRoot(workspaceRoot_);
-    gitPanel_->setWorkspaceRoot(workspaceRoot_);
-    searchPanel_->setWorkspaceRoot(workspaceRoot_);
+    if (vcsPanel_) vcsPanel_->setWorkspaceRoot(workspaceRoot_);
+    if (synthesisPanel_) synthesisPanel_->setWorkspaceRoot(workspaceRoot_);
+    if (pipelinePanel_) {
+        pipelinePanel_->setSocketPath(socketPath_);
+        pipelinePanel_->setWorkspaceRoot(workspaceRoot_);
+    }
+    if (debuggerPanel_) debuggerPanel_->setWorkspaceRoot(workspaceRoot_);
+    if (gitPanel_) gitPanel_->setWorkspaceRoot(workspaceRoot_);
+    if (searchPanel_) searchPanel_->setWorkspaceRoot(workspaceRoot_);
     ptyCtrl_->setWorkingDir(workspaceRoot_);
     if (cicdPanel_) {
         cicdPanel_->setSocketPath(socketPath_);
@@ -6326,7 +6700,7 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
             setWorkspaceRoot(surfRoot);
             surf->setWorkspaceRoot(workspaceRoot_);
         }
-        astPanel_->clearView();
+        if (astPanel_) astPanel_->clearView();
         hideBanner();
         syncUiToActivePanel();
         return true;
@@ -6336,7 +6710,7 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
     auto* cv = new MmapCodeView();
     ipc::OpenBufferResult buf;
     if (!cv->loadBuffer(absPath, client_, buf)) {
-        patchPanel_->reportStatus(QStringLiteral("Open failed: ") + buf.error);
+        if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportStatus(QStringLiteral("Open failed: ") + buf.error);
         showBanner(QStringLiteral("Open failed: ") + buf.error, true);
         delete cv;
         delete page;
@@ -6423,7 +6797,7 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
         }
     });
     connect(cv, &MmapCodeView::breakpointToggleRequested, this, [this](const QString& fpath, uint32_t line) {
-        debuggerPanel_->toggleBreakpoint(fpath, line);
+        if (auto* dbg = ensureDebuggerPanel()) dbg->toggleBreakpoint(fpath, line);
     });
     connect(cv, &MmapCodeView::blameToggleRequested, this, [this]() {
         toggleInlineBlame();
@@ -6487,7 +6861,7 @@ bool WrightMainWindow::openFileInViewport(const QString& path, bool splitRight) 
             surfaceIdToPanelId_[so.surfaceId] = panelId;
         }
     }
-    astPanel_->populateSpans({}, buf.spans);
+    if (astPanel_) astPanel_->populateSpans({}, buf.spans);
     if (cv->isTruncatedReadOnly()) {
         showBanner(
             QStringLiteral("READ-ONLY: File exceeds 4 MiB editor cap (%1 on disk; save disabled to prevent truncation)")
@@ -6527,11 +6901,11 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
                 commitMessage,
                 true);
             if (!tx.ok || !tx.applied) {
-                patchPanel_->reportStatus(QStringLiteral("Surface save blocked: ") + tx.status);
+                if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportStatus(QStringLiteral("Surface save blocked: ") + tx.status);
                 statusBar()->showMessage(QStringLiteral("Save failed: ") + tx.status, 5000);
                 return false;
             }
-            patchPanel_->reportStatus(
+            if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportStatus(
                 QStringLiteral("SURFACE SAVED (files=%1, snapshot=%2)")
                     .arg(tx.filesWritten)
                     .arg(tx.snapshotOpHash.isEmpty() ? QStringLiteral("none") : tx.snapshotOpHash.left(12)));
@@ -6576,7 +6950,7 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
 
     const auto astRes = client_.validatePremiseAst(absPath, baseline, currentText, {});
     if (!astRes.ok) {
-        patchPanel_->reportViolations(QStringLiteral("AST_PREMISE_REJECTED"), astRes.violations);
+        if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportViolations(QStringLiteral("AST_PREMISE_REJECTED"), astRes.violations);
         if (auto* bb = breadcrumbBar()) {
             bb->setFileInfo(
                 workspaceRoot_, absPath, cv->lastByteLen(), cv->lastLineCount(), cv->lastSha256(),
@@ -6599,14 +6973,14 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
                 const QString msg = QStringLiteral("Save blocked: CONFLICT_ETAG_MISMATCH (%1 modified externally; reload before overwriting)")
                                         .arg(relPath);
                 showBanner(msg, true);
-                patchPanel_->reportStatus(msg);
+                if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportStatus(msg);
                 statusBar()->showMessage(msg, 5000);
                 return false;
             }
             if (!upd.violations.empty()) {
-                patchPanel_->reportViolations(upd.code, upd.violations);
+                if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportViolations(upd.code, upd.violations);
             } else {
-                patchPanel_->reportViolations(upd.code, {ipc::PremiseViolation{upd.code, upd.error}});
+                if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportViolations(upd.code, {ipc::PremiseViolation{upd.code, upd.error}});
             }
             statusBar()->showMessage(QStringLiteral("Save blocked: ") + upd.code, 5000);
             return false;
@@ -6624,9 +6998,9 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
             true);
         if (!tx.ok || !tx.applied) {
             if (!tx.violations.empty()) {
-                patchPanel_->reportViolations(tx.status, tx.violations);
+                if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportViolations(tx.status, tx.violations);
             } else {
-                patchPanel_->reportViolations(tx.status, {ipc::PremiseViolation{tx.status, tx.error}});
+                if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportViolations(tx.status, {ipc::PremiseViolation{tx.status, tx.error}});
             }
             statusBar()->showMessage(QStringLiteral("Transaction blocked: ") + tx.status, 5000);
             return false;
@@ -6645,15 +7019,17 @@ bool WrightMainWindow::saveCurrentFile(const QString& commitMessage) {
     refreshActiveDiagnostics();
     (void)refreshProximity(absPath, cv->cursorByteOffset());
     if (QFileInfo::exists(workspaceRoot_ + QStringLiteral("/.wright/oplog.db"))) {
-        (void)vcsPanel_->refreshLog();
+        if (vcsPanel_) (void)vcsPanel_->refreshLog();
     }
     if (!workspaceRoot_.isEmpty()) {
-        gitPanel_->refreshAll();
+        if (gitPanel_) gitPanel_->refreshAll();
     }
-    patchPanel_->reportStatus(
-        QStringLiteral("VERIFIED SAVE APPLIED (files=%1, snapshot=%2)")
-            .arg(filesWritten)
-            .arg(snapOpHash.isEmpty() ? QStringLiteral("none") : snapOpHash.left(12)));
+    if (auto* stagePanel = ensurePatchPanel()) {
+        stagePanel->reportStatus(
+            QStringLiteral("VERIFIED SAVE APPLIED (files=%1, snapshot=%2)")
+                .arg(filesWritten)
+                .arg(snapOpHash.isEmpty() ? QStringLiteral("none") : snapOpHash.left(12)));
+    }
     syncUiToActivePanel();
     return true;
 }
@@ -6840,7 +7216,8 @@ void WrightMainWindow::triggerHoverInfo() {
         cv->currentPath(),
         cv->toPlainText(),
         static_cast<uint32_t>(cv->cursorLine()),
-        static_cast<uint32_t>(cv->cursorColumn()));
+        static_cast<uint32_t>(cv->cursorColumn()),
+        true);
     if (!res.ok || !res.found) {
         if (hoverCard_) hoverCard_->hide();
         return;
@@ -6860,7 +7237,8 @@ void WrightMainWindow::triggerGoToDefinition() {
         cv->currentPath(),
         cv->toPlainText(),
         static_cast<uint32_t>(cv->cursorLine()),
-        static_cast<uint32_t>(cv->cursorColumn()));
+        static_cast<uint32_t>(cv->cursorColumn()),
+        true);
     if (!res.ok || res.locations.empty()) {
         showBanner(QStringLiteral("No symbol definition found at cursor."), false);
         return;
@@ -6888,7 +7266,8 @@ void WrightMainWindow::triggerPeekDefinition() {
         cv->currentPath(),
         cv->toPlainText(),
         static_cast<uint32_t>(cv->cursorLine()),
-        static_cast<uint32_t>(cv->cursorColumn()));
+        static_cast<uint32_t>(cv->cursorColumn()),
+        true);
     if (!res.ok || res.locations.empty()) {
         if (peekOverlay_) peekOverlay_->hide();
         return;
@@ -7133,6 +7512,7 @@ void WrightMainWindow::refreshEffortStatus() {
     if (!st.safetyCeiling.isEmpty()) {
         effortProfileDetail_ += QStringLiteral("\n") + st.safetyCeiling;
     }
+    if (st.uiWorkloadBudgetBytes > 0) workload_.setBudget(st.uiWorkloadBudgetBytes);
     if (st.restartRequired) {
         effortProfileDetail_ += QStringLiteral("\nWorker/queue layout applies on the next daemon start.");
     }
@@ -7197,6 +7577,8 @@ bool WrightMainWindow::applyEffortProfile(const QString& profile, bool fromSetti
     if (st.restartRequired) {
         effortProfileDetail_ += QStringLiteral("\nWorker/queue layout applies on the next daemon start.");
     }
+    if (st.uiWorkloadBudgetBytes > 0) workload_.setBudget(st.uiWorkloadBudgetBytes);
+    while (workload_.accountedBytes() > workload_.budget() && workload_.evictOneIdle()) {}
     if (!fromSettings) {
         effortSyncInProgress_ = true;
         wright::settings::Store::instance().setValue(
@@ -7218,7 +7600,7 @@ ipc::ProximityResult WrightMainWindow::refreshProximity(const QString& path, uin
     auto* cv = codeView();
     if (prox.ok && cv && cv->currentPath() == path) {
         cv->applyProximityHighlights(prox.localBody, prox.moduleSig);
-        astPanel_->populateSpans(prox.localBody, prox.moduleSig);
+        if (astPanel_) astPanel_->populateSpans(prox.localBody, prox.moduleSig);
     }
     return prox;
 }
@@ -7345,7 +7727,7 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.rde"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.rde"));
         if (activityRail_) activityRail_->setRightVisible(true);
-        if (rdeSessionsPanel_) rdeSessionsPanel_->refresh();
+        if (auto* p = ensureRdePanel()) p->refresh();
     } else if (actionId == QStringLiteral("cicd") || actionId == QStringLiteral("panel.cicd") || actionId == QStringLiteral("toggle_cicd")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.cicd"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.cicd"));
@@ -7353,17 +7735,17 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
             activityRail_->setRightVisible(true);
             activityRail_->setActiveLeftIndex(5);
         }
-        if (cicdPanel_) cicdPanel_->refreshAll();
+        if (auto* p = ensureCicdPanel()) p->refreshAll();
     } else if (actionId == QStringLiteral("panel.artifacts")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.artifacts"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.artifacts"));
         if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(6); }
-        if (artifactsPanel_) artifactsPanel_->refresh();
+        if (auto* p = ensureArtifactsPanel()) p->refresh();
     } else if (actionId == QStringLiteral("panel.policy")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.policy"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.policy"));
         if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(7); }
-        if (policyPanel_) policyPanel_->refresh();
+        if (auto* p = ensurePolicyPanel()) p->refresh();
     } else if (actionId == QStringLiteral("panel.compliance")) {
         (void)ensureCompliancePanel();
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.compliance"))) g->setVisible(true);
@@ -7380,12 +7762,12 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.tools"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.tools"));
         if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(8); }
-        if (toolsPanel_) toolsPanel_->refresh();
+        if (auto* p = ensureToolsPanel()) p->refresh();
     } else if (actionId == QStringLiteral("panel.oss")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.oss"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.oss"));
         if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(9); }
-        if (ossPanel_) ossPanel_->refresh();
+        if (auto* p = ensureOssPanel()) p->refresh();
     } else if (actionId == QStringLiteral("new_tab")) {
         (void)openSurfaceAtomic(QStringLiteral("EditorTab"));
     } else if (actionId == QStringLiteral("new_terminal")) {
@@ -7407,17 +7789,17 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         semanticPanel_->inspectButton()->click();
     } else if (actionId == QStringLiteral("ecc_scrub")) {
         (void)dockHost_->focusPanel(QStringLiteral("panel.synth"));
-        (void)synthesisPanel_->runEccScrub(true);
+        if (auto* p = ensureSynthesisPanel()) (void)p->runEccScrub(true);
     } else if (actionId == QStringLiteral("enforce_types")) {
         (void)dockHost_->focusPanel(QStringLiteral("panel.synth"));
-        (void)synthesisPanel_->runTypeEnforce(false);
+        if (auto* p = ensureSynthesisPanel()) (void)p->runTypeEnforce(false);
     } else if (actionId == QStringLiteral("probe_system")) {
         (void)dockHost_->focusPanel(QStringLiteral("panel.synth"));
-        (void)synthesisPanel_->runSystemProbe();
+        if (auto* p = ensureSynthesisPanel()) (void)p->runSystemProbe();
         refreshWelcomeDashboard();
     } else if (actionId == QStringLiteral("probe_airgap")) {
         (void)dockHost_->focusPanel(QStringLiteral("panel.synth"));
-        (void)synthesisPanel_->runAirgapProbe();
+        if (auto* p = ensureSynthesisPanel()) (void)p->runAirgapProbe();
     } else if (actionId == QStringLiteral("reconnect")) {
         (void)ensureKernelConnected(true);
     } else if (actionId == QStringLiteral("toggle_explorer")) {
@@ -7472,12 +7854,14 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         resetLayout();
     } else if (actionId == QStringLiteral("workspace_search")) {
         (void)dockHost_->focusPanel(QStringLiteral("panel.search"));
-        searchPanel_->focusSearchInput();
+        if (auto* p = ensureSearchPanel()) p->focusSearchInput();
     } else if (actionId == QStringLiteral("add_next_occurrence")) {
         if (auto* cv = codeView()) cv->addNextOccurrence();
     } else if (actionId == QStringLiteral("toggle_breakpoint")) {
         if (auto* cv = codeView()) {
-            debuggerPanel_->toggleBreakpoint(cv->currentPath(), static_cast<uint32_t>(cv->cursorLine()));
+            if (auto* dbg = ensureDebuggerPanel()) {
+                dbg->toggleBreakpoint(cv->currentPath(), static_cast<uint32_t>(cv->cursorLine()));
+            }
         }
     } else if (actionId == QStringLiteral("toggle_blame")) {
         toggleInlineBlame();
@@ -7486,17 +7870,17 @@ void WrightMainWindow::dispatchPaletteAction(const QString& actionId) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.oss"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.oss"));
         if (activityRail_) { activityRail_->setBottomVisible(true); activityRail_->setActiveLeftIndex(9); }
-        if (ossPanel_ && !seq.isEmpty()) ossPanel_->runNlsSequenceDirect(seq, false);
+        if (auto* p = ensureOssPanel(); p && !seq.isEmpty()) p->runNlsSequenceDirect(seq, false);
     } else if (actionId == QStringLiteral("oss_evolve")) {
-        if (ossPanel_) ossPanel_->evolveWorkspaceNow();
+        if (auto* p = ensureOssPanel()) p->evolveWorkspaceNow();
     } else if (actionId == QStringLiteral("oss_revert")) {
-        if (ossPanel_) ossPanel_->revertWorkspaceEvolution();
+        if (auto* p = ensureOssPanel()) p->revertWorkspaceEvolution();
     } else if (actionId == QStringLiteral("oss_probe_ecosystem")) {
         if (auto* g = dockHost_->findGroupForPanel(QStringLiteral("panel.oss"))) g->setVisible(true);
         (void)dockHost_->focusPanel(QStringLiteral("panel.oss"));
-        if (ossPanel_) ossPanel_->probeLiveEcosystem();
+        if (auto* p = ensureOssPanel()) p->probeLiveEcosystem();
     } else if (actionId == QStringLiteral("oss_boot_live_vm")) {
-        if (ossPanel_) ossPanel_->launchLiveBareMetalOsVm();
+        if (auto* p = ensureOssPanel()) p->launchLiveBareMetalOsVm();
     } else if (actionId == QStringLiteral("open_keymaps")) {
         openKeymapEditor();
     }
@@ -7601,7 +7985,7 @@ CommandPaletteDialog* WrightMainWindow::createCommandPaletteForTest() {
     });
     connect(dlg, &CommandPaletteDialog::capabilityExecuted, this,
             [this](const QString& tool, const ipc::ExecCapabilityResult& res) {
-                patchPanel_->reportStatus(
+                if (auto* stagePanel = ensurePatchPanel()) stagePanel->reportStatus(
                     QStringLiteral("[EXEC %1] tier=%2 exit=%3 sha256=%4")
                         .arg(tool)
                         .arg(res.tier)
@@ -8168,7 +8552,9 @@ bool checkNoMnemonicLeaks(QWidget* root, const char* suiteTag) {
 }
 
 int runRealRepoFalsification(const QString& socketPath) {
-    const QString realRepo = qEnvironmentVariable("WRIGHT_REPO_ROOT", QStringLiteral("/home/kira0/wright-sde"));
+    // F11 real-repository parity gate: explicit env, else the checkout the
+    // smoke/test command was started from (no operator home path baked in).
+    const QString realRepo = qEnvironmentVariable("WRIGHT_REPO_ROOT", QDir::currentPath());
     WrightMainWindow win(socketPath, realRepo);
     win.resize(1440, 900);
     win.show();
@@ -8564,7 +8950,7 @@ int runUniversalSurfacesGate(const QString& socketPath) {
         "  endfacet\n"
         "endsolid turret\n");
 
-    WrightMainWindow win(socketPath, sb.qpath());
+    WrightMainWindow win(socketPath, QString());
     win.resize(1440, 900);
     win.show();
     QCoreApplication::processEvents();
@@ -8572,6 +8958,15 @@ int runUniversalSurfacesGate(const QString& socketPath) {
         std::cerr << "FAIL F12-Surfaces: kernel connect failed\n";
         return 1;
     }
+    {
+        const auto provision = win.kernelClient().provisionWorkspace(sb.qpath());
+        if (!provision.ok) {
+            std::cerr << "FAIL F12-Surfaces: workspace provisioning failed: "
+                      << provision.error.toStdString() << "\n";
+            return 1;
+        }
+    }
+    win.setWorkspaceRoot(sb.qpath());
     auto mustOpen = [&win](const QString& rel, bool split) {
         const bool ok = win.openFileInViewport(rel, split);
         if (!ok) {
@@ -12408,6 +12803,7 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         }
         QPixmapCache::clear();
+        AtelierBackdropWidget::clearSharedCache();
 #ifdef __GLIBC__
         ::malloc_trim(0);
 #endif
@@ -12467,9 +12863,9 @@ int runSmokeTest(WrightMainWindow& win, int explicitKernelPid, bool allowAutoSpa
     reclaimWindowBuffers();
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     reclaimWindowBuffers();
-    smokeMemDumpAnon();
 
     const double uiRss = readVmRssMiB(QStringLiteral("/proc/self/status"));
+    smokeMemDumpAnon();
     std::cout << "wright-ui VmRSS: " << uiRss << " MiB\n";
     // Recalibrated 2026-12-16 with M's approval. The original 140 MiB ceiling
     // dates from v1.3.0, when the suite was a fraction of its current size;

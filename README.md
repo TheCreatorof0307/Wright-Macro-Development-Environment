@@ -405,9 +405,11 @@ confinement, audit-chain integrity, the sovereignty kill switch, sandbox
 checks and incremental-index correctness are identical at every level.
 
 **Worker, queue and cache allocation** (each heavy worker owns its own
-parser, AST engine, semantic-graph cache and buffer cache):
+parser, AST engine and buffer cache; the semantic-graph cache is shared
+across heavy workers and capped by both the workload budget and the slot
+count):
 
-| Profile | Rank | Fast workers | Heavy workers | Fast queue | Heavy queue | Graphs per heavy worker | Buffers per heavy worker |
+| Profile | Rank | Fast workers | Heavy workers | Fast queue | Heavy queue | Graph cache slots | Buffers per heavy worker |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Micro | 0 | 1 | 1 | 32 | 8 | 1 | 32 |
 | Meso | 1 | 2 | 1 | 64 | 16 | 2 | 64 |
@@ -428,6 +430,19 @@ parser, AST engine, semantic-graph cache and buffer cache):
 | Frontier | yes | yes | yes | yes |
 | Extreme | yes | yes | yes | yes |
 | Titan | yes | yes | yes | yes |
+
+**Workload budgets** (enforced per owner domain by the replicated workload
+interconnect; requests queue rather than disable features):
+
+| Profile | Kernel workload budget | UI workload budget | Max leases per domain |
+|---|---:|---:|---:|
+| Micro | 128 MiB | 32 MiB | 32 |
+| Meso | 192 MiB | 48 MiB | 64 |
+| Macro (default) | 256 MiB | 96 MiB | 128 |
+| Hyper | 384 MiB | 128 MiB | 192 |
+| Frontier | 512 MiB | 160 MiB | 256 |
+| Extreme | 768 MiB | 224 MiB | 384 |
+| Titan | 1024 MiB | 288 MiB | 512 |
 
 - **Macro is exactly the pre-Effort-Profile behavior.** Two fast and two
   heavy workers, 256/32 queues, 8 semantic graphs and 128 buffers per heavy
@@ -472,66 +487,109 @@ execution time from 200 sequential pings over one persistent UDS connection.
 
 | Profile | Threads | Idle ping p50 / p99 (kernel) | Startup RSS | Workspace open | RSS after open | First graph query | RSS after first | Second graph query | RSS after second |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Micro | 6 | 2.48 / 5.47 µs | 29.92 MiB | 2.21 ms | 30.69 MiB | 7,487 ms | 173.23 MiB | 0.89 ms | 173.23 MiB |
-| Meso | 7 | 2.29 / 13.25 µs | 30.02 MiB | 1.73 ms | 30.79 MiB | 7,445 ms | 173.34 MiB | 0.74 ms | 173.34 MiB |
-| Macro | 8 | 1.20 / 3.94 µs | 30.10 MiB | 1.37 ms | 31.05 MiB | 7,651 ms | 173.73 MiB | 7,151 ms | 300.64 MiB |
-| Hyper | 9 | 2.07 / 13.75 µs | 30.07 MiB | 46.08 ms | 31.03 MiB | 8,139 ms | 173.44 MiB | 7,028 ms | 300.54 MiB |
-| Frontier | 10 | 0.85 / 2.64 µs | 30.07 MiB | 5,505 ms | 174.03 MiB | 5,697 ms | 301.25 MiB | 5,451 ms | 409.92 MiB |
-| Extreme | 11 | 1.18 / 2.95 µs | 30.27 MiB | 5,881 ms | 174.43 MiB | 5,469 ms | 301.54 MiB | 5,242 ms | 409.95 MiB |
-| Titan | 12 | 0.95 / 4.36 µs | 30.20 MiB | 6,380 ms | 174.45 MiB | 7,969 ms | 301.36 MiB | 7,505 ms | 428.21 MiB |
+| Micro | 6 | 1.52 / 4.39 µs | 30.45 MiB | 1.81 ms | 31.34 MiB | 6,597 ms | 176.40 MiB | 0.70 ms | 176.40 MiB |
+| Meso | 7 | 1.53 / 4.82 µs | 30.76 MiB | 1.16 ms | 31.59 MiB | 6,651 ms | 176.55 MiB | 0.60 ms | 176.55 MiB |
+| Macro | 8 | 1.47 / 6.77 µs | 30.54 MiB | 1.57 ms | 31.43 MiB | 6,550 ms | 177.00 MiB | 0.68 ms | 177.00 MiB |
+| Hyper | 9 | 1.53 / 10.26 µs | 30.40 MiB | 40.89 ms | 31.61 MiB | 6,468 ms | 176.74 MiB | 0.88 ms | 176.79 MiB |
+| Frontier | 10 | 1.45 / 5.12 µs | 30.47 MiB | 5,807 ms | 176.92 MiB | 0.60 ms | 177.03 MiB | 0.54 ms | 177.07 MiB |
+| Extreme | 11 | 1.56 / 4.34 µs | 30.58 MiB | 6,014 ms | 177.55 MiB | 4.16 ms | 177.66 MiB | 1.00 ms | 177.70 MiB |
+| Titan | 12 | 1.02 / 3.97 µs | 30.66 MiB | 6,355 ms | 177.36 MiB | 0.59 ms | 177.47 MiB | 0.58 ms | 177.52 MiB |
 
 **Explicit benefits and trade-offs per profile:**
 
 - **Micro** - 1 fast + 1 heavy worker, 32/8 queue depth, 1 graph / 32 buffers
-  per heavy worker. Lowest thread and cache allocation; the single heavy
-  worker serializes graph indexing and Tier-B LSP so heavy requests queue,
-  which keeps the measured warm graph footprint at ~173 MiB and the second
-  identical query at 0.89 ms. No watcher or precompute; first graph request
-  pays the ~7.5 s index cost and ~143 MiB.
-- **Meso** - 2 fast + 1 heavy worker, 64/16 queues, 2 graphs / 64 buffers.
-  Adds a second fast-control worker for concurrent control-plane RPCs while
-  keeping the single-heavy-worker ~173 MiB warm graph footprint and queued
-  heavy work; no watcher or precompute.
+  per heavy worker, 128 MiB kernel / 32 MiB UI workload budget. Lowest thread
+  and workload allocation; the single heavy worker serializes graph indexing
+  and Tier-B LSP so heavy requests queue. No watcher or precompute; the first
+  graph request pays the ~6.6 s cold index once (~145 MiB growth), then the
+  shared cache serves the second identical query in 0.70 ms at the same
+  176.4 MiB.
+- **Meso** - 2 fast + 1 heavy worker, 64/16 queues, 2 graphs / 64 buffers,
+  192 MiB kernel / 48 MiB UI budget. Adds a second fast-control worker for
+  concurrent control-plane RPCs while keeping one heavy worker and queued
+  heavy work; first query 6.65 s, second 0.60 ms, 176.55 MiB.
 - **Macro (default)** - 2 fast + 2 heavy workers, 256/32 queues, 8 graphs /
-  128 buffers. Exact legacy behavior and default parity. Two heavy workers
-  run heavy requests concurrently; each touched heavy worker caches its own
-  graph copy, which can double graph memory (~173 -> ~301 MiB observed after
-  the second worker served a query).
+  128 buffers, 256 MiB kernel / 96 MiB UI budget. Exact legacy behavior and
+  default parity. Cache/precompute changes apply live; the two heavy workers
+  share one workload-leased semantic graph instead of caching duplicate copies
+  (first query 6.55 s, second 0.68 ms on the other worker, RSS stays 177.0 MiB
+  rather than doubling).
 - **Hyper** - 2 fast + 3 heavy workers, 256/48 queues, 12 graphs / 256
-  buffers, auto-watch on open and eager parser/AST initialization. Costs
-  ~46 ms and slightly larger live state on workspace open; avoids explicit
+  buffers, 384 MiB kernel / 128 MiB UI budget, auto-watch on open and eager
+  parser/AST initialization. Costs ~41 ms on workspace open; avoids explicit
   watcher setup and first-use parser initialization, and adds a third heavy
-  worker for concurrent LSP/heavy work (measured 300.5 MiB once two heavy
-  workers had cached graphs).
+  worker for concurrent LSP/heavy work (first query 6.47 s, second 0.88 ms,
+  176.74-176.79 MiB).
 - **Frontier** - 3 fast + 3 heavy workers, 512/64 queues, 16 graphs / 512
-  buffers, synchronous graph pre-index on open and all verified grammars
-  preloaded. Moves the graph-index cost to workspace open (5.5 s, +143 MiB
-  -> 174 MiB before queries) and pre-warms one heavy worker plus the grammar
-  registry; three heavy workers scale graph memory with each worker that
-  serves a graph request (409.9 MiB observed after all three workers were
-  used).
+  buffers, 512 MiB kernel / 160 MiB UI budget, synchronous graph pre-index on
+  open and all verified grammars preloaded. Moves the graph-index cost to
+  workspace open (5.81 s, 176.92 MiB) and pre-warms the shared cache for all
+  three heavy workers; first query 0.60 ms, second 0.54 ms, 177.03-177.07 MiB.
 - **Extreme** - 3 fast + 4 heavy workers, 512/96 queues, 32 graphs / 1024
-  buffers, all precompute on. Adds a fourth heavy concurrency slot and doubles
-  graph/buffer retention for sustained heavy projects at the same warm-open
-  cost as Frontier (~5.9 s, 174.4 MiB); per-worker graph copies mean memory
-  scales with the number of heavy workers that touch the graph.
+  buffers, 768 MiB kernel / 224 MiB UI budget, all precompute on. Adds a
+  fourth heavy concurrency slot and doubles graph/buffer retention at the
+  same warm-open cost as Frontier (~6.01 s, 177.55 MiB); queries 4.16 ms then
+  1.00 ms, 177.7 MiB.
 - **Titan** - 4 fast + 4 heavy workers, 1024/128 queues, 64 graphs / 2048
-  buffers, all precompute on. Deepest queues and maximum worker/cache
-  retention for large workstations and extensive work; startup measured
-  12 threads, 30.2 MiB RSS, workspace open 6.38 s to 174.5 MiB, and 428.2 MiB
-  after three heavy workers cached graphs. Efficiency is not prioritized;
-  hard safety ceilings remain unchanged.
+  buffers, 1024 MiB kernel / 288 MiB UI budget, all precompute on. Deepest
+  queues and maximum worker/cache retention for large workstations and
+  extensive work; startup 12 threads / 30.66 MiB, workspace open 6.35 s to
+  177.36 MiB, queries 0.59 ms then 0.58 ms at 177.52 MiB. Efficiency is not
+  prioritized; hard safety ceilings remain unchanged.
 
-Interpretation notes: each heavy worker owns an independent parser, AST
-engine, semantic-graph cache and buffer cache, so a cold graph load on this
-workspace costs ~5.5-8.1 s and ~127-143 MiB per worker, and higher worker
-counts multiply possible steady memory. Lower profiles never disable
-features: they queue heavy work (including Tier-B LSP) behind fewer workers
-with smaller bounded queues. The inline `ping` fast path stays at
-microsecond-scale kernel time at every profile (0.85-2.48 µs p50 measured),
-independent of worker allocation or queued heavy work. `set_workspace_root`
-is the open measurement; `Effort` topology changes apply on the next daemon
-start, while cache/precompute changes apply live.
+Interpretation notes: the shared, workload-leased semantic-graph cache holds
+one `Arc<SemanticGraph>` per workspace generation, so all heavy workers reuse
+the first cold index (~6.5-6.7 s, ~145 MiB growth from the ~31 MiB baseline to
+~177 MiB) and subsequent queries stay sub-millisecond while RSS stays flat at
+~176-178 MiB across profiles. Lower profiles never disable features: they
+queue heavy work (including Tier-B LSP) behind fewer workers with smaller
+bounded queues and workload budgets. The inline `ping` fast path stays at
+microsecond-scale kernel time at every profile (1.02-1.56 µs p50 measured),
+independent of worker allocation, cache leases or queued heavy work.
+`set_workspace_root` is the open measurement; worker/queue topology changes
+apply on the next daemon start, while cache/precompute/budget changes apply
+live. UI memory (F6) is measured separately by the UI smoke harness: the
+lazy, workload-lease-gated panel architecture brought UI `VmRSS` from
+161.4 MiB to 135.3 MiB with the 160 MiB ceiling unchanged.
+
+### Workload interconnect, shared graph cache and UI allocation
+
+Memory-heavy work is admitted through a dedicated **Workload Interconnect**
+with a replicated general ledger (`workload_interconnect.rs`), separate from
+the inline `ping`/`validate_premise` fast path:
+
+- **Three independent replica processes.** `wright-kerneld` starts three
+  child processes (`--internal-workload-replica`), each with its own journal
+  directory (`replica-1..3/ledger.jsonl`). A commit requires **2-of-3
+  quorum**; records are BLAKE3 hash-chained (`wright-workload-ledger-v1`),
+  written `O_APPEND` with `fsync`. Losing quorum fails closed; a crashed or
+  tampered replica is quarantined at restart; pre-restart leases are closed
+  with explicit `release` records so budgets never leak.
+- **Per-domain budgets.** Kernel owners (`kernel:*`) use the kernel budget;
+  UI owners (`ui:*`) use the UI budget. Full budgets queue requests (within
+  `timeout_ms`) instead of disabling features.
+- **Shared semantic-graph cache.** Heavy workers share one workload-leased
+  `Arc<SemanticGraph>` per workspace generation (`graph_cache.rs`) instead
+  of each indexing/caching a private copy. Resident graphs are admitted at a
+  128 MiB accounting unit under the kernel budget; LRU eviction releases
+  leases, in-flight queries pin entries, and recorded inotify deltas refresh
+  unpinned graphs in place.
+- **UI lazy, lease-gated panels.** Hidden dock panels are hosts until first
+  use; materialising one acquires a `ui:panel` lease from the UI budget.
+  Idle hidden panels are LRU-evictable (unloaded and released); visible
+  panels are never evicted. Window backdrops acquire a `ui:backdrop` lease.
+  The measured full smoke run dropped from **161.4 MiB** to **135.3 MiB**
+  UI `VmRSS` at the unchanged 160 MiB F6 ceiling, with every functional gate
+  passing.
+- **RPC/CLI:** `workload_status` and `workload_ledger` (Tier 0),
+  `workload_allocate` and `workload_release` (Tier 2, audited, blocked by
+  the kill switch); `wright-kerneld workload status|ledger|allocate|release`.
+  `workload_status` reports replica health, ledger head/seq, chain validity,
+  domain budgets and graph-cache hit/miss/eviction/refresh counters.
+  Journals default to `$XDG_DATA_HOME/wright-sde/workload-ledger` (isolated
+  sockets use `<socket>.workload-ledger`; override with
+  `WRIGHT_SDE_WORKLOAD_LEDGER_DIR`). Full design:
+  [`docs/WORKLOAD-INTERCONNECT.md`](docs/WORKLOAD-INTERCONNECT.md).
 
 Where profiles are stored and changed:
 
@@ -577,7 +635,10 @@ Where profiles are stored and changed:
 - **Code intelligence panel** (Tier A): autocomplete, hover, peek, wave
   underlines and `Ctrl+.` quarantine quick-fix; **Tier B** is the LSP
   multiplexer (`lsp_mux.rs`), an air-gapped stdio bridge that spawns
-  installed language servers only for workspaces the user trusts.
+  installed language servers only for workspaces the user trusts. Tier B
+  covers completions, hover, go-to-definition and diagnostics when a request
+  sets `use_lsp=true`; results merge with deterministic Tier A output and
+  timeouts fall back cleanly without stalling Tier A.
 
 ### Workspace CRUD and version control
 
@@ -646,6 +707,29 @@ Where profiles are stored and changed:
   `synchronous=FULL`), opened defensively (triggers off, `trusted_schema`
   off, schema allowlist, dirfd checks).
 
+### Signed extensions
+
+The extension registry (`extensions.rs`, [`docs/EXTENSIONS.md`](docs/EXTENSIONS.md))
+discovers permission-declared, ML-DSA-65-signed extensions under
+`<workspace>/.wright/extensions/<id>/`:
+
+- **Manifest** schema `wright-extension-manifest-v1` pins the entry's BLAKE3
+  hash, declared permissions (`command`, `viewer`, `importer`, `exporter`)
+  and relative executable entry; symlinked or escaping entries are refused.
+- **Signing and trust:** `manifest.pem` + `manifest.sig` carry an ML-DSA-65
+  signature over the canonical manifest digest (domain
+  `wright-extension-manifest-v1`, signable with `wright-kerneld pq-sign`).
+  Unsigned, tampered or unparseable extensions are refused; execution also
+  requires the publisher fingerprint in the operator trust store
+  (`trusted_publishers` or `$WRIGHT_EXTENSION_TRUSTED_PUBLISHERS`).
+- **Runtime:** `extension_list` (Tier 0) reports status, fingerprint and
+  permissions without executing code; `extension_run` (Tier 2, audited,
+  kill-switch blocked) runs verified trusted entries in a new process group
+  with a cleared environment, bounded output and a timeout. CLI:
+  `wright-kerneld extension list|run`. A signed sample lives at
+  `integrations/extensions/com.mallard.hello-viewer/`; disabling or removing
+  an extension never touches workspace files.
+
 ### The OSS module family
 
 The `oss_*` modules are local, deterministic operators on the host and
@@ -670,7 +754,7 @@ tamper-evident receipt chain.
 
 ## `wright-kerneld` module map
 
-78 modules are declared in `lib.rs` (81 `.rs` files in `src/` including
+81 modules are declared in `lib.rs` (84 `.rs` files in `src/` including
 `lib.rs` and `main.rs`). Grouped by job:
 
 - **Governance & policy:** `mde_policy.rs` (compliance proofs; rule
@@ -696,11 +780,14 @@ tamper-evident receipt chain.
   epoch), `resource_lease.rs` (bare-metal hardware lease allocator with
   temporal deadlines), `oss_cognitive_scheduler.rs` (thermal- and
   pressure-adaptive scheduling decisions), `oss_kinematics.rs` (adaptive
-  kinematic primitives from live host pressure).
+  kinematic primitives from live host pressure), `workload_interconnect.rs`
+  (three independent ledger replicas, 2-of-3 quorum, per-domain budgets),
+  `graph_cache.rs` (workload-leased shared semantic-graph cache).
 - **Runtime core:** `effort.rs` (free Effort Profiles Micro through Titan:
   profile table, strict parsing, fail-closed persistence and the
   performance-only knob set; safety ceilings are structurally outside the
-  knob struct), `supervisor.rs` (process supervision, PTY job ring,
+  knob struct), `extensions.rs` (signed extension registry and confined
+  runner), `supervisor.rs` (process supervision, PTY job ring,
   shell-profile discovery), `surfaces.rs` (Ring 0 transactional surface
   registry and deterministic resource reaper), `shm_mux.rs` (bounded K=16
   SHM arena multiplexer), `shm_simd.rs` (SIMD frame helpers and MACs),
@@ -874,6 +961,8 @@ Global flags: `--socket <path>`, `--json`.
 | `premise check --path <file> --before <file> --after <file>` | Validate a patch against the premise rules |
 | `effort status` | Show the active Effort Profile, its knobs and the safety-ceiling invariant |
 | `effort set <profile>` | Set the operator Effort Profile (`micro`, `meso`, `macro`, `hyper`, `frontier`, `extreme`, `titan`) and persist it |
+| `workload status\|ledger\|allocate\|release` | Inspect the replicated workload ledger, allocate/release workload leases |
+| `extension list\|run` | List/verify signed workspace extensions or run a verified trusted extension |
 | `enroll-principal --actor <id> --role <role> --tier <0..3>` | Enroll a signed local actor principal (`--secret-out` or `--ack-print-secret`) |
 | `revoke-principal --principal-id <prn_...>` | Revoke a principal (through the daemon, or `--offline`) |
 | `compliance status --workspace <dir>` | Evaluate compliance controls and audit head (exit codes distinguish FAIL / NOT_CONFIGURED) |
@@ -899,6 +988,12 @@ Daemon flags (no subcommand): `--index-only`, `--reindex`, `--once`,
 | `WRIGHT_SDE_PREMISE_PATH` | kernel | Override the premise-rules path |
 | `WRIGHT_SDE_VAULT_PATH` | kernel | Override the credential vault path |
 | `WRIGHT_EFFORT_PROFILE_FILE` | kernel | Override the persisted Effort Profile file (default `$XDG_CONFIG_HOME/wright-sde/effort-profile`; isolated sockets use `<socket>.effort-profile`) |
+| `WRIGHT_SDE_WORKLOAD_LEDGER_DIR` | kernel | Override the workload-ledger replica directory (default `$XDG_DATA_HOME/wright-sde/workload-ledger`; isolated sockets use `<socket>.workload-ledger`) |
+| `WRIGHT_GRAMMAR_DIRS` | kernel | Colon-separated grammar search directories (prefixing runtime executable/CWD/XDG data dirs) |
+| `WRIGHT_SDE_REPO_ROOT`, `WRIGHT_REPO_ROOT` | kernel, UI smoke | Runtime checkout root for grammar/data discovery and the real-repo smoke gate (no operator home path is compiled in) |
+| `WRIGHT_WORKLOAD_REPLICA_BIN` | kernel tests | Override the `wright-kerneld` binary used for child replica integration tests |
+| `WRIGHT_EXTENSION_TRUSTED_PUBLISHERS` | kernel | Colon-separated trusted extension publisher fingerprints (adds to workspace/XDG trust files) |
+| `WRIGHT_OSS_SESSION_LAUNCHER`, `WRIGHT_OSS_ROOT`, `WRIGHT_OSS_ELF` | UI | Resolve the nested OSS session launcher, OSS checkout root and bare-metal kernel ELF |
 | `WRIGHT_SESSION_TOKEN` | CLI, clients | Session token for privileged RPCs |
 | `WRIGHT_ENABLE_AGENTS` | kernel | Enables the agent surface (the UI sets it for its own spawned test daemons) |
 | `WRIGHT_MANTA_BRIDGE` | kernel (CAD) | Override the Manta world-bridge script; default is `<workspace>/integrations/manta/wright_world.py` |
@@ -1313,9 +1408,11 @@ The server script changed since registration; re-run the autoconfig with
 explicit consent to re-pin its SHA-256.
 
 **The smoke test fails F6 (`wright-ui VmRSS >= 160 MiB`).**
-The harness prints the measured value and a full memory trace can be
-enabled with `WRIGHT_SMOKE_MEM_TRACE=1`; use `scripts/wright_mem_audit.py`
-for a steady-state UI+kernel breakdown.
+F6 now passes at ~135 MiB with lazy, workload-lease-gated panels and the
+shared graph cache. If a regression reappears, enable
+`WRIGHT_SMOKE_MEM_TRACE=1` for the per-phase memory trace and use
+`scripts/wright_mem_audit.py` for a steady-state UI+kernel breakdown;
+`workload_status` shows active UI/kernel leases and graph-cache counters.
 
 **`cargo build` fails on a missing system library.**
 Install the packages named in the error message (the build script reports
@@ -1393,7 +1490,9 @@ SECURITY.md              Security reporting and posture notes
 Company) - see [`LICENSE`](LICENSE) for the full terms (1,756 lines; 26
 articles and Schedules A-E; identifier `LicenseRef-HUPL-1.1-draft.1`). The
 author and adopter guide is in
-[`docs/HUPL-1.1-ADOPTION.md`](docs/HUPL-1.1-ADOPTION.md).
+[`docs/HUPL-1.1-ADOPTION.md`](docs/HUPL-1.1-ADOPTION.md) and the release
+[`NOTICE`](NOTICE) (licensing contact, governing-law note and third-party
+component boundary).
 
 HUPL 1.1 is source-available. Eligible users may run, study, copy, modify and
 redistribute the software under the included terms.

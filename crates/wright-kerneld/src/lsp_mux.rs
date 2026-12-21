@@ -23,7 +23,6 @@ use crate::semantic::{AstQueryEngine, SemanticGraph, SymbolDef, validate_premise
 use crate::synthesis::{QuarantinedPatch, synthesize_transform};
 use crate::{PremiseRule, validate_patch_with_rules};
 
-const LSP_DEFAULT_TIMEOUT_MS: u64 = 200;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionItem {
@@ -438,6 +437,138 @@ impl ManagedLspChild {
             }
         }
     }
+
+    fn request_position(
+        &mut self,
+        method: &str,
+        file_path: &Path,
+        content: &str,
+        one_based_line: u32,
+        one_based_col: u32,
+        timeout_ms: u64,
+    ) -> Result<String, String> {
+        let bounded = timeout_ms.clamp(25, 250);
+        self.ensure_initialized(bounded)?;
+        let raw_uri = format!("file://{}", file_path.to_string_lossy());
+        self.sync_document(&raw_uri, content)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let zero_line = one_based_line.saturating_sub(1);
+        let zero_char = one_based_col.saturating_sub(1);
+        let req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{{\"textDocument\":{{\"uri\":\"{}\"}},\"position\":{{\"line\":{zero_line},\"character\":{zero_char}}}}}}}",
+            json_escape(&raw_uri)
+        );
+        self.send_json_rpc(&req)?;
+        let deadline = Instant::now() + Duration::from_millis(bounded);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            if left == 0 {
+                self.timed_out_count += 1;
+                return Err(format!("LSP {method} timeout ({bounded} ms)"));
+            }
+            let msg = match self.read_message_bounded(left) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.timed_out_count += 1;
+                    self.last_error = Some(e.clone());
+                    return Err(e);
+                }
+            };
+            if parse_jsonrpc_id(&msg) == Some(id) {
+                self.requests_served += 1;
+                return Ok(msg);
+            }
+        }
+    }
+
+    fn query_hover(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        one_based_line: u32,
+        one_based_col: u32,
+        timeout_ms: u64,
+    ) -> Result<Option<HoverInfo>, String> {
+        let msg = self.request_position(
+            "textDocument/hover",
+            file_path,
+            content,
+            one_based_line,
+            one_based_col,
+            timeout_ms,
+        )?;
+        let (symbol, _) = extract_symbol_at_line_col(content, one_based_line, one_based_col);
+        let lang = detect_language(file_path, content.as_bytes());
+        Ok(parse_lsp_hover(
+            &msg,
+            &symbol,
+            file_path,
+            one_based_line,
+            &lang,
+            &self.binary_name,
+        ))
+    }
+
+    fn query_definition(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        one_based_line: u32,
+        one_based_col: u32,
+        timeout_ms: u64,
+    ) -> Result<Vec<DefinitionLocation>, String> {
+        let msg = self.request_position(
+            "textDocument/definition",
+            file_path,
+            content,
+            one_based_line,
+            one_based_col,
+            timeout_ms,
+        )?;
+        let (symbol, _) = extract_symbol_at_line_col(content, one_based_line, one_based_col);
+        Ok(parse_lsp_definition(
+            &msg,
+            &symbol,
+            file_path,
+            content,
+            &self.workspace_root,
+        ))
+    }
+
+    fn query_diagnostics(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        timeout_ms: u64,
+    ) -> Result<Vec<InlineDiagnostic>, String> {
+        let bounded = timeout_ms.clamp(25, 250);
+        self.ensure_initialized(bounded)?;
+        let raw_uri = format!("file://{}", file_path.to_string_lossy());
+        self.sync_document(&raw_uri, content)?;
+        let deadline = Instant::now() + Duration::from_millis(bounded);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            if left == 0 {
+                self.timed_out_count += 1;
+                return Err(format!("LSP diagnostics timeout ({bounded} ms)"));
+            }
+            let msg = match self.read_message_bounded(left) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.timed_out_count += 1;
+                    self.last_error = Some(e.clone());
+                    return Err(e);
+                }
+            };
+            if msg.contains("textDocument/publishDiagnostics")
+                && let Some(diags) = parse_lsp_diagnostics(&msg, &raw_uri, &self.binary_name)
+            {
+                self.requests_served += 1;
+                return Ok(diags);
+            }
+        }
+    }
 }
 
 impl Drop for ManagedLspChild {
@@ -567,18 +698,13 @@ impl LspMultiplexer {
         }
     }
 
-    /// Queries Tier B stdio LSP lazily when explicitly enabled, falling back cleanly
-    /// on missing binary or timeout (`<= 250 ms`) without stalling Tier A.
-    pub fn query_tier_b_completions(
+    /// Spawn or reuse the lazily-started stdio LSP worker for `lang`.
+    fn worker_for_query(
         &mut self,
         lang: &str,
         workspace_root: Option<&Path>,
         file_path: &Path,
-        content: &str,
-        line: u32,
-        col: u32,
-        timeout_ms: u64,
-    ) -> Vec<CompletionItem> {
+    ) -> Result<&mut ManagedLspChild, ()> {
         let key = match lang {
             "c" | "cpp" => "c_cpp",
             other => other,
@@ -591,27 +717,24 @@ impl LspMultiplexer {
         });
         let Some(bin_path) = bin_path_opt else {
             self.tier_b_fallbacks += 1;
-            return Vec::new();
+            return Err(());
         };
         if !bin_path.is_file() {
             self.tier_b_fallbacks += 1;
-            return Vec::new();
+            return Err(());
         }
-
-        self.tier_b_queries += 1;
         let ws = workspace_root
             .map(Path::to_path_buf)
             .or_else(|| file_path.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
-
-        // Enforce explicit workspace trust before spawning build-executing external LSP servers.
-        // Test-registered explicit binary overrides are exempt only when explicitly configured.
+        // Enforce explicit workspace trust before spawning build-executing
+        // external LSP servers. Test-registered explicit binary overrides are
+        // exempt only when explicitly configured.
         let has_override = self.overrides.contains_key(key);
         if !has_override && !self.is_workspace_trusted(&ws) {
             self.tier_b_fallbacks += 1;
-            return Vec::new();
+            return Err(());
         }
-
         if !self.active.contains_key(key) {
             let mut cmd = Command::new(&bin_path);
             cmd.current_dir(&ws)
@@ -661,7 +784,7 @@ impl LspMultiplexer {
             }
             let Ok(mut child) = cmd.spawn() else {
                 self.tier_b_fallbacks += 1;
-                return Vec::new();
+                return Err(());
             };
             let pgid = child.id() as i32;
             let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -671,7 +794,7 @@ impl LspMultiplexer {
                 }
                 let _ = child.wait();
                 self.tier_b_fallbacks += 1;
-                return Vec::new();
+                return Err(());
             };
             let bin_name = bin_path
                 .file_name()
@@ -698,18 +821,115 @@ impl LspMultiplexer {
                 },
             );
         }
+        self.tier_b_queries += 1;
+        self.active.get_mut(key).ok_or(())
+    }
 
-        let bounded_ms = timeout_ms.clamp(25, 250).min(LSP_DEFAULT_TIMEOUT_MS + 50);
-        if let Some(worker) = self.active.get_mut(key) {
-            match worker.query_completions(file_path, content, line, col, bounded_ms) {
-                Ok(items) => return items,
-                Err(_) => {
-                    self.tier_b_fallbacks += 1;
-                    return Vec::new();
-                }
+    /// Queries Tier B stdio LSP lazily when explicitly enabled, falling back cleanly
+    /// on missing binary, untrusted root or timeout (`<= 250 ms`) without stalling Tier A.
+    pub fn query_tier_b_completions(
+        &mut self,
+        lang: &str,
+        workspace_root: Option<&Path>,
+        file_path: &Path,
+        content: &str,
+        line: u32,
+        col: u32,
+        timeout_ms: u64,
+    ) -> Vec<CompletionItem> {
+        let outcome = {
+            let worker = match self.worker_for_query(lang, workspace_root, file_path) {
+                Ok(w) => w,
+                Err(()) => return Vec::new(),
+            };
+            worker.query_completions(file_path, content, line, col, timeout_ms)
+        };
+        match outcome {
+            Ok(items) => items,
+            Err(_) => {
+                self.tier_b_fallbacks += 1;
+                Vec::new()
             }
         }
-        Vec::new()
+    }
+
+    /// Tier B LSP hover. Returns `None` on missing server/trust/result or timeout.
+    pub fn query_tier_b_hover(
+        &mut self,
+        lang: &str,
+        workspace_root: Option<&Path>,
+        file_path: &Path,
+        content: &str,
+        line: u32,
+        col: u32,
+        timeout_ms: u64,
+    ) -> Option<HoverInfo> {
+        let outcome = {
+            let worker = match self.worker_for_query(lang, workspace_root, file_path) {
+                Ok(w) => w,
+                Err(()) => return None,
+            };
+            worker.query_hover(file_path, content, line, col, timeout_ms)
+        };
+        match outcome {
+            Ok(hover) => hover,
+            Err(_) => {
+                self.tier_b_fallbacks += 1;
+                None
+            }
+        }
+    }
+
+    /// Tier B LSP go-to-definition. Returns empty on missing server/trust/timeout.
+    pub fn query_tier_b_definition(
+        &mut self,
+        lang: &str,
+        workspace_root: Option<&Path>,
+        file_path: &Path,
+        content: &str,
+        line: u32,
+        col: u32,
+        timeout_ms: u64,
+    ) -> Vec<DefinitionLocation> {
+        let outcome = {
+            let worker = match self.worker_for_query(lang, workspace_root, file_path) {
+                Ok(w) => w,
+                Err(()) => return Vec::new(),
+            };
+            worker.query_definition(file_path, content, line, col, timeout_ms)
+        };
+        match outcome {
+            Ok(locs) => locs,
+            Err(_) => {
+                self.tier_b_fallbacks += 1;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Tier B LSP publishDiagnostics. Returns empty on missing server/trust/timeout.
+    pub fn query_tier_b_diagnostics(
+        &mut self,
+        lang: &str,
+        workspace_root: Option<&Path>,
+        file_path: &Path,
+        content: &str,
+        timeout_ms: u64,
+    ) -> Vec<InlineDiagnostic> {
+        let outcome = {
+            let worker = match self.worker_for_query(lang, workspace_root, file_path) {
+                Ok(w) => w,
+                Err(()) => return Vec::new(),
+            };
+            worker.query_diagnostics(file_path, content, timeout_ms)
+        };
+        match outcome {
+            Ok(diags) => diags,
+            Err(_) => {
+                self.tier_b_fallbacks += 1;
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -1415,6 +1635,410 @@ pub fn try_pop_lsp_frame(buf: &mut Vec<u8>) -> Result<Option<String>, String> {
     Ok(Some(body))
 }
 
+fn json_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                if let Ok(code) = u32::from_str_radix(&hex, 16)
+                    && let Some(decoded) = char::from_u32(code)
+                {
+                    out.push(decoded);
+                }
+            }
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
+}
+
+fn percent_decode_text(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn json_value_offset(json: &str, key: &str, from: usize) -> Option<usize> {
+    if from > json.len() {
+        return None;
+    }
+    let needle = format!("\"{key}\"");
+    let mut i = from;
+    while i <= json.len() {
+        let rel = json[i..].find(&needle)?;
+        let pos = i + rel;
+        let after = pos + needle.len();
+        let rest = &json[after..];
+        let trimmed = rest.trim_start();
+        let ws = rest.len() - trimmed.len();
+        if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let val_rest = after_colon.trim_start();
+            let ws2 = after_colon.len() - val_rest.len();
+            return Some(after + ws + 1 + ws2);
+        }
+        i = after;
+    }
+    None
+}
+
+fn json_string_at(json: &str, offset: usize) -> Option<(String, usize)> {
+    let bytes = json.as_bytes();
+    if bytes.get(offset).copied() != Some(b'"') {
+        return None;
+    }
+    let mut i = offset + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            return Some((json_unescape(&json[offset + 1..i]), i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn json_number_at(json: &str, offset: usize) -> Option<i64> {
+    let rest = &json[offset..];
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    if bytes.first().copied() == Some(b'-') {
+        i += 1;
+    }
+    let digits_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digits_start {
+        return None;
+    }
+    rest[..i].parse().ok()
+}
+
+fn json_string_or_number_at(json: &str, offset: usize) -> Option<String> {
+    if json.as_bytes().get(offset).copied() == Some(b'"') {
+        return json_string_at(json, offset).map(|(s, _)| s);
+    }
+    json_number_at(json, offset).map(|n| n.to_string())
+}
+
+fn json_extract_string(json: &str, key: &str) -> Option<String> {
+    let off = json_value_offset(json, key, 0)?;
+    json_string_at(json, off).map(|(s, _)| s)
+}
+
+fn json_array_object_slices(json: &str, array_start: usize) -> Vec<&str> {
+    let rest = &json[array_start..];
+    if !rest.starts_with('[') {
+        return Vec::new();
+    }
+    let bytes = rest.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut obj_start: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    obj_start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && let Some(start) = obj_start.take() {
+                    out.push(&rest[start..=i]);
+                }
+            }
+            b']' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_lsp_hover(
+    json_msg: &str,
+    symbol: &str,
+    file_path: &Path,
+    line: u32,
+    language: &str,
+    binary_name: &str,
+) -> Option<HoverInfo> {
+    let contents_off = json_value_offset(json_msg, "contents", 0)?;
+    let after = json_msg[contents_off..].trim_start();
+    let val_off = json_msg.len() - after.len();
+    let text = if after.starts_with('"') {
+        json_string_at(json_msg, val_off)?.0
+    } else if after.starts_with('[') {
+        let mut parts = Vec::new();
+        let mut search = val_off;
+        while parts.len() < 8 && search < val_off + 4096 && search < json_msg.len() {
+            let Some(rel) = json_msg[search..].find('"') else {
+                break;
+            };
+            let abs = search + rel;
+            let Some((val, next)) = json_string_at(json_msg, abs) else {
+                break;
+            };
+            let tail = json_msg[next..].trim_start();
+            if tail.starts_with(':') {
+                search = next;
+                continue;
+            }
+            if !val.trim().is_empty() {
+                parts.push(val);
+            }
+            search = next;
+        }
+        parts.join("\n")
+    } else if after.starts_with('{') {
+        let window_end = (val_off + 4096).min(json_msg.len());
+        let slice = &json_msg[val_off..window_end];
+        json_value_offset(slice, "value", 0)
+            .and_then(|o| json_string_at(slice, o).map(|(s, _)| s))
+            .unwrap_or_default()
+    } else {
+        return None;
+    };
+    let text = text.trim();
+    if text.is_empty() || text == "null" {
+        return None;
+    }
+    let mut signature: String = text.chars().take(800).collect();
+    if text.chars().count() > 800 {
+        signature.push_str("...");
+    }
+    Some(HoverInfo {
+        found: true,
+        symbol: symbol.to_string(),
+        kind: "LSP".into(),
+        signature,
+        file_path: file_path.to_string_lossy().into_owned(),
+        line,
+        language: language.to_string(),
+        ffi_note: format!("Tier-B LSP ({binary_name})"),
+        premise_note: String::new(),
+        source: "LSP".into(),
+    })
+}
+
+fn parse_lsp_definition(
+    json_msg: &str,
+    symbol: &str,
+    request_file: &Path,
+    content: &str,
+    workspace_root: &Path,
+) -> Vec<DefinitionLocation> {
+    let request_lang = detect_language(request_file, content.as_bytes());
+    let canon_root = fs::canonicalize(workspace_root).ok();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for key in ["targetUri", "uri"] {
+        let needle = format!("\"{key}\"");
+        let mut from = 0usize;
+        while let Some(rel) = json_msg[from..].find(&needle) {
+            let key_pos = from + rel;
+            let Some(val_off) = json_value_offset(json_msg, key, key_pos) else {
+                break;
+            };
+            let Some((raw_uri, after_uri)) = json_string_at(json_msg, val_off) else {
+                from = key_pos + needle.len();
+                continue;
+            };
+            from = after_uri;
+            let path_str = percent_decode_text(raw_uri.strip_prefix("file://").unwrap_or(&raw_uri));
+            if path_str.is_empty() {
+                continue;
+            }
+            let abs = PathBuf::from(&path_str);
+            let tail_end = (after_uri + 2048).min(json_msg.len());
+            let tail = &json_msg[after_uri..tail_end];
+            let line = json_value_offset(tail, "line", 0)
+                .and_then(|o| json_number_at(tail, o))
+                .unwrap_or(0)
+                .max(0) as u32
+                + 1;
+            let col = json_value_offset(tail, "character", 0)
+                .and_then(|o| json_number_at(tail, o))
+                .unwrap_or(0)
+                .max(0) as u32
+                + 1;
+            let display_path = match (canon_root.as_ref(), fs::canonicalize(&abs).ok()) {
+                (Some(root), Some(target)) => target
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| target.to_string_lossy().into_owned()),
+                _ => path_str.clone(),
+            };
+            if !seen.insert((display_path.clone(), line, col)) {
+                continue;
+            }
+            let bytes = fs::read(&abs).unwrap_or_default();
+            let target_lang = if bytes.is_empty() {
+                String::new()
+            } else {
+                detect_language(&abs, &bytes[..bytes.len().min(4096)])
+            };
+            let mut preview_lines = Vec::new();
+            if let Ok(text) = String::from_utf8(bytes) {
+                for (idx, l) in text
+                    .lines()
+                    .enumerate()
+                    .skip(line.saturating_sub(2) as usize)
+                    .take(3)
+                {
+                    preview_lines.push(format!("{}: {}", idx + 1, l.chars().take(160).collect::<String>()));
+                }
+            }
+            out.push(DefinitionLocation {
+                file_path: display_path,
+                line,
+                col,
+                symbol: symbol.to_string(),
+                language: target_lang.clone(),
+                node_kind: "lsp".into(),
+                is_ffi_cross: !target_lang.is_empty() && target_lang != request_lang,
+                preview_lines,
+            });
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_lsp_diagnostics(
+    json_msg: &str,
+    expected_uri: &str,
+    binary_name: &str,
+) -> Option<Vec<InlineDiagnostic>> {
+    let uri = json_extract_string(json_msg, "uri")?;
+    let uri_path = percent_decode_text(uri.strip_prefix("file://").unwrap_or(&uri));
+    let expected_path =
+        percent_decode_text(expected_uri.strip_prefix("file://").unwrap_or(expected_uri));
+    if uri != expected_uri && uri_path != expected_path {
+        return None;
+    }
+    let arr_off = json_value_offset(json_msg, "diagnostics", 0)?;
+    let trimmed = json_msg[arr_off..].trim_start();
+    if !trimmed.starts_with('[') {
+        return Some(Vec::new());
+    }
+    let array_start = json_msg.len() - trimmed.len();
+    let mut out = Vec::new();
+    for obj in json_array_object_slices(json_msg, array_start) {
+        if out.len() >= 100 {
+            break;
+        }
+        let start_off = json_value_offset(obj, "start", 0).unwrap_or(0);
+        let start_slice = &obj[start_off..];
+        let line = json_value_offset(start_slice, "line", 0)
+            .and_then(|o| json_number_at(start_slice, o))
+            .unwrap_or(0)
+            .max(0) as u32
+            + 1;
+        let col = json_value_offset(start_slice, "character", 0)
+            .and_then(|o| json_number_at(start_slice, o))
+            .unwrap_or(0)
+            .max(0) as u32
+            + 1;
+        let end_off = json_value_offset(obj, "end", 0).unwrap_or(0);
+        let end_slice = &obj[end_off..];
+        let end_col = json_value_offset(end_slice, "character", 0)
+            .and_then(|o| json_number_at(end_slice, o))
+            .unwrap_or(0)
+            .max(0) as u32
+            + 1;
+        let severity = json_value_offset(obj, "severity", 0)
+            .and_then(|o| json_number_at(obj, o))
+            .unwrap_or(1);
+        let severity_s = match severity {
+            1 => "ERROR",
+            2 => "WARNING",
+            3 => "INFO",
+            _ => "HINT",
+        };
+        let code = json_value_offset(obj, "code", 0)
+            .and_then(|o| json_string_or_number_at(obj, o))
+            .unwrap_or_default();
+        let source =
+            json_extract_string(obj, "source").unwrap_or_else(|| format!("LSP ({binary_name})"));
+        let message: String = json_extract_string(obj, "message")
+            .unwrap_or_default()
+            .chars()
+            .take(400)
+            .collect();
+        if message.is_empty() && code.is_empty() {
+            continue;
+        }
+        out.push(InlineDiagnostic {
+            line,
+            col_start: col,
+            col_end: end_col.max(col),
+            severity: severity_s.into(),
+            code,
+            message,
+            source,
+        });
+    }
+    Some(out)
+}
+
 fn parse_lsp_completion_labels(json_msg: &str, binary_name: &str) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     let mut seen = BTreeSet::new();
@@ -1615,9 +2239,32 @@ while True:
         break
     meth = m.get('method')
     if meth == 'initialize':
-        send_msg({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'completionProvider': {}}}})
+        send_msg({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'completionProvider': {}, 'hoverProvider': True, 'definitionProvider': True}}})
+    elif meth in ('textDocument/didOpen', 'textDocument/didChange'):
+        td = m.get('params', {}).get('textDocument', {})
+        uri = td.get('uri', '')
+        send_msg({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {
+            'uri': uri,
+            'diagnostics': [{
+                'range': {'start': {'line': 1, 'character': 2}, 'end': {'line': 1, 'character': 9}},
+                'severity': 2,
+                'code': 'lsp_diag_code',
+                'source': 'mock-lsp',
+                'message': 'mock Tier-B diagnostic',
+            }],
+        }})
     elif meth == 'textDocument/completion':
         send_msg({'jsonrpc': '2.0', 'id': m['id'], 'result': [{'label': 'lsp_tier_b_symbol'}]})
+    elif meth == 'textDocument/hover':
+        send_msg({'jsonrpc': '2.0', 'id': m['id'], 'result': {
+            'contents': {'kind': 'markdown', 'value': '```rust\npub fn compute_kernel(n: i32) -> i32\n```\nLSP tier B hover doc'},
+        }})
+    elif meth == 'textDocument/definition':
+        uri = m.get('params', {}).get('textDocument', {}).get('uri', '')
+        send_msg({'jsonrpc': '2.0', 'id': m['id'], 'result': [{
+            'uri': uri,
+            'range': {'start': {'line': 0, 'character': 3}, 'end': {'line': 0, 'character': 17}},
+        }]})
 "#,
         )
         .expect("write mock lsp");
@@ -1628,6 +2275,32 @@ while True:
             lsp_items.iter().any(|i| i.label == "lsp_tier_b_symbol" && i.source == "LSP"),
             "expected mock LSP completion item, got: {lsp_items:?}; status={:?}",
             mux2.status_report()
+        );
+        let lsp_hover = mux2
+            .query_tier_b_hover("rust", Some(&sb.root), &lib_rs, baseline_rs, 3, 25, 250)
+            .expect("Tier-B hover result");
+        assert!(lsp_hover.found, "expected LSP hover found");
+        assert_eq!(lsp_hover.source, "LSP");
+        assert_eq!(lsp_hover.symbol, "compute_kernel");
+        assert!(
+            lsp_hover.signature.contains("LSP tier B hover doc"),
+            "hover signature missing mock content: {:?}",
+            lsp_hover
+        );
+        let lsp_defs = mux2.query_tier_b_definition("rust", Some(&sb.root), &lib_rs, baseline_rs, 3, 25, 250);
+        assert!(!lsp_defs.is_empty(), "expected Tier-B definition location");
+        assert_eq!(lsp_defs[0].line, 1);
+        assert_eq!(lsp_defs[0].col, 4);
+        assert_eq!(lsp_defs[0].node_kind, "lsp");
+        assert_eq!(lsp_defs[0].symbol, "compute_kernel");
+        let lsp_diags = mux2.query_tier_b_diagnostics("rust", Some(&sb.root), &lib_rs, baseline_rs, 250);
+        assert!(
+            lsp_diags.iter().any(|d| d.code == "lsp_diag_code"
+                && d.severity == "WARNING"
+                && d.line == 2
+                && d.col_start == 3
+                && d.message.contains("mock Tier-B diagnostic")),
+            "expected Tier-B diagnostics, got: {lsp_diags:?}"
         );
         let pids2 = mux2.active_pids();
         drop(mux2);

@@ -1,6 +1,7 @@
 use memmap2::Mmap;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::env;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;
 use std::fs::{self, File};
@@ -166,6 +167,103 @@ pub const MAX_BUFFER_READ_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SEMANTIC_READ_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_EDITOR_DISPLAY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_BOUNDED_OPEN_BYTES: usize = 64 * 1024 * 1024;
+
+fn push_unique_dir(out: &mut Vec<PathBuf>, dir: PathBuf) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    if !out.iter().any(|existing| existing == &dir) {
+        out.push(dir);
+    }
+}
+
+/// Runtime-resolved grammar search directories (no operator home path is
+/// compiled into the binary).
+///
+/// Order: explicit `WRIGHT_GRAMMAR_DIRS` (colon-separated), then
+/// `$WRIGHT_SDE_DATA_DIR/grammars`, directories relative to the running
+/// executable (`data/grammars`, `../data/grammars`, `../share/wright-sde/grammars`),
+/// `$PWD/data/grammars`, `$XDG_DATA_HOME/wright-sde/grammars`,
+/// `~/.local/share/wright-sde/grammars`, and finally system directories
+/// (Python site-packages under `/usr/lib/python*/site-packages` and `/usr/lib`).
+/// Integrity verification (`SHA256SUMS` manifest or root-owned system `.so`)
+/// is still enforced per grammar by `verify_grammar_so_integrity`.
+pub fn grammar_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(raw) = env::var("WRIGHT_GRAMMAR_DIRS") {
+        for part in raw.split(':').filter(|s| !s.trim().is_empty()) {
+            push_unique_dir(&mut dirs, PathBuf::from(part.trim()));
+        }
+    }
+    if let Ok(data) = env::var("WRIGHT_SDE_DATA_DIR")
+        && !data.trim().is_empty()
+    {
+        push_unique_dir(&mut dirs, PathBuf::from(data.trim()).join("grammars"));
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        push_unique_dir(&mut dirs, bin_dir.join("data/grammars"));
+        if let Some(prefix_dir) = bin_dir.parent() {
+            push_unique_dir(&mut dirs, prefix_dir.join("data/grammars"));
+            push_unique_dir(
+                &mut dirs,
+                prefix_dir.join("share/wright-sde/grammars"),
+            );
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        push_unique_dir(&mut dirs, cwd.join("data/grammars"));
+        let mut anc: Option<&Path> = Some(cwd.as_path());
+        for _ in 0..8 {
+            let Some(dir) = anc else { break };
+            let candidate = dir.join("data/grammars");
+            if candidate.is_dir() {
+                push_unique_dir(&mut dirs, candidate);
+            }
+            anc = dir.parent();
+        }
+    }
+    if let Ok(repo) = env::var("WRIGHT_SDE_REPO_ROOT")
+        && !repo.trim().is_empty()
+    {
+        push_unique_dir(&mut dirs, PathBuf::from(repo.trim()).join("data/grammars"));
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        push_unique_dir(&mut dirs, PathBuf::from(xdg.trim()).join("wright-sde/grammars"));
+    }
+    if let Ok(home) = env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        push_unique_dir(
+            &mut dirs,
+            PathBuf::from(home.trim()).join(".local/share/wright-sde/grammars"),
+        );
+    }
+    if let Ok(lib) = fs::read_dir("/usr/lib") {
+        let mut python_site_dirs = Vec::new();
+        for entry in lib.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("python") {
+                let site = entry.path().join("site-packages");
+                if site.is_dir() {
+                    python_site_dirs.push(site);
+                }
+            }
+        }
+        python_site_dirs.sort();
+        for site in python_site_dirs {
+            push_unique_dir(&mut dirs, site);
+        }
+    }
+    push_unique_dir(&mut dirs, PathBuf::from("/usr/lib"));
+    dirs
+}
 
 /// Reads `path` into an owned heap buffer via `io_uring`, immune to `SIGBUS` truncation.
 #[derive(Clone, Debug)]
@@ -816,13 +914,9 @@ pub fn verify_grammar_so_integrity(path: &Path) -> bool {
 impl GrammarRegistry {
     pub fn discover() -> Self {
         let mut discovered = HashMap::new();
-        // Only scan pinned repo grammar directory (verified via SHA256SUMS) and root-owned system `/usr/lib`.
+        // Runtime-resolved dirs: explicit env, executable/CWD/XDG data, root-owned system `/usr/lib`.
         // Untrusted `$HOME/.cache` and `$HOME/.local/lib` paths are intentionally excluded.
-        let dirs: Vec<PathBuf> = vec![
-            PathBuf::from("/home/kira0/wright-sde/data/grammars"),
-            PathBuf::from("/usr/lib/python3.14/site-packages"),
-            PathBuf::from("/usr/lib"),
-        ];
+        let dirs = grammar_search_dirs();
 
         for dir in dirs {
             Self::scan_dir_into(&dir, &mut discovered);
