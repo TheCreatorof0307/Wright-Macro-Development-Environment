@@ -1,123 +1,193 @@
-WRIGHT HUMAN-USE LICENSE (WHUL) — Version 1.0
+HUMAN-USE PUBLIC LICENSE (HUPL) — Version 1.0
+
+A general-purpose source license for human use, with preventive
+AI-training restrictions, anti-monopoly measures, and a total, irrevocable
+ban and disinheritance of rights for monopoly AI companies and the
+individuals connected with them.
+
+Created by Marius Chua (Mallard Company). Any project may adopt this
+license by copying this text, replacing the copyright notice, and
+optionally extending Schedule A.
 
 Copyright (c) 2026 Marius Chua (Mallard Company). All rights reserved.
 
-Wright MDE is released under this custom, source-available Human-Use
-License. It is written to keep the Software in the hands of human users and
-to keep it out of AI training pipelines and AI-monopoly companies. By
-copying, using, modifying or distributing the Software You accept these
-terms. If You do not accept them, do not use the Software.
+PREAMBLE
+
+The purpose of this license is twofold. First, to keep the Software freely
+available to human users: individuals and organisations using it
+responsibly for software development, research, education and business.
+Second, to deny the Software to concentrated AI and technology monopolies
+and to the persons connected with them, so that the Software is never used
+as raw material for training, evaluating or improving large AI systems,
+and never captured by the companies whose market power this license
+distrusts. By copying, using, modifying or distributing the Software, You
+accept this license. If You do not accept it, do not use the Software.
 
 1. DEFINITIONS
 
-"Software" means the Wright MDE repository and all associated source code,
-object code, documentation, data, assets and other materials.
+"Software" means the source code, object code, documentation and associated
+files distributed under this license.
 
-"Copyright Holder" means Marius Chua.
+"Copyright Holder" means the copyright owner named in the copyright notice
+of the project using this license.
 
 "Human User" means a natural person who personally uses, reviews or
 operates the Software, or an organisation acting through its natural
-personnel, where the Software is used for Human Use.
+personnel, in each case for Human Use and provided that no Prohibited
+Entity or Prohibited Person is involved in the use.
 
-"Human Use" means use of the Software by a Human User for writing,
-reviewing, testing, learning, teaching or operating software, research or
-internal business operations, provided the Software is not used for any
-AI Use.
-
-"AI Use" means using the Software, or any source code, binary,
-documentation, output, example, comment, prompt or derivative work of it,
-directly or indirectly, to train, pre-train, fine-tune, instruct-tune,
-reinforce, align, distil, evaluate, benchmark, scrape, ingest, extract data
-from, generate synthetic data from, or otherwise develop, train or improve
-an AI System.
+"Human Use" means use of the Software by a Human User for software
+development, research, education, personal projects or internal business
+operations, excluding AI Use and excluding any use by, for or on behalf of a
+Prohibited Entity or Prohibited Person.
 
 "AI System" means any machine learning model, neural network, large
 language model, multimodal model, foundation model, generative model,
 agentic model or other automated system whose parameters or behaviour are
 derived from data.
 
-"Prohibited Entities" means the entities listed in Schedule A, together
-with each of their subsidiaries, parents, successors, assignees and any
-entity under common control with any of them, and any of their officers,
-employees, contractors or agents acting on their behalf.
+"AI Use" means using the Software, or any source code, binary,
+documentation, output, example, comment, prompt or derivative work of the
+Software, directly or indirectly, to train, pre-train, fine-tune,
+instruction-tune, reinforce, align, distil, evaluate, benchmark, scrape,
+ingest, extract data from, generate synthetic data from, or otherwise
+develop, train or improve an AI System.
+
+"Prohibited Entity" means any entity listed in Schedule A, together with
+its subsidiaries, parents, successors, assignees and any entity under
+common control with it, and any of their officers, employees, contractors
+or agents acting on their behalf. Schedule A is intended to prevent use by
+large AI and technology monopolies and similar concentrations of market
+power.
+
+"Prohibited Person" means any natural person who is connected, related or
+working with a Prohibited Entity, directly or indirectly, whether now or in
+the past, including without limitation:
+
+(a) any current or former officer, director, partner, owner, shareholder,
+employee, contractor, consultant, advisor, researcher or agent of a
+Prohibited Entity;
+
+(b) any immediate family member or member of the same household of a
+person described in paragraph (a) — including spouse, domestic partner,
+parent, child, sibling, grandparent, grandchild and in-law;
+
+(c) any person who is employed by, contracted to, consulting for, advising,
+funded by or otherwise financially supported by a Prohibited Entity;
+
+(d) any person who receives, accesses or uses the Software on behalf of, at
+the direction of, for the benefit of, or in concert with a Prohibited
+Entity or another Prohibited Person; and
+
+(e) any person acting as an intermediary, proxy, nominee or conduit for a
+Prohibited Entity or another Prohibited Person.
 
 2. GRANT OF RIGHTS
 
-Subject to this license, the Copyright Holder grants each Human User a
-worldwide, non-exclusive, royalty-free, non-transferable license to use,
-reproduce, modify, display, perform, distribute and prepare derivative
-works of the Software, solely for Human Use.
-
-A natural person may use AI-assisted development tools to operate the
-Software on their own behalf for Human Use, provided those tools do not
-retain, train on or otherwise perform AI Use with the Software.
+Permission is hereby granted, free of charge, to any Human User obtaining
+a copy of the Software, to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense and/or sell copies of the Software, and to
+permit Human Users to whom the Software is furnished to do so — subject to
+the following conditions and solely for Human Use. No right, license,
+interest or permission is granted under this license to any Prohibited
+Entity or Prohibited Person.
 
 3. CONDITIONS
 
-(a) You must include this license and the copyright notice in all copies
-and substantial portions of the Software and of any derivative work.
+(a) The above copyright notice and this permission notice must be included
+in all copies or substantial portions of the Software.
 
-(b) Any derivative work You distribute must be licensed under this
-license.
+(b) Derivative works that You distribute must be licensed under this
+license or a later version of it.
 
-(c) You may not remove, obscure or alter any copyright, license or
+(c) You must not use the Software for AI Use. A natural person may use
+AI-assisted development tools to operate the Software on their own behalf
+for Human Use, provided those tools do not retain, train on or otherwise
+perform AI Use with the Software.
+
+(d) Prohibited Entities and Prohibited Persons are subject to a total and
+complete ban: no Prohibited Entity or Prohibited Person may use, copy,
+download, install, modify, distribute, scrape or ingest the Software, in
+whole or in part, for any purpose whatsoever — commercial, internal,
+evaluation, research or personal.
+
+(e) You may not remove, obscure or alter any copyright, license or
 attribution notice in the Software.
 
-4. PROHIBITIONS
+(f) You may not facilitate, enable, conceal or assist any use of the
+Software by or for a Prohibited Entity or Prohibited Person, including by
+copying, forwarding, sharing, hosting, sublicensing or intermediating the
+Software on their behalf.
 
-(a) AI Use is strictly prohibited. No person or entity may use the
-Software for AI Use without the prior written permission of the Copyright
-Holder.
+4. TOTAL AND IRREVOCABLE BAN AND DISINHERITANCE OF RIGHTS
 
-(b) The Prohibited Entities are subject to a total and complete ban on the
-Software. No Prohibited Entity may use, copy, download, install, modify,
-distribute, scrape or ingest the Software, in whole or in part, for any
-purpose whatsoever — commercial, internal, evaluation, research or
-personal. No right or license under this license is granted to any
-Prohibited Entity; any such use is unauthorized.
+(a) Each Prohibited Entity and each Prohibited Person is completely banned
+from the Software in every way, shape, form, clause and situation. No
+license, permission, right, interest or benefit of any kind under this
+license or otherwise is granted to them, and every such right is
+disinherited, denied, revoked and extinguished from the outset.
 
-(c) You may not sell, sublicense, distribute or make the Software
-available to any Prohibited Entity or for any AI Use.
+(b) The ban is total, perpetual and irrevocable: it does not expire, it
+cannot be waived by any act or omission of the Copyright Holder, it is not
+waived by any failure to enforce it, and it survives any termination,
+assignment, transfer, sublicensing or re-licensing of the Software.
 
-5. TERMINATION
+(c) Any use by or on behalf of a Prohibited Entity or Prohibited Person is
+void ab initio, is not licensed, is unauthorized and constitutes a breach
+of this license. No Prohibited Entity or Prohibited Person may claim any
+right, license, estoppel, waiver, laches or implied permission under or in
+connection with this license.
+
+(d) An individual remains a Prohibited Person for as long as they meet any
+of the definitions in Section 1, and the ban on that person continues
+forever with respect to any point in time at which they meet that
+definition. No change of role, employer, title or affiliation cures a use
+that occurred while the person was a Prohibited Person.
+
+(e) Any attempt to circumvent this Section 4 by using an intermediary,
+proxy, nominee, affiliated entity, contractor, family member or automated
+system is itself void and is a breach of this license by the person or
+entity attempting it.
+
+5. TERMINATION AND ENFORCEMENT
 
 Any use of the Software in breach of this license automatically terminates
 Your rights under it. On termination You must stop all use of the Software
-and delete or destroy all copies in Your possession or control. Sections 4,
-6, 7 and 8 survive termination.
+and delete or destroy all copies in Your possession or control. Sections
+3(c), 3(d), 3(f), 4, 6, 7 and 8 survive termination. The Copyright Holder
+may seek all remedies available in law or equity, including preliminary
+and permanent injunctive relief, for any breach of this license, without
+the necessity of posting a bond.
 
 6. NO TRADEMARK RIGHTS
 
 This license grants no right to use the name, logo or trademarks of the
-Copyright Holder, Mallard Company or the Wright MDE project except as
-needed for attribution.
+Copyright Holder or the project except as needed for attribution.
 
-7. DISCLAIMER OF WARRANTY
+7. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. THE
-COPYRIGHT HOLDER DOES NOT WARRANT THAT THE SOFTWARE WILL BE ERROR-FREE OR
-SUITABLE FOR ANY PURPOSE.
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
-8. LIMITATION OF LIABILITY
-
-IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR
-OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
-ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE, INCLUDING WITHOUT LIMITATION LOST PROFITS,
-LOST DATA OR BUSINESS INTERRUPTION.
-
-9. RESERVATION OF RIGHTS AND SEVERABILITY
+8. RESERVATION OF RIGHTS AND SEVERABILITY
 
 All rights not expressly granted are reserved by the Copyright Holder. If
-any provision of this license is held unenforceable, the remaining
-provisions stay in full force.
+any provision of this license (including any part of Section 4 or Schedule
+A) is held unenforceable in any jurisdiction, that provision shall be
+limited or severed to the minimum extent necessary, and the remaining
+provisions shall remain in full force and effect in that and every other
+jurisdiction.
 
 This is a custom source-available license, not an OSI-approved open source
-license: it restricts AI use and bans certain entities entirely. It is not
-legal advice; consult qualified counsel for your jurisdiction before relying
-on it for commercial enforcement.
+license: it restricts AI Use and imposes a permanent ban on certain
+entities and persons. It is not legal advice; consult qualified counsel
+for your jurisdiction before relying on it for commercial enforcement.
 
 ---
 
@@ -128,7 +198,20 @@ SCHEDULE A — PROHIBITED ENTITIES (TOTAL AND COMPLETE BAN)
 - Anthropic PBC and affiliates
 - NVIDIA Corporation and affiliates
 
-For the avoidance of doubt, the ban applies to each Prohibited Entity together
-with its subsidiaries, parents, successors, and any entity under common
-control with it, and to any of their officers, employees, contractors or
-agents acting on their behalf.
+For the avoidance of doubt, the ban in Section 4 applies to each Prohibited
+Entity together with its subsidiaries, parents, successors, and any entity
+under common control with it, and to any of their officers, employees,
+contractors, consultants, agents and any other Prohibited Persons as
+defined in Section 1.
+
+---
+
+HOW TO ADOPT THIS LICENSE
+
+1. Copy this text into your project's LICENSE file and replace the
+   copyright line with your own.
+2. Keep the terms unchanged (except for your copyright line and any
+   additions you make to Schedule A) so the license stays a consistent,
+   recognisable standard.
+3. Shipping a copy of this license with the Software satisfies the notice
+   requirement; there is no registration step.

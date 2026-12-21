@@ -4,7 +4,7 @@
   <img src="assets/mallard-company-cover.png" alt="Mallard Company" width="100%">
 </p>
 
-<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Wright Human-Use License 1.0</p>
+<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Human-Use Public License (HUPL) 1.0</p>
 
 Wright MDE is a local-first development and operations environment built
 from three cooperating parts:
@@ -1191,19 +1191,28 @@ SECURITY.md              Security reporting and posture notes
 
 ## License
 
-**Wright Human-Use License (WHUL) v1.0** - a custom, source-available
-license by Marius Chua (Mallard Company). See [`LICENSE`](LICENSE) for the
-full terms.
+**Human-Use Public License (HUPL) v1.0** - a general-purpose, reusable
+source license format by Marius Chua (Mallard Company). See [`LICENSE`](LICENSE)
+for the full terms, and the "How to adopt" note for using it in other
+projects.
 
-- **Free for human use:** read, run, modify and share the Software for
-  human software work, research, teaching and internal business operations -
-  with attribution and the same license on any derivative work.
-- **No AI use:** the Software may not be used to train, pre-train, fine-tune,
-  align, distil, evaluate, benchmark, scrape or generate datasets for AI
-  systems without prior written permission.
-- **Total ban:** OpenAI (and affiliates), Google/Alphabet/Google AI/DeepMind,
-  Anthropic, and NVIDIA (with subsidiaries, successors and common-control
-  entities) may not use the Software for any purpose whatsoever.
+- **Like MIT for human users:** use, copy, modify, merge, publish,
+  distribute, sublicense and sell copies for software development,
+  research, education, personal and internal business use, with notice
+  retention and the same license on derivatives.
+- **No AI Use:** the Software (and its outputs/derivatives) may not be used
+  to train, pre-train, fine-tune, align, distil, evaluate, benchmark,
+  scrape or ingest data into AI systems without prior written permission.
+- **Total, irrevocable ban and disinheritance of rights:** the Prohibited
+  Entities in Schedule A (OpenAI, Google/Alphabet/Google AI/DeepMind,
+  Anthropic, NVIDIA, with affiliates, subsidiaries, successors and
+  common-control entities) **and Prohibited Persons** - anyone connected,
+  related or working with them (officers, employees, contractors,
+  consultants, advisors, family/household members, intermediaries,
+  nominees) - are completely banned and disinherited of any right to use
+  the Software in any way, shape, form, clause or situation. The ban is
+  perpetual, non-waivable and survives termination, assignment and
+  re-licensing.
 - **Not OSI open source:** these restrictions make it a source-available
   license, not an OSI-approved open-source license.
 - **Not legal advice:** have qualified counsel review the terms for your
