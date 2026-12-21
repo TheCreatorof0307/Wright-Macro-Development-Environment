@@ -1,21 +1,120 @@
-MIT License
+WRIGHT MDE HUMAN-USE LICENSE (HUL) v1.0
 
 Copyright (c) 2026 Marius Chua
+All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+This license governs use of the Wright MDE repository and all associated
+source code, object code, documentation, data files and other materials
+(the "Software"). By copying, using, modifying or distributing the
+Software, You accept this license. If You do not accept it, do not use the
+Software.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. DEFINITIONS
+
+"Copyright Holder" means Marius Chua.
+
+"Human Use" means use of the Software by or on behalf of a natural person
+for the purpose of writing, reviewing, testing or operating software,
+research, education or internal business operations, where the Software is
+not used to develop, train, fine-tune, evaluate or improve an AI System.
+
+"AI System" means any machine learning model, neural network, large
+language model, multimodal model, foundation model, generative model,
+agentic model or other automated system whose parameters or behaviour are
+derived from data, including any model trained, fine-tuned, distilled or
+evaluated on the Software or its outputs.
+
+"Training Use" means using the Software, or any source code, binary,
+documentation, output, example, comment, prompt or derivative work of the
+Software, directly or indirectly, to: train, pre-train, fine-tune,
+instruction-tune, reinforce, distill, evaluate, benchmark, scrape, ingest,
+extract data from, generate synthetic data from, or otherwise develop or
+improve an AI System.
+
+"Named AI Entities" means OpenAI (including OpenAI L.L.C., OpenAI OpCo
+L.L.C. and their affiliates), Google LLC and Alphabet Inc. (including
+Google AI, Google DeepMind and their affiliates), and Anthropic PBC and
+its affiliates, together with any successor or entity under common control
+with any of them.
+
+2. GRANT OF RIGHTS
+
+Subject to the terms of this license, the Copyright Holder grants You a
+worldwide, non-exclusive, royalty-free, non-transferable license to use,
+reproduce, modify, display and distribute the Software and derivative
+works, solely for Human Use.
+
+You may permit a natural person to use AI-assisted development tools to
+operate the Software on their behalf for Human Use, provided those tools
+do not retain, train on or otherwise perform Training Use on the Software.
+
+3. CONDITIONS
+
+You must include this license and its copyright notice in all copies and
+substantial portions of the Software and in all derivative works. You must
+cause any derivative work that You distribute to be licensed under the
+terms of this license.
+
+4. PROHIBITED USES
+
+(a) Training Use is strictly prohibited. You may not use the Software for
+any Training Use without the prior written permission of the Copyright
+Holder.
+
+(b) The Named AI Entities are expressly prohibited from any Training Use of
+the Software, and from copying, modifying, distributing, scraping or
+ingesting the Software for any purpose related to an AI System.
+
+(c) You may not remove, obscure or alter any copyright, license or
+attribution notice in the Software.
+
+5. TERMINATION
+
+Any use of the Software in breach of this license terminates Your rights
+under this license automatically. On termination You must stop all use of
+the Software and destroy or delete all copies in Your possession or
+control. Sections 4, 6, 7 and 8 survive termination.
+
+6. NO TRADEMARK RIGHTS
+
+This license grants no rights to use the name, logo or trademarks of the
+Copyright Holder or the Wright MDE project except as required for
+attribution.
+
+7. DISCLAIMER OF WARRANTY
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. THE
+COPYRIGHT HOLDER DOES NOT WARRANT THAT THE SOFTWARE WILL BE ERROR-FREE OR
+SUITABLE FOR ANY PARTICULAR PURPOSE.
+
+8. LIMITATION OF LIABILITY
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE. THIS INCLUDES, WITHOUT LIMITATION, LOST
+PROFITS, LOST DATA OR BUSINESS INTERRUPTION.
+
+9. RESERVATION OF RIGHTS
+
+All rights not expressly granted in this license are reserved by the
+Copyright Holder.
+
+10. SEVERABILITY
+
+If any provision of this license is held unenforceable, the remainder
+shall remain in full force and effect.
+
+This license is a source-available license, not an OSI-approved open source
+license, because it restricts use for AI training. It is not legal advice;
+consult qualified counsel for your jurisdiction.
+
+---
+
+SCHEDULE A - NAMED AI ENTITIES
+
+- OpenAI (OpenAI L.L.C., OpenAI OpCo L.L.C. and affiliates)
+- Google LLC and Alphabet Inc. (Google AI, Google DeepMind and affiliates)
+- Anthropic PBC and affiliates

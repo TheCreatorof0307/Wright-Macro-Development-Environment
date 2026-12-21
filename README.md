@@ -4,7 +4,7 @@
   <img src="assets/mallard-company-cover.png" alt="Mallard Company" width="100%">
 </p>
 
-<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · MIT</p>
+<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Human-Use License 1.0</p>
 
 Wright MDE is a local-first development and operations environment built
 from three cooperating parts:
@@ -1191,4 +1191,10 @@ SECURITY.md              Security reporting and posture notes
 
 ## License
 
-MIT - see `LICENSE`. Copyright (c) 2026 Marius Chua.
+Human-Use License 1.0 (HUL-1.0) - see [`LICENSE`](LICENSE). Copyright (c) 2026 Marius Chua.
+
+This is a source-available license, not an OSI-approved open source license: it
+grants broad rights for human use but prohibits using the Software for AI
+training, evaluation or dataset creation without the Copyright Holder's prior
+written permission, with explicit prohibitions on the named AI entities
+listed in Schedule A of `LICENSE`.

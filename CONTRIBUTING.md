@@ -58,5 +58,5 @@ Maintainers may close disrespectful threads without further discussion.
 
 ## License
 
-Contributions are made under the project’s MIT license (see `LICENSE`).
+Contributions are made under the project’s Human-Use License 1.0 (see `LICENSE`).
 By submitting a patch you agree it may be distributed under those terms.
