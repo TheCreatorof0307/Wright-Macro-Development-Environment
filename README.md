@@ -442,8 +442,10 @@ parser, AST engine, semantic-graph cache and buffer cache):
   optional/resource-heavy work, not fast-path RPC latency.
 - **Worker/queue topology is read at daemon startup.** Changing profile via
   Settings, the CLI or RPC applies cache, LSP-queue and precompute changes
-  live; a changed worker/queue layout reports `worker_topology_restart_required`
-  and takes effect on the next daemon start.
+  live; if a workspace is already open, the new profile's auto-watch, eager
+  parser/AST initialization, grammar preload and graph pre-index run
+  immediately for it. A changed worker/queue layout reports
+  `worker_topology_restart_required` and takes effect on the next daemon start.
 - **Tier-B LSP** still requires an explicit `use_lsp=true` request and a
   trusted workspace at every profile. It is never disabled by a profile.
 - **Auto-watch on open** attaches the inotify watcher to the active workspace

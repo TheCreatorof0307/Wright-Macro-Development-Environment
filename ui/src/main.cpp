@@ -7170,7 +7170,9 @@ bool WrightMainWindow::applyEffortProfile(const QString& profile, bool fromSetti
         showBanner(QStringLiteral("Effort profile requires a connected kernel."), true);
         return false;
     }
-    const auto st = client_.effortSetProfile(profile, 15000);
+    // A profile switch may pre-index the active workspace (Frontier+), so use
+    // the same 120 s allowance as the workspace-open RPC.
+    const auto st = client_.effortSetProfile(profile, 120000);
     if (!st.ok || st.profile.isEmpty()) {
         if (fromSettings) {
             effortSyncInProgress_ = true;

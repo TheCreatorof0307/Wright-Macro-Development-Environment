@@ -3790,7 +3790,21 @@ fn dispatch_rpc_inner(
                 );
             };
             match state.shared.set_effort_profile(profile) {
-                Ok(()) => effort_status_response(state.shared.as_ref(), true),
+                Ok(()) => {
+                    // Apply proactive work immediately for an already-open
+                    // workspace: autowatch, eager parser/AST init, grammar
+                    // preload and graph pre-index are automatic rather than
+                    // waiting for the next set_workspace_root call.
+                    let active_ws = lock_or_recover(
+                        &state.shared.active_workspace_root,
+                        &state.shared.lock_poison_recoveries,
+                    )
+                    .clone();
+                    if let Some(ws) = active_ws {
+                        state.warm_workspace_for_effort(&ws);
+                    }
+                    effort_status_response(state.shared.as_ref(), true)
+                }
                 Err(err) => {
                     let ns = t0.elapsed().as_nanos() as u64;
                     return (
