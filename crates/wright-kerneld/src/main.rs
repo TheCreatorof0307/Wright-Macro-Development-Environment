@@ -3339,39 +3339,54 @@ fn kill_switch_blocks_rpc(
     if !KILL_SWITCH_BLOCKED_METHODS.contains(&method) {
         return None;
     }
+    // Provisioning a fresh workspace must be able to create the sealed policy
+    // and sensor stores that this check reads. Without this exemption, the
+    // integrity check itself blocks the only RPC that can initialize them.
+    // Tampered stores are still rejected by provisioning, and the daemon-wide
+    // latched kill switches below still apply.
+    let fresh_provision = method == "workspace_provision"
+        && rpc_workspace_root(params, state).is_some_and(|ws| {
+            let canon = fs::canonicalize(&ws).unwrap_or(ws);
+            !canon.join(".wright-mde-policy.initialized").exists()
+                && !canon
+                    .join(".wright-sensor-killswitch.initialized")
+                    .exists()
+        });
     let mut workspace_block: Option<String> = None;
-    if let Some(ws) = rpc_workspace_root(params, state) {
-        match state.shared.mde_policy.sovereignty_status(&ws) {
-            Ok(st) => {
-                if st.kill_switch_active {
-                    state.shared.kill_switch_latch.store(true, Ordering::Release);
-                    workspace_block = Some(format!(
-                        "POLICY_BLOCKED: Sovereignty Kill-Switch ACTIVE ({}): {method} blocked",
-                        st.reason
+    if !fresh_provision {
+        if let Some(ws) = rpc_workspace_root(params, state) {
+            match state.shared.mde_policy.sovereignty_status(&ws) {
+                Ok(st) => {
+                    if st.kill_switch_active {
+                        state.shared.kill_switch_latch.store(true, Ordering::Release);
+                        workspace_block = Some(format!(
+                            "POLICY_BLOCKED: Sovereignty Kill-Switch ACTIVE ({}): {method} blocked",
+                            st.reason
+                        ));
+                    }
+                }
+                Err(e) => {
+                    // Policy integrity failures fail closed for every guarded method.
+                    return Some(format!(
+                        "POLICY_BLOCKED: sovereignty policy integrity failure ({e}): {method} blocked"
                     ));
                 }
             }
-            Err(e) => {
-                // Policy integrity failures fail closed for every guarded method.
-                return Some(format!(
-                    "POLICY_BLOCKED: sovereignty policy integrity failure ({e}): {method} blocked"
-                ));
+        }
+        // Sensor dropout / strict-hardware latch (in-process tracker and persisted root latch)
+        // carries full kill-switch halt semantics for guarded mutations.
+        let sensor_ws = rpc_workspace_root(params, state);
+        match state
+            .shared
+            .sensor_kill_switch_latch_detail(sensor_ws.as_deref())
+        {
+            Ok(Some(detail)) => {
+                workspace_block = Some(format!("POLICY_BLOCKED: {detail}: {method} blocked"));
             }
-        }
-    }
-    // Sensor dropout / strict-hardware latch (in-process tracker and persisted root latch)
-    // carries full kill-switch halt semantics for guarded mutations.
-    let sensor_ws = rpc_workspace_root(params, state);
-    match state
-        .shared
-        .sensor_kill_switch_latch_detail(sensor_ws.as_deref())
-    {
-        Ok(Some(detail)) => {
-            workspace_block = Some(format!("POLICY_BLOCKED: {detail}: {method} blocked"));
-        }
-        Ok(None) => {}
-        Err(detail) => {
-            workspace_block = Some(format!("POLICY_BLOCKED: {detail}: {method} blocked"));
+            Ok(None) => {}
+            Err(detail) => {
+                workspace_block = Some(format!("POLICY_BLOCKED: {detail}: {method} blocked"));
+            }
         }
     }
     if let Some(detail) = workspace_block {
@@ -21777,6 +21792,27 @@ mod tests {
             MsgValue::Map(m) => m,
             other => panic!("expected Map response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_workspace_provision_allowed_on_fresh_workspace_under_kill_switch_precheck() {
+        let sb = M22Sandbox::new("fresh_provision");
+        let mut worker = m22_make_worker(&sb);
+        let fresh = sb.root.join("fresh_workspace");
+        fs::create_dir_all(&fresh).expect("create fresh workspace");
+        let resp = m22_dispatch(
+            &mut worker,
+            vec![
+                ("method", MsgValue::Str("workspace_provision".into())),
+                (
+                    "workspace_root",
+                    MsgValue::Str(fresh.to_string_lossy().into_owned()),
+                ),
+            ],
+        );
+        assert_eq!(map_get(&resp, "ok"), Some(&MsgValue::Bool(true)), "{resp:?}");
+        assert!(fresh.join(".wright-mde-policy.initialized").exists());
+        worker.shared.supervisor.shutdown_all();
     }
 
     #[test]
