@@ -21,15 +21,16 @@ writes to the Konektika database and never touches SaaS.Dex.
 
 Tool allowlist (resolved strictly inside ``<root>/oss-session/``):
 
-===============  ============================
-tool name        oss-session script
-===============  ============================
-doctor           wright_oss_doctor.py
-manifest         wright_oss_manifest.py
-bench            wright_oss_bench.py
-verify-session   verify_oss_session.sh
-smoke-wayland    smoke_nested_wayland.sh
-===============  ============================
+=================  ============================
+tool name          oss-session script
+=================  ============================
+doctor             wright_oss_doctor.py
+manifest           wright_oss_manifest.py
+bench              wright_oss_bench.py
+konektika-harness  wright_konektika_harness.py
+verify-session     verify_oss_session.sh
+smoke-wayland      smoke_nested_wayland.sh
+=================  ============================
 """
 
 from __future__ import annotations
@@ -65,6 +66,7 @@ TOOL_ALLOWLIST = {
     "doctor": "wright_oss_doctor.py",
     "manifest": "wright_oss_manifest.py",
     "bench": "wright_oss_bench.py",
+    "konektika-harness": "wright_konektika_harness.py",
     "verify-session": "verify_oss_session.sh",
     "smoke-wayland": "smoke_nested_wayland.sh",
 }

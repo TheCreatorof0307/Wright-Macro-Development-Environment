@@ -56,12 +56,15 @@ def test_tool_allowlist_is_exact():
         "doctor",
         "manifest",
         "bench",
+        "konektika-harness",
         "verify-session",
         "smoke-wayland",
     }
 
 
-@pytest.mark.parametrize("name", ["doctor", "verify-session", "smoke-wayland"])
+@pytest.mark.parametrize(
+    "name", ["doctor", "konektika-harness", "verify-session", "smoke-wayland"]
+)
 def test_safe_tool_token_accepts_lowercase_hyphenated(name):
     assert cli._is_safe_tool_token(name)
 
