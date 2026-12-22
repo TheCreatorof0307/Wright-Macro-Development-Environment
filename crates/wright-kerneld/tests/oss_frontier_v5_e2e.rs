@@ -38,6 +38,7 @@ use wright_kerneld::maia_compiler::{
 };
 use wright_kerneld::oss_fleet::{
     OssFleetManager, OssTargetKind, WROS_CAP_UNPRIV_DEFAULT, WROS_FLAG_PQ_PREVERIFIED,
+    initialize_fleet_store,
 };
 use wright_kerneld::oss_wros_v2::pack_wros_v2_dev_signed_via_intake;
 use wright_kerneld::oss_live_fabric::{
@@ -256,6 +257,7 @@ fn test_frontier_e2e_maia_compile_simulate_and_baremetal_qemu_deploy() {
 
     // ---- 4. Tier-3 RBAC fleet registration of the real bare-metal ELF. ----
     let ws = TempWorkspace::new("maia-baremetal");
+    initialize_fleet_store(ws.path()).expect("provision OSS fleet store");
     let broker = RbacBroker::new();
     let t3_operator = broker
         .open_session("u17-operator", "HumanOperator", 3, "frontier-v5-e2e", false)
