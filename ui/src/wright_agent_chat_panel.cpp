@@ -635,12 +635,10 @@ void WrightAgentChatPanel::refreshProviders() {
         // First load: honor frontier settings defaults (local-first if asked,
         // otherwise the operator's configured default provider).
         auto& store = wright::settings::Store::instance();
-        QString preferred;
-        if (store.boolValue(QStringLiteral("engines.preferLocalInference"))) {
-            preferred = QStringLiteral("ollama-local");
-        }
-        if (preferred.isEmpty()) {
-            preferred = store.stringValue(QStringLiteral("agents.defaultProvider"));
+        QString preferred = store.stringValue(QStringLiteral("agents.defaultProvider"));
+        if (preferred.isEmpty() &&
+            store.boolValue(QStringLiteral("engines.preferLocalInference"))) {
+            preferred = QStringLiteral("konektika-sei");
         }
         if (!preferred.isEmpty()) {
             for (int i = 0; i < providers_.size(); ++i) {
@@ -667,7 +665,14 @@ void WrightAgentChatPanel::loadProviderIntoUi(int index) {
     // AI Engines settings override local preset endpoints (loopback-validated
     // at the settings layer; empty means keep the preset default).
     auto& store = wright::settings::Store::instance();
-    if (p.id == QLatin1String("ollama-local")) {
+    if (p.id == QLatin1String("konektika-sei")) {
+        modelCombo_->blockSignals(true);
+        if (modelCombo_->findText(QStringLiteral("konektika-sei")) < 0) {
+            modelCombo_->insertItem(0, QStringLiteral("konektika-sei"));
+        }
+        modelCombo_->setCurrentText(QStringLiteral("konektika-sei"));
+        modelCombo_->blockSignals(false);
+    } else if (p.id == QLatin1String("ollama-local")) {
         const QString configured = store.stringValue(QStringLiteral("engines.ollamaBaseUrl"));
         if (!configured.isEmpty()) {
             baseUrl = configured;
@@ -917,7 +922,10 @@ void WrightAgentChatPanel::updateEmptyState() {
                          .arg(provider)
                    : QStringLiteral("Using %1 with %2.").arg(provider, model);
     }
-    if (vaultStateKnown_ && !vaultUnlocked_ && !provider.isEmpty()) {
+    const bool needsAuth =
+        (index >= 0 && index < providers_.size()) &&
+        providers_[index].auth != QLatin1String("none");
+    if (needsAuth && vaultStateKnown_ && !vaultUnlocked_ && !provider.isEmpty()) {
         body += QStringLiteral(" Unlock the vault in Credentials before sending.");
     }
     emptyTitle_->setText(QStringLiteral("Start a conversation"));
@@ -1023,19 +1031,23 @@ void WrightAgentChatPanel::sendCurrentMessage() {
             return;
         }
     }
-    QString secret;
-    QString headerName;
-    QString error;
-    if (!resolveCredential(secret, headerName, error)) {
-        appendSystemNotice(QStringLiteral("Credential unavailable: %1").arg(error), true);
-        setStatus(QStringLiteral("No credential"), true);
-        return;
-    }
-
     const int index = providerCombo_->currentIndex();
     const QString dialect =
         (index >= 0 && index < providers_.size()) ? providers_[index].dialect
                                                  : QStringLiteral("openai");
+    const QString auth =
+        (index >= 0 && index < providers_.size()) ? providers_[index].auth
+                                                 : QStringLiteral("bearer");
+    QString secret;
+    QString headerName;
+    QString error;
+    if (auth != QLatin1String("none")) {
+        if (!resolveCredential(secret, headerName, error)) {
+            appendSystemNotice(QStringLiteral("Credential unavailable: %1").arg(error), true);
+            setStatus(QStringLiteral("No credential"), true);
+            return;
+        }
+    }
     activeDialect_ = dialect;
 
     QJsonArray messages;
@@ -1054,6 +1066,13 @@ void WrightAgentChatPanel::sendCurrentMessage() {
                            {QStringLiteral("max_tokens"), 4096},
                            {QStringLiteral("messages"), messages},
                            {QStringLiteral("stream"), true}};
+    } else if (dialect == QLatin1String("native")) {
+        // Konektika SEI native loopback endpoint (:8767/api/chat/completions)
+        // returns a complete OpenAI-shaped JSON reply synchronously.
+        url = QUrl(baseUrl + QStringLiteral("/chat/completions"));
+        body = QJsonObject{{QStringLiteral("model"), model},
+                           {QStringLiteral("messages"), messages},
+                           {QStringLiteral("stream"), false}};
     } else {
         url = QUrl(baseUrl + QStringLiteral("/chat/completions"));
         body = QJsonObject{{QStringLiteral("model"), model},
@@ -1068,10 +1087,6 @@ void WrightAgentChatPanel::sendCurrentMessage() {
 
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    const int pIndex = providerCombo_->currentIndex();
-    const QString auth =
-        (pIndex >= 0 && pIndex < providers_.size()) ? providers_[pIndex].auth
-                                                   : QStringLiteral("bearer");
     if (auth == QLatin1String("bearer")) {
         request.setRawHeader("Authorization", QByteArray("Bearer ") + secret.toUtf8());
     } else if (auth == QLatin1String("anthropic_key")) {
@@ -1208,6 +1223,38 @@ void WrightAgentChatPanel::onStreamFinished() {
             handleSseBlock(block);
         }
     }
+    // Non-streaming JSON fallback (used by Konektika SEI native :8767/api/chat/completions
+    // and any OpenAI-compatible server that replies with a complete JSON document).
+    if (pendingAssistantText_.isEmpty() && httpStatus >= 200 && httpStatus < 400 &&
+        !streamBuffer_.trimmed().isEmpty()) {
+        const QJsonDocument doc = QJsonDocument::fromJson(streamBuffer_.trimmed());
+        if (doc.isObject()) {
+            const QJsonObject obj = doc.object();
+            QString content;
+            const QJsonArray choices = obj.value(QStringLiteral("choices")).toArray();
+            if (!choices.isEmpty()) {
+                const QJsonObject choice = choices.at(0).toObject();
+                content = choice.value(QStringLiteral("message"))
+                              .toObject()
+                              .value(QStringLiteral("content"))
+                              .toString();
+                if (content.isEmpty()) {
+                    content = choice.value(QStringLiteral("text")).toString();
+                }
+            }
+            if (content.isEmpty()) {
+                content = obj.value(QStringLiteral("response")).toString();
+            }
+            if (content.isEmpty()) {
+                content = obj.value(QStringLiteral("reply")).toString();
+            }
+            if (!content.isEmpty()) {
+                pendingAssistantText_ += content;
+                appendAssistantDelta(content);
+                streamDone_ = true;
+            }
+        }
+    }
     const QNetworkReply::NetworkError netError = reply->error();
     const QString netText = reply->errorString();
     reply->deleteLater();
@@ -1274,10 +1321,6 @@ void WrightAgentChatPanel::fetchModels() {
         appendSystemNotice(QStringLiteral("Set an endpoint first."), true);
         return;
     }
-    QString secret;
-    QString headerName;
-    QString error;
-    const bool haveCred = resolveCredential(secret, headerName, error);
     const int index = providerCombo_->currentIndex();
     const QString auth =
         (index >= 0 && index < providers_.size()) ? providers_[index].auth
@@ -1285,6 +1328,43 @@ void WrightAgentChatPanel::fetchModels() {
     const QString dialect =
         (index >= 0 && index < providers_.size()) ? providers_[index].dialect
                                                   : QStringLiteral("openai");
+    QString secret;
+    QString headerName;
+    QString error;
+    const bool haveCred = (auth == QLatin1String("none"))
+                              ? false
+                              : resolveCredential(secret, headerName, error);
+
+    if (dialect == QLatin1String("native") &&
+        currentProviderId() == QLatin1String("konektika-sei")) {
+        QNetworkRequest healthReq(QUrl(baseUrl + QStringLiteral("/health")));
+        setStatus(QStringLiteral("Probing Konektika SEI"), false, true);
+        modelsLoading_ = true;
+        modelsButton_->setEnabled(false);
+        QNetworkReply* reply = network()->get(healthReq);
+        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+            const int httpStatus =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            reply->deleteLater();
+            modelsLoading_ = false;
+            modelsButton_->setEnabled(!busy_);
+            modelCombo_->clear();
+            modelCombo_->addItem(QStringLiteral("konektika-sei"));
+            modelCombo_->setCurrentText(QStringLiteral("konektika-sei"));
+            const bool ok = httpStatus >= 200 && httpStatus < 400;
+            const QString summary =
+                ok ? QStringLiteral("Konektika SEI online (model: konektika-sei).")
+                   : QStringLiteral("Konektika SEI health check failed (HTTP %1).").arg(httpStatus);
+            if (busy_) {
+                emit statusMessage(summary, !ok);
+            } else {
+                appendSystemNotice(summary, !ok);
+                setStatus(ok ? QStringLiteral("Ready") : QStringLiteral("Offline"), !ok);
+                emit statusMessage(summary, !ok);
+            }
+        });
+        return;
+    }
 
     QNetworkRequest request(QUrl(
         baseUrl + (dialect == QLatin1String("anthropic") ? QStringLiteral("/v1/models")

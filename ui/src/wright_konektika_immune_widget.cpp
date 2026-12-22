@@ -19,6 +19,7 @@
 
 #include <cstdint>
 
+#include "wright_settings.hpp"
 #include "wright_theme.hpp"
 
 namespace wright::ui {
@@ -508,7 +509,8 @@ void WrightKonektikaImmuneWidget::buildUi() {
     probeRow->setSpacing(8);
     allowLoopbackCheck_ = new QCheckBox(QStringLiteral("Allow loopback (127.0.0.1)"), leftPage);
     allowLoopbackCheck_->setObjectName(QStringLiteral("ImmuneCheck"));
-    allowLoopbackCheck_->setChecked(false);
+    allowLoopbackCheck_->setChecked(
+        wright::settings::Store::instance().boolValue(QStringLiteral("agents.allowLoopback")));
     allowLoopbackCheck_->setToolTip(QStringLiteral(
         "Air-gap default: loopback probes stay disabled until the operator explicitly enables them."));
     probeBtn_ = new QPushButton(QStringLiteral("Probe Konektika Health"), leftPage);
@@ -618,7 +620,8 @@ void WrightKonektikaImmuneWidget::buildUi() {
     refreshRow->setSpacing(8);
     allowNiiLoopbackCheck_ = new QCheckBox(QStringLiteral("Allow NII loopback (127.0.0.1)"), rightPage);
     allowNiiLoopbackCheck_->setObjectName(QStringLiteral("ImmuneCheck"));
-    allowNiiLoopbackCheck_->setChecked(false);
+    allowNiiLoopbackCheck_->setChecked(
+        wright::settings::Store::instance().boolValue(QStringLiteral("agents.allowLoopback")));
     allowNiiLoopbackCheck_->setToolTip(QStringLiteral(
         "Air-gap default: NII telemetry stays disabled until the operator explicitly enables it."));
     refreshTensaBtn_ = new QPushButton(QStringLiteral("Refresh Live Immune"), rightPage);

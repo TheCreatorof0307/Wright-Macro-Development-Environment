@@ -20,6 +20,7 @@
 
 #include <cstdint>
 
+#include "wright_settings.hpp"
 #include "wright_theme.hpp"
 
 namespace wright::ui {
@@ -522,7 +523,8 @@ void WrightKonektikaTelemetryWidget::buildUi() {
 
     loopbackCheck_ = new QCheckBox(QStringLiteral("Loopback (:8767/:8766)"), this);
     loopbackCheck_->setObjectName(QStringLiteral("KonektikaCheck"));
-    loopbackCheck_->setChecked(false);
+    loopbackCheck_->setChecked(
+        wright::settings::Store::instance().boolValue(QStringLiteral("agents.allowLoopback")));
     loopbackCheck_->setToolTip(QStringLiteral(
         "Air-gap default: loopback probes of 127.0.0.1:8767 and 127.0.0.1:8766 stay disabled until the operator "
         "explicitly enables them."));

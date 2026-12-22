@@ -105,6 +105,14 @@ pub struct ProviderPreset {
 /// Provider presets. Endpoints are public defaults, always overridable.
 pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
+        id: "konektika-sei",
+        label: "Konektika SEI (local)",
+        dialect: "native",
+        default_base_url: "http://127.0.0.1:8767/api",
+        auth: AuthKind::None,
+        default_header: "",
+    },
+    ProviderPreset {
         id: "openai",
         label: "OpenAI",
         dialect: "openai",
