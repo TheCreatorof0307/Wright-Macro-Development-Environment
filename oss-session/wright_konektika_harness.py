@@ -196,8 +196,15 @@ def check_epistemic_honesty(response_body: Any) -> tuple[bool, list[str]]:
     return (len(hits) == 0), hits
 
 
+def _resolve_lake_db(lake_root: Path) -> Path:
+    full_db = lake_root / "governance" / "lakehouse_full.duckdb"
+    if full_db.is_file():
+        return full_db
+    return lake_root / "governance" / "lakehouse.duckdb"
+
+
 def lakehouse_status(lake_root: Path = DEFAULT_LAKE_ROOT, *, oss_safe_only: bool = False) -> dict[str, Any]:
-    db_path = lake_root / "governance" / "lakehouse.duckdb"
+    db_path = _resolve_lake_db(lake_root)
     cat_path = lake_root / "governance" / "CATALOG.json"
     if not db_path.is_file():
         return {"available": False, "db_path": str(db_path), "views": 0}
@@ -239,7 +246,7 @@ def lakehouse_preview(
         raise ValueError(f"POLICY_BLOCKED: invalid view name {view_name!r}")
     if oss_safe_only and view_name in RESTRICTED_OSS_VIEWS:
         raise PermissionError(f"POLICY_BLOCKED: view {view_name!r} restricted in oss_safe_only mode")
-    db_path = lake_root / "governance" / "lakehouse.duckdb"
+    db_path = _resolve_lake_db(lake_root)
     if not db_path.is_file():
         return {"available": False, "view_name": view_name, "rows": []}
     import duckdb
@@ -379,7 +386,7 @@ def cmd_exercise(
         result["receipt_sha256"] = compute_receipt_sha256(result)
         return result
 
-    db_path = lake_root / "governance" / "lakehouse.duckdb"
+    db_path = _resolve_lake_db(lake_root)
     if not db_path.is_file():
         raise FileNotFoundError(f"Reference lakehouse missing: {db_path}")
 

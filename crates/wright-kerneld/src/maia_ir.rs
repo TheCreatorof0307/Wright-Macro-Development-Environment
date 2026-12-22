@@ -2,8 +2,11 @@
 
 use crate::vcs::blake3_hex;
 use rusqlite::{Connection, params};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +151,33 @@ pub struct MaiaBlastRadius {
     pub max_hops: usize,
     pub impacted_nodes: Vec<(String, usize, String)>,
     pub violations: Vec<MaiaViolation>,
+}
+
+/// Cryptographic digest binding for one node's artifact bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaiaArtifactDigest {
+    pub node_id: String,
+    pub blake3: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArtifactDigest {
+    blake3: String,
+    sha256: String,
+}
+
+impl ArtifactDigest {
+    fn valid(&self) -> bool {
+        is_lower_hex_64(&self.blake3) && is_lower_hex_64(&self.sha256)
+    }
+}
+
+fn is_lower_hex_64(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 // Wire names mirror the kernel's enum names. Only canonical spellings go to disk.
@@ -1077,6 +1107,115 @@ fn check_ancestors(root: &Path, rel: &str) -> Result<(), MaiaError> {
     Ok(())
 }
 
+const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn read_artifact_bytes(root: &Path, rel: &str) -> Result<Vec<u8>, MaiaError> {
+    validate_path(rel)?;
+    check_ancestors(root, rel)?;
+    let path = root.join(rel);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(MaiaError::new(
+                "UNHASHED_ARTIFACT",
+                format!("artifact bytes missing: cannot bind cryptographic digest ({rel})"),
+            ));
+        }
+        Err(e) => {
+            return Err(MaiaError::new(
+                "UNHASHED_ARTIFACT",
+                format!("artifact bytes unreadable: cannot bind cryptographic digest ({rel}: {e})"),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(MaiaError::new(
+            "POLICY_BLOCKED",
+            "artifact path is a symlink",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(MaiaError::new(
+            "UNHASHED_ARTIFACT",
+            format!("artifact bytes missing: not a regular file ({rel})"),
+        ));
+    }
+    if meta.len() > MAX_ARTIFACT_BYTES {
+        return Err(MaiaError::new(
+            "ARTIFACT_TOO_LARGE",
+            format!(
+                "artifact {rel} is {} bytes, the limit is {MAX_ARTIFACT_BYTES}",
+                meta.len()
+            ),
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| {
+            MaiaError::new(
+                "UNHASHED_ARTIFACT",
+                format!("artifact bytes unreadable: cannot bind cryptographic digest ({rel}: {e})"),
+            )
+        })?;
+    let opened = file.metadata().map_err(|e| {
+        MaiaError::new(
+            "UNHASHED_ARTIFACT",
+            format!("artifact bytes unreadable: cannot bind cryptographic digest ({rel}: {e})"),
+        )
+    })?;
+    if !opened.is_file() {
+        return Err(MaiaError::new(
+            "UNHASHED_ARTIFACT",
+            format!("artifact bytes missing: not a regular file ({rel})"),
+        ));
+    }
+    if opened.len() > MAX_ARTIFACT_BYTES {
+        return Err(MaiaError::new(
+            "ARTIFACT_TOO_LARGE",
+            format!(
+                "artifact {rel} is {} bytes, the limit is {MAX_ARTIFACT_BYTES}",
+                opened.len()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    let mut limited = file.take(MAX_ARTIFACT_BYTES + 1);
+    limited.read_to_end(&mut bytes).map_err(|e| {
+        MaiaError::new(
+            "UNHASHED_ARTIFACT",
+            format!("artifact bytes unreadable: cannot bind cryptographic digest ({rel}: {e})"),
+        )
+    })?;
+    if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+        return Err(MaiaError::new(
+            "ARTIFACT_TOO_LARGE",
+            format!("artifact {rel} exceeds the {MAX_ARTIFACT_BYTES}-byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn artifact_digest(root: &Path, rel: &str) -> Result<ArtifactDigest, MaiaError> {
+    let bytes = read_artifact_bytes(root, rel)?;
+    Ok(ArtifactDigest {
+        blake3: blake3_hex(&bytes),
+        sha256: sha256_hex(&bytes),
+    })
+}
+
 impl MaiaNode {
     fn validate(&self) -> Result<(), MaiaError> {
         validate_path(&self.workspace_rel)?;
@@ -1104,11 +1243,11 @@ impl MaiaNode {
         Ok(())
     }
 
-    fn metadata_hash(&self) -> String {
+    fn metadata_hash(&self, bytecode_blake3: &str, bytecode_sha256: &str) -> String {
         let unit = self.unit.as_ref().map_or("", |u| u.symbol.as_str());
         let tolerance = self.tolerance_abs.map(f64::to_be_bytes);
         blake3_hex(&sealed::frame(&[
-            b"wright-maia-node-v1",
+            b"wright-maia-node-v2",
             self.node_id.as_bytes(),
             self.workspace_rel.as_bytes(),
             self.symbol.as_bytes(),
@@ -1117,6 +1256,8 @@ impl MaiaNode {
             unit.as_bytes(),
             self.precision.as_str().as_bytes(),
             tolerance.as_ref().map_or(&[][..], |bytes| &bytes[..]),
+            bytecode_blake3.as_bytes(),
+            bytecode_sha256.as_bytes(),
         ]))
     }
 }
@@ -1134,6 +1275,7 @@ impl MaiaEdge {
 struct Graph {
     nodes: Vec<MaiaNode>,
     edges: Vec<MaiaEdge>,
+    digests: BTreeMap<String, ArtifactDigest>,
 }
 
 impl Graph {
@@ -1325,7 +1467,8 @@ impl sealed::Snapshot for Graph {
         "CREATE TABLE maia_nodes(
             node_id TEXT PRIMARY KEY, workspace_rel TEXT NOT NULL, symbol TEXT NOT NULL,
             artifact_kind TEXT NOT NULL, abi_type TEXT NOT NULL, unit TEXT,
-            precision TEXT NOT NULL, tolerance_abs REAL, metadata_blake3 TEXT NOT NULL
+            precision TEXT NOT NULL, tolerance_abs REAL, metadata_blake3 TEXT NOT NULL,
+            bytecode_blake3 TEXT NOT NULL, bytecode_sha256 TEXT NOT NULL
         ) STRICT, WITHOUT ROWID",
         "CREATE TABLE maia_edges(
             from_node TEXT NOT NULL REFERENCES maia_nodes(node_id),
@@ -1334,12 +1477,13 @@ impl sealed::Snapshot for Graph {
         ) STRICT, WITHOUT ROWID",
     ];
 
-    fn load(db: &Connection, _: &sealed::Signer) -> Result<Self, MaiaError> {
+    fn load(db: &Connection, signer: &sealed::Signer) -> Result<Self, MaiaError> {
         let corrupt = || MaiaError::integrity("invalid Maia node or edge");
         let mut graph = Self::default();
         let mut nodes = db.prepare(
             "SELECT node_id, workspace_rel, symbol, artifact_kind, abi_type, unit, precision,
-                    tolerance_abs, metadata_blake3 FROM maia_nodes ORDER BY node_id LIMIT ?1",
+                    tolerance_abs, metadata_blake3, bytecode_blake3, bytecode_sha256
+             FROM maia_nodes ORDER BY node_id LIMIT ?1",
         )?;
         let mut rows = nodes.query([MAX_NODES + 1])?;
         while let Some(row) = rows.next()? {
@@ -1364,14 +1508,34 @@ impl sealed::Snapshot for Graph {
                 tolerance_abs: row.get(7)?,
                 metadata_blake3: row.get(8)?,
             };
+            let stored = ArtifactDigest {
+                blake3: row.get(9)?,
+                sha256: row.get(10)?,
+            };
             if node.artifact_kind.as_str() != kind
                 || node.precision.as_str() != precision
                 || node.unit.as_ref().map(|u| &u.symbol) != unit.as_ref()
                 || node.validate().is_err()
-                || node.metadata_blake3 != node.metadata_hash()
+                || !stored.valid()
             {
                 return Err(corrupt());
             }
+            let recomputed = artifact_digest(signer.root(), &node.workspace_rel).map_err(|e| {
+                MaiaError::integrity(format!(
+                    "artifact digest verification failed for node {}: {}",
+                    node.node_id, e.message
+                ))
+            })?;
+            if stored != recomputed {
+                return Err(MaiaError::integrity(format!(
+                    "artifact digest mismatch for node {}",
+                    node.node_id
+                )));
+            }
+            if node.metadata_blake3 != node.metadata_hash(&stored.blake3, &stored.sha256) {
+                return Err(corrupt());
+            }
+            graph.digests.insert(node.node_id.clone(), stored);
             graph.nodes.push(node);
         }
         let mut edges = db.prepare(
@@ -1406,7 +1570,15 @@ impl sealed::Snapshot for Graph {
         // Node digests have already been recomputed over all fields on load.
         let mut records = Vec::with_capacity(self.nodes.len() * 72 + self.edges.len() * 40);
         for node in &self.nodes {
-            records.extend_from_slice(&sealed::frame(&[node.metadata_blake3.as_bytes()]));
+            let digest = self.digests.get(&node.node_id);
+            let blake3 = digest.map_or("", |d| d.blake3.as_str());
+            let sha256 = digest.map_or("", |d| d.sha256.as_str());
+            records.extend_from_slice(&sealed::frame(&[
+                b"wright-maia-node-anchor-v2",
+                node.metadata_blake3.as_bytes(),
+                blake3.as_bytes(),
+                sha256.as_bytes(),
+            ]));
         }
         for edge in &self.edges {
             let fields = sealed::frame(&[
@@ -1421,7 +1593,7 @@ impl sealed::Snapshot for Graph {
             ])]));
         }
         signer.mac(
-            b"wright-maia-graph-v1",
+            b"wright-maia-graph-v2",
             &[
                 &(self.nodes.len() as u64).to_be_bytes(),
                 &(self.edges.len() as u64).to_be_bytes(),
@@ -1459,22 +1631,26 @@ impl MaiaIrManager {
         if node.tolerance_abs == Some(0.0) {
             node.tolerance_abs = Some(0.0);
         }
-        node.metadata_blake3 = node.metadata_hash();
         sealed::update::<Graph, _>(ws_root, |db, signer, graph| {
             check_ancestors(signer.root(), &node.workspace_rel)?;
             if graph.nodes.len() >= MAX_NODES && !graph.contains(&node.node_id) {
                 return Err(MaiaError::new("LIMIT_EXCEEDED", "Maia node limit reached"));
             }
+            let digest = artifact_digest(signer.root(), &node.workspace_rel)?;
+            node.metadata_blake3 = node.metadata_hash(&digest.blake3, &digest.sha256);
             db.execute(
                 "INSERT INTO maia_nodes(node_id, workspace_rel, symbol, artifact_kind, abi_type,
-                 unit, precision, tolerance_abs, metadata_blake3) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 unit, precision, tolerance_abs, metadata_blake3, bytecode_blake3, bytecode_sha256)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
                  ON CONFLICT(node_id) DO UPDATE SET workspace_rel=excluded.workspace_rel,
                  symbol=excluded.symbol, artifact_kind=excluded.artifact_kind, abi_type=excluded.abi_type,
                  unit=excluded.unit, precision=excluded.precision, tolerance_abs=excluded.tolerance_abs,
-                 metadata_blake3=excluded.metadata_blake3",
+                 metadata_blake3=excluded.metadata_blake3,
+                 bytecode_blake3=excluded.bytecode_blake3, bytecode_sha256=excluded.bytecode_sha256",
                 params![node.node_id, node.workspace_rel, node.symbol, node.artifact_kind.as_str(),
                     node.abi_type, node.unit.as_ref().map(|u| u.symbol.as_str()),
-                    node.precision.as_str(), node.tolerance_abs, node.metadata_blake3],
+                    node.precision.as_str(), node.tolerance_abs, node.metadata_blake3,
+                    digest.blake3, digest.sha256],
             )?;
             Ok(node)
         })
@@ -1520,6 +1696,31 @@ impl MaiaIrManager {
         Ok((graph.nodes, graph.edges, anchor))
     }
 
+    pub fn verify_artifact_digests(
+        &self,
+        ws_root: &Path,
+    ) -> Result<Vec<MaiaArtifactDigest>, MaiaError> {
+        let (graph, _) = sealed::read::<Graph>(ws_root)?;
+        let mut out = Vec::with_capacity(graph.nodes.len());
+        for node in &graph.nodes {
+            let digest = graph.digests.get(&node.node_id).ok_or_else(|| {
+                MaiaError::integrity(format!("missing artifact digest for node {}", node.node_id))
+            })?;
+            if !digest.valid() {
+                return Err(MaiaError::integrity(format!(
+                    "invalid artifact digest encoding for node {}",
+                    node.node_id
+                )));
+            }
+            out.push(MaiaArtifactDigest {
+                node_id: node.node_id.clone(),
+                blake3: digest.blake3.clone(),
+                sha256: digest.sha256.clone(),
+            });
+        }
+        Ok(out)
+    }
+
     pub fn verify_cross_domain(&self, ws_root: &Path) -> Result<Vec<MaiaViolation>, MaiaError> {
         let (graph, _) = sealed::read::<Graph>(ws_root)?;
         graph.violations(None)
@@ -1557,6 +1758,11 @@ impl MaiaIrManager {
 
 /// Explicitly provision the sealed Maia IR store in `<workspace>/.wright`.
 /// Runtime reads and writes reject an uninitialized or missing store.
+///
+/// v2 digest binding: every node's artifact bytes are hashed with BLAKE3 and
+/// SHA-256 and bound into the node metadata hash and keyed graph anchor.
+/// Pre-v2 stores have no digest columns and fail closed with INTEGRITY_ERROR;
+/// they require explicit re-provisioning and re-registration.
 pub fn initialize_maia_ir_store(ws_root: &Path) -> Result<(), MaiaError> {
     sealed::provision::<Graph>(ws_root)
 }
@@ -1591,6 +1797,15 @@ mod tests {
             kind: MaiaEdgeKind::FfiBinds,
             contract_note: "model boundary".into(),
         }
+    }
+
+    fn write_artifact(root: &Path, rel: &str, bytes: &[u8]) -> TestResult {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, bytes)?;
+        Ok(())
     }
 
     #[test]
@@ -1659,6 +1874,7 @@ mod tests {
         let mut graph = Graph {
             nodes: vec![node("a"), node("b")],
             edges: vec![edge("a", "b")],
+            digests: BTreeMap::new(),
         };
         let codes = |g: &Graph| -> Result<Vec<String>, MaiaError> {
             Ok(g.violations(None)?.into_iter().map(|v| v.code).collect())
@@ -1744,6 +1960,8 @@ mod tests {
         let root = scratch();
         initialize_maia_ir_store(&root)?;
         let manager = MaiaIrManager::new();
+        write_artifact(&root, "src/a.rs", b"fn a() {}")?;
+        write_artifact(&root, "src/b.rs", b"fn b() {}")?;
         let mut src = node("a");
         src.unit = Some(PhysicalUnit::parse("mm")?);
         src.tolerance_abs = Some(1e-9);
@@ -1791,6 +2009,8 @@ mod tests {
         for alter_node in [true, false] {
             let root = scratch();
             initialize_maia_ir_store(&root)?;
+            write_artifact(&root, "src/a.rs", b"fn a() {}")?;
+            write_artifact(&root, "src/b.rs", b"fn b() {}")?;
             let mut a = manager.register_node(&root, node("a"))?;
             manager.register_node(&root, node("b"))?;
             manager.register_edge(&root, edge("a", "b"))?;
@@ -1799,9 +2019,15 @@ mod tests {
             if alter_node {
                 // Recompute the public digest as well: only the keyed anchor can reject this.
                 a.abi_type = "u64".into();
+                let digest = manager
+                    .verify_artifact_digests(&root)?
+                    .into_iter()
+                    .find(|d| d.node_id == "a")
+                    .expect("node a digest");
+                let rehashed = a.metadata_hash(&digest.blake3, &digest.sha256);
                 db.execute(
                     "UPDATE maia_nodes SET abi_type='u64', metadata_blake3=?1 WHERE node_id='a'",
-                    [a.metadata_hash()],
+                    [rehashed],
                 )?;
             } else {
                 db.execute("UPDATE maia_edges SET contract_note='changed'", [])?;
@@ -1832,6 +2058,7 @@ mod tests {
         for file in ["maia_ir.db", "maia_ir.anchor"] {
             let root = scratch();
             initialize_maia_ir_store(&root)?;
+            write_artifact(&root, "src/a.rs", b"fn a() {}")?;
             manager.register_node(&root, node("a"))?;
             let path = root.join(".wright").join(file);
             fs::rename(&path, root.join("held"))?;
@@ -1898,6 +2125,7 @@ mod tests {
         );
         assert!(!root.join(".wright").exists());
         initialize_maia_ir_store(&root)?;
+        write_artifact(&root, "src/a.rs", b"fn a() {}")?;
         manager.register_node(&root, node("a"))?;
         let dir = root.join(".wright");
         assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
@@ -1919,10 +2147,12 @@ mod tests {
         );
         drop(db);
         let outside = scratch();
-        symlink(&outside, root.join("src"))?;
+        symlink(&outside, root.join("link"))?;
+        let mut symlinked = node("b");
+        symlinked.workspace_rel = "link/b.rs".into();
         assert_eq!(
             manager
-                .register_node(&root, node("b"))
+                .register_node(&root, symlinked)
                 .expect_err("symlink")
                 .code,
             "POLICY_BLOCKED"
@@ -1945,6 +2175,7 @@ mod tests {
         let root = scratch();
         initialize_maia_ir_store(&root)?;
         let manager = MaiaIrManager::new();
+        write_artifact(&root, "src/a.rs", b"fn a() {}")?;
         let before = manager.list_graph(&root)?.2;
         manager.register_node(&root, node("a"))?;
         let after = manager.list_graph(&root)?.2;
@@ -1977,6 +2208,7 @@ mod tests {
         let manager = MaiaIrManager::new();
         let root = scratch();
         initialize_maia_ir_store(&root)?;
+        write_artifact(&root, "src/a.rs", b"fn a() {}")?;
         manager.register_node(&root, node("a"))?;
         let dir = root.join(".wright");
         for name in ["maia_ir.lock", "maia_ir.anchor", "maia_ir.db"] {
@@ -2016,6 +2248,179 @@ mod tests {
     }
 
     #[test]
+    fn test_wave5_lane5c_artifact_digest_binding_proof() -> TestResult {
+        let manager = MaiaIrManager::new();
+        let root = scratch();
+        initialize_maia_ir_store(&root)?;
+        let program = crate::maia_compiler::compile_maia_source(
+            "let x = 7\nlet y = 5\nlet z = (x + y) * 2\nemit z\nhalt",
+        )
+        .expect("compile Maia bytecode");
+        write_artifact(&root, "artifacts/demo.bytecode", &program.bytecode)?;
+        let mut demo = node("maia::demo");
+        demo.workspace_rel = "artifacts/demo.bytecode".into();
+        demo.symbol = "maia::demo".into();
+        let first = manager.register_node(&root, demo.clone())?;
+        assert_eq!(first.metadata_blake3.len(), 64);
+        let digests = manager.verify_artifact_digests(&root)?;
+        assert_eq!(digests.len(), 1);
+        assert_eq!(digests[0].node_id, "maia::demo");
+        assert_eq!(digests[0].blake3, program.bytecode_blake3);
+        assert!(is_lower_hex_64(&digests[0].sha256));
+        {
+            let db = Connection::open(root.join(".wright/maia_ir.db"))?;
+            let row: (String, String, String) = db.query_row(
+                "SELECT bytecode_blake3, bytecode_sha256, metadata_blake3
+                 FROM maia_nodes WHERE node_id='maia::demo'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(row.0, digests[0].blake3);
+            assert_eq!(row.1, digests[0].sha256);
+            assert_eq!(row.2, first.metadata_blake3);
+            assert_eq!(row.2, first.metadata_hash(&row.0, &row.1));
+        }
+
+        // A digest change with identical metadata changes metadata_blake3.
+        let root_b = scratch();
+        initialize_maia_ir_store(&root_b)?;
+        let mut changed_bytes = program.bytecode.clone();
+        changed_bytes.push(0x5a);
+        write_artifact(&root_b, "artifacts/demo.bytecode", &changed_bytes)?;
+        let second = manager.register_node(&root_b, demo.clone())?;
+        assert_ne!(second.metadata_blake3, first.metadata_blake3);
+        let second_digests = manager.verify_artifact_digests(&root_b)?;
+        assert_eq!(second_digests[0].blake3, blake3_hex(&changed_bytes));
+        assert_eq!(second_digests[0].sha256, sha256_hex(&changed_bytes));
+
+        // Tampering the bytecode file after registration fails every read/write closed.
+        let mut tampered = program.bytecode.clone();
+        tampered[0] ^= 0xff;
+        write_artifact(&root, "artifacts/demo.bytecode", &tampered)?;
+        assert_eq!(
+            manager.list_graph(&root).expect_err("tampered list").code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            manager
+                .verify_cross_domain(&root)
+                .expect_err("tampered verify")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            manager
+                .blast_radius(&root, "maia::demo", 1)
+                .expect_err("tampered blast radius")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            manager
+                .register_edge(&root, edge("maia::demo", "maia::demo"))
+                .expect_err("tampered edge write")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+        assert_eq!(
+            manager
+                .verify_artifact_digests(&root)
+                .expect_err("tampered digest proof")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+
+        // Missing artifact, final-component symlink and oversized artifacts fail closed.
+        let missing_root = scratch();
+        initialize_maia_ir_store(&missing_root)?;
+        let mut missing = node("missing");
+        missing.workspace_rel = "artifacts/missing.bin".into();
+        assert_eq!(
+            manager
+                .register_node(&missing_root, missing)
+                .expect_err("missing artifact")
+                .code,
+            "UNHASHED_ARTIFACT"
+        );
+
+        let link_root = scratch();
+        initialize_maia_ir_store(&link_root)?;
+        write_artifact(&link_root, "artifacts/real.bin", b"real artifact")?;
+        symlink(
+            link_root.join("artifacts/real.bin"),
+            link_root.join("artifacts/link.bin"),
+        )?;
+        let mut linked = node("linked");
+        linked.workspace_rel = "artifacts/link.bin".into();
+        assert_eq!(
+            manager
+                .register_node(&link_root, linked)
+                .expect_err("symlink artifact")
+                .code,
+            "POLICY_BLOCKED"
+        );
+
+        let big_root = scratch();
+        initialize_maia_ir_store(&big_root)?;
+        write_artifact(
+            &big_root,
+            "artifacts/big.bin",
+            &vec![0u8; (MAX_ARTIFACT_BYTES + 1) as usize],
+        )?;
+        let mut big = node("big");
+        big.workspace_rel = "artifacts/big.bin".into();
+        assert_eq!(
+            manager
+                .register_node(&big_root, big)
+                .expect_err("oversized artifact")
+                .code,
+            "ARTIFACT_TOO_LARGE"
+        );
+
+        // Empty artifact bytes still bind a valid cryptographic digest.
+        let empty_root = scratch();
+        initialize_maia_ir_store(&empty_root)?;
+        write_artifact(&empty_root, "artifacts/empty.bin", b"")?;
+        let mut empty = node("empty");
+        empty.workspace_rel = "artifacts/empty.bin".into();
+        let registered = manager.register_node(&empty_root, empty)?;
+        assert_eq!(registered.metadata_blake3.len(), 64);
+        let empty_digests = manager.verify_artifact_digests(&empty_root)?;
+        assert_eq!(empty_digests[0].blake3, blake3_hex(b""));
+        assert_eq!(empty_digests[0].sha256, sha256_hex(b""));
+        Ok(())
+    }
+
+    #[test]
+    fn test_wave5_lane5c_failbefore_artifact_digest_binding() -> TestResult {
+        let manager = MaiaIrManager::new();
+        let root = scratch();
+        initialize_maia_ir_store(&root)?;
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("src/a.rs"), b"fn a() {}")?;
+        manager.register_node(&root, node("a"))?;
+        fs::write(root.join("src/a.rs"), b"fn a() { tampered(); }")?;
+        assert_eq!(
+            manager
+                .list_graph(&root)
+                .expect_err("tampered artifact must fail closed")
+                .code,
+            "INTEGRITY_ERROR"
+        );
+
+        let missing_root = scratch();
+        initialize_maia_ir_store(&missing_root)?;
+        assert_eq!(
+            manager
+                .register_node(&missing_root, node("missing"))
+                .expect_err("artifact bytes are required")
+                .code,
+            "UNHASHED_ARTIFACT"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn uninitialized_and_missing_all_files_fail_closed() -> TestResult {
         let manager = MaiaIrManager::new();
         let root = scratch();
@@ -2037,6 +2442,7 @@ mod tests {
 
         let root = scratch();
         initialize_maia_ir_store(&root)?;
+        write_artifact(&root, "src/a.rs", b"fn a() {}")?;
         manager.register_node(&root, node("a"))?;
         let dir = root.join(".wright");
         let held_dir = scratch();

@@ -47,17 +47,19 @@
 //!
 //! Statements are separated by newlines or `;`; `#` and `//` start comments.
 //! Labels are `ident:` and resolve to instruction indices. `let`/`set` bind
-//! names to the 64 words of Maia data memory, `require cap` guards a
+//! names to the 256 words of Maia data memory, `require cap` guards a
 //! capability, `emit`, `log`, `goto`, `jz`, `if ... == 0 goto`, `yield` and
 //! `halt` cover output and control flow, and every native mnemonic (`push`,
-//! `add`, `sub`, `mul`, `dup`, `swap`, `load`, `store`, `cap_check`, `jmp`,
+//! `add`, `sub`, `mul`, `div`, `mod`, `eq`, `ne`, `lt`, `gt`, `le`, `ge`,
+//! `dup`, `swap`, `pop`, `hostcall`, `load`, `store`, `cap_check`, `jmp`,
 //! `jz`, `log <off> <len>`, `emit`, `yield`, `halt`) is also accepted directly.
 //!
 //! Compilation is fail-closed: empty or oversized source, more than
 //! [`MAIA_MAX_OPS`] instructions, more than [`MAIA_MEM_SLOTS`] named slots,
-//! undefined or duplicated labels, out-of-range jump targets, unknown
-//! identifiers and capability bits of 32 or more are all rejected before a
-//! single byte is emitted.
+//! bytecode images larger than [`MAIA_MAX_BYTECODE_BYTES`], undefined or
+//! duplicated labels, out-of-range jump targets, unknown identifiers and
+//! capability bits of 32 or more are all rejected before a single byte is
+//! emitted.
 
 use crate::vcs::blake3_hex;
 use std::collections::BTreeMap;
@@ -68,44 +70,56 @@ pub const MAIA_MAGIC: u32 = 0x4D41_4941;
 /// Wire format version understood by `maia_vm.c` (`MAIA_VERSION`).
 pub const MAIA_VERSION: u16 = 1;
 /// Maximum instructions in one payload (`MAIA_MAX_OPS`).
-pub const MAIA_MAX_OPS: usize = 32;
+pub const MAIA_MAX_OPS: usize = 512;
 /// Maximum operand stack depth in int32 words (`MAIA_STACK_MAX`).
 pub const MAIA_STACK_MAX: usize = 64;
 /// Maximum executed steps per run (`MAIA_MAX_STEPS`).
 pub const MAIA_MAX_STEPS: u32 = 4096;
-/// Maia data-memory words addressable through `arg & 63` (`maia_vm_t.mem`).
-pub const MAIA_MEM_SLOTS: usize = 64;
+/// Maia data-memory words addressable through `arg & 255` (`maia_vm_t.mem`).
+pub const MAIA_MEM_SLOTS: usize = 256;
 /// Bytes of the wire header: magic, version, op count.
 pub const MAIA_HEADER_BYTES: usize = 8;
 /// Bytes per encoded instruction.
 pub const MAIA_INSN_BYTES: usize = 12;
+/// Maximum size in bytes of one wire image, including its data section.
+pub const MAIA_MAX_BYTECODE_BYTES: usize = 8192;
 
 /// ASCII reading of the magic field, `M A I A` as a little-endian `u32`.
 const MAIA_MAGIC_ASCII: u32 = 0x4149_414D;
-/// Hard limit on Maia source bytes.
-const MAIA_SOURCE_MAX: usize = 4096;
+/// Hard limit on Maia source bytes (`MAIA_MAX_SOURCE_BYTES` in SPEC.md).
+pub const MAIA_SOURCE_MAX: usize = 65536;
 /// Width of the kernel capability mask.
 const MAIA_CAP_BITS: u32 = 32;
 /// Address mask for Maia data memory (`MAIA_MEM_MASK` in `maia_vm.c`).
-const MAIA_MEM_MASK: u16 = 63;
+pub const MAIA_MEM_MASK: u16 = 255;
 /// Maximum expression nesting accepted by the parser.
 const MAIA_EXPR_DEPTH_MAX: usize = 64;
 
-const OP_HALT: u8 = 0;
-const OP_PUSH: u8 = 1;
-const OP_ADD: u8 = 2;
-const OP_SUB: u8 = 3;
-const OP_MUL: u8 = 4;
-const OP_DUP: u8 = 5;
-const OP_SWAP: u8 = 6;
-const OP_EMIT: u8 = 7;
-const OP_CAP_CHECK: u8 = 8;
-const OP_YIELD: u8 = 9;
-const OP_JMP: u8 = 10;
-const OP_JZ: u8 = 11;
-const OP_LOAD: u8 = 12;
-const OP_STORE: u8 = 13;
-const OP_LOG: u8 = 14;
+pub const OP_HALT: u8 = 0;
+pub const OP_PUSH: u8 = 1;
+pub const OP_ADD: u8 = 2;
+pub const OP_SUB: u8 = 3;
+pub const OP_MUL: u8 = 4;
+pub const OP_DUP: u8 = 5;
+pub const OP_SWAP: u8 = 6;
+pub const OP_EMIT: u8 = 7;
+pub const OP_CAP_CHECK: u8 = 8;
+pub const OP_YIELD: u8 = 9;
+pub const OP_JMP: u8 = 10;
+pub const OP_JZ: u8 = 11;
+pub const OP_LOAD: u8 = 12;
+pub const OP_STORE: u8 = 13;
+pub const OP_LOG: u8 = 14;
+pub const OP_EQ: u8 = 15;
+pub const OP_NE: u8 = 16;
+pub const OP_LT: u8 = 17;
+pub const OP_GT: u8 = 18;
+pub const OP_LE: u8 = 19;
+pub const OP_GE: u8 = 20;
+pub const OP_DIV: u8 = 21;
+pub const OP_MOD: u8 = 22;
+pub const OP_HOSTCALL: u8 = 23;
+pub const OP_POP: u8 = 24;
 
 /// A structured, fail-closed compile, disassembly or verification error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +200,47 @@ pub struct MaiaHostRunReport {
     pub log_lines: Vec<String>,
 }
 
+/// Number of host input and output panel words exposed to `af_read`/`af_write`.
+pub const MAIA_HOST_SLOTS: usize = 32;
+
+/// Host-side input/output panel state for a simulated run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MaiaHostIo {
+    pub inputs: [i32; MAIA_HOST_SLOTS],
+    pub outputs: [i32; MAIA_HOST_SLOTS],
+}
+
+/// One entry of the shared host-call descriptor table (`maia/host_abi.h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaiaHostDescriptor {
+    pub name: &'static str,
+    pub arity: u8,
+    pub cap_bit: i8,
+}
+
+/// Canonical `MAIA_HOST_CALLS` order; the descriptor index is the HOSTCALL arg.
+pub const MAIA_HOST_DESCRIPTORS: [MaiaHostDescriptor; 19] = [
+    MaiaHostDescriptor { name: "wm_ticks", arity: 0, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_mouse_x", arity: 0, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_mouse_y", arity: 0, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_mouse_buttons", arity: 0, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_mouse_clicked", arity: 0, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_mouse_released", arity: 0, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_win_count", arity: 0, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_win_x", arity: 1, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_win_y", arity: 1, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_win_w", arity: 1, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_win_h", arity: 1, cap_bit: -1 },
+    MaiaHostDescriptor { name: "wm_win_focus", arity: 1, cap_bit: 1 },
+    MaiaHostDescriptor { name: "wm_win_minimize", arity: 2, cap_bit: 1 },
+    MaiaHostDescriptor { name: "wm_win_move", arity: 3, cap_bit: 1 },
+    MaiaHostDescriptor { name: "wm_win_resize", arity: 3, cap_bit: 1 },
+    MaiaHostDescriptor { name: "wm_win_maximize", arity: 1, cap_bit: 1 },
+    MaiaHostDescriptor { name: "wm_title_h", arity: 0, cap_bit: -1 },
+    MaiaHostDescriptor { name: "af_read", arity: 1, cap_bit: -1 },
+    MaiaHostDescriptor { name: "af_write", arity: 2, cap_bit: -1 },
+];
+
 /// One decoded instruction in the frozen wire shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RawInsn {
@@ -260,7 +315,7 @@ pub fn disassemble_maia_bytecode(bytecode: &[u8]) -> Result<Vec<String>, MaiaCom
     let (insns, data) = decode_bytecode(bytecode)?;
     let mut lines = Vec::with_capacity(insns.len());
     for (pc, insn) in insns.iter().enumerate() {
-        if insn.op > OP_LOG {
+        if insn.op > OP_POP {
             return Err(bytecode_err(format!(
                 "instruction {pc} has unknown opcode {}",
                 insn.op
@@ -283,8 +338,19 @@ pub fn simulate_maia_bytecode(
     granted_caps: u32,
     max_steps: u32,
 ) -> Result<MaiaHostRunReport, MaiaCompileError> {
+    let mut host = MaiaHostIo::default();
+    simulate_maia_bytecode_with_host(bytecode, granted_caps, max_steps, &mut host)
+}
+
+/// Executes a Maia wire image against an explicit host I/O panel.
+pub fn simulate_maia_bytecode_with_host(
+    bytecode: &[u8],
+    granted_caps: u32,
+    max_steps: u32,
+    host: &mut MaiaHostIo,
+) -> Result<MaiaHostRunReport, MaiaCompileError> {
     let (insns, _data) = decode_bytecode(bytecode)?;
-    Ok(run_maia(&insns, granted_caps, max_steps))
+    Ok(run_maia(&insns, granted_caps, max_steps, host))
 }
 
 // ---- Source scanning ------------------------------------------------------
@@ -462,8 +528,18 @@ impl Compiler {
             "add" => self.parse_simple(OP_ADD, rest, line, "add"),
             "sub" => self.parse_simple(OP_SUB, rest, line, "sub"),
             "mul" => self.parse_simple(OP_MUL, rest, line, "mul"),
+            "div" => self.parse_simple(OP_DIV, rest, line, "div"),
+            "mod" => self.parse_simple(OP_MOD, rest, line, "mod"),
+            "eq" => self.parse_simple(OP_EQ, rest, line, "eq"),
+            "ne" => self.parse_simple(OP_NE, rest, line, "ne"),
+            "lt" => self.parse_simple(OP_LT, rest, line, "lt"),
+            "gt" => self.parse_simple(OP_GT, rest, line, "gt"),
+            "le" => self.parse_simple(OP_LE, rest, line, "le"),
+            "ge" => self.parse_simple(OP_GE, rest, line, "ge"),
             "dup" => self.parse_simple(OP_DUP, rest, line, "dup"),
             "swap" => self.parse_simple(OP_SWAP, rest, line, "swap"),
+            "pop" => self.parse_simple(OP_POP, rest, line, "pop"),
+            "hostcall" => self.parse_hostcall(rest, line),
             "load" => {
                 let slot = self.resolve_slot(rest, line)?;
                 self.emit(
@@ -588,6 +664,34 @@ impl Compiler {
             RawInsn {
                 cap: bit,
                 ..RawInsn::new(OP_CAP_CHECK)
+            },
+            line,
+        )
+    }
+
+    fn parse_hostcall(&mut self, rest: &str, line: usize) -> Result<(), MaiaCompileError> {
+        let spec = rest.trim();
+        let index: u16 = spec.parse().map_err(|_| {
+            MaiaCompileError::new(
+                "BAD_SYNTAX",
+                line,
+                format!("expected a host-call index, got {rest:?}"),
+            )
+        })?;
+        if usize::from(index) >= MAIA_HOST_DESCRIPTORS.len() {
+            return Err(MaiaCompileError::new(
+                "UNKNOWN_HOSTCALL",
+                line,
+                format!(
+                    "host-call index {index} is outside 0..{}",
+                    MAIA_HOST_DESCRIPTORS.len()
+                ),
+            ));
+        }
+        self.emit(
+            RawInsn {
+                arg: index,
+                ..RawInsn::new(OP_HOSTCALL)
             },
             line,
         )
@@ -952,7 +1056,7 @@ impl Compiler {
             }
         }
 
-        let bytecode = encode_bytecode(&self.insns, &self.data);
+        let bytecode = encode_bytecode(&self.insns, &self.data)?;
         let disassembly: Vec<String> = self
             .insns
             .iter()
@@ -1185,9 +1289,30 @@ fn parse_string_literal(text: &str, line: usize) -> Result<String, MaiaCompileEr
 
 // ---- Wire encoding and decoding -------------------------------------------
 
-fn encode_bytecode(insns: &[RawInsn], data: &[u8]) -> Vec<u8> {
-    let mut out =
-        Vec::with_capacity(MAIA_HEADER_BYTES + insns.len() * MAIA_INSN_BYTES + data.len());
+fn encode_bytecode(insns: &[RawInsn], data: &[u8]) -> Result<Vec<u8>, MaiaCompileError> {
+    if insns.len() > MAIA_MAX_OPS {
+        return Err(MaiaCompileError::new(
+            "TOO_MANY_OPS",
+            0,
+            format!("program has {} instructions, the limit is {MAIA_MAX_OPS}", insns.len()),
+        ));
+    }
+    let insn_bytes = insns
+        .len()
+        .checked_mul(MAIA_INSN_BYTES)
+        .ok_or_else(|| MaiaCompileError::new("BYTECODE_TOO_LARGE", 0, "bytecode size overflow"))?;
+    let total = MAIA_HEADER_BYTES
+        .checked_add(insn_bytes)
+        .and_then(|value| value.checked_add(data.len()))
+        .ok_or_else(|| MaiaCompileError::new("BYTECODE_TOO_LARGE", 0, "bytecode size overflow"))?;
+    if total > MAIA_MAX_BYTECODE_BYTES {
+        return Err(MaiaCompileError::new(
+            "BYTECODE_TOO_LARGE",
+            0,
+            format!("bytecode is {total} bytes, the limit is {MAIA_MAX_BYTECODE_BYTES}"),
+        ));
+    }
+    let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&MAIA_MAGIC.to_le_bytes());
     out.extend_from_slice(&MAIA_VERSION.to_le_bytes());
     out.extend_from_slice(&(insns.len() as u16).to_le_bytes());
@@ -1199,7 +1324,7 @@ fn encode_bytecode(insns: &[RawInsn], data: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&insn.imm2.to_le_bytes());
     }
     out.extend_from_slice(data);
-    out
+    Ok(out)
 }
 
 fn bytecode_err(message: impl Into<String>) -> MaiaCompileError {
@@ -1219,6 +1344,16 @@ fn read_u32(buf: &[u8], offset: usize) -> Option<u32> {
 }
 
 fn decode_bytecode(bytecode: &[u8]) -> Result<(Vec<RawInsn>, &[u8]), MaiaCompileError> {
+    if bytecode.len() > MAIA_MAX_BYTECODE_BYTES {
+        return Err(MaiaCompileError::new(
+            "BYTECODE_TOO_LARGE",
+            0,
+            format!(
+                "bytecode is {} bytes, the limit is {MAIA_MAX_BYTECODE_BYTES}",
+                bytecode.len()
+            ),
+        ));
+    }
     let magic = read_u32(bytecode, 0)
         .ok_or_else(|| bytecode_err("bytecode is shorter than the 8-byte header"))?;
     if magic != MAIA_MAGIC && magic != MAIA_MAGIC_ASCII {
@@ -1238,9 +1373,11 @@ fn decode_bytecode(bytecode: &[u8]) -> Result<(Vec<RawInsn>, &[u8]), MaiaCompile
             .ok_or_else(|| bytecode_err("bytecode is shorter than the 8-byte header"))?,
     );
     if op_count > MAIA_MAX_OPS {
-        return Err(bytecode_err(format!(
-            "op_count {op_count} exceeds {MAIA_MAX_OPS}"
-        )));
+        return Err(MaiaCompileError::new(
+            "TOO_MANY_OPS",
+            0,
+            format!("op_count {op_count} exceeds {MAIA_MAX_OPS}"),
+        ));
     }
     let need = MAIA_HEADER_BYTES + op_count * MAIA_INSN_BYTES;
     if bytecode.len() < need {
@@ -1285,6 +1422,16 @@ fn format_insn(pc: usize, insn: &RawInsn, data: Option<&[u8]>) -> String {
         OP_JZ => format!("JZ {}", insn.imm),
         OP_LOAD => format!("LOAD slot={}", insn.arg),
         OP_STORE => format!("STORE slot={}", insn.arg),
+        OP_EQ => "EQ".to_string(),
+        OP_NE => "NE".to_string(),
+        OP_LT => "LT".to_string(),
+        OP_GT => "GT".to_string(),
+        OP_LE => "LE".to_string(),
+        OP_GE => "GE".to_string(),
+        OP_DIV => "DIV".to_string(),
+        OP_MOD => "MOD".to_string(),
+        OP_HOSTCALL => format!("HOSTCALL host={}", insn.arg),
+        OP_POP => "POP".to_string(),
         OP_LOG => {
             let mut text = format!("LOG off={} len={}", insn.arg, insn.imm);
             if let Some(data) = data {
@@ -1322,8 +1469,42 @@ enum Stop {
     Fault,
 }
 
+/// Dispatches one host call in `MAIA_HOST_CALLS` order against the panel.
+fn host_call_result(index: usize, args: &[i32], host: &mut MaiaHostIo) -> i32 {
+    match index {
+        // wm_* desktop window-manager calls: fail-closed zero on the host.
+        0..=16 => 0,
+        // af_read(slot)
+        17 => {
+            let slot = args.first().copied().unwrap_or(-1);
+            if slot >= 0 && (slot as usize) < MAIA_HOST_SLOTS {
+                host.inputs[slot as usize]
+            } else {
+                0
+            }
+        }
+        // af_write(slot, value): store in-range, fail-closed zero out-of-range.
+        18 => {
+            let slot = args.first().copied().unwrap_or(-1);
+            let value = args.get(1).copied().unwrap_or(0);
+            if slot >= 0 && (slot as usize) < MAIA_HOST_SLOTS {
+                host.outputs[slot as usize] = value;
+                value
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// Executes decoded instructions with the exact state machine of `maia_vm_run`.
-fn run_maia(insns: &[RawInsn], granted_caps: u32, max_steps: u32) -> MaiaHostRunReport {
+fn run_maia(
+    insns: &[RawInsn],
+    granted_caps: u32,
+    max_steps: u32,
+    host: &mut MaiaHostIo,
+) -> MaiaHostRunReport {
     let count = insns.len() as u32;
     let limit = max_steps.min(MAIA_MAX_STEPS);
     let mut pc: u32 = 0;
@@ -1380,6 +1561,46 @@ fn run_maia(insns: &[RawInsn], granted_caps: u32, max_steps: u32) -> MaiaHostRun
                 sp -= 1;
                 last_value = stack[sp - 1];
             }
+            OP_EQ | OP_NE | OP_LT | OP_GT | OP_LE | OP_GE => {
+                if sp < 2 {
+                    stop = Some(Stop::Fault);
+                    break;
+                }
+                let lhs = stack[sp - 2];
+                let rhs = stack[sp - 1];
+                let result = match insn.op {
+                    OP_EQ => lhs == rhs,
+                    OP_NE => lhs != rhs,
+                    OP_LT => lhs < rhs,
+                    OP_GT => lhs > rhs,
+                    OP_LE => lhs <= rhs,
+                    _ => lhs >= rhs,
+                };
+                let value = if result { 1 } else { 0 };
+                stack[sp - 2] = value;
+                sp -= 1;
+                last_value = value;
+            }
+            OP_DIV | OP_MOD => {
+                if sp < 2 {
+                    stop = Some(Stop::Fault);
+                    break;
+                }
+                let lhs = stack[sp - 2];
+                let rhs = stack[sp - 1];
+                if rhs == 0 || (lhs == i32::MIN && rhs == -1) {
+                    stop = Some(Stop::Fault);
+                    break;
+                }
+                let value = if insn.op == OP_DIV {
+                    lhs / rhs
+                } else {
+                    lhs % rhs
+                };
+                stack[sp - 2] = value;
+                sp -= 1;
+                last_value = value;
+            }
             OP_DUP => {
                 if sp < 1 || sp >= MAIA_STACK_MAX {
                     stop = Some(Stop::Fault);
@@ -1412,9 +1633,48 @@ fn run_maia(insns: &[RawInsn], granted_caps: u32, max_steps: u32) -> MaiaHostRun
                     break;
                 }
             }
+            OP_HOSTCALL => {
+                let Some(entry) = MAIA_HOST_DESCRIPTORS.get(usize::from(insn.arg)) else {
+                    stop = Some(Stop::Fault);
+                    break;
+                };
+                if entry.cap_bit >= 0 {
+                    let need = 1u32.wrapping_shl(entry.cap_bit as u32);
+                    caps_requested |= need;
+                    if granted_caps & need == 0 {
+                        stop = Some(Stop::Fault);
+                        break;
+                    }
+                }
+                let arity = usize::from(entry.arity);
+                if arity > 8 || sp < arity {
+                    stop = Some(Stop::Fault);
+                    break;
+                }
+                let mut args = [0i32; 8];
+                for (i, slot) in args.iter_mut().take(arity).enumerate() {
+                    *slot = stack[sp - arity + i];
+                }
+                let result = host_call_result(usize::from(insn.arg), &args[..arity], host);
+                sp -= arity;
+                if sp >= MAIA_STACK_MAX {
+                    stop = Some(Stop::Fault);
+                    break;
+                }
+                stack[sp] = result;
+                sp += 1;
+                last_value = result;
+            }
             OP_YIELD => {
                 stop = Some(Stop::Yield);
                 break;
+            }
+            OP_POP => {
+                if sp < 1 {
+                    stop = Some(Stop::Fault);
+                    break;
+                }
+                sp -= 1;
             }
             OP_JMP => {
                 if insn.imm >= count {
@@ -1494,6 +1754,12 @@ fn run_maia(insns: &[RawInsn], granted_caps: u32, max_steps: u32) -> MaiaHostRun
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn compile_ok(source: &str) -> MaiaCompiledProgram {
         match compile_maia_source(source) {
@@ -1514,6 +1780,25 @@ mod tests {
             Ok(report) => report,
             Err(error) => panic!("simulation failed: {error}"),
         }
+    }
+
+    #[test]
+    fn test_host_descriptor_table_digest_matches_c_abi() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"wright-maia-host-abi-v1");
+        bytes.extend_from_slice(&(MAIA_HOST_DESCRIPTORS.len() as u32).to_le_bytes());
+        for desc in &MAIA_HOST_DESCRIPTORS {
+            let name = desc.name.as_bytes();
+            bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(name);
+            bytes.push(desc.arity);
+            bytes.push(desc.cap_bit as u8);
+        }
+        assert_eq!(bytes.len(), 353);
+        assert_eq!(
+            blake3_hex(&bytes),
+            "81c79f6e6ae3927a28bd3c7ebd341e82ee5e497e23c84554186ba43900967d24"
+        );
     }
 
     #[test]
@@ -1722,7 +2007,7 @@ mod tests {
     #[test]
     fn test_unknown_opcode_disassembles_as_error_but_faults_at_runtime() {
         let insns = [RawInsn::new(99), RawInsn::new(OP_HALT)];
-        let bytecode = encode_bytecode(&insns, &[]);
+        let bytecode = encode_bytecode(&insns, &[]).expect("encode unknown opcode");
         assert!(disassemble_maia_bytecode(&bytecode).is_err());
         let report = simulate_ok(&bytecode, 0, 100);
         assert!(report.contained);
@@ -1733,7 +2018,7 @@ mod tests {
 
     #[test]
     fn test_empty_program_faults_like_the_kernel() {
-        let bytecode = encode_bytecode(&[], &[]);
+        let bytecode = encode_bytecode(&[], &[]).expect("encode empty program");
         let report = simulate_ok(&bytecode, 0, 100);
         assert!(report.contained);
         assert_eq!(report.faults, 1);
@@ -1760,7 +2045,7 @@ mod tests {
             compile_err("let a = 1\nlet a = 2").code,
             "DUPLICATE_BINDING"
         );
-        assert_eq!(compile_err("load 64").code, "BAD_SLOT");
+        assert_eq!(compile_err("load 256").code, "BAD_SLOT");
         assert_eq!(compile_err("log \"oops").code, "BAD_STRING");
         assert_eq!(compile_err("log \"a\tb\"").code, "BAD_STRING");
         assert_eq!(compile_err("log \"a\\nb\"").code, "BAD_STRING");
@@ -1779,5 +2064,681 @@ mod tests {
         let report = simulate_ok(&program.bytecode, 0, MAIA_MAX_STEPS);
         assert_eq!(report.emitted_values, vec![6]);
         assert!(report.halted);
+    }
+
+    #[test]
+    fn test_v02_comparisons_division_and_pop() {
+        for (source, expected) in [
+            ("push 3\npush 3\neq\nhalt", 1),
+            ("push 3\npush 4\neq\nhalt", 0),
+            ("push 3\npush 4\nne\nhalt", 1),
+            ("push -1\npush 2\nlt\nhalt", 1),
+            ("push 5\npush 2\ngt\nhalt", 1),
+            ("push 3\npush 3\nle\nhalt", 1),
+            ("push 2\npush 3\nge\nhalt", 0),
+        ] {
+            let program = compile_ok(source);
+            let report = simulate_ok(&program.bytecode, 0, MAIA_MAX_STEPS);
+            assert!(report.halted, "{source}");
+            assert_eq!(report.faults, 0, "{source}");
+            assert_eq!(report.last_value, expected, "{source}");
+            assert_eq!(report.stack_top, 1, "{source}");
+        }
+
+        let program = compile_ok(
+            "push 7\npush 3\ndiv\nemit\npush -7\npush 3\nmod\nemit\nhalt",
+        );
+        let report = simulate_ok(&program.bytecode, 0, MAIA_MAX_STEPS);
+        assert!(report.halted);
+        assert_eq!(report.faults, 0);
+        assert_eq!(report.emitted_values, vec![2, -1]);
+        assert_eq!(report.last_value, -1);
+
+        for source in [
+            "push 1\npush 0\ndiv\nhalt",
+            "push 1\npush 0\nmod\nhalt",
+            "push -2147483648\npush -1\ndiv\nhalt",
+            "push -2147483648\npush -1\nmod\nhalt",
+        ] {
+            let program = compile_ok(source);
+            let report = simulate_ok(&program.bytecode, 0, MAIA_MAX_STEPS);
+            assert!(report.halted, "{source}");
+            assert!(report.contained, "{source}");
+            assert_eq!(report.faults, 1, "{source}");
+        }
+
+        let program = compile_ok("push 1\npush 2\npop\nemit\nhalt");
+        let report = simulate_ok(&program.bytecode, 0, MAIA_MAX_STEPS);
+        assert!(report.halted);
+        assert_eq!(report.faults, 0);
+        assert_eq!(report.last_value, 2);
+        assert_eq!(report.emitted_values, vec![2]);
+        assert_eq!(report.stack_top, 1);
+
+        let program = compile_ok("pop\nhalt");
+        let report = simulate_ok(&program.bytecode, 0, MAIA_MAX_STEPS);
+        assert!(report.contained);
+        assert_eq!(report.faults, 1);
+    }
+
+    #[test]
+    fn test_v02_hostcall_af_panel_and_capability() {
+        let program = compile_ok(
+            "push 3\nhostcall 17\nemit\npush 0\npush 42\nhostcall 18\nemit\nhalt",
+        );
+        let mut host = MaiaHostIo::default();
+        host.inputs[3] = 777;
+        let report = simulate_maia_bytecode_with_host(&program.bytecode, 0, MAIA_MAX_STEPS, &mut host)
+            .expect("host simulation");
+        assert!(report.halted);
+        assert!(!report.contained);
+        assert_eq!(report.faults, 0);
+        assert_eq!(report.emitted_values, vec![777, 42]);
+        assert_eq!(report.last_value, 42);
+        assert_eq!(host.outputs[0], 42);
+
+        let program = compile_ok(
+            "push 99\nhostcall 17\nemit\npush 99\npush 5\nhostcall 18\nemit\nhalt",
+        );
+        let mut host = MaiaHostIo::default();
+        let report = simulate_maia_bytecode_with_host(&program.bytecode, 0, MAIA_MAX_STEPS, &mut host)
+            .expect("host simulation");
+        assert!(report.halted);
+        assert_eq!(report.faults, 0);
+        assert_eq!(report.emitted_values, vec![0, 0]);
+        assert!(host.outputs.iter().all(|&v| v == 0));
+
+        let program = compile_ok("push 0\nhostcall 11\nhalt");
+        let mut host = MaiaHostIo::default();
+        let denied = simulate_maia_bytecode_with_host(&program.bytecode, 0, MAIA_MAX_STEPS, &mut host)
+            .expect("host simulation");
+        assert!(denied.contained);
+        assert_eq!(denied.faults, 1);
+        assert_eq!(denied.caps_requested, 2);
+        assert_eq!(denied.steps, 2);
+        let mut host = MaiaHostIo::default();
+        let allowed = simulate_maia_bytecode_with_host(&program.bytecode, 2, MAIA_MAX_STEPS, &mut host)
+            .expect("host simulation");
+        assert!(allowed.halted);
+        assert!(!allowed.contained);
+        assert_eq!(allowed.faults, 0);
+        assert_eq!(allowed.last_value, 0);
+        assert_eq!(allowed.caps_requested, 2);
+        assert_eq!(allowed.steps, 3);
+
+        let insns = [
+            RawInsn {
+                arg: 19,
+                ..RawInsn::new(OP_HOSTCALL)
+            },
+            RawInsn::new(OP_HALT),
+        ];
+        let bytecode = encode_bytecode(&insns, &[]).expect("encode");
+        let report = simulate_ok(&bytecode, 0, 100);
+        assert!(report.contained);
+        assert_eq!(report.faults, 1);
+        assert_eq!(report.steps, 1);
+
+        let program = compile_ok("hostcall 17\nhalt");
+        let report = simulate_ok(&program.bytecode, 0, 100);
+        assert!(report.contained);
+        assert_eq!(report.faults, 1);
+
+        assert_eq!(
+            compile_err("hostcall 19").code,
+            "UNKNOWN_HOSTCALL"
+        );
+    }
+
+    #[test]
+    fn test_v02_limits_slots_and_bytecode_cap() {
+        let program = compile_ok(
+            "push 123\nstore 255\nload 255\nemit\nhalt",
+        );
+        let report = simulate_ok(&program.bytecode, 0, MAIA_MAX_STEPS);
+        assert_eq!(report.emitted_values, vec![123]);
+        assert_eq!(report.last_value, 123);
+        assert_eq!(compile_err("load 256").code, "BAD_SLOT");
+
+        let near = compile_ok(&vec!["push 1"; MAIA_MAX_OPS - 1].join("\n"));
+        assert_eq!(near.op_count, 512);
+        assert_eq!(
+            near.bytecode.len(),
+            MAIA_HEADER_BYTES + 512 * MAIA_INSN_BYTES
+        );
+        assert_eq!(
+            disassemble_maia_bytecode(&near.bytecode)
+                .expect("disassemble 512 ops")
+                .len(),
+            512
+        );
+        let full = compile_ok(&vec!["push 1"; MAIA_MAX_OPS].join("\n"));
+        assert_eq!(full.op_count, 512);
+        assert_eq!(
+            compile_err(&vec!["push 1"; MAIA_MAX_OPS + 1].join("\n")).code,
+            "TOO_MANY_OPS"
+        );
+
+        let oversized_log = format!(
+            "log \"{}\"\nhalt",
+            "A".repeat(MAIA_MAX_BYTECODE_BYTES)
+        );
+        assert_eq!(compile_err(&oversized_log).code, "BYTECODE_TOO_LARGE");
+        let too_many = vec![RawInsn::new(OP_HALT); MAIA_MAX_OPS + 1];
+        assert_eq!(
+            encode_bytecode(&too_many, &[]).unwrap_err().code,
+            "TOO_MANY_OPS"
+        );
+        let two_halt = vec![RawInsn::new(OP_HALT); 2];
+        assert_eq!(
+            encode_bytecode(&two_halt, &vec![0u8; MAIA_MAX_BYTECODE_BYTES])
+                .unwrap_err()
+                .code,
+            "BYTECODE_TOO_LARGE"
+        );
+        let oversized_raw = vec![0u8; MAIA_MAX_BYTECODE_BYTES + 1];
+        assert_eq!(
+            simulate_maia_bytecode(&oversized_raw, 0, 10)
+                .unwrap_err()
+                .code,
+            "BYTECODE_TOO_LARGE"
+        );
+        assert_eq!(
+            disassemble_maia_bytecode(&oversized_raw)
+                .unwrap_err()
+                .code,
+            "BYTECODE_TOO_LARGE"
+        );
+        let mut bad_count = Vec::new();
+        bad_count.extend_from_slice(&MAIA_MAGIC.to_le_bytes());
+        bad_count.extend_from_slice(&MAIA_VERSION.to_le_bytes());
+        bad_count.extend_from_slice(&513u16.to_le_bytes());
+        assert_eq!(
+            disassemble_maia_bytecode(&bad_count)
+                .unwrap_err()
+                .code,
+            "TOO_MANY_OPS"
+        );
+
+        let max_source = format!("halt\n#{}", "x".repeat(MAIA_SOURCE_MAX - 6));
+        assert_eq!(max_source.len(), MAIA_SOURCE_MAX);
+        assert!(compile_maia_source(&max_source).is_ok());
+        let over_source = format!("halt\n#{}", "x".repeat(MAIA_SOURCE_MAX - 5));
+        assert_eq!(
+            compile_maia_source(&over_source).unwrap_err().code,
+            "SOURCE_TOO_LARGE"
+        );
+    }
+
+    #[test]
+    fn test_v02_disassembler_full_opcode_range() {
+        let mut insns: Vec<RawInsn> = (0..=OP_POP).map(RawInsn::new).collect();
+        insns[usize::from(OP_HOSTCALL)].arg = 7;
+        let bytecode = encode_bytecode(&insns, &[]).expect("encode all opcodes");
+        let lines = disassemble_maia_bytecode(&bytecode).expect("disassemble all opcodes");
+        assert_eq!(lines.len(), 25);
+        let expected = [
+            "HALT",
+            "PUSH 0",
+            "ADD",
+            "SUB",
+            "MUL",
+            "DUP",
+            "SWAP",
+            "EMIT",
+            "CAP_CHECK cap=0",
+            "YIELD",
+            "JMP 0",
+            "JZ 0",
+            "LOAD slot=0",
+            "STORE slot=0",
+            "LOG off=0 len=0 \"\"",
+            "EQ",
+            "NE",
+            "LT",
+            "GT",
+            "LE",
+            "GE",
+            "DIV",
+            "MOD",
+            "HOSTCALL host=7",
+            "POP",
+        ];
+        for (line, suffix) in lines.iter().zip(expected) {
+            assert!(line.ends_with(suffix), "{line:?} should end with {suffix:?}");
+        }
+        let unsupported = encode_bytecode(&[RawInsn::new(OP_POP + 1)], &[]).expect("encode");
+        assert_eq!(
+            disassemble_maia_bytecode(&unsupported)
+                .unwrap_err()
+                .code,
+            "BAD_BYTECODE"
+        );
+    }
+
+    fn lane5c_temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = if Path::new("/tmp/opencode").is_dir() {
+            PathBuf::from("/tmp/opencode")
+        } else {
+            std::env::temp_dir()
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = base.join(format!(
+            "wright-maia-lane5c-{tag}-{}-{nanos}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn lane5c_run(mut cmd: Command, label: &str) -> String {
+        let output = cmd
+            .output()
+            .unwrap_or_else(|e| panic!("{label}: command failed to start: {e}"));
+        assert!(
+            output.status.success(),
+            "{label} failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn lane5c_wright_oss() -> PathBuf {
+        let path = std::env::var_os("WRIGHT_OSS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../wright-oss")
+            });
+        let path = fs::canonicalize(&path).unwrap_or(path);
+        assert!(
+            path.join("tools/maia_compile.c").is_file(),
+            "wright-oss sources not found at {}",
+            path.display()
+        );
+        path
+    }
+
+    fn lane5c_af1_maia_dir() -> PathBuf {
+        let path = std::env::var_os("AF1_MAIA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../konektika-unified/attention_frontier/maia")
+            });
+        let path = fs::canonicalize(&path).unwrap_or(path);
+        assert!(
+            path.join("af1_sdcs.maia").is_file(),
+            "AF1 Maia sources not found at {}",
+            path.display()
+        );
+        path
+    }
+
+    fn lane5c_parse_header_bytes(header: &str) -> Vec<u8> {
+        let start = header
+            .find("[] = {")
+            .expect("generated header byte array")
+            + "[] = {".len();
+        let end = header[start..]
+            .find("};")
+            .expect("generated header terminator")
+            + start;
+        let mut bytes = Vec::new();
+        for token in header[start..end].split(|c: char| c.is_whitespace() || c == ',') {
+            let token = token.trim();
+            if let Some(hex) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+                let byte = u8::from_str_radix(hex, 16)
+                    .unwrap_or_else(|_| panic!("bad hex byte {token:?} in header"));
+                bytes.push(byte);
+            }
+        }
+        bytes
+    }
+
+    fn lane5c_header_declared_count(header: &str, symbol: &str, suffix: &str) -> u32 {
+        let marker = format!("{symbol}_{suffix} = ");
+        let start = header
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {marker:?} in header"))
+            + marker.len();
+        let digits: String = header[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits
+            .parse()
+            .unwrap_or_else(|_| panic!("bad {marker:?} value {digits:?}"))
+    }
+
+    fn lane5c_c_compile(compiler: &Path, src: &Path, out: &Path, symbol: &str) -> Vec<u8> {
+        let mut cmd = Command::new(compiler);
+        cmd.arg(src).arg(out).arg(symbol);
+        let stdout = lane5c_run(cmd, "maia_compile");
+        assert!(stdout.contains("compiled"), "unexpected compiler stdout: {stdout}");
+        let header = fs::read_to_string(out).expect("read generated header");
+        let bytes = lane5c_parse_header_bytes(&header);
+        let declared_len = lane5c_header_declared_count(&header, symbol, "len") as usize;
+        let declared_ops = lane5c_header_declared_count(&header, symbol, "ops") as usize;
+        assert_eq!(declared_len, bytes.len(), "declared length mismatch");
+        let header_ops = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        assert_eq!(declared_ops, header_ops, "declared op count mismatch");
+        bytes
+    }
+
+    fn lane5c_build_c_compiler(oss: &Path, maia: &Path, kernel: &Path, tmp: &Path) -> PathBuf {
+        let bin = tmp.join("maia_compile");
+        let mut cmd = Command::new("gcc");
+        cmd.arg("-std=c11")
+            .arg("-O2")
+            .arg(format!("-I{}", maia.display()))
+            .arg(format!("-I{}", maia.join("tests").display()))
+            .arg(format!("-I{}", kernel.display()))
+            .arg(oss.join("tools/maia_compile.c"))
+            .arg(maia.join("lexer.c"))
+            .arg(maia.join("parser.c"))
+            .arg(maia.join("checker.c"))
+            .arg(maia.join("codegen.c"))
+            .arg("-o")
+            .arg(&bin);
+        lane5c_run(cmd, "gcc build maia_compile");
+        bin
+    }
+
+    const LANE5C_HARNESS_C: &str = r#"#include "maia_vm.h"
+#include "maia_host.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+void oss_serial_putc(char c) { (void)c; }
+void oss_serial_puts(const char *s) { (void)s; }
+void oss_serial_put_u64(uint64_t val) { (void)val; }
+void oss_audit_record(oss_audit_level_t level, const char *tag, const char *msg)
+{
+    (void)level;
+    (void)tag;
+    (void)msg;
+}
+uint64_t oss_ticks_ms(void) { return 0u; }
+
+static int32_t lane5c_stub_host(maia_vm_t *vm, const int32_t *args)
+{
+    (void)vm;
+    (void)args;
+    return 0;
+}
+
+const maia_host_entry_t maia_host_table[] = {
+    { { "lane5c_stub", 0, -1 }, lane5c_stub_host },
+};
+const uint32_t maia_host_table_count = 1u;
+
+int main(int argc, char **argv)
+{
+    FILE *f;
+    long n;
+    uint8_t *buf;
+    uint32_t caps;
+    uint32_t max_steps;
+    int loaded;
+    int rc;
+    maia_vm_t vm;
+    const maia_vm_state_t *st;
+
+    if (argc != 4) {
+        fprintf(stderr, "usage: harness <bytecode> <granted_caps> <max_steps>\n");
+        return 2;
+    }
+    f = fopen(argv[1], "rb");
+    if (f == NULL) {
+        perror("fopen");
+        return 3;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 4;
+    }
+    n = ftell(f);
+    if (n < 0 || n > 1048576 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 4;
+    }
+    buf = (uint8_t *)malloc((size_t)n + 1u);
+    if (buf == NULL || fread(buf, 1u, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        fclose(f);
+        return 5;
+    }
+    fclose(f);
+    caps = (uint32_t)strtoul(argv[2], NULL, 0);
+    max_steps = (uint32_t)strtoul(argv[3], NULL, 0);
+    maia_vm_init(&vm, 0u, caps);
+    loaded = maia_vm_load(&vm, buf, (uint32_t)n) ? 1 : 0;
+    rc = loaded ? (int)maia_vm_run(&vm, max_steps) : -2;
+    st = maia_vm_state(&vm);
+    printf("loaded=%d\n", loaded);
+    printf("rc=%d\n", rc);
+    printf("last_value=%u\n", st ? st->last_value : 0u);
+    printf("steps=%u\n", st ? st->steps : 0u);
+    printf("faults=%u\n", st ? st->faults : 0u);
+    printf("halted=%u\n", (st != NULL && st->halted) ? 1u : 0u);
+    printf("contained=%u\n", (st != NULL && st->contained) ? 1u : 0u);
+    printf("stack_top=%u\n", st ? st->stack_top : 0u);
+    printf("caps_requested=%u\n", st ? st->caps_requested : 0u);
+    free(buf);
+    return 0;
+}
+"#;
+
+    fn lane5c_run_c_harness(
+        harness: &Path,
+        bytecode: &Path,
+        granted_caps: u32,
+        max_steps: u32,
+    ) -> BTreeMap<String, String> {
+        let mut cmd = Command::new(harness);
+        cmd.arg(bytecode)
+            .arg(granted_caps.to_string())
+            .arg(max_steps.to_string());
+        let stdout = lane5c_run(cmd, "maia_vm harness");
+        let mut out = BTreeMap::new();
+        for line in stdout.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                out.insert(key.trim().to_string(), value.trim().to_string());
+            }
+        }
+        out
+    }
+
+    fn lane5c_assert_parity(
+        rust: &MaiaHostRunReport,
+        c_vm: &BTreeMap<String, String>,
+        context: &str,
+    ) {
+        let expect = |key: &str, value: String| {
+            assert_eq!(
+                c_vm.get(key).map(String::as_str),
+                Some(value.as_str()),
+                "{context}: field {key} mismatch in {c_vm:?}"
+            );
+        };
+        expect("loaded", "1".into());
+        expect("rc", if rust.faults > 0 { "-1".into() } else { "0".into() });
+        expect("last_value", (rust.last_value as u32).to_string());
+        expect("steps", rust.steps.to_string());
+        expect("faults", rust.faults.to_string());
+        expect("halted", if rust.halted { "1".into() } else { "0".into() });
+        expect(
+            "contained",
+            if rust.contained { "1".into() } else { "0".into() },
+        );
+        expect("stack_top", rust.stack_top.to_string());
+        expect("caps_requested", rust.caps_requested.to_string());
+    }
+
+    #[test]
+    fn test_wave5_lane5c_cross_compiler_differential_conformance() {
+        let oss = lane5c_wright_oss();
+        let maia = oss.join("maia");
+        let kernel = oss.join("kernel");
+        let af1 = lane5c_af1_maia_dir();
+        let tmp = lane5c_temp_dir("differential");
+        let compiler = lane5c_build_c_compiler(&oss, &maia, &kernel, &tmp);
+
+        // ---- C -> Rust: real AF1 kernels and a small arithmetic program ----
+        let sdcs_bytes = lane5c_c_compile(
+            &compiler,
+            &af1.join("af1_sdcs.maia"),
+            &tmp.join("af1_sdcs_bytecode.h"),
+            "af1_sdcs_bytecode",
+        );
+        let path_bytes = lane5c_c_compile(
+            &compiler,
+            &af1.join("af1_pathology.maia"),
+            &tmp.join("af1_pathology_bytecode.h"),
+            "af1_pathology_bytecode",
+        );
+        assert_eq!(sdcs_bytes.len(), 3692);
+        assert_eq!(u16::from_le_bytes([sdcs_bytes[6], sdcs_bytes[7]]), 307);
+        assert_eq!(path_bytes.len(), 6068);
+        assert_eq!(u16::from_le_bytes([path_bytes[6], path_bytes[7]]), 505);
+        let sdcs_lines = disassemble_maia_bytecode(&sdcs_bytes).expect("disassemble AF1 SDCS");
+        assert_eq!(sdcs_lines.len(), 307);
+        let path_lines = disassemble_maia_bytecode(&path_bytes).expect("disassemble AF1 pathology");
+        assert_eq!(path_lines.len(), 505);
+
+        let mut sdcs_host = MaiaHostIo::default();
+        sdcs_host.inputs[0] = 1000;
+        sdcs_host.inputs[1] = 5500;
+        sdcs_host.inputs[2] = 500;
+        sdcs_host.inputs[3] = 80000;
+        sdcs_host.inputs[4] = 0;
+        sdcs_host.inputs[5] = 5000;
+        sdcs_host.inputs[6] = 5000;
+        sdcs_host.inputs[11] = 5500;
+        let sdcs_report =
+            simulate_maia_bytecode_with_host(&sdcs_bytes, 0, MAIA_MAX_STEPS, &mut sdcs_host)
+                .expect("simulate AF1 SDCS");
+        assert!(sdcs_report.halted);
+        assert!(!sdcs_report.contained);
+        assert_eq!(sdcs_report.faults, 0);
+        assert!(sdcs_host.outputs[0] < 5000);
+        assert_eq!(sdcs_host.outputs[1], 0);
+        assert_eq!(sdcs_host.outputs[3] + sdcs_host.outputs[4], 10000);
+        assert_eq!(sdcs_host.outputs[5], 0);
+
+        let mut path_host = MaiaHostIo::default();
+        for (i, value) in [8500, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 500].iter().enumerate() {
+            path_host.inputs[i] = *value;
+        }
+        let path_report =
+            simulate_maia_bytecode_with_host(&path_bytes, 0, MAIA_MAX_STEPS, &mut path_host)
+                .expect("simulate AF1 pathology");
+        assert!(path_report.halted);
+        assert!(!path_report.contained);
+        assert_eq!(path_report.faults, 0);
+        assert_eq!(path_host.outputs[1], 1);
+        assert!(path_host.outputs[5] >= 3);
+        assert!(path_host.outputs[6] > 0);
+        assert_eq!(path_host.outputs[13] & 2, 2);
+
+        let small_src = tmp.join("small.maia");
+        fs::write(
+            &small_src,
+            "fn main() -> int { let x: int = 7; let y: int = 5; let z: int = (x + y) * 2; return z; }",
+        )
+        .expect("write small.maia");
+        let small_bytes = lane5c_c_compile(
+            &compiler,
+            &small_src,
+            &tmp.join("small_bytecode.h"),
+            "small_bytecode",
+        );
+        let small_lines = disassemble_maia_bytecode(&small_bytes).expect("disassemble small C program");
+        assert!(!small_lines.is_empty());
+        let small_report = simulate_ok(&small_bytes, 0, MAIA_MAX_STEPS);
+        assert!(small_report.halted);
+        assert_eq!(small_report.faults, 0);
+        assert_eq!(small_report.last_value, 24);
+        let small_digest = blake3_hex(&small_bytes);
+        assert_eq!(small_digest.len(), 64);
+        assert!(small_digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+
+        // ---- Rust -> C: compile in Rust, execute on the real C VM ----
+        let harness_src = tmp.join("lane5c_harness.c");
+        fs::write(&harness_src, LANE5C_HARNESS_C).expect("write harness");
+        let harness = tmp.join("lane5c_harness");
+        let mut cmd = Command::new("gcc");
+        cmd.arg("-std=c11")
+            .arg("-O2")
+            .arg(format!("-I{}", maia.display()))
+            .arg(format!("-I{}", kernel.display()))
+            .arg(&harness_src)
+            .arg(kernel.join("maia_vm.c"))
+            .arg("-o")
+            .arg(&harness);
+        lane5c_run(cmd, "gcc build maia_vm harness");
+
+        let rust_src = "let a = 7\nlet b = 5\nlet z = (a + b) * 2\nemit z\nhalt";
+        let rust_program = compile_ok(rust_src);
+        let rust_bc = tmp.join("rust_arith.bytecode");
+        fs::write(&rust_bc, &rust_program.bytecode).expect("write Rust bytecode");
+        let rust_report = simulate_ok(&rust_program.bytecode, 0, MAIA_MAX_STEPS);
+        assert_eq!(rust_report.last_value, 24);
+        assert!(rust_report.halted);
+        assert_eq!(rust_report.faults, 0);
+        let c_report = lane5c_run_c_harness(&harness, &rust_bc, 0, MAIA_MAX_STEPS);
+        lane5c_assert_parity(&rust_report, &c_report, "Rust arithmetic");
+
+        let cap_src = "require cap telemetry\nhalt";
+        let cap_program = compile_ok(cap_src);
+        let cap_bc = tmp.join("rust_cap_check.bytecode");
+        fs::write(&cap_bc, &cap_program.bytecode).expect("write cap bytecode");
+        for grants in [0u32, 1u32] {
+            let rust_report = simulate_ok(&cap_program.bytecode, grants, MAIA_MAX_STEPS);
+            let c_report = lane5c_run_c_harness(&harness, &cap_bc, grants, MAIA_MAX_STEPS);
+            lane5c_assert_parity(&rust_report, &c_report, &format!("CAP_CHECK grants={grants}"));
+            if grants == 0 {
+                assert!(rust_report.contained);
+                assert_eq!(rust_report.faults, 1);
+            } else {
+                assert!(!rust_report.contained);
+                assert_eq!(rust_report.faults, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_wave5_lane5c_failbefore_spec_limits() {
+        let source = vec!["push 1"; 40].join("\n");
+        let program = compile_maia_source(&source).expect("40 ops must compile under the 512-op limit");
+        assert_eq!(program.op_count, 41);
+        let slot_program = compile_maia_source("push 1\nstore 255\nload 255\nhalt")
+            .expect("slot 255 must be valid under 256 data-memory slots");
+        assert_eq!(
+            simulate_ok(&slot_program.bytecode, 0, MAIA_MAX_STEPS).last_value,
+            1
+        );
+        let mut bytecode = Vec::new();
+        bytecode.extend_from_slice(&MAIA_MAGIC.to_le_bytes());
+        bytecode.extend_from_slice(&MAIA_VERSION.to_le_bytes());
+        bytecode.extend_from_slice(&33u16.to_le_bytes());
+        for _ in 0..33 {
+            bytecode.extend_from_slice(&[OP_HALT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        assert_eq!(
+            disassemble_maia_bytecode(&bytecode)
+                .expect("33-op image must decode under the 512-op limit")
+                .len(),
+            33
+        );
     }
 }
