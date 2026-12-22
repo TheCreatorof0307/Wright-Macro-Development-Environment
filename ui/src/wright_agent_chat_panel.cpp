@@ -605,7 +605,8 @@ QString WrightAgentChatPanel::currentProviderId() const {
 }
 
 void WrightAgentChatPanel::refreshProviders() {
-    if (!client_) {
+    if (!client_ || !client_->isConnected()) {
+        setupError_.clear();
         updateEmptyState();
         return;
     }
@@ -617,6 +618,7 @@ void WrightAgentChatPanel::refreshProviders() {
         return;
     }
     setupError_.clear();
+    setStatus(QStringLiteral("Ready"), false);
     providers_ = QVector<wright::ipc::AgentProviderInfo>(res.providers.begin(),
                                                         res.providers.end());
     const QString previous = currentProviderId();
@@ -695,10 +697,10 @@ void WrightAgentChatPanel::refreshVaultStatus() {
     if (!vaultLabel_) {
         return;
     }
-    if (!client_) {
+    if (!client_ || !client_->isConnected()) {
         vaultStateKnown_ = false;
         vaultUnlocked_ = false;
-        vaultLabel_->setText(QStringLiteral("Vault: kernel offline"));
+        vaultLabel_->setText(QStringLiteral("Vault: connecting..."));
         vaultLabel_->setProperty("state", QStringLiteral("offline"));
         vaultLabel_->setToolTip(QString());
         repolish(vaultLabel_);
@@ -746,6 +748,10 @@ bool WrightAgentChatPanel::resolveCredential(QString& secret, QString& headerNam
     if (!client_) {
         error = QStringLiteral("kernel client is not attached");
         return false;
+    }
+    if (providers_.isEmpty() && client_ && client_->isConnected()) {
+        refreshProviders();
+        refreshVaultStatus();
     }
     const QString providerId = currentProviderId();
     if (providerId.isEmpty()) {
@@ -972,6 +978,10 @@ void WrightAgentChatPanel::setBusy(bool busy) {
 }
 
 void WrightAgentChatPanel::setSettingsExpanded(bool expanded) {
+    if (expanded && providers_.isEmpty() && client_ && client_->isConnected()) {
+        refreshProviders();
+        refreshVaultStatus();
+    }
     if (settingsBody_) {
         settingsBody_->setVisible(expanded);
     }
@@ -999,6 +1009,10 @@ void WrightAgentChatPanel::sendCurrentMessage() {
     const QString text = input_->toPlainText().trimmed();
     if (text.isEmpty()) {
         return;
+    }
+    if (providers_.isEmpty() && client_ && client_->isConnected()) {
+        refreshProviders();
+        refreshVaultStatus();
     }
     const QString providerId = currentProviderId();
     const QString model = modelCombo_->currentText().trimmed();
@@ -1437,6 +1451,10 @@ void WrightAgentChatPanel::fetchModels() {
 }
 
 void WrightAgentChatPanel::openCredentialManager() {
+    if (providers_.isEmpty() && client_ && client_->isConnected()) {
+        refreshProviders();
+        refreshVaultStatus();
+    }
     QDialog dialog(this);
     dialog.setWindowTitle(QStringLiteral("Agent credentials"));
     dialog.setModal(true);

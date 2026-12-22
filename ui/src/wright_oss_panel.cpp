@@ -10,6 +10,7 @@
 #include "wright_oss_fabric_widget.hpp"
 #include "wright_oss_telemetry_charts.hpp"
 #include "wright_saasdex_workspace_widget.hpp"
+#include "wright_settings.hpp"
 #include "wright_sovereign_workflow_widget.hpp"
 #include "wright_theme.hpp"
 
@@ -1972,6 +1973,9 @@ void WrightOssPanel::ensureFrontierTabLoaded(int tabIndex) {
                             lastCpuMhz_, lastTempC_, lastFreeRamMib_, lastKonektikaConns_, lastNiiAlerts_);
                     }
                 });
+        if (wright::settings::Store::instance().boolValue(QStringLiteral("agents.allowLoopback"))) {
+            emit konektikaImmuneWidget_->probeKonektikaHealthRequested(true);
+        }
         return;
     }
 
@@ -2024,6 +2028,9 @@ void WrightOssPanel::ensureFrontierTabLoaded(int tabIndex) {
                         tabs_->setCurrentWidget(konektikaImmuneHost_);
                     }
                 });
+        if (wright::settings::Store::instance().boolValue(QStringLiteral("agents.allowLoopback"))) {
+            emit konektikaTelemetryWidget_->refreshTelemetryRequested(true);
+        }
         return;
     }
 

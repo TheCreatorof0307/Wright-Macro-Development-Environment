@@ -6261,6 +6261,10 @@ bool WrightMainWindow::connectKernel() {
     attachBusWake();
     refreshLspStatus();
     refreshEffortStatus();
+    if (agentChatPanel_) {
+        agentChatPanel_->refreshProviders();
+        agentChatPanel_->refreshVaultStatus();
+    }
     // Reconcile workload-ledger leases for this daemon generation (first
     // items pending from before connect, or all items after a daemon restart).
     workload_.refreshBudget();
@@ -8242,7 +8246,12 @@ void WrightMainWindow::openUtilityWindow(const QString& windowId) {
     }
     QString panelId;
     if (windowId == QLatin1String("agents")) {
-        (void)ensureAgentChatPanel();
+        if (auto* panel = ensureAgentChatPanel()) {
+            if (panel->currentProviderId().isEmpty()) {
+                panel->refreshProviders();
+                panel->refreshVaultStatus();
+            }
+        }
         panelId = QStringLiteral("panel.agents");
     } else if (windowId == QLatin1String("swarm")) {
         (void)ensureSwarmPanel();
