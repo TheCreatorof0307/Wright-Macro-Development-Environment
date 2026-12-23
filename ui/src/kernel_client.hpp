@@ -3134,6 +3134,46 @@ public:
         OssLayoutMorphInfo layoutMorph;
         QString error;
     };
+    /// Closed-loop witnessed embodiment outcome report for `oss_konektika_report_outcome`.
+    /// The UI reports only outcomes it directly observed (execution result or explicit
+    /// operator rejection); provenance defaults to `witnessed` and source to `wright-mde`.
+    struct OssKonektikaOutcomeReport {
+        QString workspaceRoot;
+        QString provenance{QStringLiteral("witnessed")};
+        QString planBlake3;
+        QString query;
+        QString chosen;
+        QString actualWinner;
+        double reward{0.0};
+        QString source{QStringLiteral("wright-mde")};
+        QString planId;
+        QString sequence;
+        QString detail;
+        bool allowLoopback{true};
+    };
+    struct OssKonektikaOutcomeResult {
+        bool ok{false};
+        bool accepted{false};
+        bool recorded{false};
+        bool airgapOffline{true};
+        bool delivered{false};
+        QString status;
+        QString provenance;
+        QString source;
+        QString planBlake3;
+        double reward{0.0};
+        QString query;
+        QString chosen;
+        QString actualWinner;
+        uint16_t httpStatus{0};
+        QString endpoint;
+        QString remoteReceiptId;
+        QString responseExcerpt;
+        uint64_t latencyUs{0};
+        QString reportBlake3;
+        uint64_t totalReports{0};
+        QString error;
+    };
     struct OssContextScoreInfo {
         QString context;
         uint32_t weightMilli{200};
@@ -3267,6 +3307,9 @@ public:
         const QString& sequence,
         bool confirmTier3 = false,
         int timeoutMs = 15000);
+    [[nodiscard]] OssKonektikaOutcomeResult ossKonektikaReportOutcome(
+        const OssKonektikaOutcomeReport& report,
+        int timeoutMs = 6000);
     [[nodiscard]] MdeSimpleResult ossOperatorObserve(
         const QString& workspaceRoot,
         const QString& signalKind,

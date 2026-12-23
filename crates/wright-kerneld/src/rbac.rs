@@ -1674,7 +1674,8 @@ pub fn required_tier_strict(method: &str) -> Option<RdeTier> {
         | "workspace_object_archive"
         | "workspace_object_link"
         | "workspace_object_comment_add"
-        | "workspace_objects_export" => Some(RdeTier::Tier2Execute),
+        | "workspace_objects_export"
+        | "oss_konektika_report_outcome" => Some(RdeTier::Tier2Execute),
 
         // Tier 1: propose into quarantine, ephemeral buffer edits / swarm overlays,
         // premise verification, and quorum proposals/attestations.

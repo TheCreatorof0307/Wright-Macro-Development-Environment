@@ -4484,6 +4484,8 @@ wright::agents::WrightAgentChatPanel* WrightMainWindow::ensureAgentChatPanel() {
                     if (err) showBanner(msg, true);
                     statusBar()->showMessage(msg, 5000);
                 });
+        connect(agentChatPanel_, &wright::agents::WrightAgentChatPanel::ossNlsUiActionRequested,
+                this, &WrightMainWindow::handleOssNlsUiAction);
     }
     return agentChatPanel_;
 }

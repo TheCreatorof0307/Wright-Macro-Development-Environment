@@ -12,6 +12,8 @@
 #include <QVector>
 #include <QWidget>
 
+#include <cstdint>
+
 class QComboBox;
 class QFrame;
 class QLabel;
@@ -88,6 +90,9 @@ public slots:
 
 signals:
     void statusMessage(const QString& message, bool isError);
+    /// Emitted for each kernel-returned UI action after an explicitly operator-approved
+    /// governed NLS plan executes. Never emitted during proposal capture/compile.
+    void ossNlsUiActionRequested(const QString& action);
 
 private:
     enum class AbortReason { None, Operator, SizeCap };
@@ -120,6 +125,18 @@ private:
     void handleSseBlock(const QByteArray& block);
     void handleOpenAiEvent(const QJsonObject& obj);
     void handleAnthropicEvent(const QJsonObject& obj);
+    void captureKonektikaProposal(const QJsonObject& obj);
+    void renderPendingProposal();
+    void updateProposalActionState();
+    void clearProposalUi();
+    void approvePendingProposal();
+    void rejectPendingProposal();
+    [[nodiscard]] QString lastUserPromptText() const;
+    bool reportWitnessedOutcome(const QString& planId, const QString& planBlake3,
+                                const QString& query, const QString& chosen,
+                                const QString& sequence, const QString& actualWinner,
+                                double reward, const QString& detail,
+                                QString& statusOut, QString& errorOut);
     [[nodiscard]] QString selectedBaseUrl() const;
     [[nodiscard]] bool resolveCredential(QString& secret, QString& headerName, QString& error);
 
@@ -142,6 +159,14 @@ private:
     QPushButton* stopButton_{nullptr};
     QPushButton* credentialButton_{nullptr};
     QPushButton* modelsButton_{nullptr};
+
+    // Governed proposal bar (rendered above the composer; never auto-executes).
+    QFrame* proposalBar_{nullptr};
+    QLabel* proposalPlanLabel_{nullptr};
+    QLabel* proposalTierBadge_{nullptr};
+    QLabel* proposalStepsLabel_{nullptr};
+    QPushButton* proposalApproveButton_{nullptr};
+    QPushButton* proposalRejectButton_{nullptr};
 
     QToolButton* settingsToggle_{nullptr};
     QToolButton* voiceToggle_{nullptr};
@@ -178,6 +203,19 @@ private:
     bool modelsLoading_{false};
     int streamFlushCount_{0};
     AbortReason abortReason_{AbortReason::None};
+    bool proposalActive_{false};
+    bool proposalBusy_{false};
+    bool proposalRequiresTier3_{false};
+    uint32_t proposalMaxTier_{0};
+    QString proposalSequence_;
+    QString proposalQuery_;
+    QString proposalChosen_;
+    QString proposalPlanId_;
+    QString proposalPlanBlake3_;
+    QString proposalStepSummary_;
+    QString proposalRationale_;
+    QString lastProposalDedupKey_;
+    QJsonObject proposalRawMetadata_;
 };
 
 }  // namespace wright::agents

@@ -3168,7 +3168,7 @@ const MUTATING_RPC_AUDIT_ALLOWLIST: &[&str] = &[
     "workspace_objects_import",
     "mega_swarm_create", "mega_swarm_delegate", "mega_swarm_claim", "mega_swarm_complete",
     "mega_swarm_cancel", "effort_set_profile", "workload_allocate", "workload_release",
-    "extension_run",
+    "extension_run", "oss_konektika_report_outcome",
 ];
 
 /// Mutating/execution RPCs blocked whenever the workspace kill switch is armed.
@@ -3208,7 +3208,7 @@ const KILL_SWITCH_BLOCKED_METHODS: &[&str] = &[
     "workspace_object_create", "workspace_object_update", "workspace_object_archive",
     "workspace_object_link", "workspace_object_comment_add", "workspace_objects_export",
     "workspace_objects_import", "workspace_provision", "workload_allocate", "workload_release",
-    "extension_run",
+    "extension_run", "oss_konektika_report_outcome",
 ];
 
 fn rpc_workspace_root(params: &[(MsgValue, MsgValue)], state: &KernelWorkerState) -> Option<PathBuf> {
@@ -15136,6 +15136,50 @@ fn dispatch_rpc_inner(
                         MsgValue::Array(s.events.into_iter().map(MsgValue::Str).collect()),
                     ),
                     (MsgValue::Str("sample_blake3".into()), MsgValue::Str(s.sample_blake3)),
+                ]),
+                Err(e) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(false)),
+                    (MsgValue::Str("code".into()), MsgValue::Str(e.code)),
+                    (MsgValue::Str("error".into()), MsgValue::Str(e.message)),
+                ]),
+            }
+        }
+        "oss_konektika_report_outcome" => {
+            use wright_kerneld::oss_konektika_native::{
+                WitnessedOutcomeReport, report_witnessed_embodiment_outcome,
+            };
+            let allow_loopback = matches!(map_get(params, "allow_loopback"), Some(MsgValue::Bool(true)));
+            let reward = match map_get(params, "reward") {
+                Some(MsgValue::Str(s)) => s.parse::<f64>().unwrap_or(f64::NAN),
+                Some(MsgValue::Int(n)) => *n as f64,
+                Some(MsgValue::Uint(n)) => *n as f64,
+                _ => f64::NAN,
+            };
+            let report = WitnessedOutcomeReport {
+                plan_blake3: as_str(map_get(params, "plan_blake3")).unwrap_or("").to_string(),
+                reward,
+                query: as_str(map_get(params, "query")).unwrap_or("").to_string(),
+                chosen: as_str(map_get(params, "chosen")).unwrap_or("").to_string(),
+                actual_winner: as_str(map_get(params, "actual_winner")).unwrap_or("").to_string(),
+            };
+            match report_witnessed_embodiment_outcome(allow_loopback, &report) {
+                Ok(r) => MsgValue::Map(vec![
+                    (MsgValue::Str("ok".into()), MsgValue::Bool(true)),
+                    (MsgValue::Str("provenance".into()), MsgValue::Str(r.provenance)),
+                    (MsgValue::Str("source".into()), MsgValue::Str(r.source)),
+                    (MsgValue::Str("plan_blake3".into()), MsgValue::Str(r.plan_blake3)),
+                    (MsgValue::Str("reward".into()), MsgValue::Str(r.reward.to_string())),
+                    (MsgValue::Str("query".into()), MsgValue::Str(r.query)),
+                    (MsgValue::Str("chosen".into()), MsgValue::Str(r.chosen)),
+                    (MsgValue::Str("actual_winner".into()), MsgValue::Str(r.actual_winner)),
+                    (MsgValue::Str("airgap_offline".into()), MsgValue::Bool(r.airgap_offline)),
+                    (MsgValue::Str("delivered".into()), MsgValue::Bool(r.delivered)),
+                    (MsgValue::Str("http_status".into()), MsgValue::Uint(u64::from(r.http_status))),
+                    (MsgValue::Str("endpoint".into()), MsgValue::Str(r.endpoint)),
+                    (MsgValue::Str("remote_receipt_id".into()), MsgValue::Str(r.remote_receipt_id)),
+                    (MsgValue::Str("response_excerpt".into()), MsgValue::Str(r.response_excerpt)),
+                    (MsgValue::Str("latency_us".into()), MsgValue::Uint(r.latency_us)),
+                    (MsgValue::Str("receipt_blake3".into()), MsgValue::Str(r.receipt_blake3)),
                 ]),
                 Err(e) => MsgValue::Map(vec![
                     (MsgValue::Str("ok".into()), MsgValue::Bool(false)),

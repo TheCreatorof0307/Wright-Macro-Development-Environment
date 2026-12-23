@@ -19,9 +19,11 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -49,6 +51,8 @@
 #include <QWidget>
 #include <QCoreApplication>
 #include <QDateTime>
+
+#include <initializer_list>
 
 namespace wright::agents {
 
@@ -81,6 +85,123 @@ QString sanitizeMetaToken(QString value) {
         value.truncate(240);
     }
     return value;
+}
+
+QString jsonScalarToText(const QJsonValue& value) {
+    if (value.isString()) {
+        return value.toString();
+    }
+    if (value.isDouble()) {
+        const double d = value.toDouble();
+        const qint64 i = static_cast<qint64>(d);
+        if (static_cast<double>(i) == d) {
+            return QString::number(i);
+        }
+        return QString::number(d, 'g', 12);
+    }
+    if (value.isBool()) {
+        return value.toBool() ? QStringLiteral("true") : QStringLiteral("false");
+    }
+    return {};
+}
+
+QString firstJsonString(const QJsonObject& obj, std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        const QString value = jsonScalarToText(obj.value(QString::fromLatin1(key)));
+        if (!value.isEmpty()) {
+            return value;
+        }
+    }
+    return {};
+}
+
+bool parseJsonObjectValue(const QJsonValue& value, QJsonObject& out) {
+    if (value.isObject()) {
+        out = value.toObject();
+        return true;
+    }
+    if (value.isString()) {
+        const QString raw = value.toString().trimmed();
+        if (!raw.isEmpty()) {
+            const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8());
+            if (doc.isObject()) {
+                out = doc.object();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+QString extractChosenValue(const QJsonObject& proposal) {
+    const QJsonValue chosenVal = proposal.value(QStringLiteral("chosen"));
+    QString chosen = jsonScalarToText(chosenVal);
+    if (!chosen.isEmpty()) {
+        return chosen;
+    }
+    if (chosenVal.isObject()) {
+        chosen = firstJsonString(chosenVal.toObject(),
+                                 {"id", "primitive_id", "action", "name", "winner", "label",
+                                  "summary"});
+        if (!chosen.isEmpty()) {
+            return chosen;
+        }
+    }
+    return firstJsonString(proposal,
+                           {"chosen_action", "winner", "primitive_id", "action", "selected"});
+}
+
+/// Extract an `x_konektika.action_proposal` payload from a Konektika SEI JSON object.
+/// Accepts the dotted top-level key, a nested `x_konektika.action_proposal` object, a
+/// JSON-string-encoded variant, and metadata/meta wrappers; anything absent or malformed
+/// yields an empty object and is ignored by the caller.
+QJsonObject extractKonektikaProposal(const QJsonObject& root) {
+    QJsonObject proposal;
+    const QString dottedKey = QStringLiteral("x_konektika.action_proposal");
+    if (root.contains(dottedKey) && parseJsonObjectValue(root.value(dottedKey), proposal) &&
+        !proposal.isEmpty()) {
+        return proposal;
+    }
+
+    const auto considerKonektikaEnvelope = [&proposal](const QJsonObject& envelope) -> bool {
+        if (envelope.contains(QStringLiteral("x_konektika.action_proposal")) &&
+            parseJsonObjectValue(envelope.value(QStringLiteral("x_konektika.action_proposal")),
+                                 proposal) &&
+            !proposal.isEmpty()) {
+            return true;
+        }
+        QJsonObject xk;
+        if (!parseJsonObjectValue(envelope.value(QStringLiteral("x_konektika")), xk)) {
+            return false;
+        }
+        if (xk.contains(QStringLiteral("action_proposal")) &&
+            parseJsonObjectValue(xk.value(QStringLiteral("action_proposal")), proposal) &&
+            !proposal.isEmpty()) {
+            return true;
+        }
+        if (xk.contains(QStringLiteral("actionProposal")) &&
+            parseJsonObjectValue(xk.value(QStringLiteral("actionProposal")), proposal) &&
+            !proposal.isEmpty()) {
+            return true;
+        }
+        if (xk.contains(QStringLiteral("nls_sequence")) || xk.contains(QStringLiteral("sequence"))) {
+            proposal = xk;
+            return true;
+        }
+        return false;
+    };
+
+    if (considerKonektikaEnvelope(root)) {
+        return proposal;
+    }
+    for (const char* wrapperKey : {"metadata", "meta"}) {
+        QJsonObject wrapper;
+        if (parseJsonObjectValue(root.value(QString::fromLatin1(wrapperKey)), wrapper) &&
+            considerKonektikaEnvelope(wrapper)) {
+            return proposal;
+        }
+    }
+    return {};
 }
 
 QString cleanForSpeech(QString text) {
@@ -494,6 +615,64 @@ void WrightAgentChatPanel::buildUi() {
     footer->addWidget(stopButton_);
     footer->addWidget(sendButton_);
     composerLayout->addLayout(footer);
+
+    // ---- Governed proposal bar (above composer; hidden until explicit operator action) ----
+    proposalBar_ = new QFrame(this);
+    proposalBar_->setObjectName(QStringLiteral("AgentProposalBar"));
+    proposalBar_->setFrameShape(QFrame::NoFrame);
+    proposalBar_->setVisible(false);
+    auto* proposalLayout = new QVBoxLayout(proposalBar_);
+    proposalLayout->setContentsMargins(m.spaceSm, m.spaceXs, m.spaceSm, m.spaceXs);
+    proposalLayout->setSpacing(m.spaceXs);
+
+    auto* proposalHeader = new QHBoxLayout();
+    proposalHeader->setContentsMargins(0, 0, 0, 0);
+    proposalHeader->setSpacing(m.spaceXs);
+    auto* proposalTitle = new QLabel(QStringLiteral("Governed Proposal"), proposalBar_);
+    proposalTitle->setObjectName(QStringLiteral("AgentProposalTitle"));
+    proposalTitle->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    proposalPlanLabel_ = new QLabel(proposalBar_);
+    proposalPlanLabel_->setObjectName(QStringLiteral("AgentProposalPlan"));
+    proposalPlanLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    proposalPlanLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    proposalTierBadge_ = new QLabel(proposalBar_);
+    proposalTierBadge_->setObjectName(QStringLiteral("AgentProposalTierBadge"));
+    proposalTierBadge_->setAlignment(Qt::AlignCenter);
+    proposalHeader->addWidget(proposalTitle, 0);
+    proposalHeader->addWidget(proposalPlanLabel_, 1);
+    proposalHeader->addWidget(proposalTierBadge_, 0);
+    proposalLayout->addLayout(proposalHeader);
+
+    proposalStepsLabel_ = new QLabel(proposalBar_);
+    proposalStepsLabel_->setObjectName(QStringLiteral("AgentProposalSteps"));
+    proposalStepsLabel_->setWordWrap(true);
+    proposalStepsLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    proposalLayout->addWidget(proposalStepsLabel_);
+
+    auto* proposalActions = new QHBoxLayout();
+    proposalActions->setContentsMargins(0, 0, 0, 0);
+    proposalActions->setSpacing(m.spaceXs);
+    proposalApproveButton_ = new QPushButton(QStringLiteral("Approve & Run"), proposalBar_);
+    proposalApproveButton_->setObjectName(QStringLiteral("AgentProposalApproveButton"));
+    proposalApproveButton_->setAutoDefault(false);
+    proposalApproveButton_->setDefault(false);
+    proposalApproveButton_->setCursor(Qt::PointingHandCursor);
+    proposalApproveButton_->setAccessibleName(QStringLiteral("Approve and run governed proposal"));
+    proposalApproveButton_->setToolTip(
+        QStringLiteral("Explicitly approve and execute this exact governed plan"));
+    proposalRejectButton_ = new QPushButton(QStringLiteral("Reject"), proposalBar_);
+    proposalRejectButton_->setObjectName(QStringLiteral("AgentProposalRejectButton"));
+    proposalRejectButton_->setAutoDefault(false);
+    proposalRejectButton_->setDefault(false);
+    proposalRejectButton_->setCursor(Qt::PointingHandCursor);
+    proposalRejectButton_->setAccessibleName(QStringLiteral("Reject governed proposal"));
+    proposalRejectButton_->setToolTip(
+        QStringLiteral("Reject this proposal and report a witnessed negative outcome"));
+    proposalActions->addStretch(1);
+    proposalActions->addWidget(proposalRejectButton_);
+    proposalActions->addWidget(proposalApproveButton_);
+    proposalLayout->addLayout(proposalActions);
+    root->addWidget(proposalBar_);
     root->addWidget(composer);
 
     // ---- Wiring -----------------------------------------------------------
@@ -514,6 +693,10 @@ void WrightAgentChatPanel::buildUi() {
         settingsToggle_->setChecked(true);
     });
     connect(input_, &QPlainTextEdit::textChanged, this, [this]() { updateSendEnabled(); });
+    connect(proposalApproveButton_, &QPushButton::clicked, this,
+            &WrightAgentChatPanel::approvePendingProposal);
+    connect(proposalRejectButton_, &QPushButton::clicked, this,
+            &WrightAgentChatPanel::rejectPendingProposal);
 
     const auto sendShortcut = [this](const QString& sequence) {
         auto* shortcut = new QShortcut(QKeySequence(sequence), input_);
@@ -697,6 +880,85 @@ QPushButton#AgentStopButton:hover {
     background: rgba(185, 188, 255, 0.10);
     border-color: #B9BCFF;
 }
+QFrame#AgentProposalBar {
+    background: rgba(229, 194, 139, 0.08);
+    border: 1px solid rgba(229, 194, 139, 0.34);
+    border-top-color: rgba(241, 233, 217, 0.40);
+    border-radius: @RADIUS@px;
+}
+QLabel#AgentProposalTitle {
+    color: #E5C28B;
+    font-weight: 700;
+    background: transparent;
+}
+QLabel#AgentProposalPlan {
+    color: #ECECF4;
+    background: transparent;
+}
+QLabel#AgentProposalTierBadge {
+    color: #10121B;
+    background: #B9BCFF;
+    border: 1px solid #B9BCFF;
+    border-radius: @RADIUS_SM@px;
+    padding: 0px @PAD_XS@px;
+    font-weight: 700;
+}
+QLabel#AgentProposalTierBadge[tier3="true"] {
+    background: #F87171;
+    border-color: #F87171;
+}
+QLabel#AgentProposalSteps {
+    color: #C8CEE0;
+    background: transparent;
+}
+QPushButton#AgentProposalApproveButton {
+    background: #B9BCFF;
+    color: #10121B;
+    border: 1px solid #B9BCFF;
+    border-top-color: #D5D7FF;
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_MD@px;
+    font-weight: 700;
+}
+QPushButton#AgentProposalApproveButton:hover {
+    background: #C9CBFF;
+    border-color: #C9CBFF;
+    color: #10121B;
+}
+QPushButton#AgentProposalApproveButton:pressed {
+    background: #A5A8F5;
+    border-color: #A5A8F5;
+}
+QPushButton#AgentProposalApproveButton[tier3="true"] {
+    background: #F87171;
+    border-color: #F87171;
+    border-top-color: #FCA5A5;
+}
+QPushButton#AgentProposalApproveButton[tier3="true"]:hover {
+    background: #FCA5A5;
+    border-color: #FCA5A5;
+}
+QPushButton#AgentProposalApproveButton:disabled {
+    background: rgba(255, 255, 255, 0.04);
+    color: #6E7690;
+    border-color: rgba(255, 255, 255, 0.06);
+}
+QPushButton#AgentProposalRejectButton {
+    background: transparent;
+    color: #C8CEE0;
+    border: 1px solid rgba(229, 194, 139, 0.36);
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_SM@px;
+}
+QPushButton#AgentProposalRejectButton:hover {
+    color: #ECECF4;
+    background: rgba(229, 194, 139, 0.12);
+    border-color: #E5C28B;
+}
+QPushButton#AgentProposalRejectButton:disabled {
+    color: #6E7690;
+    border-color: rgba(255, 255, 255, 0.06);
+}
 )QSS");
     qss.replace(QStringLiteral("@RADIUS@"), QString::number(m.radiusMd));
     qss.replace(QStringLiteral("@RADIUS_SM@"), QString::number(m.radiusSm));
@@ -713,7 +975,13 @@ void WrightAgentChatPanel::attachKernel(wright::ipc::WrightKernelClient* client)
 }
 
 void WrightAgentChatPanel::setWorkspaceRoot(const QString& root) {
-    workspaceRoot_ = root.trimmed();
+    const QString next = root.trimmed();
+    if (next != workspaceRoot_ && proposalActive_) {
+        // Never leave an actionable proposal bound to a previous workspace.
+        clearProposalUi();
+        lastProposalDedupKey_.clear();
+    }
+    workspaceRoot_ = next;
 }
 
 void WrightAgentChatPanel::setActiveContextProvider(
@@ -1138,6 +1406,7 @@ void WrightAgentChatPanel::setBusy(bool busy) {
     credentialButton_->setEnabled(!busy);
     modelsButton_->setEnabled(!busy && !modelsLoading_);
     updateSendEnabled();
+    updateProposalActionState();
     if (busy) {
         setStatus(QStringLiteral("Waiting..."), false, true);
     }
@@ -1313,6 +1582,7 @@ void WrightAgentChatPanel::sendUserMessage(const QString& rawText) {
     streamDone_ = false;
     assistantBlockOpen_ = false;
     abortReason_ = AbortReason::None;
+    lastProposalDedupKey_.clear();
 
     activeReply_ = network()->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     setBusy(true);
@@ -1546,10 +1816,12 @@ void WrightAgentChatPanel::handleSseBlock(const QByteArray& block) {
         if (!doc.isObject()) {
             continue;
         }
+        const QJsonObject eventObj = doc.object();
+        captureKonektikaProposal(eventObj);
         if (activeDialect_ == QLatin1String("anthropic")) {
-            handleAnthropicEvent(doc.object());
+            handleAnthropicEvent(eventObj);
         } else {
-            handleOpenAiEvent(doc.object());
+            handleOpenAiEvent(eventObj);
         }
     }
 }
@@ -1585,6 +1857,499 @@ void WrightAgentChatPanel::handleAnthropicEvent(const QJsonObject& obj) {
     }
 }
 
+QString WrightAgentChatPanel::lastUserPromptText() const {
+    for (int i = turns_.size() - 1; i >= 0; --i) {
+        if (turns_.at(i).role == QLatin1String("user")) {
+            return turns_.at(i).content;
+        }
+    }
+    return {};
+}
+
+void WrightAgentChatPanel::updateProposalActionState() {
+    const bool enabled = proposalActive_ && !proposalBusy_ && !busy_;
+    if (proposalApproveButton_) {
+        proposalApproveButton_->setEnabled(enabled);
+    }
+    if (proposalRejectButton_) {
+        proposalRejectButton_->setEnabled(enabled);
+    }
+}
+
+void WrightAgentChatPanel::clearProposalUi() {
+    proposalActive_ = false;
+    proposalBusy_ = false;
+    proposalRequiresTier3_ = false;
+    proposalMaxTier_ = 0;
+    proposalSequence_.clear();
+    proposalQuery_.clear();
+    proposalChosen_.clear();
+    proposalPlanId_.clear();
+    proposalPlanBlake3_.clear();
+    proposalStepSummary_.clear();
+    proposalRationale_.clear();
+    proposalRawMetadata_ = QJsonObject();
+    if (proposalBar_) {
+        proposalBar_->setVisible(false);
+    }
+    if (proposalPlanLabel_) {
+        proposalPlanLabel_->clear();
+        proposalPlanLabel_->setToolTip(QString());
+    }
+    if (proposalTierBadge_) {
+        proposalTierBadge_->clear();
+        proposalTierBadge_->setProperty("tier3", false);
+        repolish(proposalTierBadge_);
+    }
+    if (proposalStepsLabel_) {
+        proposalStepsLabel_->clear();
+        proposalStepsLabel_->setToolTip(QString());
+    }
+    if (proposalApproveButton_) {
+        proposalApproveButton_->setText(QStringLiteral("Approve & Run"));
+        proposalApproveButton_->setProperty("tier3", false);
+        proposalApproveButton_->setEnabled(false);
+        repolish(proposalApproveButton_);
+    }
+    if (proposalRejectButton_) {
+        proposalRejectButton_->setEnabled(false);
+    }
+}
+
+void WrightAgentChatPanel::renderPendingProposal() {
+    if (!proposalActive_ || proposalSequence_.isEmpty()) {
+        clearProposalUi();
+        return;
+    }
+    const bool tier3 = proposalRequiresTier3_ || proposalMaxTier_ >= 3;
+    const QString blakeShort = proposalPlanBlake3_.isEmpty()
+                                   ? QStringLiteral("unsealed")
+                                   : proposalPlanBlake3_.left(12);
+    if (proposalPlanLabel_) {
+        proposalPlanLabel_->setText(
+            QStringLiteral("plan_id: %1  |  plan_blake3: %2")
+                .arg(proposalPlanId_.isEmpty() ? QStringLiteral("n/a") : proposalPlanId_,
+                     blakeShort));
+        QString tip = proposalRationale_;
+        if (!proposalSequence_.isEmpty()) {
+            if (!tip.isEmpty()) {
+                tip += QLatin1Char('\n');
+            }
+            tip += QStringLiteral("nls_sequence: ") + proposalSequence_;
+        }
+        if (!proposalRawMetadata_.isEmpty()) {
+            QString meta = QString::fromUtf8(
+                QJsonDocument(proposalRawMetadata_).toJson(QJsonDocument::Compact));
+            if (meta.size() > 512) {
+                meta = meta.left(509) + QStringLiteral("...");
+            }
+            if (!tip.isEmpty()) {
+                tip += QLatin1Char('\n');
+            }
+            tip += QStringLiteral("proposal metadata: ") + meta;
+        }
+        proposalPlanLabel_->setToolTip(tip);
+    }
+    if (proposalTierBadge_) {
+        int displayTier = static_cast<int>(proposalMaxTier_);
+        if (tier3 && displayTier < 3) {
+            displayTier = 3;
+        }
+        proposalTierBadge_->setText(tier3 ? QStringLiteral("TIER %1 | CONFIRM").arg(displayTier)
+                                          : QStringLiteral("TIER %1").arg(displayTier));
+        proposalTierBadge_->setProperty("tier3", tier3);
+        repolish(proposalTierBadge_);
+    }
+    if (proposalStepsLabel_) {
+        proposalStepsLabel_->setText(proposalStepSummary_);
+        proposalStepsLabel_->setToolTip(proposalSequence_);
+    }
+    if (proposalApproveButton_) {
+        proposalApproveButton_->setText(tier3 ? QStringLiteral("Confirm Tier-3 & Run")
+                                              : QStringLiteral("Approve & Run"));
+        proposalApproveButton_->setAccessibleName(
+            tier3 ? QStringLiteral("Confirm Tier-3 and run governed proposal")
+                  : QStringLiteral("Approve and run governed proposal"));
+        proposalApproveButton_->setToolTip(
+            tier3 ? QStringLiteral("Requires an explicit Tier-3 confirmation dialog before executing")
+                  : QStringLiteral("Explicitly approve and execute this exact governed plan"));
+        proposalApproveButton_->setProperty("tier3", tier3);
+        repolish(proposalApproveButton_);
+    }
+    if (proposalBar_) {
+        proposalBar_->setVisible(true);
+    }
+    updateProposalActionState();
+}
+
+void WrightAgentChatPanel::captureKonektikaProposal(const QJsonObject& obj) {
+    const QJsonObject proposal = extractKonektikaProposal(obj);
+    if (proposal.isEmpty()) {
+        return;
+    }
+    QString sequence = proposal.value(QStringLiteral("nls_sequence")).toString();
+    if (sequence.isEmpty()) {
+        sequence = proposal.value(QStringLiteral("sequence")).toString();
+    }
+    if (sequence.trimmed().isEmpty()) {
+        // Malformed proposal: fail closed, never execute, never crash.
+        if (!busy_) {
+            setStatus(QStringLiteral("Ignored malformed proposal"), true);
+        }
+        return;
+    }
+    const QString proposalPlanBlake =
+        firstJsonString(proposal, {"plan_blake3", "planBlake3"});
+    const QString chosen = extractChosenValue(proposal);
+    const QString dedupKey =
+        sequence + QChar(0x1f) + proposalPlanBlake + QChar(0x1f) + chosen;
+    if (dedupKey == lastProposalDedupKey_) {
+        return;
+    }
+    lastProposalDedupKey_ = dedupKey;
+    if (!client_ || !client_->isConnected()) {
+        const QString msg =
+            QStringLiteral("Konektika proposal received but the kernel is not connected.");
+        if (!busy_) {
+            setStatus(QStringLiteral("Kernel offline"), true);
+        }
+        emit statusMessage(msg, true);
+        return;
+    }
+    // Deterministic compilation only. This never executes the proposal.
+    const auto plan = client_->ossNlsCompile(sequence);
+    if (!plan.ok) {
+        const QString msg = QStringLiteral("Konektika proposal compile failed: %1")
+                                .arg(plan.error.isEmpty() ? QStringLiteral("unknown error")
+                                                          : plan.error);
+        if (!busy_) {
+            appendSystemNotice(msg, true);
+            setStatus(QStringLiteral("Proposal compile failed"), true);
+        }
+        emit statusMessage(msg, true);
+        return;
+    }
+
+    QString query = firstJsonString(proposal, {"query", "original_query", "user_query", "prompt"});
+    if (query.isEmpty()) {
+        query = lastUserPromptText();
+    }
+    const auto jsonBool = [](const QJsonValue& value) {
+        if (value.isBool()) {
+            return value.toBool();
+        }
+        if (value.isString()) {
+            return value.toString().compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0;
+        }
+        if (value.isDouble()) {
+            return value.toDouble() != 0.0;
+        }
+        return false;
+    };
+
+    proposalSequence_ = sequence;
+    proposalQuery_ = query;
+    proposalChosen_ = chosen;
+    proposalPlanId_ = plan.planId;
+    if (proposalPlanId_.isEmpty()) {
+        proposalPlanId_ = firstJsonString(proposal, {"plan_id", "planId"});
+    }
+    proposalPlanBlake3_ = plan.planBlake3;
+    if (proposalPlanBlake3_.isEmpty()) {
+        proposalPlanBlake3_ = proposalPlanBlake;
+    }
+    if (proposalChosen_.isEmpty()) {
+        proposalChosen_ = plan.normalizedSequence;
+        if (proposalChosen_.isEmpty()) {
+            proposalChosen_ = sequence;
+        }
+        if (proposalChosen_.isEmpty() && !plan.steps.empty()) {
+            proposalChosen_ = plan.steps.front().primitiveId;
+        }
+    }
+    proposalMaxTier_ = plan.maxRequiredTier;
+    if (proposalMaxTier_ == 0) {
+        const int metaTier = proposal.value(QStringLiteral("max_required_tier")).toInt(0);
+        const int metaTierAlt = proposal.value(QStringLiteral("maxRequiredTier")).toInt(0);
+        const int chosenTier = metaTier > metaTierAlt ? metaTier : metaTierAlt;
+        if (chosenTier > 0) {
+            proposalMaxTier_ = static_cast<uint32_t>(chosenTier);
+        }
+    }
+    const bool metaTier3 =
+        jsonBool(proposal.value(QStringLiteral("requires_tier3_confirm"))) ||
+        jsonBool(proposal.value(QStringLiteral("requiresTier3Confirm")));
+    proposalRequiresTier3_ = plan.requiresTier3Confirm || metaTier3 || proposalMaxTier_ >= 3;
+
+    QStringList stepParts;
+    const int stepCount = static_cast<int>(plan.steps.size());
+    for (int i = 0; i < stepCount && i < 3; ++i) {
+        const auto& step = plan.steps[static_cast<std::size_t>(i)];
+        QString item = step.primitiveId;
+        if (!step.summary.isEmpty() && step.summary != step.primitiveId) {
+            if (item.isEmpty()) {
+                item = step.summary;
+            } else {
+                item += QStringLiteral(": ") + step.summary;
+            }
+        }
+        if (item.size() > 72) {
+            item = item.left(69) + QStringLiteral("...");
+        }
+        if (!item.isEmpty()) {
+            stepParts.append(item);
+        }
+    }
+    if (stepCount > 3) {
+        stepParts.append(QStringLiteral("+%1 more").arg(stepCount - 3));
+    }
+    QString summary = QStringLiteral("%1 step(s): %2")
+                          .arg(stepCount)
+                          .arg(stepParts.isEmpty() ? QStringLiteral("(no executable steps)")
+                                                   : stepParts.join(QStringLiteral(" -> ")));
+    if (!plan.rejectedClauses.isEmpty()) {
+        summary += QStringLiteral(" | %1 rejected clause(s)").arg(plan.rejectedClauses.size());
+    }
+    if (summary.size() > 220) {
+        summary = summary.left(217) + QStringLiteral("...");
+    }
+    proposalStepSummary_ = summary;
+    proposalRationale_ = plan.rationale;
+    proposalRawMetadata_ = proposal;
+    proposalActive_ = true;
+    proposalBusy_ = false;
+    renderPendingProposal();
+    emit statusMessage(
+        QStringLiteral("Governed proposal %1 ready (%2). Awaiting explicit operator action.")
+            .arg(proposalPlanId_.isEmpty() ? QStringLiteral("n/a") : proposalPlanId_,
+                 proposalPlanBlake3_.isEmpty() ? QStringLiteral("unsealed")
+                                               : proposalPlanBlake3_.left(12)),
+        false);
+}
+
+bool WrightAgentChatPanel::reportWitnessedOutcome(
+    const QString& planId, const QString& planBlake3, const QString& query,
+    const QString& chosen, const QString& sequence, const QString& actualWinner,
+    double reward, const QString& detail, QString& statusOut, QString& errorOut) {
+    statusOut.clear();
+    errorOut.clear();
+    if (!client_ || !client_->isConnected()) {
+        errorOut = QStringLiteral("kernel client is not connected");
+        return false;
+    }
+    wright::ipc::WrightKernelClient::OssKonektikaOutcomeReport report;
+    report.workspaceRoot = workspaceRoot_;
+    report.provenance = QStringLiteral("witnessed");
+    report.planBlake3 = planBlake3;
+    report.query = query;
+    report.chosen = chosen;
+    report.actualWinner = actualWinner;
+    report.reward = reward;
+    report.source = QStringLiteral("wright-mde");
+    report.planId = planId;
+    report.sequence = sequence;
+    report.detail = detail;
+    report.allowLoopback = true;
+    const auto res = client_->ossKonektikaReportOutcome(report);
+    statusOut = res.status;
+    errorOut = res.error;
+    if (!res.ok && errorOut.isEmpty()) {
+        errorOut = QStringLiteral("kernel rejected outcome report");
+    }
+    return res.ok;
+}
+
+void WrightAgentChatPanel::approvePendingProposal() {
+    if (!proposalActive_ || proposalBusy_ || busy_) {
+        return;
+    }
+    if (!client_ || !client_->isConnected()) {
+        const QString msg =
+            QStringLiteral("Kernel client is not connected; proposal cannot execute.");
+        setStatus(QStringLiteral("Kernel offline"), true);
+        emit statusMessage(msg, true);
+        return;
+    }
+
+    const bool tier3 = proposalRequiresTier3_ || proposalMaxTier_ >= 3;
+    const QString planId = proposalPlanId_;
+    const QString planBlake = proposalPlanBlake3_;
+    const QString sequence = proposalSequence_;
+    const QString query = proposalQuery_;
+    const QString chosen = proposalChosen_;
+    if (tier3) {
+        const QString prompt = QStringLiteral(
+            "Tier-3 confirmation required for this governed proposal.\n\n"
+            "Plan: %1\nplan_blake3: %2\nSequence: %3\n\n"
+            "Execute this exact plan now?")
+            .arg(planId.isEmpty() ? QStringLiteral("n/a") : planId,
+                 planBlake.isEmpty() ? QStringLiteral("unsealed") : planBlake, sequence);
+        const auto answer = QMessageBox::warning(
+            this, QStringLiteral("Confirm Tier-3 governed action"), prompt,
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            setStatus(QStringLiteral("Tier-3 confirmation cancelled"), false);
+            emit statusMessage(QStringLiteral("Tier-3 proposal not confirmed; nothing executed."),
+                               false);
+            return;
+        }
+    }
+
+    proposalBusy_ = true;
+    updateProposalActionState();
+    setStatus(tier3 ? QStringLiteral("Executing confirmed Tier-3 plan...")
+                    : QStringLiteral("Executing approved plan..."),
+              false, true);
+
+    const auto exec = client_->ossNlsExecute(workspaceRoot_, sequence, tier3);
+    const QString reportPlanId = exec.planId.isEmpty() ? planId : exec.planId;
+    const QString reportBlake = exec.planBlake3.isEmpty() ? planBlake : exec.planBlake3;
+
+    // Operator-approved execution is the only point where UI actions are surfaced.
+    for (const QString& action : exec.uiActions) {
+        emit ossNlsUiActionRequested(action);
+    }
+
+    bool hasExecuted = false;
+    bool hasBlocked = false;
+    bool hasSkipped = false;
+    bool hasError = false;
+    QStringList detailParts;
+    for (const auto& outcome : exec.outcomes) {
+        const QString status = outcome.status.trimmed().toUpper();
+        if (status == QLatin1String("EXECUTED")) {
+            hasExecuted = true;
+        } else if (status.startsWith(QLatin1String("BLOCKED"))) {
+            hasBlocked = true;
+        } else if (status == QLatin1String("SKIPPED")) {
+            hasSkipped = true;
+        } else {
+            hasError = true;
+        }
+        if (!outcome.primitiveId.isEmpty() || !outcome.status.isEmpty()) {
+            detailParts.append(QStringLiteral("%1=%2").arg(
+                outcome.primitiveId.isEmpty() ? QStringLiteral("step") : outcome.primitiveId,
+                outcome.status));
+        }
+    }
+
+    QString outcomeStatus;
+    double reward = 0.0;
+    if (exec.outcomes.empty()) {
+        const QString code = exec.code.trimmed().toUpper();
+        const bool blocked =
+            !exec.ok &&
+            (code == QLatin1String("POLICY_BLOCKED") || exec.requiresTier3Confirm ||
+             exec.error.contains(QStringLiteral("POLICY_BLOCKED"), Qt::CaseInsensitive) ||
+             exec.error.contains(QStringLiteral("TIER3"), Qt::CaseInsensitive) ||
+             exec.error.contains(QStringLiteral("tier-3"), Qt::CaseInsensitive) ||
+             exec.error.contains(QStringLiteral("confirm"), Qt::CaseInsensitive) ||
+             exec.error.contains(QStringLiteral("reject"), Qt::CaseInsensitive));
+        if (blocked) {
+            outcomeStatus = QStringLiteral("BLOCKED");
+            reward = -0.5;
+        } else if (!exec.ok) {
+            outcomeStatus = QStringLiteral("ERROR");
+            reward = -1.0;
+        } else {
+            outcomeStatus = QStringLiteral("EXECUTED");
+            reward = 1.0;
+        }
+    } else if (hasError) {
+        outcomeStatus = QStringLiteral("ERROR");
+        reward = -1.0;
+    } else if (hasBlocked) {
+        outcomeStatus = QStringLiteral("BLOCKED");
+        reward = -0.5;
+    } else if (hasSkipped) {
+        outcomeStatus = QStringLiteral("SKIPPED");
+        reward = -0.5;
+    } else if (hasExecuted && exec.ok) {
+        outcomeStatus = QStringLiteral("EXECUTED");
+        reward = 1.0;
+    } else {
+        outcomeStatus = QStringLiteral("ERROR");
+        reward = -1.0;
+    }
+
+    QString detail;
+    if (!exec.error.isEmpty()) {
+        detail = exec.error;
+    }
+    if (!detailParts.isEmpty()) {
+        if (!detail.isEmpty()) {
+            detail += QStringLiteral(" | ");
+        }
+        detail += detailParts.join(QStringLiteral(", "));
+    }
+    if (detail.size() > 600) {
+        detail = detail.left(597) + QStringLiteral("...");
+    }
+
+    QString reportStatus;
+    QString reportError;
+    const bool reportOk =
+        reportWitnessedOutcome(reportPlanId, reportBlake, query, chosen, sequence, outcomeStatus,
+                               reward, detail, reportStatus, reportError);
+    clearProposalUi();
+
+    QString message = QStringLiteral("Governed proposal %1 %2 (reward %3)")
+                          .arg(reportPlanId.isEmpty() ? QStringLiteral("n/a") : reportPlanId,
+                               outcomeStatus)
+                          .arg(reward, 0, 'f', 1);
+    if (reportOk) {
+        if (!reportStatus.isEmpty()) {
+            message += QStringLiteral(" | witnessed outcome %1").arg(reportStatus);
+        }
+    } else {
+        message += QStringLiteral(" | witnessed outcome report failed: %1")
+                       .arg(reportError.isEmpty() ? QStringLiteral("unknown error") : reportError);
+    }
+    const bool failed = outcomeStatus != QLatin1String("EXECUTED") || !reportOk;
+    appendSystemNotice(message, failed);
+    setStatus(outcomeStatus == QLatin1String("EXECUTED")
+                  ? QStringLiteral("Proposal executed")
+                  : QStringLiteral("Proposal %1").arg(outcomeStatus),
+              outcomeStatus != QLatin1String("EXECUTED"));
+    emit statusMessage(message, failed);
+}
+
+void WrightAgentChatPanel::rejectPendingProposal() {
+    if (!proposalActive_ || proposalBusy_ || busy_) {
+        return;
+    }
+    const QString planId = proposalPlanId_;
+    const QString planBlake = proposalPlanBlake3_;
+    const QString sequence = proposalSequence_;
+    const QString query = proposalQuery_;
+    const QString chosen = proposalChosen_;
+    proposalBusy_ = true;
+    updateProposalActionState();
+    clearProposalUi();
+
+    QString reportStatus;
+    QString reportError;
+    const bool reportOk = reportWitnessedOutcome(
+        planId, planBlake, query, chosen, sequence, QStringLiteral("operator_rejected"), -0.5,
+        QStringLiteral("operator_rejected"), reportStatus, reportError);
+    const QString displayPlan = planId.isEmpty() ? QStringLiteral("n/a") : planId;
+    QString message;
+    if (reportOk) {
+        message = QStringLiteral("Governed proposal %1 rejected by operator (witnessed reward -0.5%2).")
+                      .arg(displayPlan,
+                           reportStatus.isEmpty() ? QString()
+                                                  : QStringLiteral(", ") + reportStatus);
+    } else {
+        message = QStringLiteral(
+                      "Governed proposal %1 rejected by operator; witnessed outcome report failed: %2")
+                      .arg(displayPlan,
+                           reportError.isEmpty() ? QStringLiteral("unknown error") : reportError);
+    }
+    appendSystemNotice(message, !reportOk);
+    setStatus(QStringLiteral("Proposal rejected"), !reportOk);
+    emit statusMessage(message, !reportOk);
+}
+
 void WrightAgentChatPanel::onStreamFinished() {
     if (!activeReply_) {
         return;
@@ -1610,6 +2375,7 @@ void WrightAgentChatPanel::onStreamFinished() {
         const QJsonDocument doc = QJsonDocument::fromJson(streamBuffer_.trimmed());
         if (doc.isObject()) {
             const QJsonObject obj = doc.object();
+            captureKonektikaProposal(obj);
             QString content;
             const QJsonArray choices = obj.value(QStringLiteral("choices")).toArray();
             if (!choices.isEmpty()) {

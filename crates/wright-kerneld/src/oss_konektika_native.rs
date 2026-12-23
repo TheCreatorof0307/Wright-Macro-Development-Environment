@@ -5,7 +5,8 @@
 //!
 //! | Substrate | Loopback endpoint | Paths used |
 //! |---|---|---|
-//! | Konektika Go cognitive server | `127.0.0.1:8767` | `GET /api/nlg/health`, `POST /api/chat/completions`, `GET /api/memory/search`, `GET /api/connections`, `GET /api/stream` |
+//! | Konektika Go cognitive server | `127.0.0.1:8767` | `GET /api/nlg/health`, `POST /api/chat/completions`, `GET /api/memory/search`, `GET /api/connections`, `GET /api/stream`, `POST /api/outcomes/witnessed` |
+//! | Konektika KRE server | `127.0.0.1:9111` | `POST /v1/outcomes/witnessed` (witnessed-outcome fallback only) |
 //! | Konektika Governance Proxy | `127.0.0.1:8766` | `GET /health` |
 //!
 //! Sovereignty mandate (non-negotiable):
@@ -92,6 +93,29 @@ pub const CONNECTIONS_ROUTE: &str = "/api/connections";
 /// Server-sent-events stream route.
 pub const STREAM_ROUTE: &str = "/api/stream";
 
+/// Konektika KRE loopback port used as the witnessed-outcome fallback.
+pub const KONEKTIKA_KRE_PORT: u16 = 9111;
+
+/// Witnessed-outcome report route on the Konektika Go cognitive server.
+pub const WITNESSED_OUTCOME_ROUTE: &str = "/api/outcomes/witnessed";
+
+/// Witnessed-outcome fallback route on the Konektika KRE server.
+pub const WITNESSED_OUTCOME_FALLBACK_ROUTE: &str = "/v1/outcomes/witnessed";
+
+/// Whole witnessed-outcome report wall-clock budget, including any fallback.
+pub const WITNESSED_OUTCOME_TIMEOUT_MS: u64 = 600;
+
+/// Provenance stamped on every witnessed-outcome receipt.
+pub const WITNESSED_OUTCOME_PROVENANCE: &str = "witnessed";
+
+/// Source stamped on every witnessed-outcome receipt.
+pub const WITNESSED_OUTCOME_SOURCE: &str = "wright-kerneld";
+
+const WITNESSED_OUTCOME_INVALID_CODE: &str = "INVALID_OUTCOME_REPORT";
+const WITNESSED_OUTCOME_AIRGAP_ENDPOINT: &str = "airgap-offline";
+const WITNESSED_OUTCOME_AIRGAP_DETAIL: &str =
+    "AIRGAP_BLOCKED: witnessed outcome not transmitted, zero sockets opened";
+
 const AIRGAP_STATUS: &str = "AIRGAP_BLOCKED";
 const OFFLINE_DETAIL: &str = "OFFLINE";
 const AIRGAP_DETAIL: &str = "AIRGAP_BLOCKED: native synthesis disabled, zero sockets opened";
@@ -174,6 +198,41 @@ pub struct KonektikaSseSample {
     pub connected: bool,
     pub events: Vec<String>,
     pub sample_blake3: String,
+}
+
+/// An externally approved, already-executed witnessed embodiment outcome report.
+///
+/// This bridge only reports the outcome; it never executes the plan itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WitnessedOutcomeReport {
+    pub plan_blake3: String,
+    pub reward: f64,
+    pub query: String,
+    pub chosen: String,
+    pub actual_winner: String,
+}
+
+/// Deterministic receipt for a witnessed outcome report (air-gap offline or delivered).
+///
+/// `serde` is not a dependency of this crate, so the receipt is returned as typed fields and
+/// rendered into the RPC map without external serialization crates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WitnessedOutcomeReceipt {
+    pub provenance: String,
+    pub source: String,
+    pub plan_blake3: String,
+    pub reward: f64,
+    pub query: String,
+    pub chosen: String,
+    pub actual_winner: String,
+    pub airgap_offline: bool,
+    pub delivered: bool,
+    pub http_status: u16,
+    pub endpoint: String,
+    pub remote_receipt_id: String,
+    pub response_excerpt: String,
+    pub latency_us: u64,
+    pub receipt_blake3: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1484,6 +1543,258 @@ fn sample_sse_on_port(
 }
 
 // ---------------------------------------------------------------------------
+// Witnessed embodiment outcome reporting (explicit operator-approved reports only)
+// ---------------------------------------------------------------------------
+
+const WITNESSED_OUTCOME_ENDPOINTS: [(u16, &str); 2] = [
+    (KONEKTIKA_COGNITIVE_PORT, WITNESSED_OUTCOME_ROUTE),
+    (KONEKTIKA_KRE_PORT, WITNESSED_OUTCOME_FALLBACK_ROUTE),
+];
+
+fn canonical_reward(reward: f64) -> f64 {
+    if reward == 0.0 { 0.0 } else { reward }
+}
+
+fn witnessed_outcome_request_body(report: &WitnessedOutcomeReport) -> String {
+    format!(
+        "{{\"blake3_receipt\":\"{}\",\"reward\":{},\"query\":\"{}\",\"chosen\":\"{}\",\"actual_winner\":\"{}\",\"provenance\":\"{}\",\"source\":\"{}\"}}",
+        json_escape(&report.plan_blake3),
+        canonical_reward(report.reward),
+        json_escape(&report.query),
+        json_escape(&report.chosen),
+        json_escape(&report.actual_winner),
+        json_escape(WITNESSED_OUTCOME_PROVENANCE),
+        json_escape(WITNESSED_OUTCOME_SOURCE),
+    )
+}
+
+fn validate_witnessed_outcome_report(
+    report: &WitnessedOutcomeReport,
+) -> Result<(), KonektikaNativeError> {
+    let invalid =
+        |message: String| KonektikaNativeError::new(WITNESSED_OUTCOME_INVALID_CODE, message);
+    let plan = &report.plan_blake3;
+    if plan.len() != 64
+        || !plan
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(invalid(format!(
+            "plan_blake3 must be exactly 64 lowercase hex characters (got {} chars)",
+            plan.len()
+        )));
+    }
+    if plan.bytes().all(|byte| byte == b'0') {
+        return Err(invalid("plan_blake3 must not be all zeros".to_string()));
+    }
+    if !report.reward.is_finite() || !(-1.0..=1.0).contains(&report.reward) {
+        return Err(invalid(format!(
+            "reward must be finite and within [-1.0, 1.0] (got {})",
+            report.reward
+        )));
+    }
+    for (field, value) in [
+        ("query", report.query.as_str()),
+        ("chosen", report.chosen.as_str()),
+        ("actual_winner", report.actual_winner.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(invalid(format!("{field} must not be empty")));
+        }
+    }
+    let body = witnessed_outcome_request_body(report);
+    if body.len() > KONEKTIKA_MAX_REQUEST_BYTES {
+        return Err(invalid(format!(
+            "witnessed outcome request body exceeds the {KONEKTIKA_MAX_REQUEST_BYTES} byte cap ({} bytes)",
+            body.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_witnessed_outcome_endpoint(port: u16, path: &str) -> Result<(), KonektikaNativeError> {
+    validate_loopback_host(KONEKTIKA_LOOPBACK_HOST)?;
+    validate_port(port)?;
+    validate_http_path(path)
+}
+
+fn compute_witnessed_outcome_blake3(
+    report: &WitnessedOutcomeReport,
+    airgap_offline: bool,
+    delivered: bool,
+    http_status: u16,
+    endpoint: &str,
+    remote_receipt_id: &str,
+    response_excerpt: &str,
+) -> String {
+    let mut frame = Vec::with_capacity(768);
+    frame.extend_from_slice(b"wright-witnessed-embodiment-outcome-v1\n");
+    push_field(&mut frame, "provenance", WITNESSED_OUTCOME_PROVENANCE);
+    push_field(&mut frame, "source", WITNESSED_OUTCOME_SOURCE);
+    push_field(&mut frame, "plan_blake3", &report.plan_blake3);
+    push_field(
+        &mut frame,
+        "reward",
+        &canonical_reward(report.reward).to_string(),
+    );
+    push_field(&mut frame, "query", &report.query);
+    push_field(&mut frame, "chosen", &report.chosen);
+    push_field(&mut frame, "actual_winner", &report.actual_winner);
+    push_field(
+        &mut frame,
+        "airgap_offline",
+        if airgap_offline { "1" } else { "0" },
+    );
+    push_field(&mut frame, "delivered", if delivered { "1" } else { "0" });
+    push_field(&mut frame, "http_status", &http_status.to_string());
+    push_field(&mut frame, "endpoint", endpoint);
+    push_field(&mut frame, "remote_receipt_id", remote_receipt_id);
+    push_field(&mut frame, "response_excerpt", response_excerpt);
+    blake3_hex(&frame)
+}
+
+fn offline_witnessed_outcome_receipt(report: &WitnessedOutcomeReport) -> WitnessedOutcomeReceipt {
+    let endpoint = WITNESSED_OUTCOME_AIRGAP_ENDPOINT.to_string();
+    let response_excerpt = WITNESSED_OUTCOME_AIRGAP_DETAIL.to_string();
+    let remote_receipt_id = String::new();
+    let receipt_blake3 = compute_witnessed_outcome_blake3(
+        report,
+        true,
+        false,
+        0,
+        &endpoint,
+        &remote_receipt_id,
+        &response_excerpt,
+    );
+    WitnessedOutcomeReceipt {
+        provenance: WITNESSED_OUTCOME_PROVENANCE.to_string(),
+        source: WITNESSED_OUTCOME_SOURCE.to_string(),
+        plan_blake3: report.plan_blake3.clone(),
+        reward: canonical_reward(report.reward),
+        query: report.query.clone(),
+        chosen: report.chosen.clone(),
+        actual_winner: report.actual_winner.clone(),
+        airgap_offline: true,
+        delivered: false,
+        http_status: 0,
+        endpoint,
+        remote_receipt_id,
+        response_excerpt,
+        latency_us: 0,
+        receipt_blake3,
+    }
+}
+
+fn parse_witnessed_outcome_remote_receipt_id(body: &str) -> String {
+    let raw = first_json_string(body, &["receipt_id", "outcome_id", "id"]);
+    clean_excerpt(&raw, 128)
+}
+
+fn report_witnessed_embodiment_outcome_on_endpoints(
+    allow_loopback: bool,
+    report: &WitnessedOutcomeReport,
+    endpoints: &[(u16, &str)],
+) -> Result<WitnessedOutcomeReceipt, KonektikaNativeError> {
+    validate_witnessed_outcome_report(report)?;
+    if !allow_loopback {
+        return Ok(offline_witnessed_outcome_receipt(report));
+    }
+    if endpoints.is_empty() || endpoints.len() > 2 {
+        return Err(KonektikaNativeError::new(
+            "POLICY_BLOCKED",
+            "witnessed outcome delivery allows one primary and at most one fallback endpoint"
+                .to_string(),
+        ));
+    }
+    // Validate every endpoint (loopback host, NIM/honeypot denylist, path shape) before any
+    // socket can be constructed, including the fallback endpoint.
+    for (port, path) in endpoints {
+        validate_witnessed_outcome_endpoint(*port, path)?;
+    }
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(WITNESSED_OUTCOME_TIMEOUT_MS);
+    let body = witnessed_outcome_request_body(report);
+    let mut failures: Vec<String> = Vec::new();
+    let mut saw_http_error = false;
+    let mut all_http_errors = true;
+    // At most one primary attempt and one fallback attempt; never retried in a loop.
+    for (port, path) in endpoints {
+        let timeout = bounded_timeout(deadline, WITNESSED_OUTCOME_TIMEOUT_MS);
+        match http_exchange(
+            KONEKTIKA_LOOPBACK_HOST,
+            *port,
+            "POST",
+            path,
+            Some(&body),
+            timeout,
+        ) {
+            Ok(reply) if (200..300).contains(&reply.status) => {
+                let endpoint = format!("{KONEKTIKA_LOOPBACK_HOST}:{port}{path}");
+                let response_excerpt = clean_excerpt(&reply.body, 512);
+                let remote_receipt_id = parse_witnessed_outcome_remote_receipt_id(&reply.body);
+                let receipt_blake3 = compute_witnessed_outcome_blake3(
+                    report,
+                    false,
+                    true,
+                    reply.status,
+                    &endpoint,
+                    &remote_receipt_id,
+                    &response_excerpt,
+                );
+                return Ok(WitnessedOutcomeReceipt {
+                    provenance: WITNESSED_OUTCOME_PROVENANCE.to_string(),
+                    source: WITNESSED_OUTCOME_SOURCE.to_string(),
+                    plan_blake3: report.plan_blake3.clone(),
+                    reward: canonical_reward(report.reward),
+                    query: report.query.clone(),
+                    chosen: report.chosen.clone(),
+                    actual_winner: report.actual_winner.clone(),
+                    airgap_offline: false,
+                    delivered: true,
+                    http_status: reply.status,
+                    endpoint,
+                    remote_receipt_id,
+                    response_excerpt,
+                    latency_us: elapsed_us(started),
+                    receipt_blake3,
+                });
+            }
+            Ok(reply) => {
+                saw_http_error = true;
+                failures.push(format!(
+                    "{KONEKTIKA_LOOPBACK_HOST}:{port}{path} -> HTTP {} ({})",
+                    reply.status,
+                    clean_excerpt(&reply.body, 120)
+                ));
+            }
+            Err(e) if e.code == "POLICY_BLOCKED" => return Err(e),
+            Err(e) => {
+                all_http_errors = false;
+                failures.push(format!(
+                    "{KONEKTIKA_LOOPBACK_HOST}:{port}{path} -> {} ({})",
+                    e.code,
+                    clean_excerpt(&e.message, 120)
+                ));
+            }
+        }
+    }
+    let code = if saw_http_error && all_http_errors {
+        "HTTP_ERROR"
+    } else {
+        "DELIVERY_FAILED"
+    };
+    Err(KonektikaNativeError::new(
+        code,
+        format!(
+            "witnessed outcome delivery failed after {} bounded loopback attempt(s): {}",
+            endpoints.len(),
+            failures.join("; ")
+        ),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -1555,6 +1866,30 @@ pub fn sample_konektika_sse_stream(
         return Ok(airgap_sse_sample());
     }
     sample_sse_on_port(KONEKTIKA_COGNITIVE_PORT, max_events, max_wait_ms)
+}
+
+/// Reports an externally approved, already-executed witnessed embodiment outcome.
+///
+/// This function never executes a plan, opens a database, reads a secret or performs
+/// auto-execution: it only validates and reports a witnessed outcome. Malformed reports are
+/// rejected with `INVALID_OUTCOME_REPORT` before any socket exists.
+///
+/// With `allow_loopback == false` (the air-gap default) zero sockets are opened and a
+/// deterministic offline receipt with a BLAKE3 digest over the canonical report fields is
+/// returned. With `allow_loopback == true` this sends at most two bounded (`<= 600 ms`
+/// combined) loopback POSTs: `POST 127.0.0.1:8767/api/outcomes/witnessed` with one fallback
+/// `POST 127.0.0.1:9111/v1/outcomes/witnessed`. Non-loopback hosts, the NIM proxy `:8030`
+/// and the `tensa-decoy.service` honeypot ports (`2222`, `3307`, `5433`, `6380`) are
+/// permanently rejected before any socket is constructed.
+pub fn report_witnessed_embodiment_outcome(
+    allow_loopback: bool,
+    report: &WitnessedOutcomeReport,
+) -> Result<WitnessedOutcomeReceipt, KonektikaNativeError> {
+    report_witnessed_embodiment_outcome_on_endpoints(
+        allow_loopback,
+        report,
+        &WITNESSED_OUTCOME_ENDPOINTS,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1968,5 +2303,367 @@ mod tests {
         assert!(!sample.connected);
         assert!(sample.events.is_empty());
         assert_eq!(sample.sample_blake3.len(), 64);
+    }
+
+    fn http_response(status_line: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .into_bytes()
+    }
+
+    fn sample_outcome_report() -> WitnessedOutcomeReport {
+        WitnessedOutcomeReport {
+            plan_blake3: "0123456789abcdef".repeat(4),
+            reward: 0.75,
+            query: "choose the verified next hop".to_string(),
+            chosen: "loopback-witness".to_string(),
+            actual_winner: "loopback-witness".to_string(),
+        }
+    }
+
+    fn spawn_mock_outcome(
+        status_line: &'static str,
+        body: &'static str,
+        max_connections: usize,
+    ) -> (u16, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let payload = http_response(status_line, body);
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut served = 0usize;
+            while served < max_connections && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let request = read_test_request(&mut stream);
+                        let _ = tx.send(request);
+                        let _ = stream.write_all(&payload);
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(Shutdown::Write);
+                        served += 1;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, rx, handle)
+    }
+
+    fn spawn_silent_outcome_server(hold_ms: u64) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = read_test_request(&mut stream);
+                        thread::sleep(Duration::from_millis(hold_ms));
+                        let _ = stream.shutdown(Shutdown::Both);
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn witnessed_outcome_airgap_default_is_deterministic_and_opens_zero_sockets() {
+        let report = sample_outcome_report();
+        let before = socket_attempts();
+        let first = report_witnessed_embodiment_outcome(false, &report).unwrap();
+        let second = report_witnessed_embodiment_outcome(false, &report).unwrap();
+        assert_eq!(
+            socket_attempts(),
+            before,
+            "air-gap witnessed outcome reporting must open zero sockets"
+        );
+        assert_eq!(first, second);
+        assert!(first.airgap_offline);
+        assert!(!first.delivered);
+        assert_eq!(first.http_status, 0);
+        assert_eq!(first.provenance, "witnessed");
+        assert_eq!(first.source, "wright-kerneld");
+        assert_eq!(first.plan_blake3, report.plan_blake3);
+        assert_eq!(first.reward, report.reward);
+        assert_eq!(first.query, report.query);
+        assert_eq!(first.chosen, report.chosen);
+        assert_eq!(first.actual_winner, report.actual_winner);
+        assert_eq!(first.endpoint, WITNESSED_OUTCOME_AIRGAP_ENDPOINT);
+        assert_eq!(first.latency_us, 0);
+        assert_eq!(first.receipt_blake3.len(), 64);
+        assert!(
+            first
+                .receipt_blake3
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(first.receipt_blake3, second.receipt_blake3);
+
+        let mut other = report.clone();
+        other.reward = -0.25;
+        let third = report_witnessed_embodiment_outcome(false, &other).unwrap();
+        assert_ne!(first.receipt_blake3, third.receipt_blake3);
+    }
+
+    #[test]
+    fn witnessed_outcome_rejects_invalid_reports_before_any_socket() {
+        let base = sample_outcome_report();
+        let before = socket_attempts();
+        let assert_invalid = |report: &WitnessedOutcomeReport| {
+            for allow_loopback in [false, true] {
+                let err = report_witnessed_embodiment_outcome(allow_loopback, report).unwrap_err();
+                assert_eq!(err.code, WITNESSED_OUTCOME_INVALID_CODE, "{}", err.message);
+            }
+            assert_eq!(
+                socket_attempts(),
+                before,
+                "invalid report must be rejected before any socket"
+            );
+        };
+
+        let mut bad = base.clone();
+        bad.plan_blake3 = "a".repeat(63);
+        assert_invalid(&bad);
+        bad.plan_blake3 = "a".repeat(65);
+        assert_invalid(&bad);
+        bad.plan_blake3 = "A".repeat(64);
+        assert_invalid(&bad);
+        bad.plan_blake3 = "g".repeat(64);
+        assert_invalid(&bad);
+        bad.plan_blake3 = "0".repeat(64);
+        assert_invalid(&bad);
+
+        for reward in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.000_001,
+            -1.000_001,
+        ] {
+            bad = base.clone();
+            bad.reward = reward;
+            assert_invalid(&bad);
+        }
+
+        bad = base.clone();
+        bad.query = String::new();
+        assert_invalid(&bad);
+        bad.query = " \t\n ".to_string();
+        assert_invalid(&bad);
+        bad = base.clone();
+        bad.chosen = "   ".to_string();
+        assert_invalid(&bad);
+        bad = base.clone();
+        bad.actual_winner = String::new();
+        assert_invalid(&bad);
+        bad = base.clone();
+        bad.query = "q".repeat(KONEKTIKA_MAX_REQUEST_BYTES);
+        assert_invalid(&bad);
+
+        for reward in [-1.0, 0.0, 1.0] {
+            let mut ok = base.clone();
+            ok.reward = reward;
+            let receipt = report_witnessed_embodiment_outcome(false, &ok).unwrap();
+            assert_eq!(receipt.reward, reward);
+            assert!(receipt.airgap_offline);
+        }
+        assert_eq!(socket_attempts(), before);
+    }
+
+    #[test]
+    fn witnessed_outcome_blocks_nim_honeypots_and_non_loopback_before_any_socket() {
+        let report = sample_outcome_report();
+        let before = socket_attempts();
+        let mut blocked_ports: Vec<u16> = vec![KONEKTIKA_BLOCKED_NIM_PORT];
+        blocked_ports.extend_from_slice(&OSS_HONEYPOT_PORTS);
+        for port in blocked_ports {
+            let err = report_witnessed_embodiment_outcome_on_endpoints(
+                true,
+                &report,
+                &[(port, WITNESSED_OUTCOME_ROUTE)],
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "POLICY_BLOCKED", "port {port}");
+            assert!(
+                err.message.contains("NIM") || err.message.contains("honeypot"),
+                "port {port}: {}",
+                err.message
+            );
+        }
+        // A denied fallback endpoint must fail before the primary endpoint opens any socket.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = report_witnessed_embodiment_outcome_on_endpoints(
+            true,
+            &report,
+            &[
+                (mock_port, WITNESSED_OUTCOME_ROUTE),
+                (
+                    KONEKTIKA_BLOCKED_NIM_PORT,
+                    WITNESSED_OUTCOME_FALLBACK_ROUTE,
+                ),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "POLICY_BLOCKED");
+        assert!(err.message.contains("NIM"));
+        for host in ["localhost", "0.0.0.0", "192.168.1.10", "::1"] {
+            let err = http_exchange(
+                host,
+                KONEKTIKA_COGNITIVE_PORT,
+                "POST",
+                WITNESSED_OUTCOME_ROUTE,
+                Some("{}"),
+                Duration::from_millis(50),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "POLICY_BLOCKED", "host {host}");
+        }
+        assert_eq!(
+            socket_attempts(),
+            before,
+            "denylist and non-loopback rejections must happen before any socket attempt"
+        );
+    }
+
+    #[test]
+    fn witnessed_outcome_posts_loopback_json_and_parses_receipt() {
+        let report = sample_outcome_report();
+        let response_body = "{\"status\":\"accepted\",\"receipt_id\":\"outc_witness_0001\",\"token\":\"s3cr3t-witness\",\"provenance\":\"witnessed\"}";
+        let (port, rx, handle) = spawn_mock_outcome("200 OK", response_body, 1);
+        let receipt = report_witnessed_embodiment_outcome_on_endpoints(
+            true,
+            &report,
+            &[(port, WITNESSED_OUTCOME_ROUTE)],
+        )
+        .unwrap();
+        assert!(!receipt.airgap_offline);
+        assert!(receipt.delivered);
+        assert_eq!(receipt.http_status, 200);
+        assert_eq!(receipt.provenance, "witnessed");
+        assert_eq!(receipt.source, "wright-kerneld");
+        assert_eq!(receipt.plan_blake3, report.plan_blake3);
+        assert_eq!(receipt.reward, report.reward);
+        assert_eq!(receipt.query, report.query);
+        assert_eq!(receipt.chosen, report.chosen);
+        assert_eq!(receipt.actual_winner, report.actual_winner);
+        assert_eq!(
+            receipt.endpoint,
+            format!("127.0.0.1:{port}{WITNESSED_OUTCOME_ROUTE}")
+        );
+        assert_eq!(receipt.remote_receipt_id, "outc_witness_0001");
+        assert!(receipt.response_excerpt.contains("accepted"));
+        assert!(receipt.response_excerpt.contains("[REDACTED]"));
+        assert!(!receipt.response_excerpt.contains("s3cr3t"));
+        assert_eq!(receipt.receipt_blake3.len(), 64);
+        assert!(
+            receipt
+                .receipt_blake3
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+
+        let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+        assert!(request.starts_with("POST /api/outcomes/witnessed HTTP/1.1"));
+        assert!(request.contains(&format!("Host: 127.0.0.1:{port}")));
+        assert!(request.contains("Content-Type: application/json"));
+        assert!(request.contains(&format!("\"blake3_receipt\":\"{}\"", report.plan_blake3)));
+        assert!(request.contains("\"reward\":0.75"));
+        assert!(request.contains("\"query\":\"choose the verified next hop\""));
+        assert!(request.contains("\"chosen\":\"loopback-witness\""));
+        assert!(request.contains("\"actual_winner\":\"loopback-witness\""));
+        assert!(request.contains("\"provenance\":\"witnessed\""));
+        assert!(request.contains("\"source\":\"wright-kerneld\""));
+    }
+
+    #[test]
+    fn witnessed_outcome_falls_back_once_to_kre_route() {
+        let report = sample_outcome_report();
+        let (primary_port, primary_rx, primary_handle) =
+            spawn_mock_outcome("503 Service Unavailable", "{\"error\":\"busy\"}", 1);
+        let (fallback_port, fallback_rx, fallback_handle) = spawn_mock_outcome(
+            "201 Created",
+            "{\"status\":\"ok\",\"receipt_id\":\"outc_fallback_0001\"}",
+            1,
+        );
+        let receipt = report_witnessed_embodiment_outcome_on_endpoints(
+            true,
+            &report,
+            &[
+                (primary_port, WITNESSED_OUTCOME_ROUTE),
+                (fallback_port, WITNESSED_OUTCOME_FALLBACK_ROUTE),
+            ],
+        )
+        .unwrap();
+        assert!(receipt.delivered);
+        assert!(!receipt.airgap_offline);
+        assert_eq!(receipt.http_status, 201);
+        assert_eq!(receipt.remote_receipt_id, "outc_fallback_0001");
+        assert_eq!(
+            receipt.endpoint,
+            format!("127.0.0.1:{fallback_port}{WITNESSED_OUTCOME_FALLBACK_ROUTE}")
+        );
+        let primary_request = primary_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let fallback_request = fallback_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        primary_handle.join().unwrap();
+        fallback_handle.join().unwrap();
+        assert!(primary_request.starts_with("POST /api/outcomes/witnessed HTTP/1.1"));
+        assert!(fallback_request.starts_with("POST /v1/outcomes/witnessed HTTP/1.1"));
+    }
+
+    #[test]
+    fn witnessed_outcome_http_error_and_timeout_fail_closed() {
+        let report = sample_outcome_report();
+        let (error_port, _error_rx, error_handle) =
+            spawn_mock_outcome("500 Internal Server Error", "{\"error\":\"boom\"}", 1);
+        let err = report_witnessed_embodiment_outcome_on_endpoints(
+            true,
+            &report,
+            &[(error_port, WITNESSED_OUTCOME_ROUTE)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "HTTP_ERROR");
+        assert!(err.message.contains("HTTP 500"), "{}", err.message);
+        error_handle.join().unwrap();
+
+        let (slow_port, slow_handle) = spawn_silent_outcome_server(900);
+        let started = Instant::now();
+        let err = report_witnessed_embodiment_outcome_on_endpoints(
+            true,
+            &report,
+            &[(slow_port, WITNESSED_OUTCOME_ROUTE)],
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(err.code, "DELIVERY_FAILED");
+        assert!(
+            err.message.contains("read timeout") || err.message.contains("no HTTP response"),
+            "{}",
+            err.message
+        );
+        assert!(
+            elapsed >= Duration::from_millis(400) && elapsed < Duration::from_millis(1500),
+            "bounded timeout elapsed {elapsed:?}"
+        );
+        slow_handle.join().unwrap();
     }
 }

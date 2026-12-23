@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <ctime>
@@ -9412,6 +9413,105 @@ WrightKernelClient::OssNlsExecuteResult WrightKernelClient::ossNlsExecute(
             for (const auto& item : *arr) res.uiActions.push_back(asQString(&item));
         }
     }
+    return res;
+}
+
+WrightKernelClient::OssKonektikaOutcomeResult WrightKernelClient::ossKonektikaReportOutcome(
+    const OssKonektikaOutcomeReport& report,
+    int timeoutMs) {
+    OssKonektikaOutcomeResult res;
+    QString err;
+    const QString provenance = report.provenance.trimmed().isEmpty()
+                                   ? QStringLiteral("witnessed")
+                                   : report.provenance;
+    const QString source = report.source.trimmed().isEmpty()
+                               ? QStringLiteral("wright-mde")
+                               : report.source;
+    if (!std::isfinite(report.reward) || report.reward < -1.0 || report.reward > 1.0) {
+        res.error = QStringLiteral("invalid reward (must be finite in [-1.0, 1.0])");
+        return res;
+    }
+    const QString rewardText = QString::number(report.reward, 'g', 12);
+    const double rawMilli = report.reward * 1000.0;
+    const int64_t rewardMilli = static_cast<int64_t>(rawMilli >= 0.0 ? rawMilli + 0.5
+                                                                     : rawMilli - 0.5);
+    MsgMap req{
+        {MsgValue::fromStr("method"), MsgValue::fromStr("oss_konektika_report_outcome")},
+        {MsgValue::fromStr("workspace_root"), MsgValue(report.workspaceRoot)},
+        {MsgValue::fromStr("provenance"), MsgValue(provenance)},
+        {MsgValue::fromStr("plan_blake3"), MsgValue(report.planBlake3)},
+        {MsgValue::fromStr("query"), MsgValue(report.query)},
+        {MsgValue::fromStr("chosen"), MsgValue(report.chosen)},
+        {MsgValue::fromStr("actual_winner"), MsgValue(report.actualWinner)},
+        {MsgValue::fromStr("reward"), MsgValue(rewardText)},
+        {MsgValue::fromStr("reward_milli"), MsgValue(rewardMilli)},
+        {MsgValue::fromStr("source"), MsgValue(source)},
+        {MsgValue::fromStr("allow_loopback"), MsgValue(report.allowLoopback)},
+    };
+    if (!report.planId.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("plan_id"), MsgValue(report.planId));
+    }
+    if (!report.sequence.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("sequence"), MsgValue(report.sequence));
+    }
+    if (!report.detail.isEmpty()) {
+        req.emplace_back(MsgValue::fromStr("detail"), MsgValue(report.detail));
+    }
+    const auto resp = callRpc(MsgValue(std::move(req)), timeoutMs, err);
+    if (!resp.has_value()) { res.error = err; return res; }
+    const auto* m = std::get_if<MsgMap>(&resp->data);
+    if (!m) { res.error = QStringLiteral("malformed oss_konektika_report_outcome"); return res; }
+    res.ok = asBool(mapFind(*m, QStringLiteral("ok")));
+    res.status = asQString(mapFind(*m, QStringLiteral("status")));
+    if (res.status.isEmpty()) res.status = asQString(mapFind(*m, QStringLiteral("code")));
+    res.error = asQString(mapFind(*m, QStringLiteral("error")));
+    if (const auto* accV = mapFind(*m, QStringLiteral("accepted"))) {
+        res.accepted = asBool(accV);
+    } else {
+        res.accepted = res.ok;
+    }
+    if (const auto* recV = mapFind(*m, QStringLiteral("recorded"))) {
+        res.recorded = asBool(recV);
+    } else {
+        res.recorded = res.ok;
+    }
+    res.reportBlake3 = asQString(mapFind(*m, QStringLiteral("report_blake3")));
+    if (res.reportBlake3.isEmpty()) {
+        res.reportBlake3 = asQString(mapFind(*m, QStringLiteral("receipt_blake3")));
+    }
+    if (res.reportBlake3.isEmpty()) {
+        res.reportBlake3 = asQString(mapFind(*m, QStringLiteral("entry_hash")));
+    }
+    res.totalReports = asUint(mapFind(*m, QStringLiteral("total_reports")), 0);
+    if (res.totalReports == 0) {
+        res.totalReports = asUint(mapFind(*m, QStringLiteral("feedback_count")), 0);
+    }
+    res.provenance = asQString(mapFind(*m, QStringLiteral("provenance")));
+    res.source = asQString(mapFind(*m, QStringLiteral("source")));
+    res.planBlake3 = asQString(mapFind(*m, QStringLiteral("plan_blake3")));
+    res.query = asQString(mapFind(*m, QStringLiteral("query")));
+    res.chosen = asQString(mapFind(*m, QStringLiteral("chosen")));
+    res.actualWinner = asQString(mapFind(*m, QStringLiteral("actual_winner")));
+    if (const auto* rwV = mapFind(*m, QStringLiteral("reward"))) {
+        if (const auto* rwS = std::get_if<QString>(&rwV->data)) {
+            res.reward = rwS->toDouble();
+        } else if (const auto* rwI = std::get_if<int64_t>(&rwV->data)) {
+            res.reward = static_cast<double>(*rwI);
+        } else if (const auto* rwU = std::get_if<uint64_t>(&rwV->data)) {
+            res.reward = static_cast<double>(*rwU);
+        }
+    }
+    if (const auto* airV = mapFind(*m, QStringLiteral("airgap_offline"))) {
+        res.airgapOffline = asBool(airV, true);
+    }
+    if (const auto* delV = mapFind(*m, QStringLiteral("delivered"))) {
+        res.delivered = asBool(delV);
+    }
+    res.httpStatus = static_cast<uint16_t>(asUint(mapFind(*m, QStringLiteral("http_status")), 0));
+    res.endpoint = asQString(mapFind(*m, QStringLiteral("endpoint")));
+    res.remoteReceiptId = asQString(mapFind(*m, QStringLiteral("remote_receipt_id")));
+    res.responseExcerpt = asQString(mapFind(*m, QStringLiteral("response_excerpt")));
+    res.latencyUs = asUint(mapFind(*m, QStringLiteral("latency_us")), 0);
     return res;
 }
 
