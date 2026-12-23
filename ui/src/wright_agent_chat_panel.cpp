@@ -6,7 +6,11 @@
 #include "wright_theme.hpp"
 
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDialog>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QFont>
 #include <QFontMetrics>
 #include <QFormLayout>
@@ -22,11 +26,15 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPlainTextEdit>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QShortcut>
 #include <QSizePolicy>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
@@ -34,10 +42,13 @@
 #include <QTextDocument>
 #include <QTextEdit>
 #include <QTextOption>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QCoreApplication>
+#include <QDateTime>
 
 namespace wright::agents {
 
@@ -55,6 +66,78 @@ QString elideBytes(const QString& text, int cap) {
     QString out = text;
     out.truncate(cap);
     return out + QStringLiteral("\n[truncated]");
+}
+
+bool isSecretLikePath(const QString& path) {
+    static const QRegularExpression kSecretRe(
+        QStringLiteral("(secret|password|passwd|token|credential|\\.env|\\.gpg|\\.key|id_rsa|id_ed25519)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return kSecretRe.match(path).hasMatch();
+}
+
+QString sanitizeMetaToken(QString value) {
+    value.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral("_"));
+    if (value.size() > 240) {
+        value.truncate(240);
+    }
+    return value;
+}
+
+QString cleanForSpeech(QString text) {
+    text.remove(QRegularExpression(QStringLiteral("```[\\s\\S]*?```")));
+    text.replace(QRegularExpression(QStringLiteral("`([^`]+)`")), QStringLiteral("\\1"));
+    text.remove(QRegularExpression(QStringLiteral("\\[[a-zA-Z0-9_/\\-:. ]{2,64}\\]\\s*")));
+    text.remove(QRegularExpression(QStringLiteral("https?://\\S+")));
+    text.replace(QRegularExpression(QStringLiteral("\\*\\*([^*]+)\\*\\*")), QStringLiteral("\\1"));
+    text.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    text = text.trimmed();
+    if (text.size() > 900) {
+        text.truncate(900);
+    }
+    return text;
+}
+
+QString resolveVoicePython() {
+    const QString envPy = qEnvironmentVariable("KONEKTIKA_VOICE_PYTHON").trimmed();
+    if (!envPy.isEmpty() && QFileInfo::exists(envPy)) {
+        return envPy;
+    }
+    const QString venvPy =
+        QDir::homePath() + QStringLiteral("/konektika-unified/.venv/bin/python3");
+    if (QFileInfo::exists(venvPy)) {
+        return venvPy;
+    }
+    return QStandardPaths::findExecutable(QStringLiteral("python3"));
+}
+
+QString resolvePiperModel() {
+    const QString envModel = qEnvironmentVariable("KONEKTIKA_PIPER_MODEL").trimmed();
+    if (!envModel.isEmpty() && QFileInfo::exists(envModel)) {
+        return envModel;
+    }
+    const QString homeModel =
+        QDir::homePath() + QStringLiteral("/piper_voices/en_US-lessac-medium.onnx");
+    return QFileInfo::exists(homeModel) ? homeModel : QString();
+}
+
+QString resolveAudioPlayer() {
+    for (const char* name : {"pw-play", "paplay", "aplay"}) {
+        const QString p = QStandardPaths::findExecutable(QLatin1String(name));
+        if (!p.isEmpty()) {
+            return p;
+        }
+    }
+    return {};
+}
+
+QString resolveAudioRecorder() {
+    for (const char* name : {"pw-record", "arecord"}) {
+        const QString p = QStandardPaths::findExecutable(QLatin1String(name));
+        if (!p.isEmpty()) {
+            return p;
+        }
+    }
+    return {};
 }
 
 void repolish(QWidget* widget) {
@@ -177,6 +260,18 @@ WrightAgentChatPanel::WrightAgentChatPanel(QWidget* parent) : QWidget(parent) {
 }
 
 WrightAgentChatPanel::~WrightAgentChatPanel() {
+    stopVoicePlayback();
+    if (micRecProc_) {
+        micRecProc_->terminate();
+        micRecProc_->waitForFinished(300);
+    }
+    if (sttProc_) {
+        sttProc_->kill();
+        sttProc_->waitForFinished(300);
+    }
+    if (!pendingMicWav_.isEmpty()) {
+        QFile::remove(pendingMicWav_);
+    }
     if (streamPacer_ != nullptr) {
         streamPacer_->cancel();
     }
@@ -205,6 +300,39 @@ void WrightAgentChatPanel::buildUi() {
     title->setObjectName(QStringLiteral("AgentTitle"));
     title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
+    voiceToggle_ = new QToolButton(this);
+    voiceToggle_->setObjectName(QStringLiteral("AgentSettingsToggle"));
+    voiceToggle_->setText(QStringLiteral("Voice"));
+    voiceToggle_->setCheckable(true);
+    voiceToggle_->setChecked(false);
+    voiceToggle_->setCursor(Qt::PointingHandCursor);
+    voiceToggle_->setAccessibleName(QStringLiteral("Toggle offline Piper voice replies"));
+    if (resolveVoicePython().isEmpty() || resolvePiperModel().isEmpty() ||
+        resolveAudioPlayer().isEmpty()) {
+        voiceToggle_->setEnabled(false);
+        voiceToggle_->setToolTip(
+            QStringLiteral("Offline Piper voice unavailable (missing model or audio player)"));
+    } else {
+        voiceToggle_->setToolTip(
+            QStringLiteral("Speak replies aloud via local offline Piper TTS (JARVIS voice modality)"));
+    }
+
+    micToggle_ = new QToolButton(this);
+    micToggle_->setObjectName(QStringLiteral("AgentSettingsToggle"));
+    micToggle_->setText(QStringLiteral("Mic"));
+    micToggle_->setCheckable(true);
+    micToggle_->setChecked(false);
+    micToggle_->setCursor(Qt::PointingHandCursor);
+    micToggle_->setAccessibleName(QStringLiteral("Push-to-talk offline speech input"));
+    if (resolveVoicePython().isEmpty() || resolveAudioRecorder().isEmpty()) {
+        micToggle_->setEnabled(false);
+        micToggle_->setToolTip(
+            QStringLiteral("Offline mic transcription unavailable (missing recorder or Python)"));
+    } else {
+        micToggle_->setToolTip(
+            QStringLiteral("Click to record speech and transcribe offline with faster-whisper"));
+    }
+
     settingsToggle_ = new QToolButton(this);
     settingsToggle_->setObjectName(QStringLiteral("AgentSettingsToggle"));
     settingsToggle_->setText(QStringLiteral("Setup"));
@@ -218,6 +346,8 @@ void WrightAgentChatPanel::buildUi() {
     settingsToggle_->setAccessibleName(QStringLiteral("Toggle provider setup"));
 
     header->addWidget(title, 1);
+    header->addWidget(micToggle_, 0);
+    header->addWidget(voiceToggle_, 0);
     header->addWidget(settingsToggle_, 0);
     root->addLayout(header);
 
@@ -394,6 +524,16 @@ void WrightAgentChatPanel::buildUi() {
     connect(modelCombo_, &QComboBox::currentTextChanged, this,
             [this](const QString&) { updateEmptyState(); });
     connect(settingsToggle_, &QToolButton::toggled, this, &WrightAgentChatPanel::setSettingsExpanded);
+    connect(voiceToggle_, &QToolButton::toggled, this,
+            &WrightAgentChatPanel::setVoiceOutputEnabled);
+    connect(micToggle_, &QToolButton::toggled, this, &WrightAgentChatPanel::toggleMicRecording);
+    micCapTimer_ = new QTimer(this);
+    micCapTimer_->setSingleShot(true);
+    connect(micCapTimer_, &QTimer::timeout, this, [this]() {
+        if (micToggle_ && micToggle_->isChecked()) {
+            micToggle_->setChecked(false);
+        }
+    });
     connect(emptySetupButton_, &QPushButton::clicked, this, [this]() {
         settingsToggle_->setChecked(true);
     });
@@ -594,6 +734,56 @@ void WrightAgentChatPanel::attachKernel(wright::ipc::WrightKernelClient* client)
     client_ = client;
     refreshProviders();
     refreshVaultStatus();
+}
+
+void WrightAgentChatPanel::setWorkspaceRoot(const QString& root) {
+    workspaceRoot_ = root.trimmed();
+}
+
+void WrightAgentChatPanel::setActiveContextProvider(
+    std::function<ActiveHarnessContext()> provider) {
+    activeContextProvider_ = std::move(provider);
+}
+
+QString WrightAgentChatPanel::nativeSessionId() const {
+    if (workspaceRoot_.isEmpty()) {
+        return QStringLiteral("wright-mde-default");
+    }
+    const QByteArray digest =
+        QCryptographicHash::hash(workspaceRoot_.toUtf8(), QCryptographicHash::Sha256).toHex();
+    return QStringLiteral("wright-mde-") + QString::fromLatin1(digest.left(12));
+}
+
+QString WrightAgentChatPanel::buildNativeHarnessContextMessage() const {
+    ActiveHarnessContext ctx;
+    if (activeContextProvider_) {
+        ctx = activeContextProvider_();
+    }
+    if (ctx.workspaceRoot.isEmpty()) {
+        ctx.workspaceRoot = workspaceRoot_;
+    }
+
+    QStringList parts;
+    if (!ctx.workspaceRoot.isEmpty() && !isSecretLikePath(ctx.workspaceRoot)) {
+        parts.append(QStringLiteral("workspace=") + sanitizeMetaToken(ctx.workspaceRoot));
+    }
+    if (!ctx.activeFile.isEmpty() && !isSecretLikePath(ctx.activeFile)) {
+        QString fileLabel = ctx.activeFile;
+        if (!ctx.workspaceRoot.isEmpty()) {
+            const QString rel = QDir(ctx.workspaceRoot).relativeFilePath(ctx.activeFile);
+            if (!rel.startsWith(QStringLiteral(".."))) {
+                fileLabel = rel;
+            }
+        }
+        parts.append(QStringLiteral("active_file=") + sanitizeMetaToken(fileLabel));
+        if (ctx.cursorLine > 0) {
+            parts.append(QStringLiteral("cursor_line=") + QString::number(ctx.cursorLine));
+        }
+    }
+    if (parts.isEmpty()) {
+        return {};
+    }
+    return QStringLiteral("[WRIGHT_MDE_CONTEXT] ") + parts.join(QLatin1Char(' '));
 }
 
 QString WrightAgentChatPanel::currentProviderId() const {
@@ -1083,9 +1273,20 @@ void WrightAgentChatPanel::sendCurrentMessage() {
     } else if (dialect == QLatin1String("native")) {
         // Konektika SEI native loopback endpoint (:8767/api/chat/completions)
         // returns a complete OpenAI-shaped JSON reply synchronously.
+        // Forward strictly read-only harness metadata + stable workspace session_id.
         url = QUrl(baseUrl + QStringLiteral("/chat/completions"));
+        QJsonArray nativeMessages;
+        const QString harnessMeta = buildNativeHarnessContextMessage();
+        if (!harnessMeta.isEmpty()) {
+            nativeMessages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
+                                              {QStringLiteral("content"), harnessMeta}});
+        }
+        for (const auto& m : messages) {
+            nativeMessages.append(m);
+        }
         body = QJsonObject{{QStringLiteral("model"), model},
-                           {QStringLiteral("messages"), messages},
+                           {QStringLiteral("session_id"), nativeSessionId()},
+                           {QStringLiteral("messages"), nativeMessages},
                            {QStringLiteral("stream"), false}};
     } else {
         url = QUrl(baseUrl + QStringLiteral("/chat/completions"));
@@ -1112,6 +1313,7 @@ void WrightAgentChatPanel::sendCurrentMessage() {
     }
 
     setupError_.clear();
+    stopVoicePlayback();
     appendTranscript(QStringLiteral("you"), text);
     rememberTurn(QStringLiteral("user"), text);
     input_->clear();
@@ -1135,6 +1337,7 @@ void WrightAgentChatPanel::sendCurrentMessage() {
 }
 
 void WrightAgentChatPanel::abortActiveRequest() {
+    stopVoicePlayback();
     if (!activeReply_) {
         return;
     }
@@ -1143,6 +1346,232 @@ void WrightAgentChatPanel::abortActiveRequest() {
     }
     setStatus(QStringLiteral("Stopping..."), false, true);
     activeReply_->abort();
+}
+
+void WrightAgentChatPanel::setVoiceOutputEnabled(bool enabled) {
+    voiceOutputEnabled_ = enabled;
+    if (voiceToggle_ && voiceToggle_->isChecked() != enabled) {
+        voiceToggle_->blockSignals(true);
+        voiceToggle_->setChecked(enabled);
+        voiceToggle_->blockSignals(false);
+    }
+    if (!enabled) {
+        stopVoicePlayback();
+        setStatus(QStringLiteral("Voice off"), false);
+    } else {
+        setStatus(QStringLiteral("Voice on (Piper local)"), false);
+    }
+}
+
+void WrightAgentChatPanel::stopVoicePlayback() {
+    if (ttsProc_) {
+        ttsProc_->disconnect(this);
+        ttsProc_->kill();
+        ttsProc_->waitForFinished(200);
+        ttsProc_->deleteLater();
+        ttsProc_ = nullptr;
+    }
+    if (audioPlayProc_) {
+        audioPlayProc_->disconnect(this);
+        audioPlayProc_->kill();
+        audioPlayProc_->waitForFinished(200);
+        audioPlayProc_->deleteLater();
+        audioPlayProc_ = nullptr;
+    }
+    if (!pendingTtsWav_.isEmpty()) {
+        QFile::remove(pendingTtsWav_);
+        pendingTtsWav_.clear();
+    }
+}
+
+void WrightAgentChatPanel::speakAssistantReply(const QString& text) {
+    stopVoicePlayback();
+    const QString spoken = cleanForSpeech(text);
+    if (spoken.isEmpty()) {
+        return;
+    }
+    const QString py = resolveVoicePython();
+    const QString model = resolvePiperModel();
+    const QString player = resolveAudioPlayer();
+    if (py.isEmpty() || model.isEmpty() || player.isEmpty()) {
+        return;
+    }
+
+    const QString wavPath =
+        QDir::tempPath() +
+        QStringLiteral("/wright_voice_tts_%1_%2.wav")
+            .arg(QCoreApplication::applicationPid())
+            .arg(QDateTime::currentMSecsSinceEpoch());
+    pendingTtsWav_ = wavPath;
+
+    auto* proc = new QProcess(this);
+    ttsProc_ = proc;
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, wavPath, player](int exitCode, QProcess::ExitStatus status) {
+                if (ttsProc_ == proc) {
+                    ttsProc_ = nullptr;
+                }
+                proc->deleteLater();
+                if (!voiceOutputEnabled_ || status != QProcess::NormalExit || exitCode != 0 ||
+                    !QFileInfo::exists(wavPath)) {
+                    QFile::remove(wavPath);
+                    if (pendingTtsWav_ == wavPath) {
+                        pendingTtsWav_.clear();
+                    }
+                    return;
+                }
+                auto* play = new QProcess(this);
+                audioPlayProc_ = play;
+                connect(play, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+                        [this, play, wavPath](int, QProcess::ExitStatus) {
+                            if (audioPlayProc_ == play) {
+                                audioPlayProc_ = nullptr;
+                            }
+                            play->deleteLater();
+                            QFile::remove(wavPath);
+                            if (pendingTtsWav_ == wavPath) {
+                                pendingTtsWav_.clear();
+                            }
+                        });
+                play->start(player, QStringList{wavPath});
+            });
+    proc->start(py, QStringList{QStringLiteral("-m"), QStringLiteral("piper"),
+                                QStringLiteral("-m"), model, QStringLiteral("-f"), wavPath});
+    if (proc->waitForStarted(1500)) {
+        proc->write(spoken.toUtf8());
+        proc->closeWriteChannel();
+    } else {
+        stopVoicePlayback();
+    }
+}
+
+void WrightAgentChatPanel::toggleMicRecording(bool recording) {
+    if (recording) {
+        stopVoicePlayback();
+        const QString recorder = resolveAudioRecorder();
+        if (recorder.isEmpty() || resolveVoicePython().isEmpty()) {
+            micToggle_->setChecked(false);
+            setStatus(QStringLiteral("Voice recorder unavailable"), true);
+            return;
+        }
+        if (micRecProc_) {
+            micRecProc_->terminate();
+            micRecProc_->waitForFinished(300);
+            micRecProc_->deleteLater();
+            micRecProc_ = nullptr;
+        }
+        if (!pendingMicWav_.isEmpty()) {
+            QFile::remove(pendingMicWav_);
+        }
+        pendingMicWav_ =
+            QDir::tempPath() +
+            QStringLiteral("/wright_voice_mic_%1_%2.wav")
+                .arg(QCoreApplication::applicationPid())
+                .arg(QDateTime::currentMSecsSinceEpoch());
+
+        auto* rec = new QProcess(this);
+        micRecProc_ = rec;
+        QStringList args;
+        if (QFileInfo(recorder).fileName() == QLatin1String("pw-record")) {
+            args = QStringList{QStringLiteral("--rate"), QStringLiteral("16000"),
+                               QStringLiteral("--channels"), QStringLiteral("1"),
+                               QStringLiteral("--format"), QStringLiteral("s16"), pendingMicWav_};
+        } else {
+            args = QStringList{QStringLiteral("-f"), QStringLiteral("S16_LE"),
+                               QStringLiteral("-r"), QStringLiteral("16000"),
+                               QStringLiteral("-c"), QStringLiteral("1"), pendingMicWav_};
+        }
+        rec->start(recorder, args);
+        if (!rec->waitForStarted(1500)) {
+            rec->deleteLater();
+            micRecProc_ = nullptr;
+            micToggle_->setChecked(false);
+            setStatus(QStringLiteral("Failed to start mic capture"), true);
+            return;
+        }
+        micToggle_->setText(QStringLiteral("Rec..."));
+        setStatus(QStringLiteral("Listening... click Rec to transcribe"), false, true);
+        if (micCapTimer_) {
+            micCapTimer_->start(30000);
+        }
+    } else {
+        finishMicRecording();
+    }
+}
+
+void WrightAgentChatPanel::finishMicRecording() {
+    if (micCapTimer_) {
+        micCapTimer_->stop();
+    }
+    if (micToggle_) {
+        micToggle_->setText(QStringLiteral("Mic"));
+    }
+    if (!micRecProc_) {
+        return;
+    }
+    QProcess* rec = micRecProc_;
+    micRecProc_ = nullptr;
+    rec->terminate();
+    if (!rec->waitForFinished(1000)) {
+        rec->kill();
+        rec->waitForFinished(300);
+    }
+    rec->deleteLater();
+
+    const QString wavPath = pendingMicWav_;
+    if (wavPath.isEmpty() || !QFileInfo::exists(wavPath) || QFileInfo(wavPath).size() < 2048) {
+        if (!wavPath.isEmpty()) {
+            QFile::remove(wavPath);
+            pendingMicWav_.clear();
+        }
+        setStatus(QStringLiteral("No speech captured"), false);
+        return;
+    }
+
+    const QString py = resolveVoicePython();
+    if (py.isEmpty()) {
+        QFile::remove(wavPath);
+        pendingMicWav_.clear();
+        return;
+    }
+
+    setStatus(QStringLiteral("Transcribing offline..."), false, true);
+    auto* stt = new QProcess(this);
+    sttProc_ = stt;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("HF_HUB_OFFLINE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("TRANSFORMERS_OFFLINE"), QStringLiteral("1"));
+    stt->setProcessEnvironment(env);
+
+    static const QString kSttScript = QStringLiteral(
+        "import sys; from faster_whisper import WhisperModel; "
+        "m = WhisperModel('tiny', device='cpu', compute_type='int8', cpu_threads=2); "
+        "segs, _ = m.transcribe(sys.argv[1], language='en', beam_size=1); "
+        "print(' '.join(s.text.strip() for s in segs if s.text.strip()))");
+
+    connect(stt, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, stt, wavPath](int exitCode, QProcess::ExitStatus status) {
+                if (sttProc_ == stt) {
+                    sttProc_ = nullptr;
+                }
+                const QString transcript =
+                    QString::fromUtf8(stt->readAllStandardOutput()).trimmed();
+                stt->deleteLater();
+                QFile::remove(wavPath);
+                if (pendingMicWav_ == wavPath) {
+                    pendingMicWav_.clear();
+                }
+                if (status != QProcess::NormalExit || exitCode != 0 || transcript.isEmpty()) {
+                    setStatus(QStringLiteral("Speech transcription empty"), false);
+                    return;
+                }
+                input_->setPlainText(transcript);
+                setStatus(QStringLiteral("Transcribed"), false);
+                if (voiceOutputEnabled_ && !busy_) {
+                    sendCurrentMessage();
+                }
+            });
+    stt->start(py, QStringList{QStringLiteral("-c"), kSttScript, wavPath});
 }
 
 void WrightAgentChatPanel::onStreamReadyRead() {
@@ -1291,8 +1720,10 @@ void WrightAgentChatPanel::onStreamFinished() {
     const bool keepPartial =
         cancelled ? (reason == AbortReason::Operator)
                   : ((netError == QNetworkReply::NoError || streamDone_) && httpStatus < 400);
+    QString completedReply;
     if (keepPartial && !pendingAssistantText_.isEmpty()) {
-        rememberTurn(QStringLiteral("assistant"), pendingAssistantText_);
+        completedReply = pendingAssistantText_;
+        rememberTurn(QStringLiteral("assistant"), completedReply);
     }
     if (streamPacer_ != nullptr) {
         streamPacer_->cancel();
@@ -1302,6 +1733,9 @@ void WrightAgentChatPanel::onStreamFinished() {
     streamBuffer_.clear();
     assistantBlockOpen_ = false;
     setBusy(false);
+    if (!completedReply.isEmpty() && voiceOutputEnabled_) {
+        speakAssistantReply(completedReply);
+    }
 
     if (cancelled) {
         if (reason == AbortReason::SizeCap) {

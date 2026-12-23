@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <QByteArray>
 #include <QColor>
 #include <QJsonArray>
@@ -17,9 +19,11 @@ class QLineEdit;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QPlainTextEdit;
+class QProcess;
 class QPushButton;
 class QStackedWidget;
 class QTextEdit;
+class QTimer;
 class QToolButton;
 
 namespace wright::ipc {
@@ -38,6 +42,14 @@ namespace wright::agents {
 struct ChatTurn {
     QString role;     // "user" | "assistant"
     QString content;
+};
+
+/// Strictly read-only active workbench metadata forwarded to native Konektika SEI.
+/// Never carries file contents or secret-like paths.
+struct ActiveHarnessContext {
+    QString workspaceRoot;
+    QString activeFile;
+    int cursorLine{0};
 };
 
 /// Agent-agnostic chat surface.
@@ -59,6 +71,10 @@ public:
     ~WrightAgentChatPanel() override;
 
     void attachKernel(wright::ipc::WrightKernelClient* client);
+    void setWorkspaceRoot(const QString& root);
+    void setActiveContextProvider(std::function<ActiveHarnessContext()> provider);
+    [[nodiscard]] QString nativeSessionId() const;
+    [[nodiscard]] QString buildNativeHarnessContextMessage() const;
     [[nodiscard]] int transcriptTurnCount() const { return turns_.size(); }
     [[nodiscard]] int streamFlushCount() const { return streamFlushCount_; }
     [[nodiscard]] QString currentProviderId() const;
@@ -67,6 +83,8 @@ public slots:
     void refreshProviders();
     void refreshVaultStatus();
     void openCredentialManager();
+    void setVoiceOutputEnabled(bool enabled);
+    void stopVoicePlayback();
 
 signals:
     void statusMessage(const QString& message, bool isError);
@@ -91,6 +109,9 @@ private:
     void setBusy(bool busy);
     void sendCurrentMessage();
     void abortActiveRequest();
+    void speakAssistantReply(const QString& text);
+    void toggleMicRecording(bool recording);
+    void finishMicRecording();
     void fetchModels();
     void onStreamReadyRead();
     void onStreamFinished();
@@ -121,6 +142,8 @@ private:
     QPushButton* modelsButton_{nullptr};
 
     QToolButton* settingsToggle_{nullptr};
+    QToolButton* voiceToggle_{nullptr};
+    QToolButton* micToggle_{nullptr};
     QFrame* settingsBody_{nullptr};
     QStackedWidget* transcriptStack_{nullptr};
     QWidget* emptyState_{nullptr};
@@ -136,6 +159,16 @@ private:
 
     QVector<wright::ipc::AgentProviderInfo> providers_;
     QVector<ChatTurn> turns_;
+    QString workspaceRoot_;
+    std::function<ActiveHarnessContext()> activeContextProvider_;
+    QPointer<QProcess> ttsProc_;
+    QPointer<QProcess> audioPlayProc_;
+    QPointer<QProcess> micRecProc_;
+    QPointer<QProcess> sttProc_;
+    QTimer* micCapTimer_{nullptr};
+    QString pendingTtsWav_;
+    QString pendingMicWav_;
+    bool voiceOutputEnabled_{false};
     QByteArray streamBuffer_;
     QString pendingAssistantText_;
     QString pendingUiDelta_;

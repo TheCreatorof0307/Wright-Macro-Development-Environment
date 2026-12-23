@@ -4467,6 +4467,18 @@ wright::agents::WrightAgentChatPanel* WrightMainWindow::ensureAgentChatPanel() {
         agentChatPanel_ = new wright::agents::WrightAgentChatPanel(
             agentChatHost_ ? agentChatHost_ : this);
         agentChatPanel_->attachKernel(&client_);
+        if (!workspaceRoot_.isEmpty()) {
+            agentChatPanel_->setWorkspaceRoot(workspaceRoot_);
+        }
+        agentChatPanel_->setActiveContextProvider([this]() {
+            wright::agents::ActiveHarnessContext ctx;
+            ctx.workspaceRoot = workspaceRoot_;
+            if (auto* cv = codeView(); cv != nullptr) {
+                ctx.activeFile = cv->currentPath();
+                ctx.cursorLine = cv->cursorLine();
+            }
+            return ctx;
+        });
         connect(agentChatPanel_, &wright::agents::WrightAgentChatPanel::statusMessage, this,
                 [this](const QString& msg, bool err) {
                     if (err) showBanner(msg, true);
