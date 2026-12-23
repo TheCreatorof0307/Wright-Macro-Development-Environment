@@ -569,10 +569,13 @@ void WrightKonektikaTelemetryWidget::buildUi() {
         makeMetricCard(this, QStringLiteral("Connections vs 1.5M Gate"), gateCard_.state, gateCard_.detail);
     servicesCard_.frame = makeMetricCard(this, QStringLiteral("Gateway & Governance (:8767 / :8766 / KRE-First)"),
                                          servicesCard_.state, servicesCard_.detail);
+    observatoryCard_.frame = makeMetricCard(this, QStringLiteral("Paper 7 Observatory & HDD Lake"),
+                                            observatoryCard_.state, observatoryCard_.detail);
     cardRow->addWidget(stageCard_.frame, 1);
     cardRow->addWidget(volumesCard_.frame, 1);
     cardRow->addWidget(gateCard_.frame, 1);
     cardRow->addWidget(servicesCard_.frame, 1);
+    cardRow->addWidget(observatoryCard_.frame, 1);
     root->addLayout(cardRow);
 
     // 5. Connection gate progress in basis points (0..10000).
@@ -789,6 +792,18 @@ void WrightKonektikaTelemetryWidget::render() {
     applyCard(servicesCard_.frame, servicesCard_.state, servicesCard_.detail, servicesState, servicesText,
               QStringLiteral("gw :8767 ") + yesNo(view.gatewayOnline) + QStringLiteral(" | gov :8766 ") +
                   yesNo(view.governanceOnline) + QStringLiteral(" | KRE-first ") + yesNo(view.nlgKreFirst));
+
+    // Card 5: Paper 7 Observatory + Attention Frontier + HDD Knowledge Lake.
+    QString obsState = QStringLiteral("offline");
+    QString obsTitle = QStringLiteral("AWAITING");
+    QString obsDetail = QStringLiteral("Paper 7 + AF-1.0 + HDD lake | enable loopback probe");
+    if (!view.paper7ObservatoryState.isEmpty()) {
+        obsState = view.paper7Fresh ? QStringLiteral("online") : QStringLiteral("warn");
+        obsTitle = view.paper7ObservatoryState;
+        obsDetail = view.paper7ObservatoryDetail.isEmpty() ? obsDetail : view.paper7ObservatoryDetail;
+    }
+    applyCard(observatoryCard_.frame, observatoryCard_.state, observatoryCard_.detail, obsState, obsTitle,
+              obsDetail);
 
     // Cognitive bottlenecks and sanctioned remediations.
     bottleneckTable_->clearContents();

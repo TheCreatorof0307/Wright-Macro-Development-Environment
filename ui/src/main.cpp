@@ -5111,6 +5111,23 @@ void WrightMainWindow::handleOssNlsUiAction(const QString& action) {
             p->selectTab(1);
             if (!target.isEmpty()) p->setShockTarget(target);
         }
+    } else if (action.startsWith(QStringLiteral("modality:"))) {
+        const QString target = action.mid(9).trimmed().toLower();
+        if (target == QLatin1String("voice") || target == QLatin1String("jarvis")) {
+            if (dockHost_) (void)dockHost_->focusPanel(QStringLiteral("panel.agents"));
+            if (auto* chat = ensureAgentChatPanel()) {
+                chat->setVoiceOutputEnabled(true);
+            }
+            statusBar()->showMessage(
+                QStringLiteral("Modality switched to continuous JARVIS voice"), 4000);
+        } else if (target == QLatin1String("text") || target == QLatin1String("code") ||
+                   target == QLatin1String("silent") || target == QLatin1String("quiet")) {
+            if (agentChatPanel_) {
+                agentChatPanel_->setVoiceOutputEnabled(false);
+            }
+            statusBar()->showMessage(
+                QStringLiteral("Modality switched to %1 (JARVIS voice off)").arg(target), 4000);
+        }
     }
 }
 

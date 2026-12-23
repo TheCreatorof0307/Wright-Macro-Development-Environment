@@ -47,6 +47,9 @@ struct KonektikaTelemetryView {
     bool governanceOnline = false;
     bool nlgKreFirst = false;
     std::vector<CognitiveBottleneckRow> bottlenecks;
+    QString paper7ObservatoryState;
+    QString paper7ObservatoryDetail;
+    bool paper7Fresh = false;
     QString telemetryBlake3;
 };
 
@@ -98,6 +101,7 @@ private:
     MetricCard volumesCard_;
     MetricCard gateCard_;
     MetricCard servicesCard_;
+    MetricCard observatoryCard_;
 
     QLabel* gateCaption_{nullptr};
     QProgressBar* gateProgress_{nullptr};

@@ -24,6 +24,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QFile>
 #include <QUrl>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -31,11 +32,15 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLayout>
 #include <QLayoutItem>
 #include <QLineEdit>
 #include <QList>
+#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QModelIndex>
@@ -2013,6 +2018,66 @@ void WrightOssPanel::ensureFrontierTabLoaded(int tabIndex) {
                         view.bottlenecks.push_back(std::move(row));
                     }
                     view.telemetryBlake3 = rpc.telemetryBlake3;
+                    if (allowLoopback) {
+                        QString lakeSummary;
+                        QFile catFile(QStringLiteral("/mnt/kira1/konektika-lake/CATALOG.json"));
+                        if (catFile.open(QIODevice::ReadOnly)) {
+                            const QJsonDocument catDoc = QJsonDocument::fromJson(catFile.readAll());
+                            if (catDoc.isObject()) {
+                                const QJsonObject catObj = catDoc.object();
+                                const qint64 rows =
+                                    catObj.value(QStringLiteral("fts_indexed_rows")).toInteger();
+                                const int nb =
+                                    catObj.value(QStringLiteral("buckets")).toArray().size();
+                                if (rows > 0) {
+                                    lakeSummary =
+                                        QStringLiteral("lake %1 rows (%2 buckets)")
+                                            .arg(QLocale::c().toString(rows))
+                                            .arg(nb);
+                                }
+                            }
+                        }
+                        QProcess obsProc;
+                        obsProc.start(
+                            QStringLiteral("/usr/bin/python3"),
+                            QStringList{
+                                QStringLiteral("/home/kira0/konektika-unified/observability/organ_truth.py"),
+                                QStringLiteral("--json")});
+                        if (obsProc.waitForFinished(1500) && obsProc.exitCode() == 0) {
+                            const QJsonDocument obsDoc =
+                                QJsonDocument::fromJson(obsProc.readAllStandardOutput());
+                            if (obsDoc.isObject()) {
+                                const QJsonArray organs =
+                                    obsDoc.object().value(QStringLiteral("rows")).toArray();
+                                int alive = 0;
+                                int stale = 0;
+                                for (const auto& item : organs) {
+                                    const QJsonObject o = item.toObject();
+                                    if (o.value(QStringLiteral("status")).toString() ==
+                                        QLatin1String("ALIVE")) {
+                                        ++alive;
+                                    }
+                                    if (o.value(QStringLiteral("stale_binary")).toBool()) {
+                                        ++stale;
+                                    }
+                                }
+                                view.paper7Fresh = (stale == 0 && !organs.isEmpty());
+                                view.paper7ObservatoryState =
+                                    QStringLiteral("%1/%2 ALIVE | %3 STALE")
+                                        .arg(alive)
+                                        .arg(organs.size())
+                                        .arg(stale);
+                                QStringList det;
+                                det << QStringLiteral("paper7.observatory_report/1");
+                                if (!lakeSummary.isEmpty()) det << lakeSummary;
+                                view.paper7ObservatoryDetail = det.join(QStringLiteral(" | "));
+                            }
+                        } else if (!lakeSummary.isEmpty()) {
+                            view.paper7Fresh = true;
+                            view.paper7ObservatoryState = QStringLiteral("LAKE READY");
+                            view.paper7ObservatoryDetail = lakeSummary;
+                        }
+                    }
                     konektikaTelemetryWidget_->setBusy(false);
                     konektikaTelemetryWidget_->setTelemetryView(view);
                     if (telemetryStrip_ && rpc.ok) {
