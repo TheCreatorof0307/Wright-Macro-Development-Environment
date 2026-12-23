@@ -52,6 +52,8 @@
 #include <QCoreApplication>
 #include <QDateTime>
 
+#include <blake3.h>
+
 #include <initializer_list>
 
 namespace wright::agents {
@@ -202,6 +204,251 @@ QJsonObject extractKonektikaProposal(const QJsonObject& root) {
         }
     }
     return {};
+}
+
+bool codeProposalAutoExecuteIsExplicitFalse(const QJsonObject& proposal) {
+    const QJsonValue value = proposal.value(QStringLiteral("auto_execute"));
+    return value.isBool() && !value.toBool();
+}
+
+bool isCodeProposalKind(const QString& kind) {
+    return kind == QLatin1String("synthesize_transform") ||
+           kind == QLatin1String("synthesize_ffi_shim") ||
+           kind == QLatin1String("pipeline_run");
+}
+
+/// Extract an `x_konektika.code_proposal` payload from a Konektika SEI JSON object.
+/// Mirrors the action_proposal dotted/nested/JSON-string/metadata handling and
+/// fails closed unless `auto_execute` is explicitly the JSON boolean false.
+QJsonObject extractKonektikaCodeProposal(const QJsonObject& root) {
+    QJsonObject proposal;
+    const auto considerCodeProposal = [&proposal](const QJsonValue& value) -> bool {
+        QJsonObject candidate;
+        if (!parseJsonObjectValue(value, candidate) || candidate.isEmpty()) {
+            return false;
+        }
+        if (!codeProposalAutoExecuteIsExplicitFalse(candidate)) {
+            return false;
+        }
+        const QString kind = firstJsonString(candidate, {"kind"}).trimmed();
+        if (!isCodeProposalKind(kind)) {
+            return false;
+        }
+        proposal = candidate;
+        return true;
+    };
+
+    if (root.contains(QStringLiteral("x_konektika.code_proposal"))) {
+        if (considerCodeProposal(root.value(QStringLiteral("x_konektika.code_proposal")))) {
+            return proposal;
+        }
+        return {};
+    }
+
+    const auto considerEnvelope = [&considerCodeProposal](const QJsonObject& envelope) -> bool {
+        if (envelope.contains(QStringLiteral("x_konektika.code_proposal"))) {
+            return considerCodeProposal(envelope.value(QStringLiteral("x_konektika.code_proposal")));
+        }
+        QJsonObject xk;
+        if (!parseJsonObjectValue(envelope.value(QStringLiteral("x_konektika")), xk)) {
+            return false;
+        }
+        if (xk.contains(QStringLiteral("code_proposal"))) {
+            return considerCodeProposal(xk.value(QStringLiteral("code_proposal")));
+        }
+        if (xk.contains(QStringLiteral("codeProposal"))) {
+            return considerCodeProposal(xk.value(QStringLiteral("codeProposal")));
+        }
+        return false;
+    };
+
+    if (considerEnvelope(root)) {
+        return proposal;
+    }
+    for (const char* wrapperKey : {"metadata", "meta"}) {
+        QJsonObject wrapper;
+        if (parseJsonObjectValue(root.value(QString::fromLatin1(wrapperKey)), wrapper) &&
+            considerEnvelope(wrapper)) {
+            return proposal;
+        }
+    }
+    return {};
+}
+
+QStringList jsonStringList(const QJsonObject& obj, std::initializer_list<const char*> keys) {
+    for (const char* key : keys) {
+        const QJsonValue value = obj.value(QString::fromLatin1(key));
+        QStringList items;
+        if (value.isArray()) {
+            for (const auto& entry : value.toArray()) {
+                if (entry.isString() && !entry.toString().isEmpty()) {
+                    items.append(entry.toString());
+                }
+            }
+        } else if (value.isString()) {
+            items = QProcess::splitCommand(value.toString());
+        }
+        if (!items.isEmpty()) {
+            return items;
+        }
+    }
+    return {};
+}
+
+struct CodeProposalFields {
+    QString kind;
+    QString targetPath;
+    QString symbolName;
+    QString transformKind;
+    QString guardExpr;
+    QString baseContent;
+    QString candidateContent;
+    QString cDeclaration;
+    QString recipeId;
+    QString goal;
+    QString query;
+    QString rationale;
+    QString checkTool;
+    QString checkCommand;
+    QStringList checkArgs;
+    QString proposalId;
+};
+
+bool parseCodeProposalFields(const QJsonObject& raw, CodeProposalFields& out) {
+    if (!codeProposalAutoExecuteIsExplicitFalse(raw)) {
+        return false;
+    }
+    out.kind = firstJsonString(raw, {"kind"}).trimmed();
+    if (!isCodeProposalKind(out.kind)) {
+        return false;
+    }
+    out.targetPath =
+        firstJsonString(raw, {"target_path", "targetPath", "path"}).trimmed();
+    out.symbolName =
+        firstJsonString(raw, {"symbol_name", "symbolName", "symbol"}).trimmed();
+    out.query = firstJsonString(raw, {"query", "original_query", "user_query", "prompt", "request"}).trimmed();
+    out.rationale = firstJsonString(raw, {"rationale", "reason", "summary", "description", "detail"}).trimmed();
+    out.checkTool = firstJsonString(raw, {"check_tool", "checkTool", "verify_tool", "verifyTool"}).trimmed();
+    out.checkCommand =
+        firstJsonString(raw, {"verify_command", "verifyCommand", "check_command", "checkCommand", "check_cmd"}).trimmed();
+    out.checkArgs = jsonStringList(raw, {"check_args", "checkArgs", "verify_args", "verifyArgs"});
+    out.proposalId = firstJsonString(raw, {"proposal_id", "proposalId", "id", "code_proposal_id"}).trimmed();
+
+    if (out.kind == QLatin1String("synthesize_transform")) {
+        if (out.targetPath.isEmpty()) {
+            return false;
+        }
+        out.transformKind =
+            firstJsonString(raw, {"transform_kind", "transformKind", "transform"}).trimmed();
+        if (out.transformKind.isEmpty()) {
+            out.transformKind = QStringLiteral("wrap_with_premise_guard");
+        }
+        out.guardExpr =
+            firstJsonString(raw, {"guard_expr", "guardExpr", "guard"}).trimmed();
+        out.baseContent =
+            firstJsonString(raw, {"base_content", "baseContent", "base"});
+        out.candidateContent =
+            firstJsonString(raw, {"candidate_content", "candidateContent", "candidate"});
+    } else if (out.kind == QLatin1String("synthesize_ffi_shim")) {
+        if (out.targetPath.isEmpty()) {
+            return false;
+        }
+        out.cDeclaration = firstJsonString(
+            raw, {"c_declaration", "cDeclaration", "declaration", "prototype"}).trimmed();
+        if (out.cDeclaration.isEmpty()) {
+            return false;
+        }
+        out.baseContent =
+            firstJsonString(raw, {"base_content", "baseContent", "base"});
+    } else if (out.kind == QLatin1String("pipeline_run")) {
+        out.recipeId =
+            firstJsonString(raw, {"recipe_id", "recipeId", "recipe"}).trimmed();
+        if (out.recipeId.isEmpty()) {
+            out.recipeId = QStringLiteral("premise_ffi_audit_synth");
+        }
+        out.goal = firstJsonString(raw, {"goal", "objective", "intent"}).trimmed();
+    } else {
+        return false;
+    }
+
+    // Bound proposed content so a malformed/untrusted response cannot pin
+    // unreasonable amounts of memory in the side-panel state.
+    constexpr qsizetype kMaxContentBytes = 2 * 1024 * 1024;
+    if (out.baseContent.toUtf8().size() > kMaxContentBytes ||
+        out.candidateContent.toUtf8().size() > kMaxContentBytes ||
+        out.cDeclaration.toUtf8().size() > 64 * 1024) {
+        return false;
+    }
+    return true;
+}
+
+QString truncateUi(QString text, qsizetype cap) {
+    if (text.size() <= cap) {
+        return text;
+    }
+    if (cap <= 3) {
+        return text.left(cap);
+    }
+    text.truncate(cap - 3);
+    text += QStringLiteral("...");
+    return text;
+}
+
+QString blake3HexBytes(const QByteArray& bytes) {
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    if (!bytes.isEmpty()) {
+        blake3_hasher_update(&hasher, bytes.constData(), static_cast<size_t>(bytes.size()));
+    }
+    uint8_t digest[BLAKE3_OUT_LEN];
+    blake3_hasher_finalize(&hasher, digest, sizeof(digest));
+    static const char kHex[] = "0123456789abcdef";
+    QByteArray hex;
+    hex.reserve(static_cast<qsizetype>(sizeof(digest)) * 2);
+    for (const uint8_t byte : digest) {
+        hex.append(kHex[byte >> 4]);
+        hex.append(kHex[byte & 0x0f]);
+    }
+    return QString::fromLatin1(hex);
+}
+
+bool isValidBlake3ReceiptHex(const QString& digest) {
+    if (digest.size() != 64) {
+        return false;
+    }
+    bool nonZero = false;
+    for (const QChar ch : digest) {
+        const ushort code = ch.unicode();
+        const bool digit = code >= '0' && code <= '9';
+        const bool lower = code >= 'a' && code <= 'f';
+        if (!digit && !lower) {
+            return false;
+        }
+        if (ch != QLatin1Char('0')) {
+            nonZero = true;
+        }
+    }
+    return nonZero;
+}
+
+QString bundleDigestMaterial(const wright::ipc::QuarantinedPatchBundleResult& bundle) {
+    QString material;
+    material += QStringLiteral("bundle_id=") + bundle.bundleId + QLatin1Char('\n');
+    material += QStringLiteral("status=") + bundle.status + QLatin1Char('\n');
+    material += QStringLiteral("sha256=") + bundle.bundleSha256 + QLatin1Char('\n');
+    material += QStringLiteral("verified_count=") + QString::number(bundle.verifiedCount) + QLatin1Char('\n');
+    material += QStringLiteral("rejected_count=") + QString::number(bundle.rejectedCount) + QLatin1Char('\n');
+    for (const auto& item : bundle.items) {
+        material += QStringLiteral("item verification_status=") + item.verificationStatus + QLatin1Char('\n');
+        material += QStringLiteral("patch_id=") + item.patch.patchId + QLatin1Char('\n');
+        material += QStringLiteral("target_path=") + item.patch.targetPath + QLatin1Char('\n');
+        material += QStringLiteral("patch_sha256=") + item.patch.patchSha256 + QLatin1Char('\n');
+        material += item.patch.unifiedDiff;
+        material += QLatin1Char('\n');
+        material += item.patch.synthesizedContent;
+        material += QLatin1Char('\n');
+    }
+    return material;
 }
 
 QString cleanForSpeech(QString text) {
@@ -616,6 +863,78 @@ void WrightAgentChatPanel::buildUi() {
     footer->addWidget(sendButton_);
     composerLayout->addLayout(footer);
 
+    // ---- Governed code synthesis bar (quarantine-first; hidden until explicit proposal) ----
+    codeProposalBar_ = new QFrame(this);
+    codeProposalBar_->setObjectName(QStringLiteral("AgentCodeProposalBar"));
+    codeProposalBar_->setFrameShape(QFrame::NoFrame);
+    codeProposalBar_->setVisible(false);
+    auto* codeProposalLayout = new QVBoxLayout(codeProposalBar_);
+    codeProposalLayout->setContentsMargins(m.spaceSm, m.spaceXs, m.spaceSm, m.spaceXs);
+    codeProposalLayout->setSpacing(m.spaceXs);
+
+    auto* codeProposalHeader = new QHBoxLayout();
+    codeProposalHeader->setContentsMargins(0, 0, 0, 0);
+    codeProposalHeader->setSpacing(m.spaceXs);
+    codeProposalTitle_ = new QLabel(QStringLiteral("Governed Code Synthesis"), codeProposalBar_);
+    codeProposalTitle_->setObjectName(QStringLiteral("AgentCodeProposalTitle"));
+    codeProposalTitle_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+    codeProposalKindBadge_ = new QLabel(codeProposalBar_);
+    codeProposalKindBadge_->setObjectName(QStringLiteral("AgentCodeProposalKindBadge"));
+    codeProposalKindBadge_->setAlignment(Qt::AlignCenter);
+    codeProposalKindBadge_->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+    codeProposalTargetLabel_ = new QLabel(codeProposalBar_);
+    codeProposalTargetLabel_->setObjectName(QStringLiteral("AgentCodeProposalTarget"));
+    codeProposalTargetLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    codeProposalTargetLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    codeProposalHeader->addWidget(codeProposalTitle_, 0);
+    codeProposalHeader->addWidget(codeProposalKindBadge_, 0);
+    codeProposalHeader->addWidget(codeProposalTargetLabel_, 1);
+    codeProposalLayout->addLayout(codeProposalHeader);
+
+    codeProposalMetaLabel_ = new QLabel(codeProposalBar_);
+    codeProposalMetaLabel_->setObjectName(QStringLiteral("AgentCodeProposalMeta"));
+    codeProposalMetaLabel_->setWordWrap(true);
+    codeProposalMetaLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    codeProposalMetaLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    codeProposalLayout->addWidget(codeProposalMetaLabel_);
+
+    auto* codeProposalActions = new QHBoxLayout();
+    codeProposalActions->setContentsMargins(0, 0, 0, 0);
+    codeProposalActions->setSpacing(m.spaceXs);
+    codeProposalDiscardButton_ = new QPushButton(QStringLiteral("Discard"), codeProposalBar_);
+    codeProposalDiscardButton_->setObjectName(QStringLiteral("AgentCodeProposalDiscardButton"));
+    codeProposalDiscardButton_->setAutoDefault(false);
+    codeProposalDiscardButton_->setDefault(false);
+    codeProposalDiscardButton_->setCursor(Qt::PointingHandCursor);
+    codeProposalDiscardButton_->setAccessibleName(QStringLiteral("Discard governed code synthesis proposal"));
+    codeProposalDiscardButton_->setToolTip(
+        QStringLiteral("Discard this code proposal/bundle and report witnessed operator rejection (-0.5)"));
+    codeProposalStageButton_ = new QPushButton(QStringLiteral("Stage Quarantined"), codeProposalBar_);
+    codeProposalStageButton_->setObjectName(QStringLiteral("AgentCodeProposalStageButton"));
+    codeProposalStageButton_->setAutoDefault(false);
+    codeProposalStageButton_->setDefault(false);
+    codeProposalStageButton_->setCursor(Qt::PointingHandCursor);
+    codeProposalStageButton_->setAccessibleName(QStringLiteral("Stage quarantined code synthesis proposal"));
+    codeProposalStageButton_->setToolTip(
+        QStringLiteral("Synthesize/start into kernel quarantine only; never writes workspace files"));
+    codeProposalApplyButton_ = new QPushButton(QStringLiteral("Verify / Apply"), codeProposalBar_);
+    codeProposalApplyButton_->setObjectName(QStringLiteral("AgentCodeProposalApplyButton"));
+    codeProposalApplyButton_->setAutoDefault(false);
+    codeProposalApplyButton_->setDefault(false);
+    codeProposalApplyButton_->setCursor(Qt::PointingHandCursor);
+    codeProposalApplyButton_->setAccessibleName(QStringLiteral("Verify and apply staged quarantined code proposal"));
+    codeProposalApplyButton_->setToolTip(
+        QStringLiteral("Requires explicit Yes confirmation; enabled only after successful quarantine staging"));
+    codeProposalActions->addStretch(1);
+    codeProposalActions->addWidget(codeProposalDiscardButton_);
+    codeProposalActions->addWidget(codeProposalStageButton_);
+    codeProposalActions->addWidget(codeProposalApplyButton_);
+    codeProposalLayout->addLayout(codeProposalActions);
+    codeProposalDiscardButton_->setEnabled(false);
+    codeProposalStageButton_->setEnabled(false);
+    codeProposalApplyButton_->setEnabled(false);
+    root->addWidget(codeProposalBar_);
+
     // ---- Governed proposal bar (above composer; hidden until explicit operator action) ----
     proposalBar_ = new QFrame(this);
     proposalBar_->setObjectName(QStringLiteral("AgentProposalBar"));
@@ -697,6 +1016,12 @@ void WrightAgentChatPanel::buildUi() {
             &WrightAgentChatPanel::approvePendingProposal);
     connect(proposalRejectButton_, &QPushButton::clicked, this,
             &WrightAgentChatPanel::rejectPendingProposal);
+    connect(codeProposalStageButton_, &QPushButton::clicked, this,
+            &WrightAgentChatPanel::stageQuarantinedCodeProposal);
+    connect(codeProposalApplyButton_, &QPushButton::clicked, this,
+            &WrightAgentChatPanel::verifyAndApplyCodeProposal);
+    connect(codeProposalDiscardButton_, &QPushButton::clicked, this,
+            &WrightAgentChatPanel::discardCodeProposal);
 
     const auto sendShortcut = [this](const QString& sequence) {
         auto* shortcut = new QShortcut(QKeySequence(sequence), input_);
@@ -959,6 +1284,90 @@ QPushButton#AgentProposalRejectButton:disabled {
     color: #6E7690;
     border-color: rgba(255, 255, 255, 0.06);
 }
+QFrame#AgentCodeProposalBar {
+    background: rgba(125, 211, 252, 0.07);
+    border: 1px solid rgba(125, 211, 252, 0.34);
+    border-top-color: rgba(224, 242, 254, 0.42);
+    border-radius: @RADIUS@px;
+}
+QLabel#AgentCodeProposalTitle {
+    color: #9AD7F5;
+    font-weight: 700;
+    background: transparent;
+}
+QLabel#AgentCodeProposalKindBadge {
+    color: #10121B;
+    background: #7DD3FC;
+    border: 1px solid #7DD3FC;
+    border-radius: @RADIUS_SM@px;
+    padding: 0px @PAD_XS@px;
+    font-weight: 700;
+}
+QLabel#AgentCodeProposalTarget {
+    color: #ECECF4;
+    background: transparent;
+}
+QLabel#AgentCodeProposalMeta {
+    color: #C8CEE0;
+    background: transparent;
+}
+QPushButton#AgentCodeProposalStageButton {
+    background: transparent;
+    color: #9AD7F5;
+    border: 1px solid rgba(125, 211, 252, 0.42);
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_SM@px;
+    font-weight: 600;
+}
+QPushButton#AgentCodeProposalStageButton:hover {
+    color: #FFFFFF;
+    background: rgba(125, 211, 252, 0.14);
+    border-color: #7DD3FC;
+}
+QPushButton#AgentCodeProposalApplyButton {
+    background: #7DD3FC;
+    color: #10121B;
+    border: 1px solid #7DD3FC;
+    border-top-color: #BAE6FD;
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_MD@px;
+    font-weight: 700;
+}
+QPushButton#AgentCodeProposalApplyButton:hover {
+    background: #BAE6FD;
+    border-color: #BAE6FD;
+    color: #10121B;
+}
+QPushButton#AgentCodeProposalApplyButton:pressed {
+    background: #38BDF8;
+    border-color: #38BDF8;
+    color: #10121B;
+}
+QPushButton#AgentCodeProposalApplyButton:disabled {
+    background: rgba(255, 255, 255, 0.04);
+    color: #6E7690;
+    border-color: rgba(255, 255, 255, 0.06);
+}
+QPushButton#AgentCodeProposalStageButton:disabled {
+    color: #6E7690;
+    border-color: rgba(255, 255, 255, 0.06);
+}
+QPushButton#AgentCodeProposalDiscardButton {
+    background: transparent;
+    color: #C8CEE0;
+    border: 1px solid rgba(229, 194, 139, 0.36);
+    border-radius: @RADIUS_SM@px;
+    padding: @PAD_XS@px @PAD_SM@px;
+}
+QPushButton#AgentCodeProposalDiscardButton:hover {
+    color: #ECECF4;
+    background: rgba(229, 194, 139, 0.12);
+    border-color: #E5C28B;
+}
+QPushButton#AgentCodeProposalDiscardButton:disabled {
+    color: #6E7690;
+    border-color: rgba(255, 255, 255, 0.06);
+}
 )QSS");
     qss.replace(QStringLiteral("@RADIUS@"), QString::number(m.radiusMd));
     qss.replace(QStringLiteral("@RADIUS_SM@"), QString::number(m.radiusSm));
@@ -980,6 +1389,11 @@ void WrightAgentChatPanel::setWorkspaceRoot(const QString& root) {
         // Never leave an actionable proposal bound to a previous workspace.
         clearProposalUi();
         lastProposalDedupKey_.clear();
+    }
+    if (next != workspaceRoot_ && codeProposalActive_) {
+        // Never leave an actionable code synthesis proposal bound to a previous workspace.
+        clearCodeProposalUi();
+        codeProposalDedupKey_.clear();
     }
     workspaceRoot_ = next;
 }
@@ -1407,6 +1821,7 @@ void WrightAgentChatPanel::setBusy(bool busy) {
     modelsButton_->setEnabled(!busy && !modelsLoading_);
     updateSendEnabled();
     updateProposalActionState();
+    updateCodeProposalActionState();
     if (busy) {
         setStatus(QStringLiteral("Waiting..."), false, true);
     }
@@ -1583,6 +1998,7 @@ void WrightAgentChatPanel::sendUserMessage(const QString& rawText) {
     assistantBlockOpen_ = false;
     abortReason_ = AbortReason::None;
     lastProposalDedupKey_.clear();
+    codeProposalDedupKey_.clear();
 
     activeReply_ = network()->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
     setBusy(true);
@@ -1818,6 +2234,7 @@ void WrightAgentChatPanel::handleSseBlock(const QByteArray& block) {
         }
         const QJsonObject eventObj = doc.object();
         captureKonektikaProposal(eventObj);
+        captureKonektikaCodeProposal(eventObj);
         if (activeDialect_ == QLatin1String("anthropic")) {
             handleAnthropicEvent(eventObj);
         } else {
@@ -2350,6 +2767,943 @@ void WrightAgentChatPanel::rejectPendingProposal() {
     emit statusMessage(message, !reportOk);
 }
 
+void WrightAgentChatPanel::clearCodeProposalUi() {
+    codeProposalActive_ = false;
+    codeProposalBusy_ = false;
+    codeProposalStaged_ = false;
+    codeProposalKind_.clear();
+    codeProposalTargetPath_.clear();
+    codeProposalSymbolName_.clear();
+    codeProposalTransformKind_.clear();
+    codeProposalGuardExpr_.clear();
+    codeProposalBaseContent_.clear();
+    codeProposalCandidateContent_.clear();
+    codeProposalCDeclaration_.clear();
+    codeProposalRecipeId_.clear();
+    codeProposalGoal_.clear();
+    codeProposalQuery_.clear();
+    codeProposalChosen_.clear();
+    codeProposalRationale_.clear();
+    codeProposalCheckTool_.clear();
+    codeProposalCheckCommand_.clear();
+    codeProposalCheckArgs_.clear();
+    codeProposalProposalId_.clear();
+    codeProposalPatchId_.clear();
+    codeProposalPatchSha256_.clear();
+    codeProposalUnifiedDiff_.clear();
+    codeProposalSynthesizedContent_.clear();
+    codeProposalPipelineId_.clear();
+    codeProposalPipelineState_.clear();
+    codeProposalBundleId_.clear();
+    codeProposalBundleSha256_.clear();
+    codeProposalBundleMaterial_.clear();
+    codeProposalLastError_.clear();
+    codeProposalSynthUs_ = 0;
+    codeProposalObservedFiles_ = 0;
+    codeProposalObservedSymbols_ = 0;
+    codeProposalObservedFfiEdges_ = 0;
+    codeProposalRawMetadata_ = QJsonObject();
+    if (codeProposalBar_) {
+        codeProposalBar_->setVisible(false);
+    }
+    if (codeProposalKindBadge_) {
+        codeProposalKindBadge_->clear();
+        codeProposalKindBadge_->setToolTip(QString());
+    }
+    if (codeProposalTargetLabel_) {
+        codeProposalTargetLabel_->clear();
+        codeProposalTargetLabel_->setToolTip(QString());
+    }
+    if (codeProposalMetaLabel_) {
+        codeProposalMetaLabel_->clear();
+        codeProposalMetaLabel_->setToolTip(QString());
+    }
+    if (codeProposalDiscardButton_) {
+        codeProposalDiscardButton_->setEnabled(false);
+    }
+    if (codeProposalStageButton_) {
+        codeProposalStageButton_->setEnabled(false);
+    }
+    if (codeProposalApplyButton_) {
+        codeProposalApplyButton_->setEnabled(false);
+    }
+}
+
+void WrightAgentChatPanel::updateCodeProposalActionState() {
+    const bool interactive = codeProposalActive_ && !codeProposalBusy_ && !busy_;
+    const bool isPipeline = codeProposalKind_ == QLatin1String("pipeline_run");
+    const bool stagedReady = codeProposalStaged_ &&
+                             (isPipeline ? !codeProposalPipelineId_.isEmpty()
+                                         : !codeProposalPatchId_.isEmpty());
+    if (codeProposalDiscardButton_) {
+        codeProposalDiscardButton_->setEnabled(interactive);
+    }
+    if (codeProposalStageButton_) {
+        codeProposalStageButton_->setEnabled(interactive && !codeProposalStaged_);
+    }
+    if (codeProposalApplyButton_) {
+        // Verify / Apply is enabled ONLY after successful quarantine staging.
+        codeProposalApplyButton_->setEnabled(interactive && stagedReady);
+    }
+}
+
+void WrightAgentChatPanel::renderCodeProposal() {
+    if (!codeProposalBar_) {
+        return;
+    }
+    if (!codeProposalActive_) {
+        codeProposalBar_->setVisible(false);
+        return;
+    }
+    if (codeProposalKindBadge_) {
+        codeProposalKindBadge_->setText(codeProposalKind_);
+        codeProposalKindBadge_->setToolTip(QStringLiteral("Code proposal kind: %1").arg(codeProposalKind_));
+    }
+    const QString target = codeProposalTargetPath_.isEmpty()
+                               ? QStringLiteral("(workspace default target)")
+                               : codeProposalTargetPath_;
+    if (codeProposalTargetLabel_) {
+        QString text = QStringLiteral("target: %1").arg(target);
+        if (!codeProposalSymbolName_.isEmpty()) {
+            text += QStringLiteral("  |  symbol: %1").arg(codeProposalSymbolName_);
+        }
+        codeProposalTargetLabel_->setText(text);
+        codeProposalTargetLabel_->setToolTip(text);
+    }
+    QStringList lines;
+    if (codeProposalKind_ == QLatin1String("synthesize_transform")) {
+        lines << QStringLiteral("transform: %1  |  guard: %2")
+                     .arg(codeProposalTransformKind_.isEmpty()
+                              ? QStringLiteral("wrap_with_premise_guard")
+                              : codeProposalTransformKind_,
+                          codeProposalGuardExpr_.isEmpty() ? QStringLiteral("(none)")
+                                                           : truncateUi(codeProposalGuardExpr_, 120));
+    } else if (codeProposalKind_ == QLatin1String("synthesize_ffi_shim")) {
+        lines << QStringLiteral("C declaration: %1").arg(truncateUi(codeProposalCDeclaration_, 140));
+    } else if (codeProposalKind_ == QLatin1String("pipeline_run")) {
+        lines << QStringLiteral("recipe: %1  |  goal: %2")
+                     .arg(codeProposalRecipeId_,
+                          codeProposalGoal_.isEmpty() ? QStringLiteral("(default)")
+                                                      : truncateUi(codeProposalGoal_, 140));
+    }
+    if (!codeProposalRationale_.isEmpty()) {
+        lines << QStringLiteral("rationale: %1").arg(truncateUi(codeProposalRationale_, 200));
+    }
+    if (codeProposalStaged_) {
+        if (codeProposalKind_ == QLatin1String("pipeline_run")) {
+            QString stagedLine =
+                QStringLiteral(
+                    "STAGED pipeline_id: %1  |  state: %2  |  observed: files=%3 symbols=%4 ffi_edges=%5")
+                    .arg(codeProposalPipelineId_,
+                         codeProposalPipelineState_.isEmpty() ? QStringLiteral("PAUSED")
+                                                              : codeProposalPipelineState_)
+                    .arg(static_cast<qulonglong>(codeProposalObservedFiles_))
+                    .arg(static_cast<qulonglong>(codeProposalObservedSymbols_))
+                    .arg(static_cast<qulonglong>(codeProposalObservedFfiEdges_));
+            if (!codeProposalBundleId_.isEmpty()) {
+                stagedLine += QStringLiteral("  |  bundle_id: %1 (sha256 %2)")
+                                  .arg(codeProposalBundleId_,
+                                       codeProposalBundleSha256_.isEmpty()
+                                           ? QStringLiteral("n/a")
+                                           : codeProposalBundleSha256_.left(12));
+            }
+            lines << stagedLine;
+        } else {
+            lines << QStringLiteral("STAGED patch_id: %1  |  patch_sha256: %2  |  synth_us: %3")
+                         .arg(codeProposalPatchId_,
+                              codeProposalPatchSha256_.isEmpty()
+                                  ? QStringLiteral("n/a")
+                                  : codeProposalPatchSha256_.left(12))
+                         .arg(static_cast<qulonglong>(codeProposalSynthUs_));
+        }
+        if (!codeProposalLastError_.isEmpty()) {
+            lines << QStringLiteral("LAST ERROR: %1").arg(truncateUi(codeProposalLastError_, 220));
+        }
+    } else if (!codeProposalLastError_.isEmpty()) {
+        lines << QStringLiteral("STAGE FAILED: %1").arg(truncateUi(codeProposalLastError_, 220));
+    } else {
+        lines << QStringLiteral(
+            "Not staged. Stage Quarantined synthesizes into kernel quarantine only; no workspace file is written.");
+    }
+    if (codeProposalMetaLabel_) {
+        codeProposalMetaLabel_->setText(lines.join(QLatin1Char('\n')));
+        QString tip = lines.join(QLatin1Char('\n'));
+        if (!codeProposalProposalId_.isEmpty()) {
+            tip += QStringLiteral("\nproposal_id: ") + codeProposalProposalId_;
+        }
+        if (!codeProposalCheckTool_.isEmpty()) {
+            tip += QStringLiteral("\nverify tool: ") + truncateUi(codeProposalCheckTool_, 160);
+        }
+        if (!codeProposalCheckCommand_.isEmpty()) {
+            tip += QStringLiteral("\nverify command: ") + truncateUi(codeProposalCheckCommand_, 200);
+        }
+        if (!codeProposalRawMetadata_.isEmpty()) {
+            const QString rawJson =
+                QString::fromUtf8(QJsonDocument(codeProposalRawMetadata_).toJson(QJsonDocument::Compact));
+            tip += QStringLiteral("\nproposal metadata: ") + truncateUi(rawJson, 512);
+        }
+        codeProposalMetaLabel_->setToolTip(tip);
+    }
+    codeProposalBar_->setVisible(true);
+    updateCodeProposalActionState();
+}
+
+void WrightAgentChatPanel::captureKonektikaCodeProposal(const QJsonObject& obj) {
+    const QJsonObject raw = extractKonektikaCodeProposal(obj);
+    if (raw.isEmpty()) {
+        return;
+    }
+    CodeProposalFields fields;
+    if (!parseCodeProposalFields(raw, fields)) {
+        return;
+    }
+    const QByteArray canonical = QJsonDocument(raw).toJson(QJsonDocument::Compact);
+    const QString rawDigest =
+        QString::fromLatin1(QCryptographicHash::hash(canonical, QCryptographicHash::Sha256).toHex());
+    const QString dedupKey = fields.kind + QChar(0x1f) + fields.targetPath + QChar(0x1f) +
+                             fields.symbolName + QChar(0x1f) + fields.recipeId + QChar(0x1f) +
+                             fields.goal + QChar(0x1f) + rawDigest;
+    if (dedupKey == codeProposalDedupKey_) {
+        return;
+    }
+    if (codeProposalBusy_) {
+        return;
+    }
+    if (codeProposalActive_ && codeProposalStaged_) {
+        // Keep the operator's staged quarantine handle intact until resolved.
+        if (!busy_) {
+            setStatus(QStringLiteral("Staged code proposal pending"), true);
+        }
+        return;
+    }
+    if (codeProposalActive_) {
+        clearCodeProposalUi();
+    }
+    codeProposalDedupKey_ = dedupKey;
+    codeProposalKind_ = fields.kind;
+    codeProposalTargetPath_ = fields.targetPath;
+    codeProposalSymbolName_ = fields.symbolName;
+    codeProposalTransformKind_ = fields.transformKind;
+    codeProposalGuardExpr_ = fields.guardExpr;
+    codeProposalBaseContent_ = fields.baseContent;
+    codeProposalCandidateContent_ = fields.candidateContent;
+    codeProposalCDeclaration_ = fields.cDeclaration;
+    codeProposalRecipeId_ = fields.recipeId;
+    codeProposalGoal_ = fields.goal;
+    codeProposalQuery_ = fields.query;
+    codeProposalRationale_ = truncateUi(fields.rationale, 600);
+    codeProposalCheckTool_ = fields.checkTool;
+    codeProposalCheckCommand_ = fields.checkCommand;
+    codeProposalCheckArgs_ = fields.checkArgs;
+    codeProposalProposalId_ = fields.proposalId;
+    if (codeProposalQuery_.isEmpty()) {
+        codeProposalQuery_ = lastUserPromptText();
+    }
+    if (codeProposalQuery_.isEmpty()) {
+        codeProposalQuery_ =
+            QStringLiteral("code_proposal:%1:%2")
+                .arg(fields.kind, fields.targetPath.isEmpty() ? fields.recipeId : fields.targetPath);
+    }
+    if (fields.kind == QLatin1String("pipeline_run")) {
+        codeProposalChosen_ =
+            QStringLiteral("pipeline_run:%1:%2")
+                .arg(fields.recipeId,
+                     fields.targetPath.isEmpty() ? QStringLiteral("workspace-default")
+                                                 : fields.targetPath);
+    } else {
+        codeProposalChosen_ = fields.kind + QLatin1Char(':') + fields.targetPath;
+        if (!fields.symbolName.isEmpty()) {
+            codeProposalChosen_ += QLatin1Char(':') + fields.symbolName;
+        }
+    }
+    codeProposalRawMetadata_ = raw;
+    codeProposalActive_ = true;
+    codeProposalBusy_ = false;
+    codeProposalStaged_ = false;
+    renderCodeProposal();
+    const QString displayTarget =
+        fields.kind == QLatin1String("pipeline_run") ? fields.recipeId : fields.targetPath;
+    emit statusMessage(
+        QStringLiteral("Governed code proposal %1 (%2) ready. Awaiting explicit operator action.")
+            .arg(fields.kind, displayTarget),
+        false);
+}
+
+QString WrightAgentChatPanel::codeProposalBlake3Digest(const QString& phase, const QString& outcome,
+                                                       const QString& extraMaterial) const {
+    QByteArray frame;
+    frame.append("wright-code-proposal-witnessed-outcome-v1\n");
+    const auto field = [&frame](const char* name, const QString& value) {
+        frame.append(name);
+        frame.append('=');
+        const QByteArray bytes = value.toUtf8();
+        frame.append(QByteArray::number(static_cast<qlonglong>(bytes.size())));
+        frame.append(':');
+        frame.append(bytes);
+        frame.append('\n');
+    };
+    field("phase", phase);
+    field("outcome", outcome);
+    field("kind", codeProposalKind_);
+    field("proposal_id", codeProposalProposalId_);
+    field("target_path", codeProposalTargetPath_);
+    field("symbol_name", codeProposalSymbolName_);
+    field("transform_kind", codeProposalTransformKind_);
+    field("guard_expr", codeProposalGuardExpr_);
+    field("base_content", codeProposalBaseContent_);
+    field("candidate_content", codeProposalCandidateContent_);
+    field("c_declaration", codeProposalCDeclaration_);
+    field("recipe_id", codeProposalRecipeId_);
+    field("goal", codeProposalGoal_);
+    field("query", codeProposalQuery_);
+    field("chosen", codeProposalChosen_);
+    field("patch_id", codeProposalPatchId_);
+    field("patch_sha256", codeProposalPatchSha256_);
+    field("unified_diff", codeProposalUnifiedDiff_);
+    field("synthesized_content", codeProposalSynthesizedContent_);
+    field("pipeline_id", codeProposalPipelineId_);
+    field("bundle_id", codeProposalBundleId_);
+    field("bundle_sha256", codeProposalBundleSha256_);
+    field("bundle_material", codeProposalBundleMaterial_);
+    field("extra", extraMaterial);
+    const QString digest = blake3HexBytes(frame);
+    return isValidBlake3ReceiptHex(digest) ? digest : QString();
+}
+
+bool WrightAgentChatPanel::reportCodeProposalWitnessedOutcome(
+    const QString& planId, const QString& planBlake3, const QString& query,
+    const QString& chosen, const QString& sequence, const QString& actualWinner,
+    double reward, const QString& detail, QString& statusOut, QString& errorOut) {
+    statusOut.clear();
+    errorOut.clear();
+    if (!isValidBlake3ReceiptHex(planBlake3)) {
+        errorOut = QStringLiteral("refusing witnessed outcome report with invalid BLAKE3 receipt digest");
+        return false;
+    }
+    if (!client_ || !client_->isConnected()) {
+        errorOut = QStringLiteral("kernel client is not connected");
+        return false;
+    }
+    if (query.trimmed().isEmpty() || chosen.trimmed().isEmpty() ||
+        actualWinner.trimmed().isEmpty()) {
+        errorOut = QStringLiteral(
+            "witnessed outcome report requires non-empty query, chosen and actual_winner");
+        return false;
+    }
+    wright::ipc::WrightKernelClient::OssKonektikaOutcomeReport report;
+    report.workspaceRoot = workspaceRoot_;
+    report.provenance = QStringLiteral("witnessed");
+    report.planBlake3 = planBlake3;
+    report.query = query;
+    report.chosen = chosen;
+    report.actualWinner = actualWinner;
+    report.reward = reward;
+    report.source = QStringLiteral("wright-mde");
+    report.planId = planId;
+    report.sequence = sequence;
+    report.detail = detail;
+    report.allowLoopback = true;
+    const auto res = client_->ossKonektikaReportOutcome(report);
+    statusOut = res.status;
+    errorOut = res.error;
+    if (!res.ok && errorOut.isEmpty()) {
+        errorOut = QStringLiteral("kernel rejected witnessed outcome report");
+    }
+    return res.ok;
+}
+
+void WrightAgentChatPanel::stageQuarantinedCodeProposal() {
+    if (!codeProposalActive_ || codeProposalStaged_ || codeProposalBusy_ || busy_) {
+        return;
+    }
+    if (!client_ || !client_->isConnected()) {
+        const QString msg =
+            QStringLiteral("Kernel client is not connected; cannot stage quarantined code proposal.");
+        codeProposalLastError_ = msg;
+        renderCodeProposal();
+        appendSystemNotice(msg, true);
+        setStatus(QStringLiteral("Kernel offline"), true);
+        emit statusMessage(msg, true);
+        return;
+    }
+    codeProposalBusy_ = true;
+    codeProposalLastError_.clear();
+    updateCodeProposalActionState();
+    setStatus(QStringLiteral("Staging quarantined code proposal..."), false, true);
+
+    const auto finishPatch = [this](const auto& patch) {
+        codeProposalBusy_ = false;
+        QStringList violationParts;
+        for (const auto& v : patch.violations) {
+            if (!v.kind.isEmpty() || !v.detail.isEmpty()) {
+                violationParts.append(QStringLiteral("[%1] %2").arg(v.kind, v.detail));
+            }
+        }
+        if (!patch.ok || patch.patchId.isEmpty() || !patch.premiseOk || !patch.typeCheckOk) {
+            QString err = patch.error;
+            if (err.trimmed().isEmpty()) {
+                err = QStringLiteral("quarantined synthesis rejected");
+            }
+            if (!violationParts.isEmpty()) {
+                err += QStringLiteral(" | ") + violationParts.join(QStringLiteral("; "));
+            }
+            err = QStringLiteral("Stage Quarantined failed for %1 (%2): %3")
+                      .arg(codeProposalKind_, codeProposalTargetPath_, truncateUi(err, 320));
+            codeProposalStaged_ = false;
+            codeProposalLastError_ = err;
+            renderCodeProposal();
+            appendSystemNotice(err, true);
+            setStatus(QStringLiteral("Code staging failed"), true);
+            emit statusMessage(err, true);
+            return;
+        }
+        codeProposalPatchId_ = patch.patchId;
+        codeProposalPatchSha256_ = patch.patchSha256;
+        codeProposalUnifiedDiff_ = patch.unifiedDiff;
+        codeProposalSynthesizedContent_ = patch.synthesizedContent;
+        codeProposalSynthUs_ = patch.synthUs;
+        codeProposalStaged_ = true;
+        codeProposalLastError_.clear();
+        renderCodeProposal();
+        const QString shaShort =
+            patch.patchSha256.isEmpty() ? QStringLiteral("n/a") : patch.patchSha256.left(12);
+        QString preview = patch.unifiedDiff.trimmed().isEmpty() ? patch.synthesizedContent
+                                                                : patch.unifiedDiff;
+        if (preview.trimmed().isEmpty()) {
+            preview = QStringLiteral("(no synthesized preview returned)");
+        }
+        const QString symbolSuffix =
+            codeProposalSymbolName_.isEmpty()
+                ? QString()
+                : QStringLiteral(" | symbol: ") + codeProposalSymbolName_;
+        const QString notice =
+            QStringLiteral(
+                "Quarantined code patch staged (no workspace file written).\n"
+                "kind: %1 | target: %2%3\n"
+                "patch_id: %4 | patch_sha256: %5 | synth_us: %6\n"
+                "preview:\n%7")
+                .arg(codeProposalKind_)
+                .arg(codeProposalTargetPath_)
+                .arg(symbolSuffix)
+                .arg(patch.patchId)
+                .arg(shaShort)
+                .arg(static_cast<qulonglong>(patch.synthUs))
+                .arg(elideBytes(preview, 3600));
+        appendSystemNotice(notice, false);
+        setStatus(QStringLiteral("Quarantined patch staged"), false);
+        emit statusMessage(
+            QStringLiteral(
+                "Quarantined patch %1 staged (%2); awaiting explicit Verify / Apply or Discard.")
+                .arg(patch.patchId, shaShort),
+            false);
+    };
+
+    if (codeProposalKind_ == QLatin1String("synthesize_transform")) {
+        const auto patch = client_->synthesizeTransform(
+            codeProposalTargetPath_, codeProposalTransformKind_, workspaceRoot_,
+            codeProposalSymbolName_, codeProposalGuardExpr_, codeProposalBaseContent_,
+            codeProposalCandidateContent_);
+        finishPatch(patch);
+        return;
+    }
+    if (codeProposalKind_ == QLatin1String("synthesize_ffi_shim")) {
+        const auto patch = client_->synthesizeFfiShim(
+            codeProposalTargetPath_, codeProposalCDeclaration_, workspaceRoot_,
+            codeProposalBaseContent_);
+        finishPatch(patch);
+        return;
+    }
+    if (codeProposalKind_ == QLatin1String("pipeline_run")) {
+        const auto run = client_->pipelineStart(
+            workspaceRoot_, codeProposalRecipeId_, codeProposalGoal_, codeProposalTargetPath_,
+            false, false, false);
+        codeProposalBusy_ = false;
+        if (!run.ok || run.pipelineId.isEmpty() || run.state == QLatin1String("FAILED") ||
+            run.state == QLatin1String("POLICY_BLOCKED") || run.state == QLatin1String("KILLED")) {
+            QString err = run.error;
+            if (err.trimmed().isEmpty()) {
+                err = QStringLiteral("pipeline staging rejected (state=%1)")
+                          .arg(run.state.isEmpty() ? QStringLiteral("unknown") : run.state);
+            }
+            err = QStringLiteral("Stage Quarantined failed for pipeline_run (%1): %2")
+                      .arg(codeProposalRecipeId_, truncateUi(err, 320));
+            codeProposalStaged_ = false;
+            codeProposalLastError_ = err;
+            renderCodeProposal();
+            appendSystemNotice(err, true);
+            setStatus(QStringLiteral("Pipeline staging failed"), true);
+            emit statusMessage(err, true);
+            return;
+        }
+        codeProposalPipelineId_ = run.pipelineId;
+        codeProposalPipelineState_ = run.state.isEmpty() ? QStringLiteral("PAUSED") : run.state;
+        codeProposalObservedFiles_ = run.observedFiles;
+        codeProposalObservedSymbols_ = run.observedSymbols;
+        codeProposalObservedFfiEdges_ = run.observedFfiEdges;
+        if (run.bundle.has_value()) {
+            codeProposalBundleId_ = run.bundle->bundleId;
+            codeProposalBundleSha256_ = run.bundle->bundleSha256;
+            codeProposalBundleMaterial_ = bundleDigestMaterial(*run.bundle);
+        }
+        codeProposalStaged_ = true;
+        codeProposalLastError_.clear();
+        renderCodeProposal();
+        QString preview;
+        if (run.bundle.has_value() && !run.bundle->items.empty()) {
+            preview = run.bundle->items.front().patch.unifiedDiff;
+            if (preview.trimmed().isEmpty()) {
+                preview = run.bundle->items.front().patch.synthesizedContent;
+            }
+        }
+        if (preview.trimmed().isEmpty()) {
+            QStringList stepParts;
+            for (const auto& step : run.steps) {
+                if (stepParts.size() >= 4) {
+                    break;
+                }
+                stepParts.append(QStringLiteral("%1:%2").arg(step.stage, step.status));
+            }
+            preview = stepParts.isEmpty()
+                          ? QStringLiteral("(pipeline staged; synthesized bundle pending STAGE)")
+                          : QStringLiteral("steps: ") + stepParts.join(QStringLiteral(" -> "));
+        }
+        const QString bundleNote =
+            codeProposalBundleId_.isEmpty()
+                ? QStringLiteral("bundle: pending at STAGE")
+                : QStringLiteral("bundle_id: %1 (sha256 %2)")
+                      .arg(codeProposalBundleId_,
+                           codeProposalBundleSha256_.isEmpty()
+                               ? QStringLiteral("n/a")
+                               : codeProposalBundleSha256_.left(12));
+        const QString targetDisplay = codeProposalTargetPath_.isEmpty()
+                                          ? QStringLiteral("(workspace default target)")
+                                          : codeProposalTargetPath_;
+        const QString notice =
+            QStringLiteral(
+                "Quarantined code pipeline staged (no workspace file written).\n"
+                "kind: pipeline_run | recipe: %1 | target: %2\n"
+                "pipeline_id: %3 | state: %4\n"
+                "observed: files=%5 symbols=%6 ffi_edges=%7 | %8\n"
+                "preview:\n%9")
+                .arg(codeProposalRecipeId_)
+                .arg(targetDisplay)
+                .arg(run.pipelineId)
+                .arg(codeProposalPipelineState_)
+                .arg(static_cast<qulonglong>(run.observedFiles))
+                .arg(static_cast<qulonglong>(run.observedSymbols))
+                .arg(static_cast<qulonglong>(run.observedFfiEdges))
+                .arg(bundleNote)
+                .arg(elideBytes(preview, 3000));
+        appendSystemNotice(notice, false);
+        setStatus(QStringLiteral("Quarantined pipeline staged"), false);
+        emit statusMessage(
+            QStringLiteral(
+                "Code pipeline %1 staged (state %2); awaiting explicit Verify / Apply or Discard.")
+                .arg(run.pipelineId, codeProposalPipelineState_),
+            false);
+        return;
+    }
+    codeProposalBusy_ = false;
+    updateCodeProposalActionState();
+}
+
+void WrightAgentChatPanel::verifyAndApplyCodeProposal() {
+    if (!codeProposalActive_ || !codeProposalStaged_ || codeProposalBusy_ || busy_) {
+        return;
+    }
+    const bool isPipeline = codeProposalKind_ == QLatin1String("pipeline_run");
+    const bool stagedReady =
+        isPipeline ? !codeProposalPipelineId_.isEmpty() : !codeProposalPatchId_.isEmpty();
+    if (!stagedReady) {
+        return;
+    }
+
+    QString stagedSummary;
+    if (isPipeline) {
+        stagedSummary = QStringLiteral("kind: pipeline_run\nrecipe: %1\npipeline_id: %2")
+                            .arg(codeProposalRecipeId_, codeProposalPipelineId_);
+    } else {
+        stagedSummary = QStringLiteral("kind: %1\ntarget_path: %2")
+                            .arg(codeProposalKind_, codeProposalTargetPath_);
+        if (!codeProposalSymbolName_.isEmpty()) {
+            stagedSummary += QStringLiteral("\nsymbol_name: ") + codeProposalSymbolName_;
+        }
+        stagedSummary += QStringLiteral("\npatch_id: %1\npatch_sha256: %2")
+                             .arg(codeProposalPatchId_,
+                                  codeProposalPatchSha256_.isEmpty()
+                                      ? QStringLiteral("n/a")
+                                      : codeProposalPatchSha256_.left(12));
+    }
+
+    QMessageBox confirm(this);
+    confirm.setIcon(QMessageBox::Warning);
+    confirm.setWindowTitle(QStringLiteral("Confirm governed code apply"));
+    confirm.setText(isPipeline
+                        ? QStringLiteral(
+                              "Verify the staged pipeline and apply its quarantined bundle to the workspace?")
+                        : QStringLiteral(
+                              "Apply this staged quarantined patch to the workspace and attest it?"));
+    confirm.setInformativeText(
+        stagedSummary +
+        QStringLiteral("\n\nThis is the only step that mutates workspace files. "
+                       "Choose Yes only after reviewing the quarantined preview."));
+    confirm.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    confirm.setDefaultButton(QMessageBox::No);
+    confirm.setEscapeButton(QMessageBox::No);
+    if (confirm.exec() != static_cast<int>(QMessageBox::Yes)) {
+        setStatus(QStringLiteral("Code apply cancelled"), false);
+        emit statusMessage(
+            QStringLiteral("Code proposal apply not confirmed; no workspace mutation or report performed."),
+            false);
+        return;
+    }
+
+    if (!client_ || !client_->isConnected()) {
+        const QString err =
+            QStringLiteral("Kernel client is not connected; cannot verify/apply code proposal.");
+        codeProposalLastError_ = err;
+        renderCodeProposal();
+        appendSystemNotice(err, true);
+        setStatus(QStringLiteral("Kernel offline"), true);
+        emit statusMessage(err, true);
+        return;
+    }
+
+    codeProposalBusy_ = true;
+    codeProposalLastError_.clear();
+    updateCodeProposalActionState();
+    setStatus(QStringLiteral("Verifying / applying staged code proposal..."), false, true);
+
+    const QString query = codeProposalQuery_;
+    const QString chosen = codeProposalChosen_;
+
+    const auto reportOutcome = [this, query, chosen](const QString& actualWinner, double reward,
+                                                     const QString& detail,
+                                                     QString& reportError) {
+        const QString planId = !codeProposalPipelineId_.isEmpty() ? codeProposalPipelineId_
+                                                                  : codeProposalPatchId_;
+        const QString sequence =
+            !codeProposalBundleId_.isEmpty() ? codeProposalBundleId_ : planId;
+        const QString digest =
+            codeProposalBlake3Digest(QStringLiteral("verify_apply"), actualWinner, detail);
+        QString status;
+        return reportCodeProposalWitnessedOutcome(planId, digest, query, chosen, sequence,
+                                                  actualWinner, reward, detail, status,
+                                                  reportError);
+    };
+
+    const auto finishFailure = [this, &reportOutcome](const QString& actualWinner,
+                                                      const QString& detail,
+                                                      const QString& display) {
+        codeProposalBusy_ = false;
+        QString reportError;
+        const bool reportOk = reportOutcome(actualWinner, -1.0, detail, reportError);
+        codeProposalLastError_ = display;
+        renderCodeProposal();
+        QString message = display;
+        if (reportOk) {
+            message += QStringLiteral(" | witnessed outcome %1 (reward -1.0)").arg(actualWinner);
+        } else {
+            message += QStringLiteral(" | witnessed outcome report failed: %1")
+                           .arg(reportError.isEmpty() ? QStringLiteral("unknown error")
+                                                      : reportError);
+        }
+        appendSystemNotice(message, true);
+        setStatus(QStringLiteral("Code apply failed"), true);
+        emit statusMessage(message, true);
+    };
+
+    if (isPipeline) {
+        const QString pipelineId = codeProposalPipelineId_;
+        auto run = client_->pipelineStep(pipelineId);
+        for (int attempt = 0; attempt < 8 && run.ok &&
+                              run.state != QLatin1String("STAGED_AWAITING_APPROVAL") &&
+                              run.state != QLatin1String("FAILED") &&
+                              run.state != QLatin1String("POLICY_BLOCKED") &&
+                              run.state != QLatin1String("KILLED") &&
+                              run.state != QLatin1String("APPLIED");
+             ++attempt) {
+            run = client_->pipelineStep(pipelineId);
+        }
+        codeProposalPipelineState_ = run.state;
+        codeProposalObservedFiles_ = run.observedFiles;
+        codeProposalObservedSymbols_ = run.observedSymbols;
+        codeProposalObservedFfiEdges_ = run.observedFfiEdges;
+        if (run.bundle.has_value()) {
+            codeProposalBundleId_ = run.bundle->bundleId;
+            codeProposalBundleSha256_ = run.bundle->bundleSha256;
+            codeProposalBundleMaterial_ = bundleDigestMaterial(*run.bundle);
+        }
+        if (!run.ok || run.state != QLatin1String("STAGED_AWAITING_APPROVAL") ||
+            !run.bundle.has_value() || run.bundle->bundleId.isEmpty() ||
+            run.bundle->verifiedCount == 0 || run.bundle->rejectedCount > 0) {
+            QString err = run.error;
+            if (err.trimmed().isEmpty()) {
+                err = QStringLiteral("pipeline did not stage a verified bundle (state=%1)")
+                          .arg(run.state.isEmpty() ? QStringLiteral("unknown") : run.state);
+            }
+            const QString detail = QStringLiteral("pipeline_id=%1 state=%2 error=%3")
+                                       .arg(pipelineId, run.state, truncateUi(err, 260));
+            const QString display = QStringLiteral("Verify / Apply failed for pipeline %1: %2")
+                                        .arg(pipelineId, truncateUi(err, 320));
+            finishFailure(QStringLiteral("apply_error"), detail, display);
+            return;
+        }
+        const QString bundleId = run.bundle->bundleId;
+        const QString bundleSha = run.bundle->bundleSha256;
+        const auto applied = client_->applyPipelineBundle(workspaceRoot_, bundleId, pipelineId);
+        if (!applied.ok || !applied.applied) {
+            QString err = applied.error;
+            if (err.trimmed().isEmpty()) {
+                err = QStringLiteral("bundle apply rejected (status=%1)")
+                          .arg(applied.status.isEmpty() ? QStringLiteral("unknown")
+                                                       : applied.status);
+            }
+            const QString detail =
+                QStringLiteral("pipeline_id=%1 bundle_id=%2 bundle_sha256=%3 status=%4 error=%5")
+                    .arg(pipelineId, bundleId, bundleSha, applied.status, truncateUi(err, 220));
+            const QString display =
+                QStringLiteral("Verify / Apply failed for pipeline %1 bundle %2: %3")
+                    .arg(pipelineId, bundleId, truncateUi(err, 320));
+            finishFailure(QStringLiteral("apply_error"), detail, display);
+            return;
+        }
+        QStringList detailParts;
+        detailParts << QStringLiteral("pipeline_id=") + pipelineId;
+        detailParts << QStringLiteral("bundle_id=") + bundleId;
+        detailParts << QStringLiteral("bundle_sha256=") + bundleSha;
+        detailParts << QStringLiteral("files_written=") +
+                           QString::number(static_cast<qulonglong>(applied.filesWritten));
+        detailParts << QStringLiteral("snapshot_op_hash=") +
+                           (applied.snapshotOpHash.isEmpty() ? QStringLiteral("none")
+                                                             : applied.snapshotOpHash);
+        detailParts << QStringLiteral("applied_paths=") +
+                           (applied.appliedPaths.isEmpty()
+                                ? QStringLiteral("none")
+                                : applied.appliedPaths.join(QLatin1Char(',')));
+        const QString detail = detailParts.join(QStringLiteral(" | "));
+        codeProposalBusy_ = false;
+        QString reportError;
+        const bool reportOk = reportOutcome(QStringLiteral("verified_applied"), 1.0, detail,
+                                            reportError);
+        clearCodeProposalUi();
+        QString message =
+            QStringLiteral("Code proposal pipeline %1 APPLIED bundle %2 (%3 file(s)%4).")
+                .arg(pipelineId, bundleId)
+                .arg(static_cast<qulonglong>(applied.filesWritten))
+                .arg(applied.snapshotOpHash.isEmpty()
+                         ? QString()
+                         : QStringLiteral(", snapshot ") + applied.snapshotOpHash.left(12));
+        if (reportOk) {
+            message += QStringLiteral("\nWitnessed outcome verified_applied recorded (reward +1.0).");
+        } else {
+            message += QStringLiteral("\nWitnessed outcome report failed: %1")
+                           .arg(reportError.isEmpty() ? QStringLiteral("unknown error")
+                                                      : reportError);
+        }
+        if (!applied.appliedPaths.isEmpty()) {
+            message += QStringLiteral("\napplied paths: ") +
+                       applied.appliedPaths.join(QStringLiteral(", "));
+        }
+        appendSystemNotice(message, !reportOk);
+        setStatus(reportOk ? QStringLiteral("Code pipeline applied")
+                           : QStringLiteral("Applied; witness report failed"),
+                  !reportOk);
+        emit statusMessage(message, !reportOk);
+        return;
+    }
+
+    if (codeProposalTargetPath_.isEmpty() || codeProposalPatchId_.isEmpty() ||
+        codeProposalSynthesizedContent_.isEmpty()) {
+        finishFailure(QStringLiteral("apply_error"),
+                      QStringLiteral("staged patch payload missing"),
+                      QStringLiteral("Verify / Apply failed: staged patch payload is incomplete."));
+        return;
+    }
+    const QString patchId = codeProposalPatchId_;
+    const QString targetPath = codeProposalTargetPath_;
+    const QString patchSha = codeProposalPatchSha256_;
+    const QString applyMessage = QStringLiteral("Apply verified code proposal patch %1").arg(patchId);
+    std::vector<wright::ipc::TransactionFileWrite> files;
+    files.push_back(wright::ipc::TransactionFileWrite{
+        targetPath, codeProposalSynthesizedContent_});
+    const auto tx = client_->applyVerifiedTransaction(workspaceRoot_, files, applyMessage, true);
+    if (!tx.ok || !tx.applied) {
+        QString err = tx.error;
+        if (err.trimmed().isEmpty()) {
+            err = QStringLiteral("verified transaction rejected (status=%1)")
+                      .arg(tx.status.isEmpty() ? QStringLiteral("unknown") : tx.status);
+        }
+        QStringList violationParts;
+        for (const auto& v : tx.violations) {
+            violationParts.append(QStringLiteral("[%1] %2").arg(v.kind, v.detail));
+        }
+        if (!violationParts.isEmpty()) {
+            err += QStringLiteral(" | ") + violationParts.join(QStringLiteral("; "));
+        }
+        const QString detail =
+            QStringLiteral("patch_id=%1 target=%2 patch_sha256=%3 status=%4 error=%5")
+                .arg(patchId, targetPath, patchSha, tx.status, truncateUi(err, 220));
+        const QString display = QStringLiteral("Verify / Apply failed for patch %1: %2")
+                                    .arg(patchId, truncateUi(err, 320));
+        finishFailure(QStringLiteral("apply_error"), detail, display);
+        return;
+    }
+
+    QString checkTool = codeProposalCheckTool_;
+    QStringList checkArgs = codeProposalCheckArgs_;
+    if (checkTool.isEmpty() && !codeProposalCheckCommand_.isEmpty()) {
+        const QStringList parts = QProcess::splitCommand(codeProposalCheckCommand_);
+        if (!parts.isEmpty()) {
+            checkTool = parts.first();
+            checkArgs = parts.mid(1);
+        }
+    }
+    if (checkTool.isEmpty()) {
+        checkTool = QStringLiteral("true");
+        checkArgs.clear();
+    }
+    const auto attest = client_->verifyAndAttest(workspaceRoot_, checkTool, checkArgs, applyMessage);
+    if (!attest.ok || !attest.attested) {
+        QString err = attest.error;
+        if (err.trimmed().isEmpty()) {
+            err = QStringLiteral("attestation %1 (exit=%2)")
+                      .arg(attest.status.isEmpty() ? QStringLiteral("failed") : attest.status)
+                      .arg(attest.exitCode);
+            if (!attest.stderrText.trimmed().isEmpty()) {
+                err += QStringLiteral(": ") + truncateUi(attest.stderrText.trimmed(), 160);
+            }
+        }
+        const QString detail =
+            QStringLiteral("patch_id=%1 target=%2 patch_sha256=%3 transaction_status=%4 "
+                           "snapshot_op_hash=%5 attest_status=%6 error=%7")
+                .arg(patchId, targetPath, patchSha, tx.status,
+                     tx.snapshotOpHash.isEmpty() ? QStringLiteral("none") : tx.snapshotOpHash,
+                     attest.status, truncateUi(err, 200));
+        const QString display = QStringLiteral("Patch %1 applied but verify/attest failed: %2")
+                                    .arg(patchId, truncateUi(err, 320));
+        finishFailure(QStringLiteral("attest_error"), detail, display);
+        return;
+    }
+
+    QStringList detailParts;
+    detailParts << QStringLiteral("patch_id=") + patchId;
+    detailParts << QStringLiteral("target_path=") + targetPath;
+    detailParts << QStringLiteral("patch_sha256=") + patchSha;
+    detailParts << QStringLiteral("transaction_status=") + tx.status;
+    detailParts << QStringLiteral("files_written=") +
+                       QString::number(static_cast<qulonglong>(tx.filesWritten));
+    detailParts << QStringLiteral("snapshot_op_hash=") +
+                       (tx.snapshotOpHash.isEmpty() ? QStringLiteral("none") : tx.snapshotOpHash);
+    detailParts << QStringLiteral("attest_status=") + attest.status;
+    detailParts << QStringLiteral("op_hash=") + attest.opHash;
+    detailParts << QStringLiteral("exec_proof_hash=") + attest.execProofHash;
+    detailParts << QStringLiteral("check_tool=") + checkTool;
+    const QString detail = detailParts.join(QStringLiteral(" | "));
+    codeProposalBusy_ = false;
+    QString reportError;
+    const bool reportOk = reportOutcome(QStringLiteral("verified_applied"), 1.0, detail,
+                                        reportError);
+    clearCodeProposalUi();
+    QString display = QStringLiteral("Code proposal patch %1 VERIFIED & APPLIED to %2 (%3 file(s)).")
+                          .arg(patchId, targetPath)
+                          .arg(static_cast<qulonglong>(tx.filesWritten));
+    if (!tx.snapshotOpHash.isEmpty()) {
+        display += QStringLiteral(" snapshot: ") + tx.snapshotOpHash.left(12);
+    }
+    display += QStringLiteral("\nattestation: %1 | op_hash: %2 | exec_proof_hash: %3")
+                   .arg(attest.status.isEmpty() ? QStringLiteral("ATTESTED") : attest.status,
+                        attest.opHash.isEmpty() ? QStringLiteral("n/a")
+                                                : attest.opHash.left(12),
+                        attest.execProofHash.isEmpty() ? QStringLiteral("n/a")
+                                                       : attest.execProofHash.left(12));
+    if (reportOk) {
+        display += QStringLiteral("\nWitnessed outcome verified_applied recorded (reward +1.0).");
+    } else {
+        display += QStringLiteral("\nWitnessed outcome report failed: %1")
+                       .arg(reportError.isEmpty() ? QStringLiteral("unknown error") : reportError);
+    }
+    appendSystemNotice(display, !reportOk);
+    setStatus(reportOk ? QStringLiteral("Code patch applied")
+                       : QStringLiteral("Applied; witness report failed"),
+              !reportOk);
+    emit statusMessage(display, !reportOk);
+}
+
+void WrightAgentChatPanel::discardCodeProposal() {
+    if (!codeProposalActive_ || codeProposalBusy_ || busy_) {
+        return;
+    }
+    const QString kind = codeProposalKind_;
+    const QString planId =
+        !codeProposalPipelineId_.isEmpty() ? codeProposalPipelineId_ : codeProposalPatchId_;
+    const QString pipelineId = codeProposalPipelineId_;
+    const QString bundleId = codeProposalBundleId_;
+    const QString query = codeProposalQuery_;
+    const QString chosen = codeProposalChosen_;
+    const QString sequence = !bundleId.isEmpty() ? bundleId : planId;
+    const QString target = codeProposalTargetPath_.isEmpty()
+                               ? QStringLiteral("workspace-default")
+                               : codeProposalTargetPath_;
+    const QString fallbackId =
+        !planId.isEmpty() ? planId
+                          : (!codeProposalProposalId_.isEmpty() ? codeProposalProposalId_
+                                                                : QStringLiteral("n/a"));
+    codeProposalBusy_ = true;
+    updateCodeProposalActionState();
+
+    bool bundleAttempted = false;
+    bool bundleDiscarded = false;
+    if (!bundleId.isEmpty()) {
+        bundleAttempted = true;
+        if (client_ && client_->isConnected()) {
+            bundleDiscarded = client_->discardPipelineBundle(bundleId, pipelineId);
+        }
+    }
+    const QString discardState =
+        !bundleAttempted ? QStringLiteral("not-staged")
+                         : (bundleDiscarded ? QStringLiteral("discarded")
+                                            : QStringLiteral("discard-failed"));
+    QStringList detailParts;
+    detailParts << QStringLiteral("operator_rejected");
+    detailParts << QStringLiteral("kind=") + kind;
+    detailParts << QStringLiteral("target=") + target;
+    detailParts << QStringLiteral("plan_id=") + (planId.isEmpty() ? QStringLiteral("none") : planId);
+    detailParts << QStringLiteral("bundle_id=") + (bundleId.isEmpty() ? QStringLiteral("none") : bundleId);
+    detailParts << QStringLiteral("bundle_discard=") + discardState;
+    const QString detail = detailParts.join(QStringLiteral(" | "));
+    const QString digest =
+        codeProposalBlake3Digest(QStringLiteral("discard"), QStringLiteral("operator_rejected"), detail);
+    codeProposalBusy_ = false;
+    clearCodeProposalUi();
+
+    QString reportStatus;
+    QString reportError;
+    const bool reportOk = reportCodeProposalWitnessedOutcome(
+        planId, digest, query, chosen, sequence, QStringLiteral("operator_rejected"), -0.5,
+        detail, reportStatus, reportError);
+    QString message;
+    if (reportOk) {
+        message = QStringLiteral(
+                      "Code proposal %1 discarded by operator (witnessed outcome "
+                      "operator_rejected, reward -0.5%2).")
+                      .arg(fallbackId,
+                           reportStatus.isEmpty() ? QString()
+                                                  : QStringLiteral(", ") + reportStatus);
+        if (bundleAttempted && !bundleDiscarded) {
+            message += QStringLiteral(" Bundle %1 discard was not confirmed by kernel.").arg(bundleId);
+        }
+    } else {
+        message = QStringLiteral(
+                      "Code proposal %1 discarded by operator; witnessed outcome report failed: %2")
+                      .arg(fallbackId,
+                           reportError.isEmpty() ? QStringLiteral("unknown error") : reportError);
+    }
+    appendSystemNotice(message, !reportOk);
+    setStatus(QStringLiteral("Code proposal discarded"), !reportOk);
+    emit statusMessage(message, !reportOk);
+}
+
 void WrightAgentChatPanel::onStreamFinished() {
     if (!activeReply_) {
         return;
@@ -2376,6 +3730,7 @@ void WrightAgentChatPanel::onStreamFinished() {
         if (doc.isObject()) {
             const QJsonObject obj = doc.object();
             captureKonektikaProposal(obj);
+            captureKonektikaCodeProposal(obj);
             QString content;
             const QJsonArray choices = obj.value(QStringLiteral("choices")).toArray();
             if (!choices.isEmpty()) {

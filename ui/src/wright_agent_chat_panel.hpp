@@ -131,6 +131,21 @@ private:
     void clearProposalUi();
     void approvePendingProposal();
     void rejectPendingProposal();
+    void captureKonektikaCodeProposal(const QJsonObject& obj);
+    void renderCodeProposal();
+    void updateCodeProposalActionState();
+    void clearCodeProposalUi();
+    void stageQuarantinedCodeProposal();
+    void verifyAndApplyCodeProposal();
+    void discardCodeProposal();
+    [[nodiscard]] QString codeProposalBlake3Digest(const QString& phase,
+                                                  const QString& outcome,
+                                                  const QString& extraMaterial) const;
+    bool reportCodeProposalWitnessedOutcome(const QString& planId, const QString& planBlake3,
+                                            const QString& query, const QString& chosen,
+                                            const QString& sequence, const QString& actualWinner,
+                                            double reward, const QString& detail,
+                                            QString& statusOut, QString& errorOut);
     [[nodiscard]] QString lastUserPromptText() const;
     bool reportWitnessedOutcome(const QString& planId, const QString& planBlake3,
                                 const QString& query, const QString& chosen,
@@ -167,6 +182,16 @@ private:
     QLabel* proposalStepsLabel_{nullptr};
     QPushButton* proposalApproveButton_{nullptr};
     QPushButton* proposalRejectButton_{nullptr};
+
+    // Governed code synthesis proposal bar (quarantine-first; never auto-applies).
+    QFrame* codeProposalBar_{nullptr};
+    QLabel* codeProposalTitle_{nullptr};
+    QLabel* codeProposalKindBadge_{nullptr};
+    QLabel* codeProposalTargetLabel_{nullptr};
+    QLabel* codeProposalMetaLabel_{nullptr};
+    QPushButton* codeProposalDiscardButton_{nullptr};
+    QPushButton* codeProposalStageButton_{nullptr};
+    QPushButton* codeProposalApplyButton_{nullptr};
 
     QToolButton* settingsToggle_{nullptr};
     QToolButton* voiceToggle_{nullptr};
@@ -216,6 +241,43 @@ private:
     QString proposalRationale_;
     QString lastProposalDedupKey_;
     QJsonObject proposalRawMetadata_;
+
+    bool codeProposalActive_{false};
+    bool codeProposalBusy_{false};
+    bool codeProposalStaged_{false};
+    QString codeProposalDedupKey_;
+    QString codeProposalKind_;
+    QString codeProposalTargetPath_;
+    QString codeProposalSymbolName_;
+    QString codeProposalTransformKind_;
+    QString codeProposalGuardExpr_;
+    QString codeProposalBaseContent_;
+    QString codeProposalCandidateContent_;
+    QString codeProposalCDeclaration_;
+    QString codeProposalRecipeId_;
+    QString codeProposalGoal_;
+    QString codeProposalQuery_;
+    QString codeProposalChosen_;
+    QString codeProposalRationale_;
+    QString codeProposalCheckTool_;
+    QString codeProposalCheckCommand_;
+    QStringList codeProposalCheckArgs_;
+    QString codeProposalProposalId_;
+    QString codeProposalPatchId_;
+    QString codeProposalPatchSha256_;
+    QString codeProposalUnifiedDiff_;
+    QString codeProposalSynthesizedContent_;
+    QString codeProposalPipelineId_;
+    QString codeProposalPipelineState_;
+    QString codeProposalBundleId_;
+    QString codeProposalBundleSha256_;
+    QString codeProposalBundleMaterial_;
+    QString codeProposalLastError_;
+    uint64_t codeProposalSynthUs_{0};
+    uint64_t codeProposalObservedFiles_{0};
+    uint64_t codeProposalObservedSymbols_{0};
+    uint64_t codeProposalObservedFfiEdges_{0};
+    QJsonObject codeProposalRawMetadata_;
 };
 
 }  // namespace wright::agents
