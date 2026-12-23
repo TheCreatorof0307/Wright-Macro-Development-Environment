@@ -1491,7 +1491,10 @@ void WrightAgentChatPanel::onVoiceLoopOutput() {
             }
             setStatus(QStringLiteral("JARVIS listening..."), false, true);
         } else if (ev == QLatin1String("speaking_start")) {
-            setStatus(QStringLiteral("JARVIS speaking..."), false, true);
+            const QString marker = obj.value(QStringLiteral("marker")).toString();
+            setStatus(marker.isEmpty() ? QStringLiteral("JARVIS speaking...")
+                                       : QStringLiteral("JARVIS speaking [%1]...").arg(marker),
+                      false, true);
         } else if (ev == QLatin1String("utterance")) {
             const QString spokenText = obj.value(QStringLiteral("text")).toString().trimmed();
             if (!spokenText.isEmpty()) {
