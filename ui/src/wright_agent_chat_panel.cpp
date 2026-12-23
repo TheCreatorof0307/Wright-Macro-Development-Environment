@@ -120,8 +120,18 @@ QString resolvePiperModel() {
     return QFileInfo::exists(homeModel) ? homeModel : QString();
 }
 
+QString resolveVoiceLoopScript() {
+    const QString envScript = qEnvironmentVariable("KONEKTIKA_VOICE_LOOP").trimmed();
+    if (!envScript.isEmpty() && QFileInfo::exists(envScript)) {
+        return envScript;
+    }
+    const QString defaultScript =
+        QDir::homePath() + QStringLiteral("/konektika-unified/livekit/agents/jarvis_voice_loop.py");
+    return QFileInfo::exists(defaultScript) ? defaultScript : QString();
+}
+
 QString resolveAudioPlayer() {
-    for (const char* name : {"pw-play", "paplay", "aplay"}) {
+    for (const char* name : {"pw-cat", "aplay"}) {
         const QString p = QStandardPaths::findExecutable(QLatin1String(name));
         if (!p.isEmpty()) {
             return p;
@@ -131,7 +141,7 @@ QString resolveAudioPlayer() {
 }
 
 QString resolveAudioRecorder() {
-    for (const char* name : {"pw-record", "arecord"}) {
+    for (const char* name : {"pw-cat", "arecord"}) {
         const QString p = QStandardPaths::findExecutable(QLatin1String(name));
         if (!p.isEmpty()) {
             return p;
@@ -260,18 +270,7 @@ WrightAgentChatPanel::WrightAgentChatPanel(QWidget* parent) : QWidget(parent) {
 }
 
 WrightAgentChatPanel::~WrightAgentChatPanel() {
-    stopVoicePlayback();
-    if (micRecProc_) {
-        micRecProc_->terminate();
-        micRecProc_->waitForFinished(300);
-    }
-    if (sttProc_) {
-        sttProc_->kill();
-        sttProc_->waitForFinished(300);
-    }
-    if (!pendingMicWav_.isEmpty()) {
-        QFile::remove(pendingMicWav_);
-    }
+    stopContinuousVoiceSession();
     if (streamPacer_ != nullptr) {
         streamPacer_->cancel();
     }
@@ -302,35 +301,21 @@ void WrightAgentChatPanel::buildUi() {
 
     voiceToggle_ = new QToolButton(this);
     voiceToggle_->setObjectName(QStringLiteral("AgentSettingsToggle"));
-    voiceToggle_->setText(QStringLiteral("Voice"));
+    voiceToggle_->setText(QStringLiteral("JARVIS"));
     voiceToggle_->setCheckable(true);
     voiceToggle_->setChecked(false);
     voiceToggle_->setCursor(Qt::PointingHandCursor);
-    voiceToggle_->setAccessibleName(QStringLiteral("Toggle offline Piper voice replies"));
-    if (resolveVoicePython().isEmpty() || resolvePiperModel().isEmpty() ||
-        resolveAudioPlayer().isEmpty()) {
+    voiceToggle_->setAccessibleName(
+        QStringLiteral("Toggle JARVIS continuous full-duplex voice interaction"));
+    if (resolveVoicePython().isEmpty() || resolveVoiceLoopScript().isEmpty() ||
+        resolvePiperModel().isEmpty() || resolveAudioPlayer().isEmpty() ||
+        resolveAudioRecorder().isEmpty()) {
         voiceToggle_->setEnabled(false);
-        voiceToggle_->setToolTip(
-            QStringLiteral("Offline Piper voice unavailable (missing model or audio player)"));
+        voiceToggle_->setToolTip(QStringLiteral(
+            "JARVIS continuous voice unavailable (missing voice runtime, Piper model, or PipeWire)"));
     } else {
-        voiceToggle_->setToolTip(
-            QStringLiteral("Speak replies aloud via local offline Piper TTS (JARVIS voice modality)"));
-    }
-
-    micToggle_ = new QToolButton(this);
-    micToggle_->setObjectName(QStringLiteral("AgentSettingsToggle"));
-    micToggle_->setText(QStringLiteral("Mic"));
-    micToggle_->setCheckable(true);
-    micToggle_->setChecked(false);
-    micToggle_->setCursor(Qt::PointingHandCursor);
-    micToggle_->setAccessibleName(QStringLiteral("Push-to-talk offline speech input"));
-    if (resolveVoicePython().isEmpty() || resolveAudioRecorder().isEmpty()) {
-        micToggle_->setEnabled(false);
-        micToggle_->setToolTip(
-            QStringLiteral("Offline mic transcription unavailable (missing recorder or Python)"));
-    } else {
-        micToggle_->setToolTip(
-            QStringLiteral("Click to record speech and transcribe offline with faster-whisper"));
+        voiceToggle_->setToolTip(QStringLiteral(
+            "Start/stop continuous full-duplex JARVIS voice interaction (live VAD + barge-in)"));
     }
 
     settingsToggle_ = new QToolButton(this);
@@ -346,7 +331,6 @@ void WrightAgentChatPanel::buildUi() {
     settingsToggle_->setAccessibleName(QStringLiteral("Toggle provider setup"));
 
     header->addWidget(title, 1);
-    header->addWidget(micToggle_, 0);
     header->addWidget(voiceToggle_, 0);
     header->addWidget(settingsToggle_, 0);
     root->addLayout(header);
@@ -526,14 +510,6 @@ void WrightAgentChatPanel::buildUi() {
     connect(settingsToggle_, &QToolButton::toggled, this, &WrightAgentChatPanel::setSettingsExpanded);
     connect(voiceToggle_, &QToolButton::toggled, this,
             &WrightAgentChatPanel::setVoiceOutputEnabled);
-    connect(micToggle_, &QToolButton::toggled, this, &WrightAgentChatPanel::toggleMicRecording);
-    micCapTimer_ = new QTimer(this);
-    micCapTimer_->setSingleShot(true);
-    connect(micCapTimer_, &QTimer::timeout, this, [this]() {
-        if (micToggle_ && micToggle_->isChecked()) {
-            micToggle_->setChecked(false);
-        }
-    });
     connect(emptySetupButton_, &QPushButton::clicked, this, [this]() {
         settingsToggle_->setChecked(true);
     });
@@ -1200,6 +1176,18 @@ void WrightAgentChatPanel::sendCurrentMessage() {
     if (text.isEmpty()) {
         return;
     }
+    input_->clear();
+    sendUserMessage(text);
+}
+
+void WrightAgentChatPanel::sendUserMessage(const QString& rawText) {
+    if (busy_) {
+        return;
+    }
+    const QString text = rawText.trimmed();
+    if (text.isEmpty()) {
+        return;
+    }
     if (providers_.isEmpty() && client_ && client_->isConnected()) {
         refreshProviders();
         refreshVaultStatus();
@@ -1316,7 +1304,6 @@ void WrightAgentChatPanel::sendCurrentMessage() {
     stopVoicePlayback();
     appendTranscript(QStringLiteral("you"), text);
     rememberTurn(QStringLiteral("user"), text);
-    input_->clear();
     if (streamPacer_ != nullptr) {
         streamPacer_->cancel();
     }
@@ -1355,223 +1342,170 @@ void WrightAgentChatPanel::setVoiceOutputEnabled(bool enabled) {
         voiceToggle_->setChecked(enabled);
         voiceToggle_->blockSignals(false);
     }
-    if (!enabled) {
-        stopVoicePlayback();
-        setStatus(QStringLiteral("Voice off"), false);
+    if (enabled) {
+        startContinuousVoiceSession();
     } else {
-        setStatus(QStringLiteral("Voice on (Piper local)"), false);
+        stopContinuousVoiceSession();
+        setStatus(QStringLiteral("JARVIS voice off"), false);
     }
 }
 
+void WrightAgentChatPanel::startContinuousVoiceSession() {
+    if (voiceLoopProc_ && voiceLoopProc_->state() != QProcess::NotRunning) {
+        return;
+    }
+    const QString py = resolveVoicePython();
+    const QString script = resolveVoiceLoopScript();
+    const QString model = resolvePiperModel();
+    if (py.isEmpty() || script.isEmpty() || model.isEmpty()) {
+        voiceOutputEnabled_ = false;
+        if (voiceToggle_) {
+            voiceToggle_->blockSignals(true);
+            voiceToggle_->setChecked(false);
+            voiceToggle_->blockSignals(false);
+        }
+        setStatus(QStringLiteral("JARVIS voice runtime unavailable"), true);
+        return;
+    }
+
+    voiceStdoutBuf_.clear();
+    auto* proc = new QProcess(this);
+    voiceLoopProc_ = proc;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("HF_HUB_OFFLINE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("TRANSFORMERS_OFFLINE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("KONEKTIKA_PIPER_MODEL"), model);
+    env.insert(QStringLiteral("PYTHONUNBUFFERED"), QStringLiteral("1"));
+    proc->setProcessEnvironment(env);
+
+    connect(proc, &QProcess::readyReadStandardOutput, this,
+            &WrightAgentChatPanel::onVoiceLoopOutput);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc](int, QProcess::ExitStatus) {
+                if (voiceLoopProc_ == proc) {
+                    voiceLoopProc_ = nullptr;
+                }
+                proc->deleteLater();
+                if (voiceOutputEnabled_) {
+                    voiceOutputEnabled_ = false;
+                    if (voiceToggle_) {
+                        voiceToggle_->blockSignals(true);
+                        voiceToggle_->setChecked(false);
+                        voiceToggle_->setText(QStringLiteral("JARVIS"));
+                        voiceToggle_->blockSignals(false);
+                    }
+                    setStatus(QStringLiteral("JARVIS voice disconnected"), true);
+                }
+            });
+
+    proc->start(py, QStringList{QStringLiteral("-u"), script});
+    if (!proc->waitForStarted(2000)) {
+        proc->deleteLater();
+        voiceLoopProc_ = nullptr;
+        voiceOutputEnabled_ = false;
+        if (voiceToggle_) {
+            voiceToggle_->blockSignals(true);
+            voiceToggle_->setChecked(false);
+            voiceToggle_->blockSignals(false);
+        }
+        setStatus(QStringLiteral("Failed to launch JARVIS voice loop"), true);
+        return;
+    }
+    if (voiceToggle_) {
+        voiceToggle_->setText(QStringLiteral("JARVIS Live"));
+    }
+    setStatus(QStringLiteral("JARVIS starting offline voice..."), false, true);
+}
+
+void WrightAgentChatPanel::stopContinuousVoiceSession() {
+    if (voiceToggle_) {
+        voiceToggle_->setText(QStringLiteral("JARVIS"));
+    }
+    if (!voiceLoopProc_) {
+        return;
+    }
+    QProcess* proc = voiceLoopProc_;
+    voiceLoopProc_ = nullptr;
+    proc->disconnect(this);
+    if (proc->state() == QProcess::Running) {
+        proc->write("{\"cmd\":\"quit\"}\n");
+        proc->closeWriteChannel();
+        if (!proc->waitForFinished(800)) {
+            proc->terminate();
+            if (!proc->waitForFinished(500)) {
+                proc->kill();
+                proc->waitForFinished(200);
+            }
+        }
+    }
+    proc->deleteLater();
+    voiceStdoutBuf_.clear();
+}
+
 void WrightAgentChatPanel::stopVoicePlayback() {
-    if (ttsProc_) {
-        ttsProc_->disconnect(this);
-        ttsProc_->kill();
-        ttsProc_->waitForFinished(200);
-        ttsProc_->deleteLater();
-        ttsProc_ = nullptr;
-    }
-    if (audioPlayProc_) {
-        audioPlayProc_->disconnect(this);
-        audioPlayProc_->kill();
-        audioPlayProc_->waitForFinished(200);
-        audioPlayProc_->deleteLater();
-        audioPlayProc_ = nullptr;
-    }
-    if (!pendingTtsWav_.isEmpty()) {
-        QFile::remove(pendingTtsWav_);
-        pendingTtsWav_.clear();
+    if (voiceLoopProc_ && voiceLoopProc_->state() == QProcess::Running) {
+        voiceLoopProc_->write("{\"cmd\":\"stop\"}\n");
     }
 }
 
 void WrightAgentChatPanel::speakAssistantReply(const QString& text) {
-    stopVoicePlayback();
+    if (!voiceOutputEnabled_ || !voiceLoopProc_ || voiceLoopProc_->state() != QProcess::Running) {
+        return;
+    }
     const QString spoken = cleanForSpeech(text);
     if (spoken.isEmpty()) {
         return;
     }
-    const QString py = resolveVoicePython();
-    const QString model = resolvePiperModel();
-    const QString player = resolveAudioPlayer();
-    if (py.isEmpty() || model.isEmpty() || player.isEmpty()) {
-        return;
-    }
-
-    const QString wavPath =
-        QDir::tempPath() +
-        QStringLiteral("/wright_voice_tts_%1_%2.wav")
-            .arg(QCoreApplication::applicationPid())
-            .arg(QDateTime::currentMSecsSinceEpoch());
-    pendingTtsWav_ = wavPath;
-
-    auto* proc = new QProcess(this);
-    ttsProc_ = proc;
-    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, proc, wavPath, player](int exitCode, QProcess::ExitStatus status) {
-                if (ttsProc_ == proc) {
-                    ttsProc_ = nullptr;
-                }
-                proc->deleteLater();
-                if (!voiceOutputEnabled_ || status != QProcess::NormalExit || exitCode != 0 ||
-                    !QFileInfo::exists(wavPath)) {
-                    QFile::remove(wavPath);
-                    if (pendingTtsWav_ == wavPath) {
-                        pendingTtsWav_.clear();
-                    }
-                    return;
-                }
-                auto* play = new QProcess(this);
-                audioPlayProc_ = play;
-                connect(play, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-                        [this, play, wavPath](int, QProcess::ExitStatus) {
-                            if (audioPlayProc_ == play) {
-                                audioPlayProc_ = nullptr;
-                            }
-                            play->deleteLater();
-                            QFile::remove(wavPath);
-                            if (pendingTtsWav_ == wavPath) {
-                                pendingTtsWav_.clear();
-                            }
-                        });
-                play->start(player, QStringList{wavPath});
-            });
-    proc->start(py, QStringList{QStringLiteral("-m"), QStringLiteral("piper"),
-                                QStringLiteral("-m"), model, QStringLiteral("-f"), wavPath});
-    if (proc->waitForStarted(1500)) {
-        proc->write(spoken.toUtf8());
-        proc->closeWriteChannel();
-    } else {
-        stopVoicePlayback();
-    }
+    const QJsonObject cmd{{QStringLiteral("cmd"), QStringLiteral("speak")},
+                          {QStringLiteral("text"), spoken}};
+    voiceLoopProc_->write(QJsonDocument(cmd).toJson(QJsonDocument::Compact) + '\n');
 }
 
-void WrightAgentChatPanel::toggleMicRecording(bool recording) {
-    if (recording) {
-        stopVoicePlayback();
-        const QString recorder = resolveAudioRecorder();
-        if (recorder.isEmpty() || resolveVoicePython().isEmpty()) {
-            micToggle_->setChecked(false);
-            setStatus(QStringLiteral("Voice recorder unavailable"), true);
-            return;
-        }
-        if (micRecProc_) {
-            micRecProc_->terminate();
-            micRecProc_->waitForFinished(300);
-            micRecProc_->deleteLater();
-            micRecProc_ = nullptr;
-        }
-        if (!pendingMicWav_.isEmpty()) {
-            QFile::remove(pendingMicWav_);
-        }
-        pendingMicWav_ =
-            QDir::tempPath() +
-            QStringLiteral("/wright_voice_mic_%1_%2.wav")
-                .arg(QCoreApplication::applicationPid())
-                .arg(QDateTime::currentMSecsSinceEpoch());
-
-        auto* rec = new QProcess(this);
-        micRecProc_ = rec;
-        QStringList args;
-        if (QFileInfo(recorder).fileName() == QLatin1String("pw-record")) {
-            args = QStringList{QStringLiteral("--rate"), QStringLiteral("16000"),
-                               QStringLiteral("--channels"), QStringLiteral("1"),
-                               QStringLiteral("--format"), QStringLiteral("s16"), pendingMicWav_};
-        } else {
-            args = QStringList{QStringLiteral("-f"), QStringLiteral("S16_LE"),
-                               QStringLiteral("-r"), QStringLiteral("16000"),
-                               QStringLiteral("-c"), QStringLiteral("1"), pendingMicWav_};
-        }
-        rec->start(recorder, args);
-        if (!rec->waitForStarted(1500)) {
-            rec->deleteLater();
-            micRecProc_ = nullptr;
-            micToggle_->setChecked(false);
-            setStatus(QStringLiteral("Failed to start mic capture"), true);
-            return;
-        }
-        micToggle_->setText(QStringLiteral("Rec..."));
-        setStatus(QStringLiteral("Listening... click Rec to transcribe"), false, true);
-        if (micCapTimer_) {
-            micCapTimer_->start(30000);
-        }
-    } else {
-        finishMicRecording();
-    }
-}
-
-void WrightAgentChatPanel::finishMicRecording() {
-    if (micCapTimer_) {
-        micCapTimer_->stop();
-    }
-    if (micToggle_) {
-        micToggle_->setText(QStringLiteral("Mic"));
-    }
-    if (!micRecProc_) {
+void WrightAgentChatPanel::onVoiceLoopOutput() {
+    if (!voiceLoopProc_) {
         return;
     }
-    QProcess* rec = micRecProc_;
-    micRecProc_ = nullptr;
-    rec->terminate();
-    if (!rec->waitForFinished(1000)) {
-        rec->kill();
-        rec->waitForFinished(300);
-    }
-    rec->deleteLater();
-
-    const QString wavPath = pendingMicWav_;
-    if (wavPath.isEmpty() || !QFileInfo::exists(wavPath) || QFileInfo(wavPath).size() < 2048) {
-        if (!wavPath.isEmpty()) {
-            QFile::remove(wavPath);
-            pendingMicWav_.clear();
+    voiceStdoutBuf_ += voiceLoopProc_->readAllStandardOutput();
+    int nl = 0;
+    while ((nl = voiceStdoutBuf_.indexOf('\n')) >= 0) {
+        const QByteArray rawLine = voiceStdoutBuf_.left(nl).trimmed();
+        voiceStdoutBuf_.remove(0, nl + 1);
+        if (rawLine.isEmpty()) {
+            continue;
         }
-        setStatus(QStringLiteral("No speech captured"), false);
-        return;
+        const QJsonDocument doc = QJsonDocument::fromJson(rawLine);
+        if (!doc.isObject()) {
+            continue;
+        }
+        const QJsonObject obj = doc.object();
+        const QString ev = obj.value(QStringLiteral("event")).toString();
+        if (ev == QLatin1String("listening") || ev == QLatin1String("speaking_done")) {
+            if (!busy_) {
+                setStatus(QStringLiteral("JARVIS listening..."), false, true);
+            }
+        } else if (ev == QLatin1String("speech_detected")) {
+            setStatus(QStringLiteral("JARVIS hearing you..."), false, true);
+        } else if (ev == QLatin1String("barge_in")) {
+            if (activeReply_) {
+                abortActiveRequest();
+            }
+            setStatus(QStringLiteral("JARVIS listening..."), false, true);
+        } else if (ev == QLatin1String("speaking_start")) {
+            setStatus(QStringLiteral("JARVIS speaking..."), false, true);
+        } else if (ev == QLatin1String("utterance")) {
+            const QString spokenText = obj.value(QStringLiteral("text")).toString().trimmed();
+            if (!spokenText.isEmpty()) {
+                if (activeReply_) {
+                    abortActiveRequest();
+                }
+                sendUserMessage(spokenText);
+            }
+        } else if (ev == QLatin1String("status")) {
+            setStatus(obj.value(QStringLiteral("text")).toString(), false, true);
+        } else if (ev == QLatin1String("error")) {
+            setStatus(obj.value(QStringLiteral("text")).toString(), true);
+        }
     }
-
-    const QString py = resolveVoicePython();
-    if (py.isEmpty()) {
-        QFile::remove(wavPath);
-        pendingMicWav_.clear();
-        return;
-    }
-
-    setStatus(QStringLiteral("Transcribing offline..."), false, true);
-    auto* stt = new QProcess(this);
-    sttProc_ = stt;
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert(QStringLiteral("HF_HUB_OFFLINE"), QStringLiteral("1"));
-    env.insert(QStringLiteral("TRANSFORMERS_OFFLINE"), QStringLiteral("1"));
-    stt->setProcessEnvironment(env);
-
-    static const QString kSttScript = QStringLiteral(
-        "import sys; from faster_whisper import WhisperModel; "
-        "m = WhisperModel('tiny', device='cpu', compute_type='int8', cpu_threads=2); "
-        "segs, _ = m.transcribe(sys.argv[1], language='en', beam_size=1); "
-        "print(' '.join(s.text.strip() for s in segs if s.text.strip()))");
-
-    connect(stt, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, stt, wavPath](int exitCode, QProcess::ExitStatus status) {
-                if (sttProc_ == stt) {
-                    sttProc_ = nullptr;
-                }
-                const QString transcript =
-                    QString::fromUtf8(stt->readAllStandardOutput()).trimmed();
-                stt->deleteLater();
-                QFile::remove(wavPath);
-                if (pendingMicWav_ == wavPath) {
-                    pendingMicWav_.clear();
-                }
-                if (status != QProcess::NormalExit || exitCode != 0 || transcript.isEmpty()) {
-                    setStatus(QStringLiteral("Speech transcription empty"), false);
-                    return;
-                }
-                input_->setPlainText(transcript);
-                setStatus(QStringLiteral("Transcribed"), false);
-                if (voiceOutputEnabled_ && !busy_) {
-                    sendCurrentMessage();
-                }
-            });
-    stt->start(py, QStringList{QStringLiteral("-c"), kSttScript, wavPath});
 }
 
 void WrightAgentChatPanel::onStreamReadyRead() {

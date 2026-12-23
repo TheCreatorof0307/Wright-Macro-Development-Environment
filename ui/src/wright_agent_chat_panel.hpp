@@ -108,10 +108,12 @@ private:
     void setStatus(const QString& text, bool isError, bool isActive = false);
     void setBusy(bool busy);
     void sendCurrentMessage();
+    void sendUserMessage(const QString& text);
     void abortActiveRequest();
+    void startContinuousVoiceSession();
+    void stopContinuousVoiceSession();
+    void onVoiceLoopOutput();
     void speakAssistantReply(const QString& text);
-    void toggleMicRecording(bool recording);
-    void finishMicRecording();
     void fetchModels();
     void onStreamReadyRead();
     void onStreamFinished();
@@ -143,7 +145,6 @@ private:
 
     QToolButton* settingsToggle_{nullptr};
     QToolButton* voiceToggle_{nullptr};
-    QToolButton* micToggle_{nullptr};
     QFrame* settingsBody_{nullptr};
     QStackedWidget* transcriptStack_{nullptr};
     QWidget* emptyState_{nullptr};
@@ -161,13 +162,8 @@ private:
     QVector<ChatTurn> turns_;
     QString workspaceRoot_;
     std::function<ActiveHarnessContext()> activeContextProvider_;
-    QPointer<QProcess> ttsProc_;
-    QPointer<QProcess> audioPlayProc_;
-    QPointer<QProcess> micRecProc_;
-    QPointer<QProcess> sttProc_;
-    QTimer* micCapTimer_{nullptr};
-    QString pendingTtsWav_;
-    QString pendingMicWav_;
+    QPointer<QProcess> voiceLoopProc_;
+    QByteArray voiceStdoutBuf_;
     bool voiceOutputEnabled_{false};
     QByteArray streamBuffer_;
     QString pendingAssistantText_;
