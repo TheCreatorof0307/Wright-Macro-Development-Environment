@@ -176,7 +176,7 @@ def rewrite_branding(page: str, paper_no: str) -> tuple[str, int]:
         ("Independent Researcher, Manila", "Wright MDE Project"),
         (
             "Operator M &middot; David Mallard<br>PolyARCH Workspace",
-            "Wright MDE v4.1.0<br>Human-Use Public License 1.1 (Draft 1) local-first workspace suite",
+            "Wright MDE v4.1.0<br>Apache License 2.0 local-first workspace suite",
         ),
         ("Paper Invariants", "Document Facts"),
         ("Formalism Telemetry", "Document Telemetry"),

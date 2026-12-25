@@ -4,7 +4,7 @@
   <img src="assets/mallard-company-cover.png" alt="Mallard Company" width="100%">
 </p>
 
-<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Human-Use Public License 1.1 (Draft 1)</p>
+<p align="center"><strong>Wright Macro Development Environment</strong> · v4.1.0 · Apache License 2.0</p>
 
 Wright MDE is a local-first development and operations environment built
 from three cooperating parts:
@@ -1486,39 +1486,32 @@ SECURITY.md              Security reporting and posture notes
 
 ## License
 
-**Human-Use Public License 1.1, Draft 1 (HUPL 1.1)** by Marius Chua (Mallard
-Company) - see [`LICENSE`](LICENSE) for the full terms (1,756 lines; 26
-articles and Schedules A-E; identifier `LicenseRef-HUPL-1.1-draft.1`). The
-author and adopter guide is in
-[`docs/HUPL-1.1-ADOPTION.md`](docs/HUPL-1.1-ADOPTION.md) and the release
-[`NOTICE`](NOTICE) (licensing contact, governing-law note and third-party
-component boundary).
+Wright MDE is licensed under the **Apache License, Version 2.0**
+(SPDX identifier `Apache-2.0`) - see [`LICENSE`](LICENSE) for the full
+terms. The release [`NOTICE`](NOTICE) records attribution and the
+third-party component boundary.
 
-HUPL 1.1 is source-available. Eligible users may run, study, copy, modify and
-redistribute the software under the included terms.
+Apache License 2.0 is an OSI-approved permissive open-source license. It
+permits use, reproduction, modification, distribution, sublicensing and
+commercial use, subject to the license conditions (including retaining
+copyright, license and NOTICE notices, marking modified files, and the
+patent and trademark terms).
 
-- **Ordinary customers** may use products from the listed companies without
-  losing eligibility on that basis alone. Product use gives the supplier no
-  rights to the project.
-- **Complete exclusion** applies to the OpenAI, Alphabet/Google, Anthropic and
-  NVIDIA groups, the other businesses defined in Article 5, and current
-  insiders, shareholders and ambassadors. They receive no rights under HUPL,
-  even for personal or unpaid use. You may not use the software for them.
-- **Share ownership** includes any direct or beneficial holding, even a
-  fraction of a share. Pooled-fund exposure alone, a past role alone or a
-  family or household connection alone does not trigger the ban.
-- **AI Use** requires prior written permission. Section 4.9 permits limited
-  human-directed assistance under specific conditions. The exclusion always
-  applies, including when a provider offers zero retention.
-- **Commercial use** is available to qualifying SMEs. Other businesses need a
-  commercial license unless the transition in section 8.10 applies. Eligible
-  organisations of any size may use the software for general internal
-  operations under sections 8.6-8.7.
-- **Redistribution** requires the license, notices and attribution.
-  Distributed covered derivatives must retain the applicable HUPL terms.
-  Identify any modifications.
+- **Attribution:** keep the copyright, license and NOTICE notices with
+  redistributions and derivative works.
+- **Modifications:** state significant changes and retain applicable
+  notices.
+- **Patent grant:** contributors grant a patent license covering their
+  contributions, subject to the termination terms in Section 3.
+- **Trademarks:** the license does not grant permission to use the
+  project's trade names, trademarks or service marks except as required
+  for reasonable and customary use in describing the origin of the work.
+- **Third-party components:** Qt 6, Rust crates, BLAKE3, Tree-sitter
+  grammars, Python packages and optional external tools remain under
+  their own licenses.
 
-Read the full [`LICENSE`](LICENSE) for the conditions, exclusions and examples.
-The license controls if this summary differs. This draft is source-available,
-not OSI open source, and is not legal advice; have qualified counsel review
-the terms for your jurisdiction before relying on them commercially.
+Earlier revisions of this repository adopted the custom Human-Use
+Public License 1.1, Draft 1 (HUPL 1.1). HUPL 1.1 is superseded by the
+Apache License 2.0 for the current repository; copies of earlier
+releases remain governed by the terms they included. The HUPL 1.1 text
+has been archived unchanged before relicensing.

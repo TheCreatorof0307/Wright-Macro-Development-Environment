@@ -1,1756 +1,202 @@
-HUMAN-USE PUBLIC LICENSE (HUPL) 1.1 - DRAFT 1
-Source-available software license
-LicenseRef-HUPL-1.1-draft.1
-License author Marius Chua (Mallard Company)
-Software copyright (c) 2026 Marius Chua (Mallard Company)
-All rights reserved except as expressly granted.
-
-This draft sets out terms for a project that expressly adopts it. Publication
-of a draft for discussion alone does not change the license of any project or
-earlier release.
-
-CONTENTS
-========
-PREAMBLE
-ARTICLE 1 - DEFINITIONS AND SCOPE
-ARTICLE 2 - GRANT OF RIGHTS
-ARTICLE 3 - CONDITIONS ON USE AND DISTRIBUTION
-ARTICLE 4 - AI USE AND HUMAN-DIRECTED TOOLS
-ARTICLE 5 - LISTED GROUPS, AFFILIATES AND CUSTOMERS
-ARTICLE 6 - CURRENT INSIDERS, SHAREHOLDERS AND AMBASSADORS
-ARTICLE 7 - TOTAL BAN AND DISINHERITANCE OF LICENSE RIGHTS
-ARTICLE 8 - COMMERCIAL USE AND SME ELIGIBILITY
-ARTICLE 9 - LOSS OF ELIGIBILITY AND TERMINATION
-ARTICLE 10 - ENFORCEMENT AND REMEDIES
-ARTICLE 11 - DISCLAIMER OF WARRANTY
-ARTICLE 12 - LIMITATION OF LIABILITY
-ARTICLE 13 - INDEMNITY AND THIRD-PARTY CLAIMS
-ARTICLE 14 - NAMES, TRADEMARKS AND ATTRIBUTION
-ARTICLE 15 - RESERVED RIGHTS AND INDEPENDENT MATERIAL
-ARTICLE 16 - SEVERABILITY
-ARTICLE 17 - NO WAIVER OR IMPLIED CONSENT
-ARTICLE 18 - AGREEMENT AND ORDER OF TERMS
-ARTICLE 19 - ASSIGNMENT, TRANSFER AND CHANGE OF CONTROL
-ARTICLE 20 - SURVIVAL AND ACCRUED OBLIGATIONS
-ARTICLE 21 - NOTICES AND ELIGIBILITY QUESTIONS
-ARTICLE 22 - INTERPRETATION AND GOVERNING LAW
-ARTICLE 23 - VERSIONS AND REVISIONS
-ARTICLE 24 - CIRCUMVENTION AND INDIRECT ACCESS
-ARTICLE 25 - LEGAL COMPLIANCE AND DATA PROTECTION
-ARTICLE 26 - THIRD-PARTY MATERIAL AND CONTRIBUTIONS
-SCHEDULE A - PROHIBITED CORPORATE GROUPS
-SCHEDULE B - MEASURING BUSINESS SIZE
-SCHEDULE C - SHORT DISTRIBUTION NOTICE
-SCHEDULE D - ELIGIBILITY AND AI EXAMPLES
-SCHEDULE E - COMMERCIAL AND DISTRIBUTION EXAMPLES
-
-PREAMBLE
-========
-
-This license has three purposes. It permits people to study, build with,
-improve and share software. It withholds every permission under this license
-from specified corporate groups and people who have defined current ties to
-them. It allows smaller businesses to earn revenue from the Software while
-reserving larger commercial deployments for separate agreement.
-
-The distinction between a customer and a representative matters. A person may
-buy a graphics card, use a search engine, pay for an online account or install
-a browser and remain eligible. A person who also owns a fraction of a share in
-the supplier's parent in a Listed Group, or serves as that group's appointed
-ambassador, is excluded on that independent ground.
-
-A customer's right to use the Software gives the supplier no permission to
-receive, run or exploit it. Someone can be eligible to use the Software
-locally and still lack permission to send it to a service. The rules below
-address the identity of each participant, the purpose of the activity and what
-the service actually receives.
-
-The term "disinheritance" expresses the complete exclusion of a Prohibited
-Party from this license and every grant made through it. Article 7 gives that
-exclusion its operative meaning. It applies to private, unpaid and non-AI
-activity as fully as to commercial activity.
-
-HUPL is a custom source-available license. Restrictions on recipients, AI Use
-and Commercial Use make it incompatible with the Open Source Definition.
-Neither public visibility nor the absence of a fee removes these restrictions.
-
-ARTICLE 1 - DEFINITIONS AND SCOPE
-=================================
-
-1.1 Software means the source and object code, scripts, documentation, tests,
-assets, examples, project data and other material the relevant Copyright
-Holder designates for release under this exact version. It includes covered
-portions in any medium and the covered portions of modifications. Article 26
-governs material supplied under other terms.
-
-1.2 Copyright Holder means each person or organisation that owns copyright in
-a covered contribution, or an agent acting within documented authority from
-that owner. A reference to permission from the Copyright Holder requires
-permission from everyone whose rights are needed for the proposed act. A
-project name on a notice alone does not establish ownership of every
-contribution.
-
-1.3 "You" means the individual or organisation exercising rights under this
-license. An individual acting for an organisation and that organisation must
-each qualify for the role they perform. A single account, payroll record or
-device owner does not decide who is actually using the Software.
-
-1.4 An eligible participant is an individual or organisation that is outside
-the definitions of Prohibited Party and has satisfied any applicable
-reinstatement requirement under section 9.9. Eligibility alone supplies no
-permission for a prohibited activity. Human User means an eligible individual
-acting for their own purposes or an eligible organisation acting through
-eligible individuals. An organisation of any size may qualify. Articles 4 and
-8 determine which activities it may undertake. A Prohibited Party cannot
-qualify as a Human User.
-
-1.5 Human Use means eligible activity directed by people, including personal
-projects, education, research, accessibility, administration, development,
-testing, operations and Commercial Use permitted by Article 8. Scheduled
-tasks, scripts and automated builds may carry out an eligible person's
-instructions subject to the same restrictions as manual actions.
-
-1.6 Organisation includes a company, partnership, cooperative, trust acting
-through its trustees, foundation, public body, university, unincorporated
-association and any comparable undertaking. A sole trader is assessed as an
-individual and as a business for the activity of that trade.
-
-1.7 Control means the present power to direct an organisation's principal
-management or operating policies, alone or through an enforceable arrangement
-to act together. It includes the power to exercise more than half of the
-voting rights or appoint or remove a majority of the governing body. Article 5
-governs indirect control and the limits of this test.
-
-1.8 Affiliate means an organisation that Controls another, is Controlled by it
-or shares a controlling person or body with it. Apply this definition to the
-organisation in question. An Affiliate used to calculate business size does
-not become a listed company merely because its figures are counted.
-
-1.9 Listed Group means a principal named in Schedule A and the organisations
-included with it under Article 5. A product name in Schedule A identifies its
-relevant operator or business unit. It does not identify users of that
-product.
-
-1.10 Prohibited Entity means a member of a Listed Group or an organisation
-covered by section 5.6 or 5.7. Prohibited Person means a natural person
-currently within Article 6. Prohibited Party means either one.
-
-1.11 Shareholder means a current holder of a direct or beneficial equity
-interest in a member of a Listed Group under Article 6. The test applies to
-organisations as well as individuals. The size of a holding and the ability to
-influence management are irrelevant to this test.
-
-1.12 Insider means a person in a current office, employment, agency or other
-professional role described in Article 6. The term has this meaning for this
-license regardless of how securities or employment law classifies the role. An
-Ambassador is an active representative described in Article 6.
-
-1.13 Ordinary Customer means a person or organisation obtaining or using goods
-or services on its own account as described in Article 5. This describes a
-relationship. A person may hold several roles, each of which must be assessed.
-
-1.14 Covered Activity means an act involving the Software for which a person
-relies on this license, including the exercise of rights through a service,
-contractor, automated process or downstream grant. The conditions on use of
-Output apply as provided in Articles 3 and 4.
-
-1.15 Derivative Work means an adaptation, translation, modified version or
-combined work to the extent it incorporates or adapts protected expression
-from the Software. The same-license rule in Article 3 applies to the covered
-work. Independent material remains subject to Article 26.
-
-1.16 Distribution means furnishing or making a copy available to another
-individual or organisation, including by sale, gift, downloadable package,
-public mirror, transfer of a device containing a copy or delivery of an image
-for deployment. Access to a running service without transfer of a copy remains
-subject to the use and service rules.
-
-1.17 Output means a result generated through the Software, including code,
-text, tests, patches, graphs, summaries, media, metadata, datasets and
-machine-readable representations. This definition identifies material for the
-use conditions. It does not assign ownership of the result.
-
-1.18 AI System means a computational system that uses a model learned from
-data to generate, predict, classify, rank, recommend, recognise or decide. It
-includes language, vision, speech, multimodal, embedding and agentic systems
-incorporating such models. Ordinary deterministic programming tools are
-addressed in Article 4.
-
-1.19 AI Use means the activities in Article 4 involving the Software, a
-Derivative Work, covered project material or Output for an AI System. Article
-4 defines the limited circumstances in which a human may use an assistant.
-
-1.20 Business Entity means any individual or organisation carrying on a trade,
-profession, commercial service or other economic activity. It includes a
-freelancer, sole proprietor, reseller and the commercial operations of a
-charity or public institution.
-
-1.21 Commercial Use means activity specified in Article 8. An SME is a
-Business Entity that qualifies under Schedule B. A Commercial License is a
-signed instrument granting specified additional commercial permissions in
-accordance with Article 8.
-
-1.22 Written Permission means an express, dated instrument signed by or on
-behalf of the necessary Copyright Holders, identifying the recipient,
-material, activity, duration and limits. A verifiable electronic signature
-suffices. A receipt, automated message or unanswered request supplies no
-permission.
-
-1.23 A Release is an identifiable revision supplied with a copy of these terms
-and the schedules that accompanied it. A Notice File is the project's
-accompanying NOTICE or equivalent attribution file. It may record facts and
-contacts to the extent specified here.
-
-1.24 A day means a calendar day. A period measured after an event starts on
-the next day and runs through the end of the stated final day in the time zone
-of the relevant principal place of business or ordinary residence. An
-instrument specifying a different time zone governs its own deadlines.
-
-ARTICLE 2 - GRANT OF RIGHTS
-===========================
-
-2.1 Each Copyright Holder grants each Human User a worldwide, non-exclusive,
-royalty-free license under that holder's copyright in the Software solely for
-Human Use. The grant lasts for the duration of that copyright, subject to
-continued eligibility, the conditions below and Article 9.
-
-2.2 Within that scope You may obtain, download, install, load, execute,
-inspect, study, test, display and perform the Software, including for a class,
-an independent investigation, private development or internal operations.
-
-2.3 You may reproduce it in source and object form, compile it, make
-accessibility adaptations, translate it, merge it with compatible material,
-correct defects, port it to another platform and create Derivative Works.
-
-2.4 You may publish and distribute original or modified copies to eligible
-recipients. You may charge for copies, offer support, sublicense covered
-rights or provide hosted access subject to Articles 3, 7 and 8. Each recipient
-must have an independent basis for every activity it performs.
-
-2.5 You may use employees, volunteers, contractors and service providers who
-qualify for their respective roles. You must keep their access within the
-permitted purpose. A business cannot exercise its own rights through a person
-who is excluded from that activity.
-
-2.6 Human direction may include a scheduled deployment, an unattended test
-suite or an automated accessibility workflow. The party directing the work
-remains responsible for what the process does and where it sends material.
-
-2.7 A Human User may request a signed exception for AI Use or a Commercial
-License. A request itself authorises no activity. Neither type of instrument
-issued through HUPL can qualify a Prohibited Party or authorise work on its
-behalf.
-
-2.8 Each qualifying recipient obtains the permissions in this Article directly
-from the relevant Copyright Holders upon exercising rights in compliance with
-this license. A distributor may also grant a sublicense within the same
-limits. No intermediary can enlarge the grant or pass on an exemption personal
-to that intermediary.
-
-2.9 The grant is personal to the eligible recipient except for the express
-permissions for distribution and sublicensing. Article 19 governs transfers.
-Nothing requires You to distribute a private version or offer access to a
-private service.
-
-2.10 Apply the eligibility rules first. If a participant is a Prohibited
-Party, Article 7 ends the inquiry for that participant. Otherwise check the
-proposed use, the recipients, the service providers and any additional
-permissions needed for AI Use, Commercial Use or Distribution.
-
-ARTICLE 3 - CONDITIONS ON USE AND DISTRIBUTION
-==============================================
-
-3.1 Preserve the applicable copyright statements, attribution, license
-identifier, disclaimer and notices of separately licensed components in all
-copies or substantial portions. Supply the complete license, including its
-schedules, with every Distribution. Keep required notices readable in the
-ordinary form in which recipients receive the work.
-
-3.2 License each distributed Derivative Work under this version of HUPL for
-its covered material. Retain the eligibility, AI and commercial restrictions
-intact. Article 23 states when a different version may be used. You may choose
-separate terms for independent material within the limits of Article 26.
-
-3.3 For each distributed modification identify the person or project
-responsible, the version or date of the change and the fact that the work has
-changed. A revision history or accompanying changes file satisfies this
-requirement if it travels with the copy. Avoid implying that upstream
-contributors reviewed the changes.
-
-3.4 A source archive must carry the license and required notices in a location
-reasonably apparent to its recipient. A binary, installer, appliance or
-container may supply them in an accompanying file, included documentation or
-an accessible legal information screen. A remote link alone is insufficient
-where the recipient receives no durable copy of the terms.
-
-3.5 Include a clear statement of the exclusion of Prohibited Parties, the AI
-Use restrictions and the SME rules at or before Distribution. Schedule C
-supplies a suitable short notice. A shortened notice cannot replace the full
-text. Do not describe a restricted copy as MIT-licensed or OSI-approved.
-
-3.6 You may distribute executable copies without publishing the corresponding
-source under HUPL. A separate component license, contract or law may require
-source delivery. Keeping modifications private does not remove the
-restrictions on operation, commissioning or providing access.
-
-3.7 You must exercise reasonable care when selecting distributors and service
-providers. Check the identity and role of a known counterparty, the access it
-needs, any permissions its terms require and the use it proposes. Apply
-Articles 5 through 7 and 24 before giving it a copy or credentials.
-
-3.8 An eligible distributor may publish a general release with clear terms and
-no intended prohibited recipient where the host and distribution arrangement
-comply with this license. General availability alone gives no rights to an
-excluded recipient. Stop targeted delivery or access within Your control when
-You know or reasonably should know it would enable a prohibited use.
-
-3.9 A public release does not require individual background checks on every
-unknown visitor. Where You know of a particular prohibited deployment, take
-reasonable measures within Your control to stop facilitating it. A warning
-label cannot excuse delivering a commissioned build to a known Prohibited
-Party.
-
-3.10 For a hosted service, identify who runs each instance, who can control
-it, who receives functionality and who can read covered files. A paying
-tenant, free trial user or remote operator remains subject to the eligibility
-rules. Apply Article 8 even when customers receive no executable copy.
-
-3.11 You must not knowingly supply an endpoint, managed account, report or
-export that substitutes for a Prohibited Party's use of the Software. General
-publication of independent findings for an unrestricted readership is assessed
-under Articles 4 and 7. Readers acquire no permission to the Software by
-reading the findings.
-
-3.12 You may set support fees, delivery conditions, service levels and terms
-for independent material. You must not impose a term purporting to remove this
-license from covered portions, grant prohibited use or prevent a qualifying
-recipient from receiving the applicable notices.
-
-3.13 When You operate a service for another person, the customer contract must
-leave You able to meet these conditions. If a platform requires a right You
-cannot grant, obtain an arrangement compatible with these terms or keep the
-affected material off that platform.
-
-3.14 If You discover a material breach by a recipient to whom You supplied the
-Software, stop any continuing assistance within Your control and notify the
-Copyright Holder under Article 21 without unreasonable delay. Limit any report
-to the facts necessary for action and information You may lawfully disclose.
-
-3.15 You remain responsible for Your own instructions to agents and for access
-permissions You control. A recipient's independent misconduct does not by
-itself establish a breach by a distributor that complied with its own
-obligations.
-
-ARTICLE 4 - AI USE AND HUMAN-DIRECTED TOOLS
-===========================================
-
-4.1 A Human User must not engage in AI Use except for an activity expressly
-authorised in advance under section 4.12. The limited session described in
-section 4.9 is outside AI Use when every condition there is satisfied. Article
-7 applies in both cases without exception under HUPL.
-
-4.2 AI Use includes using the covered material to pre-train, train, continue
-training, fine-tune, adapt, align, distil, reinforce, optimise or otherwise
-develop a model. It includes supervised, unsupervised, self-supervised and
-preference-based learning and the creation of examples or rewards for any of
-those activities.
-
-4.3 You must not turn covered material into prompts, context, demonstrations,
-retrieval material, embeddings, evaluation items or other input to an AI
-System except as sections 4.9 or 4.12 permit. The prohibition applies to
-one-off submissions and automated batches, even where the model weights stay
-fixed.
-
-4.4 You must not use the Software or Output to test, grade, evaluate, compare,
-benchmark or red-team an AI System. This includes measuring model reliability
-against project tests, scoring generated patches against known answers and
-deriving a benchmark from commit histories or issue descriptions covered by
-this license.
-
-4.5 You must not scrape, crawl, transcribe, extract, index, ingest, classify
-or collect the Software or Output for AI Use. The restriction includes
-creating a dataset, model-facing search index, vector store or retrieval
-corpus for others to use, even if You never operate a model Yourself.
-
-4.6 You must not generate synthetic examples, labelled records, prompts,
-solutions, traces, translations or summaries from the Software or Output for
-AI Use. Changing file format, removing identifiers, compressing the data or
-asking a person to retype covered material does not change the purpose of the
-activity.
-
-4.7 You must not knowingly publish, mirror, sell or deliver material as a
-source of AI training, evaluation or retrieval data. A platform's description,
-actual collection practices and rights demanded at upload are relevant. A
-general software repository requires the separate checks in Article 3.
-
-4.8 These restrictions cover licensed sources, binaries, assets, project
-documentation, comments, samples, test fixtures, issue records, commit
-messages and their covered adaptations. They also condition Your use of Output
-when You rely on this license to produce or process it. Article 15 governs
-rights that arise independently.
-
-4.9 A Human User may direct an AI-assisted tool to explain, edit, test or
-operate the Software during a particular working session only when all the
-following conditions hold.
-  - An eligible individual selects the task for a permitted Human Use and
-    remains responsible for the result. The task does not test or develop an
-    AI System.
-  - Each operator, provider, subprocessor and recipient that receives access
-    or exercises covered rights is eligible. No Prohibited Party receives
-    Software, Output, requests containing covered material or access to the
-    working session.
-  - The tool processes only the material needed to respond to the request.
-    Temporary prompts, context and working representations are confined to
-    that session and never added to a reusable index or dataset.
-  - Neither provider nor tool retains that material after the session for
-    logging, product improvement, human review, replay, abuse sampling,
-    long-term memory, backup or any other secondary use.
-  - The material and responses are excluded from training, model evaluation,
-    distillation, benchmarking and provider analytics involving their
-    contents.
-  - The Human User may deliberately save the answer or edits as ordinary
-    project work under this license. The permission to save work does not
-    allow the assistant to maintain its own cross-session store of project
-    material.
-
-4.10 A session ends when the user finishes or closes the task or the tool
-releases its working context, whichever occurs first. Keeping an idle session
-open to preserve material for future unrelated tasks does not extend this
-permission. A local tool is subject to the same restrictions on reuse and
-model improvement as a remote tool.
-
-4.11 Before relying on section 4.9, check the tool's effective settings, terms
-and actual data handling. A promise of no training alone does not establish
-that retention or sharing is disabled. If compliance cannot reasonably be
-established, do not provide covered material to the tool under this
-permission.
-
-4.12 Written Permission for AI Use must identify the authorised model or
-system, purpose, dataset, covered releases, operators, recipients, retention
-period, security controls, outputs and end-of-use obligations. It applies only
-to the named eligible parties and acts. Silence on a secondary use leaves that
-use outside the exception.
-
-4.13 An AI exception does not establish SME status or authorise Commercial Use
-requiring a Commercial License. A document containing both authorisations must
-state each separately. Neither authorisation supplies permission to a
-Prohibited Party or validates a transfer to one.
-
-4.14 Compilers, interpreters, deterministic search, ordinary code navigation,
-syntax highlighting, conventional indexing, automated tests and backups used
-solely for permitted operations remain available. A service that adds an AI
-feature must be assessed for that feature's data flow. Disabling the feature
-is sufficient only when it actually prevents the prohibited processing.
-
-4.15 A system that incidentally contains an unused AI capability is assessed
-by what it does with the material. A graphics card, computer or development
-environment capable of machine learning remains usable for eligible
-activities. Product capability alone establishes neither AI Use nor
-affiliation.
-
-4.16 If an assistant unexpectedly stores or transmits covered material, stop
-the affected workflow, prevent further submissions, seek deletion where
-possible and follow Articles 9 and 21. Corrective action limits continuing
-exposure. It does not convert an unauthorised submission into a permitted one.
-
-ARTICLE 5 - LISTED GROUPS, AFFILIATES AND CUSTOMERS
-===================================================
-
-5.1 Schedule A identifies the organisations to which the complete ban applies
-by name. For each principal, include its parent organisations, controlled
-subsidiaries, entities under common Control, divisions and branches. A
-division, team or laboratory cannot escape a parent's exclusion by using a
-different name.
-
-5.2 Trace Control through intermediate companies, holding structures, trusts
-and agreements. A chain of actual Control is sufficient even where multiplying
-the percentage interests would yield a small economic stake. An organisation
-is covered if the controlling power exists, whether or not it is exercised
-daily.
-
-5.3 Joint Control exists where a binding arrangement gives the parties
-continuing power together to determine the organisation's core policies.
-Ordinary minority protections against dilution or extraordinary asset sales
-alone do not give that power. A commercial dependency without governance power
-does not establish Control.
-
-5.4 A renamed or converted principal remains the same principal. The exclusion
-follows a merger survivor, successor or assignee that continues the relevant
-business through a transfer of all or substantially all of it, and an
-undertaking to which a covered operating division passes as a going concern.
-
-5.5 Buying individual goods, surplus equipment, a software subscription or a
-standard patent license from a Listed Group does not make the buyer a
-successor. Determine what business and decision-making authority actually
-transferred. Section 5.4 prevents a change of corporate form from defeating
-the exclusion.
-
-5.6 An organisation is also a Prohibited Entity while it is itself a
-Shareholder under Article 6, acts as an appointed Ambassador or representative
-of a Listed Group, or holds an active organisational role described in section
-5.7. Its exclusion applies throughout the organisation and in all of its
-capacities.
-
-5.7 An organisational role includes a current mandate to act as a group's
-agent, official spokesperson, retained adviser, embedded development
-contractor, commissioned researcher or authorised promotional partner. An
-organisation under an active contract to perform services for a group member
-in that capacity is excluded for the duration of the mandate.
-
-5.8 Supplying standard goods on arm's-length terms, interoperability with a
-product, a directory listing, routine membership in a developer programme or
-ordinary resale without an appointment to act for the group does not alone
-create this mandate. A dedicated engagement to act for a group is assessed by
-its actual terms and performance.
-
-5.9 A person excluded solely because of shareholding or representation does
-not become a new Schedule A principal. Do not repeat the ownership or personal
-connection tests through an unlimited succession of investors, customers,
-colleagues or counterparties. Apply the control rules to the Listed Group and
-the agency rules to the actual work.
-
-5.10 An unrelated business employing a Prohibited Person cannot assign that
-person any use, administration or access. The business may remain eligible for
-genuinely separate work by eligible personnel if it has no independent ground
-of exclusion and provides no prohibited access or service. An Affiliate of a
-principal cannot use this separation rule.
-
-5.11 Ordinary Customer status includes paying for, owning, subscribing to,
-installing, using, repairing, reviewing, cancelling or receiving support for
-hardware, software, an online account or a service supplied by a Listed Group.
-These acts alone create no prohibited relationship under this license.
-
-5.12 The same principle applies to a household, school, charity, enterprise or
-public body that uses a supplier's products. Spending level, account age,
-customer tier, bulk purchasing and an enterprise subscription alone do not
-establish affiliation, shareholding, representation or insider status.
-
-5.13 Buying shares is assessed under Article 6 even if the transaction uses a
-consumer app or an employee benefit. Accepting a representative appointment is
-assessed under Article 6 even if the appointment began in a customer
-programme. Ordinary Customer status never cancels another ground of exclusion.
-
-5.14 Using a product manufactured by a Listed Group on a device under an
-eligible user's control gives the manufacturer no right to the Software.
-Running a local executable on that device, without furnishing the manufacturer
-with access, is distinct from engaging it to run the executable on its own
-systems.
-
-5.15 A customer must not provide a member of a Listed Group with readable
-copies, execution rights, remote control, identifiable project contents in
-diagnostics, access to covered repositories or a license to exploit material.
-The customer may disable uploads, synchronisation, crash attachments and
-remote administration to prevent those transfers.
-
-5.16 Ordinary communications that do not furnish the supplier with the
-Software, access to its operation or a right over it create no prohibited use.
-Incidental carriage of encrypted traffic where a carrier has no keys,
-execution role or independent permission to the contents does not by itself
-confer access. Encryption cannot excuse an arrangement that permits a
-prohibited operator to decrypt, run or exploit the material.
-
-5.17 A supplier's unrestricted power to obtain intelligible copies or operate
-a workload must be assessed even if it promises rarely to use that power.
-Merely describing a provider as infrastructure, a processor or a passive host
-supplies no exception to Article 7.
-
-5.18 When a purchase, reorganisation or new mandate changes eligibility, apply
-the rule from the effective time of the change. A former Affiliate that has
-genuinely left the group and is neither a continuing successor nor otherwise
-excluded may qualify for future use under Article 9.
-
-ARTICLE 6 - CURRENT INSIDERS, SHAREHOLDERS AND AMBASSADORS
-==========================================================
-
-6.1 A natural person is a Prohibited Person while that person is a current
-Insider, Shareholder or Ambassador of any member of a Listed Group. Each
-category independently triggers the whole of Article 7. Assess the person's
-present relationship when the activity occurs and throughout continuing
-operations. No fourth category arises from a general association with a
-company, business contact or product.
-
-6.2 Current Insiders include officers, directors, managing partners, trustees
-with governing responsibilities, employees, secondees, interns and other
-people holding an active staff or management appointment. Full-time,
-part-time, temporary, remote, volunteer and unpaid appointments count where
-the role exists.
-
-6.3 A consultant, contractor, adviser, researcher, agent or other individual
-is an Insider while personally retained or assigned to perform work for a
-Listed Group, directly or through an intermediary. A contractor's other staff
-are assessed on their own current assignments. Sharing a workplace or payroll
-provider alone is insufficient.
-
-6.4 A person currently entrusted with internal decision-making, confidential
-operational duties or authority to act for a Listed Group qualifies even
-without a formal title. Receipt of a public newsletter, product preview,
-customer support reply or ordinary beta account alone creates no such
-position.
-
-6.5 A Shareholder includes a person or organisation that currently owns any
-share or fraction of a share in a Listed Group member, directly or
-beneficially. There is no minimum value, ownership percentage, voting power,
-holding period or materiality threshold. A single non-voting share or
-fractional interest suffices.
-
-6.6 Ownership includes ordinary, preferred, restricted and other issued
-equity, and an equivalent present ownership unit in a partnership, limited
-liability company or other equity-bearing member. A group member without
-issued equity can still have Insiders, Ambassadors, controlled businesses and
-representatives.
-
-6.7 Holding company shares through a broker, bank, nominee, custodian, trust
-or individually managed account counts where the specific shares or an
-identifiable fraction are held for the person's benefit. Registering a
-different name, choosing automatic reinvestment or delegating investment
-decisions does not remove that beneficial interest.
-
-6.8 A direct holder of record is covered in its own capacity. A custodian's
-unrelated clients do not become owners of shares held for someone else. An
-employee plan participant with allocated employer stock is assessed by actual
-present ownership of the allocated shares.
-
-6.9 Holding units in a diversified or single-sector mutual fund, index fund,
-exchange-traded fund, collective retirement fund or similar pooled investment
-alone does not count when the investor owns units in the vehicle and has no
-separate direct or beneficial ownership of the underlying company shares.
-
-6.10 Apply the exclusion in section 6.9 to the investor only. The fund or
-vehicle that itself owns listed shares is assessed on its own holding. A
-separate personal share, including a fractional holding in a brokerage or
-pension account, triggers the ban even if every other investment is pooled.
-
-6.11 A right to cash measured by a share price, a bond without present equity
-ownership, an unexercised option or an unsettled award alone does not create
-Shareholder status. Reassess upon exercise, delivery, conversion or other
-acquisition of actual ownership. Insider or Ambassador status may already
-apply.
-
-6.12 An Ambassador is a person currently appointed, engaged, authorised or
-recognised by a Listed Group to publicly represent it, promote its business or
-products on its behalf, recruit participants, demonstrate products in an
-official capacity or act as a community or campus representative.
-
-6.13 A current brand, developer, student, campus, regional, community or
-product ambassador is covered whether compensated in money, goods, travel,
-access, credits, commissions or nothing at all. An appointment arranged by a
-publicity agency or other intermediary for the group also counts.
-
-6.14 Actual authority or an active undertaking to represent the group
-controls. An independent reviewer, journalist, fan, educator or forum
-participant who merely comments on a product holds no position by that fact
-alone. An ordinary referral link or customer reward without a representative
-mandate is insufficient.
-
-6.15 A family relationship, marriage, friendship, common residence, shared
-surname, social contact or attendance at the same event does not alone make
-anyone a Prohibited Person. A relative who holds shares, serves as an Insider
-or accepts an ambassador role is assessed under that independent ground.
-
-6.16 Former employment, past representation and a fully disposed shareholding
-alone create no current ban. An existing appointment continues during leave or
-suspension if it has not actually ended. A retired title with no continuing
-office, mandate or ownership is historical only.
-
-6.17 Status begins when ownership or the qualifying relationship begins. It
-ends only when the final qualifying ground has genuinely ceased. A sale
-instruction alone is insufficient while ownership is retained. A nominal
-resignation does not end a role that continues in fact.
-
-6.18 A person who acquires even one qualifying fractional share while running
-a private installation must stop the covered use at that time. Article 9
-governs copies and later eligibility. A transaction that ends a holding cannot
-authorise an act performed during the holding.
-
-6.19 An individual outside the three current categories may still be forbidden
-to carry out a particular activity for a Prohibited Party. Article 7 bars the
-activity and Article 24 bars evasion. A mere social or consumer relationship
-does not create a permanent personal exclusion.
-
-ARTICLE 7 - TOTAL BAN AND DISINHERITANCE OF LICENSE RIGHTS
-==========================================================
-
-7.1 No Prohibited Party receives any right, license, permission, interest,
-entitlement or benefit under this license in any way, shape, form or capacity.
-The exclusion applies to the whole Software, every covered portion, all
-covered versions bearing these terms and every channel of access governed by
-them.
-
-7.2 The exclusion is complete for each Prohibited Party. No personal,
-domestic, educational, artistic, charitable, academic, research, safety,
-evaluation, demonstration, internal, governmental, professional, commercial or
-other purpose creates an exception under HUPL. Payment, lack of profit and
-absence of AI Use are immaterial.
-
-7.3 No Prohibited Party may rely on HUPL to request or obtain a copy for use,
-access a repository, view or study covered material, download, cache, mirror,
-store, install, load, execute, inspect, debug, benchmark, maintain, audit or
-otherwise operate the Software.
-
-7.4 No Prohibited Party may rely on HUPL to reproduce, translate, adapt,
-modify, compile, link, combine, embed, port, extract, package, create
-Derivative Works from, publish, display, perform, distribute, sell, lease,
-sublicense, lend, host or provide the Software as a service.
-
-7.5 No Prohibited Party may rely on HUPL to obtain demonstrations, managed
-operation, remote sessions, support requiring covered use, model inputs,
-evaluation results, custom exports, technical deliverables or other functional
-benefits of the Software through another person.
-
-7.6 The prohibition reaches every means of exercise, including local and
-remote execution, screen sharing, unattended agents, scheduled jobs, cloud
-workloads, build pipelines, browser sessions, embedded devices, virtual
-machines, shared accounts and requests submitted through another service.
-
-7.7 The lists in sections 7.2 through 7.6 illustrate the exclusion. An omitted
-verb, new medium, technical workaround, change of label or novel business
-model creates no permission. Neither a trial nor an incidental small copy
-qualifies for an exception under this license.
-
-7.8 A Human User must not act at the direction of, on behalf of, jointly with
-or as a substitute for a Prohibited Party in any Covered Activity. A Human
-User must not furnish access, rights or a specifically intended operational
-benefit to a Prohibited Party, directly or through a chain of others.
-
-7.9 A targeted benefit includes running the Software to perform an excluded
-customer's job, returning its requested results, making a custom build for it
-or supplying it with service credentials. A general market effect or the
-incidental benefit a supplier receives from selling an ordinary product does
-not alone amount to such a benefit.
-
-7.10 An eligible person's separate activity does not become prohibited merely
-because a Prohibited Party might learn of a public fact or read an independent
-opinion. This principle does not permit disguised delivery of covered
-material, tailored results or interactive functionality to that party.
-
-7.11 No sublicense, sale, fee, donation, contribution, merger, assignment,
-transfer, settlement of an invoice, request approval, AI exception, Commercial
-License or distributor agreement made under this license can override the
-exclusion. A document issued under HUPL that purports to do so gives no such
-permission.
-
-7.12 A Prohibited Party cannot participate under HUPL by submitting project
-patches, tests, documentation, commissioned reviews or other contributions
-involving covered rights. Reject or quarantine a known prohibited submission.
-Receipt of an unsolicited communication alone grants the sender no rights.
-
-7.13 Eligibility is personal to each participant. A qualifying company cannot
-shelter an excluded employee, and an eligible employee cannot operate the
-Software for an excluded company. A person barred in a professional role is
-equally barred on a private account and on privately owned equipment while
-that status lasts.
-
-7.14 The exclusion is a permanent condition of this version and is irrevocable
-and non-waivable within it. A party continuously within the definition remains
-excluded without a time limit. A change in actual status under Articles 5 or 6
-can affect future eligibility only. No status change excuses an earlier
-unauthorised act.
-
-7.15 Disinheritance means that no right passes under HUPL to a person while
-excluded, including by indirect grant, succession or assignment. Where a
-previously eligible recipient becomes prohibited, its existing permission ends
-under Article 9. Lawful prior activity remains assessed under the
-circumstances when it occurred.
-
-7.16 This Article takes priority over every affirmative grant, exception,
-example and permission under HUPL. It defines what the Copyright Holders offer
-through this instrument. It cannot itself cancel rights arising independently
-under mandatory law or an independent grant. Articles 15 and 16 preserve that
-boundary.
-
-ARTICLE 8 - COMMERCIAL USE AND SME ELIGIBILITY
-==============================================
-
-8.1 An eligible Business Entity may undertake Commercial Use without paying a
-license fee while it qualifies as an SME under Schedule B. Any other eligible
-Business Entity needs a Commercial License before starting Commercial Use,
-except during the defined transition in section 8.10.
-
-8.2 Commercial Use includes selling, licensing, sublicensing, leasing, renting
-or distributing the Software or a Derivative Work for money or other
-consideration. It includes bundling the Software into a paid offering or
-furnishing access as part of a subscription, membership, service fee or barter
-arrangement.
-
-8.3 Commercial Use includes building, testing, maintaining or delivering a
-product or service sold to others when the Software materially contributes to
-that product or service. A material contribution performs a substantive part
-of the paid work, supplies an integrated feature or produces a deliverable on
-which the offering depends.
-
-8.4 Commercial Use includes paid hosting, managed operation, support,
-integration, consulting, training and implementation substantially based on
-the Software. A provider cannot avoid this classification by charging solely
-for access, data, capacity, advertising, maintenance or a related service.
-
-8.5 Commercial Use includes serving customers through a product monetised by
-advertising, sale of data or another revenue arrangement when the Software
-materially enables that service. A free tier connected to such an offering
-follows the same classification where it performs the same commercial
-function.
-
-8.6 Purely internal use for general administration, private research,
-education or operations is permitted for an eligible organisation of any size.
-Examples include an internal leave calendar, employee training exercises and
-an internal inventory of office equipment. General savings in time or cost
-alone do not turn that activity into Commercial Use.
-
-8.7 If an internal workflow falls within sections 8.2 through 8.5, the
-commercial rule controls. A tool that builds the binaries a company sells,
-generates its customers' paid reports or runs the customer-facing part of its
-service is commercial even on an isolated internal server. Revenue earned
-elsewhere does not convert general administration into Commercial Use.
-
-8.8 For a mixed deployment assess each materially distinct use. An
-organisation may keep eligible administrative functions separate from a paid
-offering. Where functions share an instance, access controls and records must
-be sufficient to prevent unlicensed commercial operation through the permitted
-function.
-
-8.9 Determine SME eligibility at the start of Commercial Use and reassess
-under Schedule B. Use the group totals and the single applicable jurisdiction
-prescribed there. An enterprise that fails the test at the start cannot rely
-on a later deadline intended for an enterprise that genuinely qualified.
-
-8.10 A previously qualifying business that ceases to qualify may continue its
-existing, previously permitted Commercial Use until the end of the thirtieth
-calendar day after the end of the fiscal year in which it first ceases to
-qualify. The business must obtain a Commercial License or stop that use by the
-deadline. This is the sole SME transition period.
-
-8.11 During that period the continuing activity described in section 8.10
-remains authorised and does not trigger termination. The transition does not
-permit launching a different commercial product, onboarding a new operating
-Affiliate or expanding into another line of commercial activity without
-permission. It never postpones Article 7.
-
-8.12 If qualifying status is lost through a transaction, use the affected
-Business Entity's fiscal year in effect immediately before the transaction. A
-change of accounting date, intermediate holding company or contracting entity
-cannot extend the period. Regaining eligibility before the deadline ends the
-need for a Commercial License for qualifying use.
-
-8.13 By the deadline, stop the affected commercial operations, including new
-work, paid instances and delivery of covered copies for consideration, unless
-an effective Commercial License or renewed qualification covers the activity.
-Wind down earlier if necessary to meet that deadline. A pending application
-supplies no additional time.
-
-8.14 Each reseller, integrator, hosting provider, contractor and customer must
-assess its own activities. A qualifying reseller cannot confer its status on a
-large customer. A freelancer operating an enterprise's deployment as its agent
-cannot substitute personal revenue and employee figures for the enterprise's
-figures.
-
-8.15 A freelancer performing independent work for clients assesses their own
-business. A client that receives a copy, operates the Software or directs its
-operation must independently qualify. Receiving an independent finished work
-that contains no covered material and confers no access does not alone make an
-eligible client an operator.
-
-8.16 A university, charity, cooperative or public authority may conduct
-eligible non-commercial work under Article 2. Assess any sale of services,
-paid hosting or other commercial operation under this Article. Donations with
-no promised product, access or service in return do not alone constitute a
-commercial sale.
-
-8.17 In a reasonable written verification request the Copyright Holder may ask
-a business claiming SME status for its jurisdiction, measurement period,
-applicable test, relevant totals and group structure. A dated declaration by
-an authorised representative ordinarily suffices. Material discrepancies may
-justify a request for supporting figures.
-
-8.18 Provide a reasonably supported response within thirty days of receipt or
-agree in writing on a reasonable extension. Use redaction or an accountant's
-confirmation where needed to protect confidential records. This clause does
-not require the identity of each customer, employee, family member or pooled
-investor.
-
-8.19 A Commercial License must identify the authorised entity, covered
-versions, products, operations, territories, duration, included Affiliates and
-any fees, royalties, reporting duties or renewal terms. A named Affiliate must
-independently satisfy Articles 5 through 7 before exercising any permission.
-
-8.20 The Copyright Holder may decline a request or condition acceptance on
-agreed commercial terms. No quotation, payment proposal or negotiation permits
-deployment by itself. A Commercial License may vary the commercial limits only
-within the signed scope and does not contain an implied AI exception.
-
-8.21 Every authorised business must observe the notice, distribution, AI,
-exclusion and third-party conditions for material used under HUPL. An ordinary
-retail price, purchase of support or acquisition of a software copy is never a
-price for an exemption from Article 7.
-
-8.22 A business may stop its commercial deployment while keeping a genuinely
-eligible internal installation. It must separate the workflows, credentials
-and access paths before the deadline. If the business becomes a Prohibited
-Entity, every installation is subject to Article 9 regardless of purpose.
-
-ARTICLE 9 - LOSS OF ELIGIBILITY AND TERMINATION
-===============================================
-
-9.1 No grant begins for a Prohibited Party. An existing grant ends immediately
-and automatically when its recipient becomes a Prohibited Party. This
-consequence applies from the actual change in status, regardless of when the
-recipient or distributor discovers it.
-
-9.2 An eligible recipient's rights under HUPL automatically terminate upon
-breach of a condition of this license. No advance demand is required. A use
-expressly permitted during the SME transition is compliant with the size
-condition until the period expires. Expiry of an exception removes permission
-for the affected activity.
-
-9.3 On termination, immediately stop all operation, access, copying,
-distribution and other reliance on the terminated permission. Stop affected
-jobs, scheduled tasks and synchronisation. Disable credentials, prevent
-further deployments and instruct agents operating on Your behalf to cease the
-affected work.
-
-9.4 Delete or destroy copies within Your possession or control without undue
-delay. Include working copies, local packages, containers, images, mirrors,
-source archives, build caches and copies held for You by service providers. Do
-not resume use merely because a copy remains technically available.
-
-9.5 Where a mandatory legal hold prevents destruction, isolate the necessary
-copy and restrict it to legally required custody. Where an immutable backup
-cannot be selectively erased, block ordinary access, prevent restoration into
-service and remove the copy at the earliest lawful and technically available
-point. No continued operational permission arises.
-
-9.6 If a backup must be restored to recover unrelated material, arrange lawful
-segregation or deletion of affected material before any return to operational
-use. A person whose license has ended cannot rely on this procedure to examine
-or reuse the Software.
-
-9.7 A recipient that supplied a copy lawfully to an eligible downstream user
-before termination does not revoke that user's independent permission merely
-by losing its own rights. Any shared service that depends on the terminated
-party's continued operation must stop or pass lawfully to an eligible
-operator.
-
-9.8 An individual or organisation excluded solely because of status may obtain
-a fresh grant for future acts after every ground of exclusion ends, provided
-it complied with the cessation duties and has no unresolved termination for
-breach. Obtain a lawful copy again and apply the terms accompanying it.
-
-9.9 A breach during exclusion remains unauthorised after a role ends, shares
-are disposed of or control changes. A recipient whose rights terminated for
-breach, or who engaged in a Covered Activity while excluded without an
-independent lawful basis, needs express written reinstatement from the
-necessary Copyright Holders before relying on HUPL for that material. A
-currently prohibited recipient cannot be reinstated.
-
-9.10 Where an eligible organisation discovers that one individual has become
-excluded, remove that individual's access immediately. The organisation may
-continue its own compliant operations through eligible personnel only if it
-remains independently eligible and has complied with its own duties.
-
-9.11 A Copyright Holder may request a written account of cessation, the steps
-taken to remove access and the disposition of retained copies where a breach
-or status change is reasonably identified. Disclose only information needed
-for that verification and permitted by applicable law.
-
-9.12 Termination affects the permission granted under this license. Accrued
-obligations, independent grants and provisions that survive under Article 20
-are assessed separately. Neither a termination notice nor a later regrant
-changes the terms on which an earlier act occurred.
-
-ARTICLE 10 - ENFORCEMENT AND REMEDIES
-=====================================
-
-10.1 Each Copyright Holder may enforce the rights it owns or is authorised to
-enforce. A claim may concern exercise outside the grant, breach of an
-enforceable obligation or another cause of action available under the
-governing law. The remedy depends on the facts and law applicable to the
-claim.
-
-10.2 Where available, a Copyright Holder may seek cessation, removal of
-access, delivery or destruction of unauthorised copies, damages, an accounting
-of profits, injunctive relief, specific performance, costs and reasonable
-legal fees. A court or competent authority determines the requirements,
-security and relief appropriate to the case.
-
-10.3 A recipient learning of a breach must take reasonable steps to contain
-continuing harm. Preserve lawfully required evidence of relevant dates,
-affected versions, accounts and corrective actions. Preserve the minimum
-necessary information without continuing to operate the Software or copying
-more than the law permits.
-
-10.4 A complaint should identify the project, the disputed activity, the
-relevant permission, the reason for concern and a contact for correction. A
-good-faith request for clarification alone is neither an admission of
-wrongdoing nor permission to continue an unauthorised activity.
-
-10.5 A mistake in identifying a party may be corrected by establishing the
-underlying facts. A factual correction that shows the party never met an
-exclusion is distinct from a waiver. Keep a record of any correction and its
-effective dates so that operators can apply the correct access decision.
-
-10.6 Lawful remedies are cumulative to the extent allowed. An award or
-settlement of a claim does not itself grant future permission. No party
-receives duplicate recovery for the same loss merely because more than one
-remedy may be available.
-
-ARTICLE 11 - DISCLAIMER OF WARRANTY
-===================================
-
-11.1 TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE SOFTWARE IS
-PROVIDED "AS IS" AND "AS AVAILABLE", WITHOUT WARRANTY OF ANY KIND, EXPRESS,
-IMPLIED OR STATUTORY, INCLUDING WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE, TITLE, NON-INFRINGEMENT, QUALITY OR ACCURACY.
-
-11.2 THE COPYRIGHT HOLDERS AND CONTRIBUTORS DO NOT WARRANT THAT THE SOFTWARE
-WILL MEET YOUR REQUIREMENTS, OPERATE WITHOUT INTERRUPTION, REMAIN COMPATIBLE
-WITH ANY SERVICE OR DEVICE, PRODUCE CORRECT OUTPUT, BE SECURE OR BE FREE OF
-DEFECTS OR HARMFUL COMPONENTS.
-
-11.3 You are responsible for selecting the Software, assessing its
-suitability, checking results, testing changes, maintaining recoverable
-backups and protecting systems on which You use it. Examples, expected test
-results and documentation describe intended behaviour and provide no
-independent guarantee.
-
-11.4 No obligation to deliver support, maintenance, documentation, security
-fixes, continuing access, new releases or a particular release schedule arises
-from publication. A separate agreement may create obligations for the party
-making those commitments.
-
-11.5 If You offer your own warranty or service commitment on redistribution,
-identify Yourself as the party responsible. You have no authority under this
-license to bind another contributor or Copyright Holder to that commitment.
-
-ARTICLE 12 - LIMITATION OF LIABILITY
-====================================
-
-12.1 TO THE MAXIMUM EXTENT PERMITTED BY LAW, NO COPYRIGHT HOLDER OR
-CONTRIBUTOR SHALL BE LIABLE FOR A CLAIM, LOSS, COST OR DAMAGE ARISING FROM THE
-SOFTWARE, THE EXERCISE OF RIGHTS UNDER THIS LICENSE OR THE INABILITY TO USE
-THE SOFTWARE, WHETHER IN CONTRACT, TORT, NEGLIGENCE OR OTHERWISE.
-
-12.2 THIS LIMITATION INCLUDES DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY
-AND CONSEQUENTIAL DAMAGES, LOST PROFITS, LOSS OF DATA, BUSINESS INTERRUPTION,
-COST OF SUBSTITUTE SERVICES, LOST OPPORTUNITIES AND LOSSES ARISING FROM
-RELIANCE ON OUTPUT, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH LOSS.
-
-12.3 Each exclusion applies separately. If the applicable law requires a
-particular remedy, protection or measure of liability, the limitation operates
-only to the extent compatible with that requirement. Nothing here excludes
-liability that cannot lawfully be excluded.
-
-12.4 A distributor remains responsible for its own additional commitments,
-modifications and representations to the extent required by law. A separately
-signed support agreement governs obligations it expressly undertakes.
-
-ARTICLE 13 - INDEMNITY AND THIRD-PARTY CLAIMS
-=============================================
-
-13.1 To the extent permitted by law and to the extent You have agreed to this
-obligation, You must defend and indemnify the Copyright Holders against
-third-party claims and reasonable associated costs caused by Your breach,
-unauthorised commercial deployment, prohibited AI Use, unlawful distribution
-or infringement of another party's rights.
-
-13.2 This includes a claim resulting from Your representation that You had
-authority to grant a prohibited recipient access, supply training material or
-license third-party code. Liability under this Article is limited to the
-portion of the claim attributable to Your conduct.
-
-13.3 The party seeking protection must give reasonably prompt notice, provide
-available relevant information and allow reasonable participation in the
-defence. A delay reduces the obligation to the extent it materially prejudices
-the defence.
-
-13.4 Neither party may settle a covered claim in a way that admits fault for
-the other, imposes an obligation on the other or purports to grant excluded
-rights without the affected party's consent. No settlement under this Article
-may confer eligibility contrary to Article 7.
-
-13.5 This Article does not require a consumer or public institution to
-undertake an obligation prohibited by applicable law. It does not impose a
-contractual duty solely because a person is named in Schedule A or falls
-outside the grant.
-
-ARTICLE 14 - NAMES, TRADEMARKS AND ATTRIBUTION
-==============================================
-
-14.1 No trademark, service mark, logo, domain, trading name, endorsement or
-certification right is granted except the limited permission to reproduce
-marks as needed to preserve required attribution and identify the origin of a
-covered copy.
-
-14.2 A modified distribution must distinguish its own provider and support
-arrangements from the upstream project. Preserve historical attribution
-without implying that the original project endorses a modification, service,
-commercial offering or exception.
-
-14.3 The references in Schedule A identify the subjects of a license
-restriction. A name in the schedule implies no sponsorship, consent,
-adjudicated market status or legal finding about the conduct of the named
-organisation.
-
-14.4 An accurate reference to the version of this license and the project it
-covers is permitted for notices and compliance records. This clause leaves
-independently lawful descriptive uses of names and marks unaffected.
-
-ARTICLE 15 - RESERVED RIGHTS AND INDEPENDENT MATERIAL
-=====================================================
-
-15.1 Each Copyright Holder retains all rights it has not expressly granted. No
-patent license, assignment of ownership, access to private systems,
-entitlement to credentials or right to unpublished material is expressly
-granted by HUPL.
-
-15.2 Ownership of an input, a user's independent work or an Output is
-determined by the applicable law and valid agreements. The use of the Software
-as a tool alone does not make every result a Derivative Work. An Output that
-reproduces covered code or assets remains subject to the applicable terms for
-those portions.
-
-15.3 Articles 3, 4 and 7 limit the uses of the Software and set conditions on
-the recipient's handling of its results. Their reach over independent results
-depends on applicable law and enforceable obligations. A recipient does not
-acquire copyright in someone else's research, factual data or independently
-written code through this license.
-
-15.4 HUPL supplies no permission to a Prohibited Party. A statutory exception,
-exhaustion rule, lawful independent creation, public-domain status or
-permission obtained independently must stand on its own basis. An act outside
-the rights controlled by the Copyright Holders is not made an infringement
-merely by describing it as prohibited.
-
-15.5 An author can grant only rights the author controls. Earlier licenses,
-hosting agreements, contributor terms and statutory rights must be evaluated
-on their own terms. This document does not purport to revoke a permission
-another person already holds independently.
-
-15.6 Nothing in this license obliges a Copyright Holder to accept a
-contribution, negotiate an exception, provide access to infrastructure or
-retain a public repository. Removal of a download alone does not cancel an
-eligible person's existing compliant grant.
-
-ARTICLE 16 - SEVERABILITY
-=========================
-
-16.1 If a competent authority finds a term invalid or unenforceable in a
-jurisdiction, apply it to the lawful extent permitted there. Where narrowing
-is unavailable, sever only the affected portion. Preserve the remainder so far
-as it can operate independently.
-
-16.2 The grounds for exclusion are independent. A decision concerning a
-shareholder classification does not by itself decide the treatment of a named
-company, an active representative, a contractor, an intermediary or another
-independent ground.
-
-16.3 The restrictions on AI Use, the limits on Commercial Use and the
-requirements for Distribution are also intended to operate independently. The
-effect of any ruling on the scope of the grant remains a question for the
-applicable law and competent authority.
-
-16.4 This Article does not empower a party to rewrite the license, ignore an
-inconvenient term or unilaterally declare an exclusion unenforceable. A ruling
-has the reach given to it by the relevant legal system.
-
-ARTICLE 17 - NO WAIVER OR IMPLIED CONSENT
-=========================================
-
-17.1 Delay, silence, incomplete enforcement, continued publication, receipt of
-a payment or failure to detect an event does not itself grant permission or
-waive an exclusion. A previous decision concerning another recipient does not
-decide Your eligibility.
-
-17.2 An acknowledgement of an issue, receipt of a patch, automatic account
-creation, invitation generated by a service or successful download is not
-evidence that the issuing system checked eligibility or granted an exception.
-
-17.3 The exercise of one remedy does not prevent the exercise of another
-available remedy. An agreement about a past claim does not by itself excuse
-future conduct. No routine communication can waive the exclusion in Article 7
-under HUPL.
-
-ARTICLE 18 - AGREEMENT AND ORDER OF TERMS
-=========================================
-
-18.1 The Copyright Holders offer the rights in Article 2 on the stated
-conditions. By affirmatively accepting this license or exercising a right for
-which You rely on it, You agree to comply with those conditions to the extent
-recognised by applicable law. If You decline, do not exercise rights that
-require this grant.
-
-18.2 The Articles and Schedules A and B form the operative terms. Schedule C
-provides notice wording. Schedules D and E give examples. The preamble
-explains purpose. Contents, headings, examples, repository summaries, adoption
-guides and frequently asked questions supply no additional rights.
-
-18.3 Article 7 controls all grants under this license. Schedule A identifies
-the principals for Article 5. Schedule B controls the method of measuring size
-under Article 8. A specific signed permission governs only the eligible
-recipient, material, activity and duration it expressly covers.
-
-18.4 The operative terms and applicable signed permissions state the agreement
-concerning the rights offered here. General advertisements, release
-descriptions, chat messages and informal project plans do not amend them.
-Separate independent agreements retain the effect described in Article 15.
-
-18.5 A recipient relying on a signed instrument should retain it with evidence
-of the release, period and authority to which it applies. An unsigned draft,
-expired offer or reseller's unsupported assurance cannot establish a personal
-exception.
-
-ARTICLE 19 - ASSIGNMENT, TRANSFER AND CHANGE OF CONTROL
-=======================================================
-
-19.1 You may distribute copies and grant limited sublicenses under Articles 2
-and 3. You may not otherwise transfer Your personal authorisation or an
-exception to another party unless a signed instrument expressly permits that
-transfer and the proposed recipient is eligible.
-
-19.2 A buyer of equipment, a repository, a business or an application acquires
-no automatic entitlement to operate the Software through the seller's account.
-The buyer must establish its own eligibility and permissions before receiving
-access. A transfer to a Prohibited Party carries no rights through HUPL.
-
-19.3 During a proposed merger, investment or asset sale, assess eligibility
-before opening a data room, transferring credentials or permitting technical
-examination. A confidentiality agreement does not establish eligibility to
-receive covered material.
-
-19.4 At completion, reassess Control, current assignments, direct and
-beneficial ownership, SME status and the operators of continuing services.
-Stop affected access at the effective time of any exclusion. No commercial
-transition can authorise continued operation for an excluded acquirer.
-
-19.5 A Copyright Holder may transfer rights it owns subject to applicable law
-and existing grants. A successor administering a Release under this version
-must respect the limits of the grants already made. Ownership changes cannot
-enlarge permissions already conveyed through HUPL.
-
-ARTICLE 20 - SURVIVAL AND ACCRUED OBLIGATIONS
-=============================================
-
-20.1 Termination ends the permission to undertake new Covered Activities. The
-restrictions on continued use and access, rights reserved, cessation and
-deletion duties, protection of existing compliant downstream grants and
-responsibility for prior conduct continue to the extent applicable.
-
-20.2 Articles 4 through 7 continue to define excluded uses and parties for
-material obtained under this license. Article 8 continues for accrued
-obligations, records and commercial activity before termination. Nothing in
-this Article perpetuates personal status after the qualifying relationship
-genuinely ends.
-
-20.3 Articles 9 through 18 and this Article survive to the extent needed to
-address copies, claims, remedies, disclaimers, indemnity, ownership and
-interpretation. Articles 19 and 21 through 26 continue where necessary to
-administer those matters.
-
-20.4 An expired exception cannot supply permission for a new training run,
-renewal, sale or transfer. The signed instrument governs the lawful
-disposition of material already produced. Duties to stop an affected activity
-apply even if an unrelated project continues.
-
-ARTICLE 21 - NOTICES AND ELIGIBILITY QUESTIONS
-==============================================
-
-21.1 Send a required notice in writing to the legal or licensing contact in
-the Release, Notice File or official project repository. If no dedicated
-contact exists, use a documented private channel to the responsible Copyright
-Holder. Do not publish sensitive information to compensate for a missing
-contact.
-
-21.2 Identify the relevant project, Release, proposed or affected use and the
-action requested. State the jurisdiction if it affects the question. A notice
-about a change in eligibility should include the effective date and measures
-taken. Provide a means of receiving a response.
-
-21.3 A notice takes effect on documented delivery to the designated channel or
-actual receipt, whichever occurs first. A bounced email is insufficient. If
-delivery fails, use another reasonably available official channel and keep a
-record of the attempt. Failure of delivery does not extend an authorisation.
-
-21.4 An eligibility question may be resolved with a limited declaration of
-current status, the scope of an appointment or the nature of a holding. A
-distributor need not collect family trees, full brokerage statements,
-unrelated medical records or customer histories. An assurance known to be
-false cannot support continued access.
-
-21.5 A party with a credible, unresolved indication of prohibited use must
-suspend the disputed access within its control while checking the facts. The
-party may continue unrelated eligible activities. A request for guidance, even
-if unanswered, cannot create a safe harbour for an excluded party.
-
-ARTICLE 22 - INTERPRETATION AND GOVERNING LAW
-=============================================
-
-22.1 Read the terms in their context and according to the functions performed.
-Examples introduced by "including" illustrate the scope of a rule. Singular
-words include the plural where appropriate. A reference to an Article includes
-its numbered sections. A cross-reference to a numbered section identifies that
-provision regardless of line breaks.
-
-22.2 A restriction on acting for another includes using an intermediary to
-carry out the same act. A requirement to check participants extends to those
-who actually direct the activity, exercise covered rights or receive covered
-access. Ordinary unrelated customers are treated according to Article 5.
-
-22.3 Distinguish factual status from knowledge. Article 7 excludes a party on
-the facts of its status. A reasonable-care or knowledge requirement governing
-a distributor concerns that distributor's own conduct. It never grants
-permission to the excluded recipient.
-
-22.4 Where acting through a service, assess the contractual rights given to
-the provider, the material transferred and the functions performed. A
-marketing label, privacy setting or description of a service as local cannot
-displace contrary facts.
-
-22.5 Subject to mandatory law, the law designated in the Release's
-governing-law notice applies. Where none is designated, use the law of the
-original project licensor's principal place of business at first publication
-of that Release, or ordinary residence for an individual without such a place.
-Apply that law without its choice-of-law rules to the extent permitted.
-
-22.6 If several original licensors have no common place and no jurisdiction is
-designated, applicable conflict-of-law rules determine the governing law. A
-separate signed agreement may specify the law governing that agreement.
-Mandatory consumer protections remain available where they apply.
-
-22.7 The English version governs interpretation to the extent allowed by law.
-A translation may accompany it for convenience. Correcting typography or
-changing line endings without changing the meaning creates no new permission.
-
-ARTICLE 23 - VERSIONS AND REVISIONS
-===================================
-
-23.1 This instrument is HUPL 1.1, Draft 1. The complete text and schedules
-supplied with the Release identify the grant. Keep a durable copy with that
-Release. A short identifier is a local reference to the text and carries no
-claim of approval by a standards body.
-
-23.2 The license author may publish a revised template. A project may offer
-another version only for material it has authority to license on that basis. A
-later text, website edit, revised FAQ or change to a Notice File does not
-silently substitute terms for a previously furnished Release.
-
-23.3 A recipient may elect a later version only where the relevant Copyright
-Holders expressly offer that choice for the covered material and identify the
-permitted versions. Without that offer, a distributed Derivative Work must
-retain this version for material received under it.
-
-23.4 Schedule A is fixed for this version. Changes of name, succession,
-ownership or Control are assessed under the existing definitions. Adding or
-removing a principal is a change of terms requiring a separately identified
-instrument. A distributor cannot make that change for covered upstream
-material.
-
-23.5 Schedule B fixes the method for determining eligibility. Figures and
-public rules incorporated by reference are read at the measurement dates it
-specifies. Changes in those facts or rules are distinct from an alteration of
-the method by a project maintainer.
-
-23.6 The license author permits eligible adopters and reviewers to reproduce
-this instrument to identify terms, review them and adopt them for material the
-adopter has authority to license. Retain the license authorship line. Replace
-the project's software copyright notice and supply the project's own contacts.
-This permission concerns the text as a legal instrument only and confers no
-right in the Software.
-
-23.7 A project changing substantive terms must identify the resulting document
-as a distinct license, preserve accurate attribution and avoid presenting it
-as the unmodified HUPL release. This rule does not authorise an adopter to
-relicense someone else's Software or remove restrictions from a covered fork.
-
-ARTICLE 24 - CIRCUMVENTION AND INDIRECT ACCESS
-==============================================
-
-24.1 You must not evade a restriction through a person, business arrangement,
-technical process or division of work that delivers the prohibited activity in
-substance. Assess related steps together when they form part of the same
-arrangement.
-
-24.2 Prohibited arrangements include using an eligible person's device for a
-prohibited operator, lending a login, issuing a shared token, exposing a
-private interface, relaying instructions by messaging or returning a screen
-recording to perform a prohibited customer's requested operation.
-
-24.3 Commissioning work through an eligible consulting firm, university lab,
-grant recipient or other intermediary cannot authorise the same work for a
-Prohibited Party. An independently chosen research topic with no such
-direction or intended delivery is assessed on its own facts.
-
-24.4 You must not divide an enterprise among controlled businesses, nominees,
-invoicing addresses or short reporting periods to obtain SME status while the
-combined undertaking fails the applicable test. Genuine changes in size and
-Control are assessed under Schedule B.
-
-24.5 You must not route material through a fork, transformation, human
-transcription, model-generated summary or synthetic dataset for a prohibited
-AI purpose. Each participant remains responsible for the activities it directs
-and the rights it exercises.
-
-24.6 You must not knowingly conceal a controlling interest, representative
-appointment or qualifying shareholding when obtaining access. A passive
-investment exclusion applies only where the actual interest satisfies section
-6.9. A nominee account cannot convert individually owned shares into a pooled
-fund.
-
-24.7 A shared address, ordinary technology purchase, common supplier or
-investment in pooled units is insufficient by itself to establish evasion.
-Look for the actual transfer, mandate, ownership, controlled use or
-arrangement to defeat a restriction.
-
-ARTICLE 25 - LEGAL COMPLIANCE AND DATA PROTECTION
-=================================================
-
-25.1 Each participant must comply with applicable export controls, sanctions,
-data protection, privacy, consumer protection and other laws. This license
-supplies no government approval, restricted-data permission or authority to
-process personal information on another person's behalf.
-
-25.2 Check lawful destinations, operators and recipients before exporting
-controlled material or giving remote access. A license exception for an
-eligible recipient cannot override applicable restrictions on export or
-transfer.
-
-25.3 Collect only information reasonably necessary for a lawful eligibility or
-commercial check. Prefer a targeted declaration, corporate record or redacted
-confirmation. Secure the records, limit access and retain them only as long as
-necessary for a lawful purpose.
-
-25.4 Where a mandatory legal duty requires preserving or disclosing material,
-limit the action to the scope of that duty. A compulsory act creates no
-general permission to continue operating the Software for the recipient.
-Article 9 governs isolated copies after termination.
-
-ARTICLE 26 - THIRD-PARTY MATERIAL AND CONTRIBUTIONS
-===================================================
-
-26.1 Third-party libraries, tools, fonts, datasets, media and other components
-distributed under independent terms retain those terms. The Copyright Holders
-grant no rights they lack. An omitted notice does not convert another author's
-material into HUPL material.
-
-26.2 Identify each separately licensed component, its source or version where
-reasonably available, its license and required notices. Preserve corresponding
-source offers, acknowledgments and other conditions that apply to its
-distribution.
-
-26.3 An independent component communicating through a general interface
-retains its own terms to the extent it incorporates no covered expression.
-Packaging components together, calling a command or using an output format
-alone does not determine whether a protected adaptation exists.
-
-26.4 Before combining works, confirm that both sets of terms can be honoured.
-Where another license requires redistribution without additional restrictions
-and HUPL would require those restrictions on the same work, obtain necessary
-permissions or refrain from distributing that combination.
-
-26.5 A contributor intentionally submitting material for inclusion under these
-terms must have authority to do so and identify outside material and its
-conditions. Unless another written contribution agreement governs, the
-contributor offers the covered contribution under this same version to
-eligible recipients.
-
-26.6 An ordinary contribution under HUPL does not transfer the contributor's
-copyright or automatically empower a maintainer to offer broader commercial or
-AI rights in that contribution. Obtain authority for those separate grants
-before promising them. Maintain a record of their scope.
-
-26.7 A project may review, decline or request a replacement for contributed
-material. Exclude contributions involving prohibited participation under
-section 7.12. A submission that a project rejects creates no right for the
-sender to use covered project material.
-
-26.8 When replacing a component, keep an accurate record of what remains,
-which licenses continue and which permissions a new distribution requires.
-Removing a file does not erase obligations attached to copies already
-distributed.
-
-SCHEDULE A - PROHIBITED CORPORATE GROUPS
-========================================
-
-A.1 OpenAI. The principal organisations include OpenAI Foundation, OpenAI
-Group PBC, OpenAI L.L.C. and OpenAI OpCo L.L.C. The references include the
-organisations carrying on the OpenAI business under those names and their
-successors under Article 5.
-
-A.2 Alphabet and Google. The principal organisations are Alphabet Inc. and
-Google LLC. The covered businesses include Google AI and Google DeepMind,
-including the entities and divisions operating those businesses within the
-group.
-
-A.3 Anthropic. The principal organisation is Anthropic PBC. The reference
-includes its operating divisions and any continuation of the same business
-under Article 5.
-
-A.4 NVIDIA. The principal organisation is NVIDIA Corporation. The reference
-includes its operating divisions and any continuation of the same business
-under Article 5.
-
-A.5 For each entry apply the parent, subsidiary, common Control, successor,
-agency and affiliation rules in Article 5. Then apply the current Insider,
-Shareholder and Ambassador rules in Article 6 to the appropriate group
-members. A private company and a publicly traded company are covered on the
-same basis.
-
-A.6 Variations in punctuation, capitalisation, corporate suffix, translation
-or trading style do not change identity. Establish identity by the business
-actually operated, its legal records and control relationships. An unrelated
-organisation with a similar name is outside this schedule absent an
-independent ground.
-
-A.7 Product ownership, use of an account, software compatibility, ordinary
-customer support and incidental commercial contact confer no status as an
-entity named here. No supplier acquires rights to a customer's copy merely
-because its technology is used.
-
-SCHEDULE B - MEASURING BUSINESS SIZE
-====================================
-
-B.1 Use this schedule solely for Article 8. Choose the jurisdiction of the
-Business Entity's genuine principal place of business, meaning the place where
-its ordinary senior management directs the enterprise. For a sole trader use
-the place from which the trade is principally directed.
-
-B.2 If no single place can be established, use the jurisdiction of legal
-formation, or ordinary residence for an individual. A sales address,
-registered agent, remote customer, hosting location or place of payment alone
-cannot change the result. Keep a record of the facts supporting the choice.
-
-B.3 Apply the designated test below in force on the relevant measurement date.
-The referenced public standards supply contractual measures of size for this
-license. They do not establish eligibility for government programmes or
-subsidies. Where a standard distinguishes sectors, apply the sector of the
-principal economic activity measured by revenue.
-
-B.4 For an enterprise in the European Union use the SME criteria in the Annex
-to Commission Recommendation 2003/361/EC or its applicable successor. Apply
-the staff ceiling together with either the turnover ceiling or the
-balance-sheet ceiling. Use the applicable rules on annual work units, partner
-enterprises, linked enterprises and changes across accounting periods.
-
-B.5 In an EEA jurisdiction outside the European Union, apply the corresponding
-local SME definition implementing that standard where applicable. If none is
-applicable, use the general local rule in section B.9.
-
-B.6 In the United Kingdom use the qualifying size tests for micro, small or
-medium-sized companies under the Companies Act 2006 as amended for the
-relevant accounting period. Apply the appropriate group rules, applicable
-two-of-three test and period rules. Use the financial limits effective for
-that period, including any applicable transitional provisions.
-
-B.7 In the United States use the size standard for the primary industry under
-the United States Small Business Administration's table in 13 CFR 121.201 and
-its applicable size calculation rules. Use the correct industry code, employee
-or receipts measure, averaging period and affiliation rules for that standard.
-
-B.8 In the Philippines apply the micro, small and medium enterprise size
-definition under Republic Act No. 9501 and its applicable implementing rules
-and official adjustments. Apply the prescribed asset measure and exclusions,
-including the applicable treatment of land. A revenue figure alone cannot
-replace an asset test.
-
-B.9 In any other jurisdiction use the generally applicable statutory SME size
-definition. If none exists, use the official national SME definition of
-general application, including any applicable sector classification. Where
-several equally applicable standards conflict and none has legal priority, use
-section B.10.
-
-B.10 Where no applicable measure can be identified, use both of the following
-conditions. The business group must have fewer than 250 employees and annual
-revenue strictly below USD 10,000,000. Exactly 250 employees or exactly USD
-10,000,000 fails the corresponding condition. Meeting one alone is
-insufficient.
-
-B.11 Use the referenced standard's own aggregation rules, including
-proportional attribution where required. Where it supplies none, aggregate the
-Business Entity with all of its Affiliates, eliminate internal transfers from
-consolidated revenue and count the same person only once. Apply this latter
-approach to the fallback test.
-
-B.12 For the fallback use consolidated revenue from ordinary activities before
-expenses, excluding sales taxes collected for government and actual returns.
-Use the average of month-end employee headcounts during the measuring period.
-Include full-time and part-time employees in the headcount and count each once
-at each measurement.
-
-B.13 Under the fallback use the most recently completed fiscal year. For a
-business without a completed year, use a reasonable documented forecast for
-its first twelve months and update it at the end of each quarter until actual
-annual figures exist. For a short accounting period annualise revenue
-proportionately.
-
-B.14 Under the fallback convert amounts using the annual average USD exchange
-rate published by the relevant central bank for the period or, if unavailable,
-a consistent, documented public reference rate for that period. Keep the
-source and arithmetic with the calculation. Apply any different conversion
-rule prescribed by a designated standard to that standard.
-
-B.15 If an applicable standard depends on legal form, use the corresponding
-size measure for an undertaking with equivalent activity and accounts where
-reasonably possible. Where no applicable equivalent exists, use section B.10.
-A separate license requirement or exemption from filing accounts does not
-alone determine the outcome here.
-
-B.16 Check size before starting, at the close of each fiscal year and when a
-material event changes group membership, the relevant jurisdiction or the
-applicable measure. Respect any multi-period rule in the designated standard.
-Apply a change when that test makes it effective. Under the fallback reassess
-a group change using combined figures at the date of the change.
-
-B.17 A business must make a reasonable provisional calculation when records
-are being finalised and reconcile it promptly against the final figures. A
-delay in preparing accounts cannot extend a deadline. Record the date on which
-qualification actually ends, the fiscal year containing that date and the
-single deadline under section 8.10.
-
-B.18 A record of the measurement should identify the legal entity,
-jurisdiction, standard and applicable period, group members, figures, units,
-conversion method, conclusion and next review date. Keep evidence
-proportionate to the business and consider the privacy limits in Article 25.
-
-SCHEDULE C - SHORT DISTRIBUTION NOTICE
-======================================
-
-C.1 The following wording may accompany an eligible distribution with the
-applicable software copyright and attribution notices.
-
-Licensed under the Human-Use Public License 1.1, Draft 1. This is
-source-available software. No rights are granted under HUPL to the listed
-corporate groups, other Prohibited Entities, or current Insiders, Shareholders
-or Ambassadors. This includes direct and beneficial fractional shares.
-Ordinary customer status, family ties, past roles and pooled-fund exposure
-alone do not exclude a user.
-
-Use for prohibited parties is forbidden. AI Use requires prior Written
-Permission. Section 4.9 defines limited session-only assistance. Commercial
-Use requires SME qualification, a valid transition or a Commercial License.
-Distributed covered derivatives carry the same terms. Read the included
-LICENSE for the complete conditions.
-
-C.2 Keep the software copyright line specific to the project. A distributor of
-a modified version should also identify the changes under Article 3. An
-identifier in a source file supplements the complete text delivered with the
-copy.
-
-SCHEDULE D - ELIGIBILITY AND AI EXAMPLES
-========================================
-
-D.1 These examples assume the stated facts and no separate ground of
-exclusion. They illustrate the operative terms and create no exception.
-Eligibility for one activity does not decide the eligibility of a provider or
-the legality of a different use.
-
-D.2 A student buys an NVIDIA graphics card and uses it to display the project
-locally. The purchase creates no affiliation. Using the same card for
-prohibited model training with project data would violate Article 4 even if
-the student has no company connection.
-
-D.3 A customer pays for a Google account and owns no qualifying shares. That
-account alone creates no exclusion. Uploading a readable source archive to a
-Listed Group's service gives the provider access and is outside the permission
-in Article 5.
-
-D.4 A programmer subscribes to an OpenAI or Anthropic product for unrelated
-work. The subscription alone leaves the programmer eligible. Submitting
-covered project code to that provider for analysis is barred even if a
-no-training or no-retention setting is available.
-
-D.5 An eligible user runs a local assistant on a personally controlled
-machine. The model receives a function for explanation, discards context at
-the end of the session, has no remote operator and performs no learning or
-evaluation. If every condition in section 4.9 holds, the user may save the
-explanation with the project.
-
-D.6 A development environment builds a conventional symbol table for editor
-navigation. That is permitted for eligible work. Keeping a reusable project
-embedding index for an AI assistant falls outside section 4.9 and needs an
-eligible operator and prior Written Permission.
-
-D.7 A customer holds one hundredth of an Alphabet share through a broker.
-Article 6 excludes the customer even on a private laptop for a hobby project.
-A different customer who owns only units in an index fund holding Alphabet
-shares remains eligible on those facts.
-
-D.8 An investor owns fund units and also holds an allocated fractional NVIDIA
-share in a self-directed retirement account. The individually held share
-triggers the exclusion. An account's tax classification or retirement purpose
-does not determine ownership.
-
-D.9 A student accepts an unpaid campus ambassador appointment for a Listed
-Group. The student cannot run the Software even for unrelated coursework while
-appointed. A classmate who merely attended the group's public workshop is
-unaffected by attendance.
-
-D.10 An employee's spouse shares a home computer. The spouse may use a
-separate protected account for independent activity if eligible. Lending that
-session to the employee or performing a task at the employee's direction would
-violate Article 7.
-
-D.11 An employee leaves a Listed Group but keeps one company share. The
-ownership ground continues. Once every qualifying tie genuinely ends, future
-use is possible under section 9.8. A past breach still requires the applicable
-resolution in section 9.9.
-
-D.12 A former Ambassador owns only pooled-fund units, holds no continuing
-mandate and has complied with the cessation rules. The former appointment
-alone does not prevent obtaining a fresh grant. A continuing promotional
-contract would require a different result.
-
-D.13 A consultant with no direct ties receives instructions from an
-intermediary to operate the Software for a listed company. The consultant
-cannot undertake that assignment. If personally engaged for current work for
-the Listed Group, the consultant also falls within section 6.3.
-
-D.14 An eligible user publishes an independent review that mentions factual
-results without providing covered material, a custom service or a substitute
-for operation. A listed company's unrelated employee reading that review
-acquires no right to the Software.
-
-SCHEDULE E - COMMERCIAL AND DISTRIBUTION EXAMPLES
-=================================================
-
-E.1 These examples assume eligible participants, compliant tools and no
-prohibited use. The fallback figures apply only when section B.10 governs.
-
-E.2 An independent freelancer qualifies as an SME and uses the Software for
-paid consulting. The activity is commercial and may proceed under Article 8. A
-client that receives a covered copy must qualify independently and receive the
-required notices.
-
-E.3 A large manufacturer uses the Software solely to manage its internal leave
-calendar. That use may proceed under section 8.6. If it also uses the Software
-to generate code shipped in a paid product, it must separately satisfy Article
-8 for the commercial workflow.
-
-E.4 A qualifying agency running a service for a Listed Group cannot supply the
-service. Replacing the customer's name on an invoice with that of an eligible
-intermediary does not change who directs and receives the work.
-
-E.5 Under the fallback a group has 249 average employees and annual revenue of
-USD 10,000,000. It fails the revenue condition. A group with 250 average
-employees and annual revenue of USD 9,000,000 fails the employee condition.
-
-E.6 Three wholly controlled subsidiaries each have 100 distinct employees and
-USD 4 million in external annual revenue. Under the fallback their combined
-totals already exceed both limits before adding parent activity. Each
-subsidiary must assess the combined group.
-
-E.7 A previously qualifying calendar-year business ceases to qualify on 1 July
-because of an acquisition by an eligible buyer. Its existing permitted
-commercial activity may continue through 30 January of the following year.
-From 31 January it needs a Commercial License unless it qualifies again.
-
-E.8 If the same acquisition instead places the business under a Listed Group's
-Control on 1 July, the Article 7 exclusion applies at the effective time on 1
-July. No commercial grace period permits another day of operation.
-
-E.9 An eligible team publishes a modified executable through a compatible
-distributor. It includes the license, change record and short notice. HUPL
-alone does not require source delivery. A component in the executable may
-carry an independent source-delivery obligation.
-
-E.10 A project accepts a contribution solely under HUPL. A later request for
-wider commercial rights covers the contribution as well as the original code.
-The project must obtain the necessary authority, exclude that material from
-the proposed grant or decline the request.
-
-END OF HUMAN-USE PUBLIC LICENSE 1.1 - DRAFT 1
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright 2026 Marius Chua (Mallard Company)
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.

@@ -2,7 +2,7 @@
 name = "wright-kerneld"
 version.workspace = true
 edition.workspace = true
-license-file.workspace = true
+license.workspace = true
 authors.workspace = true
 build = "build.rs"
 
