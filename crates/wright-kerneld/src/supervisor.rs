@@ -557,8 +557,8 @@ impl JobSupervisor {
                 env_ptrs.as_ptr(),
                 cwd_ptr,
                 i32::from(use_pty),
-                cols,
-                rows,
+                if use_pty { cols.max(20) } else { cols },
+                if use_pty { rows.max(8) } else { rows },
                 &mut pid,
                 &mut out_fd,
                 &mut in_fd,
@@ -687,7 +687,7 @@ impl JobSupervisor {
                 env_ptrs.as_ptr(),
                 cwd_ptr,
                 1,
-                cols.max(40),
+                cols.max(20),
                 rows.max(8),
                 &mut pid,
                 &mut out_fd,
@@ -817,7 +817,10 @@ impl JobSupervisor {
         };
         let write_fd = write_fd.as_raw_fd();
         let mut written = 0usize;
-        let deadline = Instant::now() + Duration::from_millis(200);
+        // Keep the kernel write retry window brief (5 ms) so a stalled PTY
+        // cannot starve the FastControl IPC lane; PtyWritePump retries short
+        // writes asynchronously without blocking sibling RPCs.
+        let deadline = Instant::now() + Duration::from_millis(5);
         while written < data.len() {
             // SAFETY: `write_fd` is a live dup'd descriptor owned by the OwnedFd guard
             // above; `data[written..]` is a valid readable slice.
@@ -846,6 +849,11 @@ impl JobSupervisor {
     }
 
     pub fn resize_pty(&self, job_id: u64, cols: u16, rows: u16) -> Result<(), SupervisorError> {
+        if cols == 0 || rows == 0 {
+            return Err(SupervisorError::InvalidArg(
+                "cols and rows must be non-zero".into(),
+            ));
+        }
         // K6-07: duplicate the PTY master under the jobs lock; never hand a bare fd
         // number to the C ioctl after releasing the lock.
         let (fd, pid) = {
@@ -873,7 +881,7 @@ impl JobSupervisor {
     }
 
     pub fn cancel_job(&self, job_id: u64, force: bool) -> Result<(bool, Option<i32>), SupervisorError> {
-        let pid = {
+        let (pid, pty_master_dup) = {
             let mut guard = self.inner.lock_jobs();
             let job = guard
                 .get_mut(&job_id)
@@ -882,12 +890,17 @@ impl JobSupervisor {
                 return Ok((true, job.exit_code));
             }
             job.cancel_requested = true;
-            job.pid
+            let pty_dup = if job.use_pty && job.master_or_stdout_fd >= 0 {
+                dup_owned_fd_cloexec(job.master_or_stdout_fd).ok()
+            } else {
+                None
+            };
+            (job.pid, pty_dup)
         };
+        let pty_fd = pty_master_dup.as_ref().map(AsRawFd::as_raw_fd);
 
         let first_sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-        // SAFETY: kills the entire process group `-(pgid)` safely (`pgid > 1` enforced in C).
-        unsafe { wright_kill_pgroup(pid, first_sig) };
+        kill_session_tree(pid, pty_fd, first_sig);
 
         let mut reaped_code: Option<i32> = None;
         let mut reaped_sig: Option<i32> = None;
@@ -907,9 +920,9 @@ impl JobSupervisor {
         }
 
         if !exited {
-            // Escalate SIGKILL across entire process group so stubborn shells/grandchildren die.
-            // SAFETY: kills process group `-(pid)`.
-            unsafe { wright_kill_pgroup(pid, libc::SIGKILL) };
+            // Escalate SIGKILL across entire session tree so job-control shells
+            // and backgrounded grandchildren in child process groups cannot survive.
+            kill_session_tree(pid, pty_fd, libc::SIGKILL);
             for _ in 0..50 {
                 let (done, code, sig) = poll_reap_pid(pid);
                 if done {
@@ -921,6 +934,11 @@ impl JobSupervisor {
                 thread::sleep(Duration::from_millis(2));
             }
         }
+        // Final sweep for any sub-pgroup job-control descendants left alive after leader exit.
+        if session_has_live_members(pid) {
+            kill_session_tree(pid, pty_fd, libc::SIGKILL);
+        }
+        drop(pty_master_dup);
 
         {
             let mut guard = self.inner.lock_jobs();
@@ -933,6 +951,11 @@ impl JobSupervisor {
                     job.exit_code = reaped_code.or(Some(128 + libc::SIGKILL));
                     job.signal = reaped_sig.or(Some(first_sig));
                     job.signal_wake();
+                    if job.wake_fd >= 0 {
+                        // SAFETY: owned eventfd descriptor; clients hold dup'd fds.
+                        unsafe { libc::close(job.wake_fd) };
+                        job.wake_fd = -1;
+                    }
                     record_completed(&self.inner, &mut guard, job_id);
                 }
             }
@@ -942,11 +965,11 @@ impl JobSupervisor {
     }
 
     /// Deterministic immediate force-kill (M22 System 1 & System 3):
-    /// Sends `SIGKILL` unconditionally to the entire process group `-pgid`, reaps all children
-    /// until `kill(-pgid, 0) == ESRCH`, signals `wake_fd` so subscribed `QSocketNotifier`s wake
-    /// immediately, and closes the kernel-side `wake_fd` and stdio/PTY descriptors deterministically.
+    /// Sends `SIGKILL` unconditionally to the entire isolated session tree (session leader
+    /// pgroup plus any job-control child process groups), reaps the leader and waits until
+    /// zero non-zombie session members remain, signals `wake_fd`, and closes descriptors.
     pub fn force_kill_job_immediate(&self, job_id: u64) -> Result<(bool, Option<i32>), SupervisorError> {
-        let pid = {
+        let (pid, pty_master_dup) = {
             let mut guard = self.inner.lock_jobs();
             let job = guard
                 .get_mut(&job_id)
@@ -962,12 +985,16 @@ impl JobSupervisor {
                 return Ok((true, job.exit_code));
             }
             job.cancel_requested = true;
-            job.pid
+            let pty_dup = if job.use_pty && job.master_or_stdout_fd >= 0 {
+                dup_owned_fd_cloexec(job.master_or_stdout_fd).ok()
+            } else {
+                None
+            };
+            (job.pid, pty_dup)
         };
+        let pty_fd = pty_master_dup.as_ref().map(AsRawFd::as_raw_fd);
 
-        // Unconditional SIGKILL across the entire isolated process group `-pgid`.
-        // SAFETY: `pid > 1` enforced on spawn and checked inside `wright_kill_pgroup`.
-        unsafe { wright_kill_pgroup(pid, libc::SIGKILL) };
+        kill_session_tree(pid, pty_fd, libc::SIGKILL);
 
         let mut reaped_code: Option<i32> = None;
         let mut reaped_sig: Option<i32> = None;
@@ -982,18 +1009,16 @@ impl JobSupervisor {
                     reaped_sig = if sig > 0 { Some(sig) } else { Some(libc::SIGKILL) };
                 }
             }
-            // Check whether ANY member of the process group is still alive; re-SIGKILL if needed.
-            // SAFETY: signal 0 probes process group existence without sending a signal.
-            let pg_alive = unsafe { libc::kill(-pid, 0) == 0 || *libc::__errno_location() != libc::ESRCH };
-            if exited && !pg_alive {
+            let members_alive = session_has_live_members(pid);
+            if exited && !members_alive {
                 break;
             }
-            if pg_alive && iter % 10 == 5 {
-                // SAFETY: ensure stubborn grandchildren in `-pgid` receive SIGKILL immediately.
-                unsafe { wright_kill_pgroup(pid, libc::SIGKILL) };
+            if members_alive && iter % 10 == 5 {
+                kill_session_tree(pid, pty_fd, libc::SIGKILL);
             }
             thread::sleep(Duration::from_micros(250));
         }
+        drop(pty_master_dup);
 
         {
             let mut guard = self.inner.lock_jobs();
@@ -1260,6 +1285,118 @@ impl Drop for JobSupervisor {
     }
 }
 
+/// Enumerates non-zombie `(pid, pgid)` members of POSIX session `sid` using
+/// the host OS's process table when available (Linux `/proc`). On platforms
+/// without Linux procfs this returns an empty list and `kill_session_tree`
+/// relies on portable POSIX `kill(-sid, sig)` + `tcgetpgrp(master_fd)`.
+#[cfg(target_os = "linux")]
+fn session_members(sid: i32) -> Vec<(i32, i32)> {
+    if sid <= 1 {
+        return Vec::new();
+    }
+    let self_pid = std::process::id() as i32;
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(pid) = name_str.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some(close_paren) = stat.rfind(')') else {
+            continue;
+        };
+        let rest = stat[close_paren + 1..].trim_start();
+        let mut fields = rest.split_ascii_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        if state == "Z" {
+            continue;
+        }
+        let _ppid = fields.next();
+        let Some(pgrp_str) = fields.next() else {
+            continue;
+        };
+        let Some(sess_str) = fields.next() else {
+            continue;
+        };
+        if let (Ok(pgrp), Ok(sess)) = (pgrp_str.parse::<i32>(), sess_str.parse::<i32>())
+            && sess == sid
+        {
+            out.push((pid, pgrp));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn session_members(_sid: i32) -> Vec<(i32, i32)> {
+    Vec::new()
+}
+
+/// Signals an entire isolated job session cleanly across POSIX kernels:
+/// 1. Portable POSIX `kill(-sid, sig)` for the session leader's process group.
+/// 2. Portable POSIX `tcgetpgrp(pty_master_fd)` for any foreground job-control
+///    child process group (works on Linux, macOS, BSD, Solaris without `/proc`).
+/// 3. Host-OS session-member enumeration (when available) for backgrounded
+///    job-control sub-pgroups still belonging to session `sid`.
+fn kill_session_tree(sid: i32, pty_master_fd: Option<c_int>, sig: i32) {
+    if sid <= 1 {
+        return;
+    }
+    // SAFETY: kills the session leader's process group (`sid > 1`).
+    unsafe { wright_kill_pgroup(sid, sig) };
+    // SAFETY: reads daemon's own process group so we never signal ourselves.
+    let self_pgid = unsafe { libc::getpgrp() };
+    let self_pid = std::process::id() as i32;
+    if let Some(mfd) = pty_master_fd
+        && mfd >= 0
+    {
+        // SAFETY: POSIX `tcgetpgrp` queries the PTY foreground process group.
+        let fg = unsafe { libc::tcgetpgrp(mfd) };
+        if fg > 1 && fg != sid && fg != self_pgid {
+            // SAFETY: kills the PTY's foreground job-control process group.
+            unsafe { libc::kill(-fg, sig) };
+        }
+    }
+    for (member_pid, member_pgid) in session_members(sid) {
+        if member_pgid > 1 && member_pgid != sid && member_pgid != self_pgid {
+            // SAFETY: kills child job-control process group belonging strictly to `sid`.
+            unsafe { libc::kill(-member_pgid, sig) };
+        }
+        if member_pid > 1 && member_pid != self_pid {
+            // SAFETY: kills individual member belonging strictly to session `sid`.
+            unsafe { libc::kill(member_pid, sig) };
+        }
+    }
+}
+
+fn session_has_live_members(sid: i32) -> bool {
+    if sid <= 1 {
+        return false;
+    }
+    if !session_members(sid).is_empty() {
+        return true;
+    }
+    // SAFETY: signal 0 probes process group existence without sending a signal.
+    let rc = unsafe { libc::kill(-sid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
 fn supervisor_loop(inner: Arc<SupervisorInner>) {
     while !inner.shutdown.load(Ordering::Acquire) {
         let mut pfds = Vec::with_capacity(1 + MAX_CONCURRENT_JOBS);
@@ -1287,6 +1424,10 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                         revents: 0,
                     });
                     fd_to_job.push((slot, j.job_id));
+                } else {
+                    // Child closed stdout/PTY but has not exited yet: poll
+                    // waitpid periodically without busy-spinning on POLLHUP.
+                    timeout_ms = if timeout_ms < 0 { 50 } else { timeout_ms.min(50) };
                 }
                 if let Some(dl) = j.deadline {
                     let rem = dl.saturating_duration_since(now).as_millis() as i32;
@@ -1323,7 +1464,7 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
         }
 
         // Handle readable/closed job outputs and check exits/timeouts cleanly.
-        let mut timed_out_jobs: Vec<(u64, i32)> = Vec::new();
+        let mut timed_out_jobs: Vec<(u64, i32, Option<OwnedFd>)> = Vec::new();
         let mut exited_bus_events: Vec<(u64, String, i32, i32)> = Vec::new();
         {
             let mut guard = inner.lock_jobs();
@@ -1364,11 +1505,21 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                             };
                             mark_finished =
                                 Some((st, code2, if sig2 > 0 { Some(sig2) } else { None }));
+                        } else {
+                            // Close the hung-up descriptor so poll() stops returning
+                            // POLLHUP immediately and spinning at 100% CPU while the
+                            // child continues executing without stdout/PTY.
+                            job.close_fds();
                         }
                     } else if let Some(dl) = job.deadline
                         && now2 >= dl
                     {
-                        timed_out_jobs.push((jid, job.pid));
+                        let pty_dup = if job.use_pty && job.master_or_stdout_fd >= 0 {
+                            dup_owned_fd_cloexec(job.master_or_stdout_fd).ok()
+                        } else {
+                            None
+                        };
+                        timed_out_jobs.push((jid, job.pid, pty_dup));
                     }
                 }
                 if let Some((st, code, sig_opt)) = mark_finished
@@ -1384,6 +1535,11 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                     job.exit_code = Some(code);
                     job.signal = sig_opt;
                     job.signal_wake();
+                    if job.wake_fd >= 0 {
+                        // SAFETY: owned eventfd descriptor; clients hold dup'd fds.
+                        unsafe { libc::close(job.wake_fd) };
+                        job.wake_fd = -1;
+                    }
                     exited_bus_events.push((jid, job.tool.clone(), job.pid, code));
                     record_completed(&inner, &mut guard, jid);
                 }
@@ -1393,9 +1549,9 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
             inner.emit_job_bus("JobExited", jid, &tool, pid, Some(code));
         }
 
-        for (jid, pid) in timed_out_jobs {
-            // SAFETY: kills entire timed-out process group.
-            unsafe { wright_kill_pgroup(pid, libc::SIGKILL) };
+        for (jid, pid, pty_dup) in timed_out_jobs {
+            kill_session_tree(pid, pty_dup.as_ref().map(AsRawFd::as_raw_fd), libc::SIGKILL);
+            drop(pty_dup);
             let mut reaped_code = 128 + libc::SIGKILL;
             let mut reaped_sig = Some(libc::SIGKILL);
             for _ in 0..40 {
@@ -1416,6 +1572,11 @@ fn supervisor_loop(inner: Arc<SupervisorInner>) {
                 job.exit_code = Some(reaped_code);
                 job.signal = reaped_sig;
                 job.signal_wake();
+                if job.wake_fd >= 0 {
+                    // SAFETY: owned eventfd descriptor; clients hold dup'd fds.
+                    unsafe { libc::close(job.wake_fd) };
+                    job.wake_fd = -1;
+                }
                 record_completed(&inner, &mut guard, jid);
             }
         }
@@ -1904,6 +2065,16 @@ fn build_safe_envp_for_mode(include_interactive_session: bool) -> Vec<CString> {
             "XDG_DATA_HOME",
             "XDG_CACHE_HOME",
             "SHELL",
+            "SSH_AUTH_SOCK",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "LC_CTYPE",
+            "CARGO_TARGET_DIR",
+            "GOPATH",
+            "GOMODCACHE",
+            "GOCACHE",
+            "EDITOR",
+            "VISUAL",
+            "TERMINFO",
         ] {
             if let Ok(val) = std::env::var(key) {
                 vars.push((key.to_string(), val));
@@ -3258,6 +3429,128 @@ mod tests {
                 let _ = sup.cancel_job(new_job.job_id, true);
                 let _ = writer.join();
             });
+        }
+    }
+
+    #[test]
+    fn test_round2_cancel_kills_interactive_shell_foreground_and_background_children() {
+        let sb = M9Sandbox::new("r2_session_kill");
+        let sup = setup_sup(&sb);
+        let sh = sup
+            .spawn_shell_profile(Some(&sb.0), 80, 24, Some("bash"))
+            .expect("spawn interactive bash");
+        let cmd = b"sleep 60 & BG=$!; echo BG_PID=$BG; sleep 60\n";
+        let _ = sup.write_job(sh.job_id, cmd).expect("write shell command");
+
+        let mut acc = String::new();
+        let mut off = 0u64;
+        let mut bg_pid: Option<i32> = None;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && bg_pid.is_none() {
+            let rd = sup.read_job(sh.job_id, off, 65536).expect("read shell");
+            off = rd.next_offset;
+            acc.push_str(&String::from_utf8_lossy(&rd.data));
+            for line in acc.lines() {
+                if let Some(rest) = line.trim().strip_prefix("BG_PID=")
+                    && let Ok(p) = rest.trim().parse::<i32>()
+                    && p > 1
+                {
+                    bg_pid = Some(p);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let bg_pid = bg_pid.expect("interactive bash did not report BG_PID");
+        // Give the foreground `sleep 60` time to enter its own job-control pgroup.
+        thread::sleep(Duration::from_millis(150));
+
+        let (reaped, _) = sup.cancel_job(sh.job_id, true).expect("cancel interactive bash");
+        assert!(reaped, "interactive bash leader was not reaped");
+        assert!(
+            !sup.job_wake_fd_is_open(sh.job_id),
+            "cancel_job leaked kernel wake_fd"
+        );
+
+        let mut bg_dead = false;
+        for _ in 0..50 {
+            let rc = unsafe { libc::kill(bg_pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                bg_dead = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            bg_dead,
+            "background child pid={bg_pid} survived cancel_job on interactive bash session"
+        );
+    }
+
+    #[test]
+    fn test_round2_pollhup_does_not_hang_and_closes_wake_fd_on_exit() {
+        let sb = M9Sandbox::new("r2_pollhup");
+        let sup = setup_sup(&sb);
+        let job = sup
+            .spawn_job(
+                "/usr/bin/sh",
+                &[
+                    "-c".into(),
+                    "exec 1>&- 2>&-; sleep 0.2; exit 0".into(),
+                ],
+                Some(&sb.0),
+                false,
+                80,
+                24,
+                None,
+                Some(5000),
+            )
+            .expect("spawn fd-closing sh");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            let rd = sup.read_job(job.job_id, 0, 4096).expect("read job");
+            if rd.state == JobState::Exited {
+                assert_eq!(rd.exit_code, Some(0));
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(exited, "child that closed stdout before exit was not reaped");
+        assert!(
+            !sup.job_wake_fd_is_open(job.job_id),
+            "normal job exit leaked kernel wake_fd"
+        );
+    }
+
+    #[test]
+    fn test_round2_resize_pty_rejects_zero_dimensions() {
+        let sb = M9Sandbox::new("r2_resize_zero");
+        let sup = setup_sup(&sb);
+        let sh = sup.spawn_shell(Some(&sb.0), 80, 24).expect("spawn shell");
+        assert!(sup.resize_pty(sh.job_id, 0, 24).is_err());
+        assert!(sup.resize_pty(sh.job_id, 80, 0).is_err());
+        assert!(sup.resize_pty(sh.job_id, 40, 12).is_ok());
+        let _ = sup.cancel_job(sh.job_id, true);
+    }
+
+    #[test]
+    fn test_round2_interactive_env_forwards_portable_toolchain_vars() {
+        let env = build_safe_envp_for_mode(true);
+        let keys: Vec<String> = env
+            .iter()
+            .filter_map(|c| c.to_str().ok())
+            .filter_map(|s| s.split_once('=').map(|(k, _)| k.to_string()))
+            .collect();
+        assert!(keys.contains(&"TERM".to_string()));
+        assert!(keys.contains(&"COLORTERM".to_string()));
+        // If host sets CARGO_TARGET_DIR or GOPATH, interactive shells inherit them.
+        if std::env::var("CARGO_TARGET_DIR").is_ok() {
+            assert!(keys.contains(&"CARGO_TARGET_DIR".to_string()));
+        }
+        if std::env::var("GOPATH").is_ok() {
+            assert!(keys.contains(&"GOPATH".to_string()));
         }
     }
 }

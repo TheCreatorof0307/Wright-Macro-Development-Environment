@@ -6,9 +6,11 @@
 #include <QColor>
 #include <QElapsedTimer>
 #include <QFont>
+#include <QHash>
 #include <QImage>
 #include <QPoint>
 #include <QString>
+#include <QTimer>
 #include <QWidget>
 #include <qrgb.h>
 
@@ -31,6 +33,8 @@ enum TermAttr : uint8_t {
     AttrItalic = 1 << 2,
     AttrUnderline = 1 << 3,
     AttrInverse = 1 << 4,
+    AttrStrike = 1 << 5,
+    AttrHidden = 1 << 6,
 };
 
 /// Maximum number of Unicode scalar values retained in one grapheme cluster
@@ -63,8 +67,8 @@ constexpr double kTerminalMarginY = 4.0;
 
 struct TermCell {
     char32_t ch{U' '};
-    QColor fg{0xE2, 0xE8, 0xF0};
-    QColor bg{0x07, 0x0B, 0x12};
+    QColor fg{0xE8, 0xEA, 0xF3};
+    QColor bg{0x0B, 0x0F, 0x1A};
     uint8_t attrs{AttrNone};
     uint8_t width{1};
     bool continuation{false};
@@ -77,8 +81,8 @@ struct TermCell {
 /// extenders in `extra`, and a width/continuation flag used by the grid.
 struct GridCell {
     char32_t ch{U' '};
-    QRgb fg{0xFFE2E8F0u};
-    QRgb bg{0xFF070B12u};
+    QRgb fg{0xFFE8EAF3u};
+    QRgb bg{0xFF0B0F1Au};
     uint8_t attrs{AttrNone};
     uint8_t flags{0};
     uint8_t clusterLen{0};
@@ -103,10 +107,23 @@ public:
     void pasteClipboard();
     void adjustFontSize(int deltaPt);
     void resetFontSize();
+    /// Pre-size the grid before the widget is shown (e.g. staging a new
+    /// terminal surface prior to dock insertion) without emitting gridResized.
+    void applyInitialGridSize(uint16_t newCols, uint16_t newRows);
 
     [[nodiscard]] uint16_t cols() const { return cols_; }
     [[nodiscard]] uint16_t rows() const { return rows_; }
     [[nodiscard]] bool isAltScreen() const { return altScreen_; }
+    [[nodiscard]] bool isSynchronizedOutput() const { return syncOutputActive_; }
+    [[nodiscard]] bool isAutoWrap() const { return autoWrap_; }
+    [[nodiscard]] bool isOriginMode() const { return originMode_; }
+    [[nodiscard]] bool isGraphemeClusterMode() const { return graphemeClusterMode_; }
+    [[nodiscard]] uint32_t kittyKeyboardFlags() const {
+        const auto& stack = activeKittyKbdStack();
+        return stack.empty() ? 0u : stack.back();
+    }
+    [[nodiscard]] int cursorRow() const { return curRow_; }
+    [[nodiscard]] int cursorCol() const { return curCol_; }
     [[nodiscard]] bool hasSelection() const { return hasSelection_; }
     [[nodiscard]] bool isPtyMouseActive() const {
         return mousePressRelease_ || mouseButtonMotion_ || mouseAnyMotion_;
@@ -151,12 +168,38 @@ protected:
     void contextMenuEvent(QContextMenuEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void focusInEvent(QFocusEvent* event) override;
+    void focusOutEvent(QFocusEvent* event) override;
     bool focusNextPrevChild(bool next) override;
 
 private:
+    enum class CursorStyle : uint8_t {
+        Block,
+        Underline,
+        Bar,
+    };
+
+    struct SavedCursorState {
+        int row{0};
+        int col{0};
+        QColor fg{0xE8, 0xEA, 0xF3};
+        QColor bg{0x0B, 0x0F, 0x1A};
+        uint8_t attrs{AttrNone};
+        bool wrapPending{false};
+        bool autoWrap{true};
+        bool originMode{false};
+    };
+
+    struct CsiParam {
+        int value{0};
+        bool present{false};
+        std::vector<int> subs;
+    };
+
     enum class ParseState {
         Normal,
         Esc,
+        EscInter,
         Charset,
         Csi,
         Osc,
@@ -165,6 +208,8 @@ private:
         ApcEsc,
         Dcs,
         DcsEsc,
+        SosPm,
+        SosPmEsc,
     };
 
     struct StoredImage {
@@ -240,14 +285,30 @@ private:
     bool widenLastGraphemeCell(int row, int col);
     void emitPasteText(const QString& text);
     void ingestPrintableAscii(const char* data, std::size_t len);
+    void insertBlankCellsInRow(int row, int col, int count);
     void lineFeed();
     void reverseIndex();
-    void scrollUpRegion(int top, int bottom, int n);
+    void scrollUpRegion(int top, int bottom, int n, bool allowScrollback = true);
     void scrollDownRegion(int top, int bottom, int n);
     void clearCells(int r0, int c0, int r1, int c1);
+    void executeC0Control(char32_t cp);
     void dispatchCsi(char32_t finalCh);
-    void applySgr(const std::vector<int>& params);
-    void enterAltScreen(bool enter);
+    void applySgr(const std::vector<CsiParam>& params);
+    void enterAltScreen(bool enter, bool clearAlt, bool restoreCursorOnExit);
+    void saveCursorState(SavedCursorState& dst) const;
+    void restoreCursorState(const SavedCursorState& src);
+    void softReset();
+    void setSynchronizedOutput(bool active);
+    void flushSynchronizedOutput();
+    void handleOsc(bool terminatedByBel);
+    [[nodiscard]] double cachedGlyphAdvance(char32_t cp, int variant) const;
+    [[nodiscard]] bool isExactCellWidthGlyph(char32_t cp, int variant) const;
+    [[nodiscard]] std::vector<uint32_t>& activeKittyKbdStack() {
+        return altScreen_ ? altKittyKbdStack_ : primaryKittyKbdStack_;
+    }
+    [[nodiscard]] const std::vector<uint32_t>& activeKittyKbdStack() const {
+        return altScreen_ ? altKittyKbdStack_ : primaryKittyKbdStack_;
+    }
 
     void finishApc();
     void finishDcs();
@@ -281,7 +342,8 @@ private:
 
     QFont font_;
     int fontPt_{10};
-    std::array<QFont, 8> fontVariants_;
+    std::array<QFont, 16> fontVariants_;
+    mutable QHash<uint64_t, double> glyphAdvanceCache_;
     double cellW_{8.0};
     double cellH_{16.0};
     double ascent_{12.0};
@@ -305,31 +367,51 @@ private:
     int lastGraphemeCol_{-1};
     bool lastGraphemeValid_{false};
     bool zwjPending_{false};
-    int savedRow_{0};
-    int savedCol_{0};
+    std::vector<char32_t> lastPrintedCluster_;
+    int repBudgetRemaining_{0};
+    SavedCursorState savedPrimary_;
+    SavedCursorState savedAlt_;
+    SavedCursorState altReturnState_;
+    bool altRestoreOnExit_{false};
+    int altSavedScrollTop_{0};
+    int altSavedScrollBottom_{23};
     int scrollTop_{0};
     int scrollBottom_{23};
     bool wrapPending_{false};
+    bool autoWrap_{true};
+    bool originMode_{false};
+    bool insertMode_{false};
     bool cursorVisible_{true};
+    CursorStyle cursorStyle_{CursorStyle::Block};
     bool altScreen_{false};
     bool appCursorKeys_{false};
     bool bracketedPaste_{false};
+    bool focusReporting_{false};
+    bool graphemeClusterMode_{true};
+    bool syncOutputActive_{false};
+    bool syncDirty_{false};
+    bool syncFlushPending_{false};
+    int modifyOtherKeys_{0};
+    std::vector<uint32_t> primaryKittyKbdStack_;
+    std::vector<uint32_t> altKittyKbdStack_;
     bool mousePressRelease_{false};
     bool mouseButtonMotion_{false};
     bool mouseAnyMotion_{false};
     bool mouseSgrMode_{false};
-    int ptyMouseButton_{-1};
+    uint8_t ptyMouseButtonsMask_{0};
     int lastPtyMouseCol_{0};
     int lastPtyMouseRow_{0};
 
     QColor defaultFg_{0xE8, 0xEA, 0xF3};
     QColor defaultBg_{0x0B, 0x0F, 0x1A};
-    QColor curFg_{0xE2, 0xE8, 0xF0};
-    QColor curBg_{0x07, 0x0B, 0x12};
+    QColor curFg_{0xE8, 0xEA, 0xF3};
+    QColor curBg_{0x0B, 0x0F, 0x1A};
     uint8_t curAttrs_{AttrNone};
 
     ParseState parseState_{ParseState::Normal};
+    char32_t escInter_{0};
     QString csiBuf_;
+    bool csiOverflow_{false};
     QString oscBuf_;
     QString termTitle_;
     QByteArray apcBuf_;
@@ -359,6 +441,8 @@ private:
 
     bool framePending_{false};
     bool paintNeeded_{false};
+    QTimer syncOutputTimer_;
+    QTimer renderCoalesceTimer_;
     wright::fluid::FramePacer framePacer_;
     quint64 bytesIngested_{0};
     quint64 paintFrames_{0};

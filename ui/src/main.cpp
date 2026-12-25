@@ -68,6 +68,9 @@
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <optional>
 #include <string>
 #include <thread>
@@ -4506,7 +4509,11 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
         auto* keyEvent = static_cast<QKeyEvent*>(event);
         const Qt::KeyboardModifiers mods = keyEvent->modifiers() &
             (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier | Qt::ShiftModifier);
-        if ((mods & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier)) != Qt::NoModifier &&
+        const int key = keyEvent->key();
+        const bool isModifierChord =
+            (mods & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier)) != Qt::NoModifier;
+        const bool isFunctionKey = (key >= Qt::Key_F1 && key <= Qt::Key_F35);
+        if ((isModifierChord || isFunctionKey) &&
             wright::settings::Store::instance().boolValue(
                 QStringLiteral("shortcuts.terminalPassThrough"))) {
             bool terminalFocused = false;
@@ -4514,7 +4521,7 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
                 terminalFocused = qobject_cast<wright::term::WrightTerminalWidget*>(w) != nullptr;
             }
             if (terminalFocused) {
-                const QKeySequence pressed(keyEvent->key() | int(mods));
+                const QKeySequence pressed(key | int(mods));
                 const QString chord = pressed.toString(QKeySequence::PortableText);
                 const QStringList reserved = wright::ui::parseReservedChords(
                     wright::settings::Store::instance().stringValue(
@@ -4527,8 +4534,8 @@ bool WrightMainWindow::eventFilter(QObject* watched, QEvent* event) {
                     }
                 }
                 if (!isReserved) {
-                    // Let the terminal receive the key. This prevents QAction or
-                    // QShortcut matching from stealing Ctrl+B / Meta chords.
+                    // Let the terminal receive Ctrl/Alt/Meta chords and F1..F35 keys
+                    // (e.g. htop F10, gdb/vim F2..F12) instead of global IDE actions.
                     event->accept();
                     return true;
                 }
@@ -4974,9 +4981,9 @@ void WrightMainWindow::buildDefaultBspLayout() {
         false);
 
     if (auto* bottomSp = qobject_cast<QSplitter*>(bottomGrp->parentWidget())) {
-        bottomSp->setStretchFactor(0, 68);
-        bottomSp->setStretchFactor(1, 32);
-        bottomSp->setSizes({560, 160});
+        bottomSp->setStretchFactor(0, 66);
+        bottomSp->setStretchFactor(1, 34);
+        bottomSp->setSizes({480, 220});
     }
     if (auto* rightSp = qobject_cast<QSplitter*>(rightGrp->parentWidget())) {
         rightSp->setStretchFactor(0, 71);
@@ -5398,8 +5405,44 @@ QString WrightMainWindow::openSurfaceAtomic(
                                   : targetArg;
         const QString panelId = QStringLiteral("panel.terminal.%1").arg(seq);
 
+        dock::DockTabGroup* dst = targetGroup
+                                      ? targetGroup
+                                      : dockHost_->findGroupForPanel(QStringLiteral("panel.terminal"));
+        if (!dst) dst = dockHost_->activeGroup();
+
         auto* ctrl = new TerminalDiagnosticsController(client_, this);
         ctrl->setWorkingDir(workspaceRoot_);
+        // Pre-size the terminal grid to match the target dock group (including
+        // split half-dimensions and status/tab chrome) before spawning the PTY
+        // so the shell starts with the real grid dimensions instead of default
+        // 100x24 followed by a mid-startup SIGWINCH.
+        if (dst && dst->width() > 64 && dst->height() > 64) {
+            int estGroupW = dst->width();
+            int estGroupH = dst->height();
+            if (zone == dock::DropZone::Left || zone == dock::DropZone::Right) {
+                estGroupW = std::max(120, estGroupW / 2);
+            } else if (zone == dock::DropZone::Top || zone == dock::DropZone::Bottom) {
+                estGroupH = std::max(100, estGroupH / 2);
+            }
+            if (auto* grid = ctrl->terminalGrid()) {
+                const int estW = std::max(120, estGroupW - 14);
+                const int estH = std::max(80, estGroupH - 72);
+                const QSize curHint = grid->sizeHint();
+                const double approxCellW = std::max(
+                    6.0, (static_cast<double>(curHint.width()) - 2.0 * wright::term::kTerminalMarginX) /
+                             std::max<int>(1, grid->cols()));
+                const double approxCellH = std::max(
+                    12.0, (static_cast<double>(curHint.height()) - 2.0 * wright::term::kTerminalMarginY) /
+                              std::max<int>(1, grid->rows()));
+                const uint16_t estCols = static_cast<uint16_t>(std::clamp(
+                    static_cast<int>((estW - 2.0 * wright::term::kTerminalMarginX) / approxCellW),
+                    wright::term::kTerminalMinCols, 4096));
+                const uint16_t estRows = static_cast<uint16_t>(std::clamp(
+                    static_cast<int>((estH - 2.0 * wright::term::kTerminalMarginY) / approxCellH),
+                    wright::term::kTerminalMinRows, 4096));
+                grid->applyInitialGridSize(estCols, estRows);
+            }
+        }
         const auto sh = ctrl->startInteractiveShell(true);
         if (!sh.ok) {
             delete ctrl;
@@ -5442,10 +5485,6 @@ QString WrightMainWindow::openSurfaceAtomic(
             showBanner(msg, err);
         });
 
-        dock::DockTabGroup* dst = targetGroup
-                                      ? targetGroup
-                                      : dockHost_->findGroupForPanel(QStringLiteral("panel.terminal"));
-        if (!dst) dst = dockHost_->activeGroup();
         dock::DockTabGroup* inserted = dockHost_->insertPanelTransactional(
             dst,
             zone,
@@ -6373,8 +6412,12 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
         if (!QFileInfo::exists(auditJournal)) {
             QProcess provision;
             provision.setProgram(binPath);
-            provision.setArguments({QStringLiteral("--socket"), socketPath_,
-                                    QStringLiteral("--provision-audit-log")});
+            QStringList provArgs{QStringLiteral("--socket"), socketPath_};
+            if (qApp && qApp->property("wright.ephemeral_session").toBool()) {
+                provArgs << QStringLiteral("--provision-machine-anchor");
+            }
+            provArgs << QStringLiteral("--provision-audit-log");
+            provision.setArguments(provArgs);
             provision.setProcessChannelMode(QProcess::SeparateChannels);
             provision.start();
             if (!provision.waitForFinished(10000) ||
@@ -6385,7 +6428,8 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
                 updateStatusBar(0, 0);
                 refreshWelcomeDashboard();
                 showBanner(
-                    QStringLiteral("Failed to provision isolated kernel audit journal: %1")
+                    QStringLiteral("Failed to provision isolated kernel audit journal: %1 "
+                                   "(run `wright-kerneld --provision-machine-anchor --provision-audit-log` to initialize a fresh profile)")
                         .arg(err.isEmpty() ? QStringLiteral("timeout") : err),
                     true);
                 return false;
@@ -6418,6 +6462,13 @@ bool WrightMainWindow::ensureKernelConnected(bool allowAutoSpawn) {
     ownedDaemon_->setProgram(binPath);
     ownedDaemon_->setArguments(args);
     ownedDaemon_->setProcessChannelMode(QProcess::SeparateChannels);
+#ifdef __linux__
+    // Ensure a UI-owned wright-kerneld is never orphaned if wright-ui terminates
+    // abruptly (SIGTERM/SIGKILL/crash).
+    ownedDaemon_->setChildProcessModifier([]() {
+        (void)::prctl(PR_SET_PDEATHSIG, SIGKILL);
+    });
+#endif
 
     auto appendTail = [](QString& tail, const QByteArray& chunk) {
         if (chunk.isEmpty()) return;
@@ -6626,7 +6677,17 @@ void WrightMainWindow::setWorkspaceRoot(const QString& root) {
              effortProfileLabel_ == QStringLiteral("Titan"))
                 ? 120000
                 : 3000;
-        (void)client_.setWorkspaceRootOnKernel(workspaceRoot_, effortTimeoutMs);
+        if (!client_.setWorkspaceRootOnKernel(workspaceRoot_, effortTimeoutMs)) {
+            const QString err = client_.lastError().isEmpty()
+                                    ? QStringLiteral("rejected by kernel policy")
+                                    : client_.lastError();
+            showBanner(QStringLiteral("Workspace root update rejected: %1").arg(err), true);
+            if (ptyCtrl_) {
+                ptyCtrl_->appendKernelEvent(
+                    QStringLiteral("set_workspace_root(%1) failed: %2").arg(workspaceRoot_, err),
+                    true);
+            }
+        }
         if (ptyCtrl_ && !ptyCtrl_->isShellActive()) {
             ptyCtrl_->scheduleInteractiveShellStart();
         }
@@ -12967,6 +13028,22 @@ int main(int argc, char** argv) {
     QString configDirOverride;
     bool f6BenchArg = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            std::cout
+                << "Usage: wright-ui [OPTIONS]\n"
+                << "Options:\n"
+                << "  -h, --help                 Show this help message and exit\n"
+                << "  --socket <path>            Connect to or auto-spawn wright-kerneld at <path>\n"
+                << "  --workspace <dir>          Open <dir> as the active workspace root\n"
+                << "  --open <file>              Open <file> on startup\n"
+                << "  --config <dir>             Override settings and dock layout config directory\n"
+                << "  --launcher                 Start in workspace launcher mode\n"
+                << "  --smoke-test               Run headless end-to-end verification suite\n"
+                << "  --interactive-test         Run headless interactive verification suite\n"
+                << "  --f6-bench                 Run IPC round-trip latency benchmark\n"
+                << "  --capture-layout <png>     Render and save main window layout screenshot\n";
+            return 0;
+        }
         if (std::strcmp(argv[i], "--smoke-test") == 0) {
             smokeTestArg = true;
         } else if (std::strcmp(argv[i], "--interactive-test") == 0) {

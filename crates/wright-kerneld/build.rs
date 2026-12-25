@@ -1104,6 +1104,13 @@ int wright_spawn_job_ex(
                 _exit(126);
             }
             (void)ioctl(slave, TIOCSCTTY, 0);
+#ifdef IUTF8
+            struct termios tio;
+            if (tcgetattr(slave, &tio) == 0) {
+                tio.c_iflag |= IUTF8;
+                (void)tcsetattr(slave, TCSANOW, &tio);
+            }
+#endif
             if (dup2(slave, STDIN_FILENO) < 0 ||
                 dup2(slave, STDOUT_FILENO) < 0 ||
                 dup2(slave, STDERR_FILENO) < 0) {
@@ -1223,8 +1230,14 @@ int wright_pty_resize(int master_fd, int pgid, uint16_t cols, uint16_t rows) {
     if (ioctl(master_fd, TIOCSWINSZ, &ws) != 0) {
         return -errno;
     }
+    /* TIOCSWINSZ already delivers SIGWINCH to the PTY's foreground process
+     * group. Only signal the session leader's group when a separate foreground
+     * job owns the TTY, avoiding duplicate SIGWINCH bursts. */
     if (pgid > 1) {
-        (void)kill(-(pid_t)pgid, SIGWINCH);
+        pid_t fg = tcgetpgrp(master_fd);
+        if (fg > 0 && fg != (pid_t)pgid) {
+            (void)kill(-(pid_t)pgid, SIGWINCH);
+        }
     }
     return 0;
 }

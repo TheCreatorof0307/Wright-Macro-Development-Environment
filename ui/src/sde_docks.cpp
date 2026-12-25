@@ -512,6 +512,10 @@ struct TerminalAsyncState {
     uint64_t spawnReconcileEpoch{0};
     QString spawnToolHint;
 
+    int transientReadRetries{0};
+    QTimer* readRetryTimer{nullptr};
+    std::function<void(uint16_t, uint16_t)> scheduleResizeFn;
+
     QByteArray deferredInput;
 };
 
@@ -3278,7 +3282,28 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
     auto* resizeTimer = new QTimer(this);
     resizeTimer->setObjectName(QStringLiteral("PtyResizeDebounceTimer"));
     resizeTimer->setSingleShot(true);
-    resizeTimer->setInterval(75);
+    resizeTimer->setInterval(16);
+    auto* readRetryTimer = new QTimer(this);
+    readRetryTimer->setObjectName(QStringLiteral("PtyReadRetryTimer"));
+    readRetryTimer->setSingleShot(true);
+    readRetryTimer->setInterval(25);
+    connect(readRetryTimer, &QTimer::timeout, this, [this]() {
+        if (jobRunning_ && activeJobId_ > 0) {
+            drainJobAndCheckExit();
+        }
+    });
+    terminalAsyncStates()[this].readRetryTimer = readRetryTimer;
+    auto schedulePtyResize = [this, pendingResize, resizeTimer](uint16_t cols, uint16_t rows) {
+        if (!jobRunning_ || activeJobId_ == 0 || !client_.isConnected() || needsReconcile_) {
+            return;
+        }
+        pendingResize->cols = cols;
+        pendingResize->rows = rows;
+        pendingResize->jobId = activeJobId_;
+        pendingResize->epoch = sessionEpoch_;
+        resizeTimer->start();
+    };
+    terminalAsyncStates()[this].scheduleResizeFn = schedulePtyResize;
     connect(resizeTimer, &QTimer::timeout, this, [this, pendingResize]() {
         const uint16_t cols = pendingResize->cols;
         const uint16_t rows = pendingResize->rows;
@@ -3397,17 +3422,13 @@ TerminalDiagnosticsController::TerminalDiagnosticsController(ipc::WrightKernelCl
                 }
             });
     connect(termGrid_, &wright::term::WrightTerminalWidget::gridResized, this,
-            [this, pendingResize, resizeTimer](uint16_t cols, uint16_t rows) {
+            [this, schedulePtyResize](uint16_t cols, uint16_t rows) {
                 if (needsReconcile_ && client_.isConnected()) {
                     reconcileOrRespawnShell();
                 }
                 if (jobRunning_ && activeJobId_ > 0 && client_.isConnected() && !needsReconcile_) {
                     // Trailing debounce: only the final size reaches the PTY (one SIGWINCH).
-                    pendingResize->cols = cols;
-                    pendingResize->rows = rows;
-                    pendingResize->jobId = activeJobId_;
-                    pendingResize->epoch = sessionEpoch_;
-                    resizeTimer->start();
+                    schedulePtyResize(cols, rows);
                     if (shellMode_) {
                         jobStatusLabel_->setText(
                             QStringLiteral("%1x%2 · #%3").arg(cols).arg(rows).arg(activeJobId_));
@@ -3517,7 +3538,10 @@ void TerminalDiagnosticsController::observeKernelConnection(const QString& event
 void TerminalDiagnosticsController::resetStaleJobState(const QString& statusText) {
     ++sessionEpoch_;
     ++reconcileGen_;
-    terminalAsyncStates()[this].reconcileInFlight = false;
+    auto& st = terminalAsyncStates()[this];
+    st.reconcileInFlight = false;
+    st.transientReadRetries = 0;
+    if (st.readRetryTimer) st.readRetryTimer->stop();
     detachJobWakeNotifier();
     stopPolling();
     pollInFlight_ = false;
@@ -3610,7 +3634,16 @@ void TerminalDiagnosticsController::reconcileOrRespawnShell() {
         }
         if (alive) {
             needsReconcile_ = false;
+            s.transientReadRetries = 0;
+            if (s.readRetryTimer) s.readRetryTimer->stop();
             flushDeferredPtyInput(this);
+            if (termGrid_ && s.scheduleResizeFn) {
+                s.scheduleResizeFn(termGrid_->cols(), termGrid_->rows());
+            }
+            if (!wakeNotifier_ && pollTimer_ && !pollTimer_->isActive()) {
+                pollTimer_->start();
+            }
+            drainJobAndCheckExit();
             return;
         }
         const uint64_t oldJobId = activeJobId_;
@@ -3720,6 +3753,9 @@ ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell(bool fo
                 emit jobStarted(orphanId);
                 attachJobWakeNotifier(orphanId);
                 flushDeferredPtyInput(this);
+                if (termGrid_ && s.scheduleResizeFn) {
+                    s.scheduleResizeFn(termGrid_->cols(), termGrid_->rows());
+                }
                 return;
             }
             if (jobStatusLabel_) {
@@ -3804,6 +3840,8 @@ ipc::JobSpawnResult TerminalDiagnosticsController::startInteractiveShell(bool fo
     st.spawnReconcileInFlight = false;
     st.spawnToolHint.clear();
     st.reconcileInFlight = false;
+    st.transientReadRetries = 0;
+    if (st.readRetryTimer) st.readRetryTimer->stop();
     activeJobId_ = sp.jobId;
     activeJobPid_ = sp.pid;
     jobRunning_ = true;
@@ -3969,6 +4007,11 @@ ipc::JobCancelResult TerminalDiagnosticsController::cancelActiveJob(bool force) 
         shellStartTimer_->stop();
     }
     shellStartPending_ = false;
+    {
+        auto& st = terminalAsyncStates()[this];
+        st.transientReadRetries = 0;
+        if (st.readRetryTimer) st.readRetryTimer->stop();
+    }
     detachJobWakeNotifier();
     stopPolling();
     ptyBytesReceived_ = 0;
@@ -4015,6 +4058,11 @@ void TerminalDiagnosticsController::activateDiagnosticRow(int row) {
 void TerminalDiagnosticsController::attachJobWakeNotifier(uint64_t jobId) {
     detachJobWakeNotifier();
     stopPolling();
+    {
+        auto& st = terminalAsyncStates()[this];
+        st.transientReadRetries = 0;
+        if (st.readRetryTimer) st.readRetryTimer->stop();
+    }
     pollInFlight_ = false;
     drainPending_ = false;
     const int fd = client_.subscribeJobWake(jobId);
@@ -4048,6 +4096,11 @@ void TerminalDiagnosticsController::forceKillAndDetach() {
         shellStartTimer_->stop();
     }
     shellStartPending_ = false;
+    {
+        auto& st = terminalAsyncStates()[this];
+        st.transientReadRetries = 0;
+        if (st.readRetryTimer) st.readRetryTimer->stop();
+    }
     detachJobWakeNotifier();
     stopPolling();
     ptyBytesReceived_ = 0;
@@ -4088,10 +4141,22 @@ void TerminalDiagnosticsController::onWakeFdActivated() {
         drainPending_ = true;
         return;
     }
+    if (auto it = terminalAsyncStates().find(this);
+        it != terminalAsyncStates().end() && it->second.readRetryTimer &&
+        it->second.readRetryTimer->isActive()) {
+        drainPending_ = true;
+        return;
+    }
     drainJobAndCheckExit();
 }
 
 void TerminalDiagnosticsController::onPollTick() {
+    if (auto it = terminalAsyncStates().find(this);
+        it != terminalAsyncStates().end() && it->second.readRetryTimer &&
+        it->second.readRetryTimer->isActive()) {
+        drainPending_ = true;
+        return;
+    }
     drainJobAndCheckExit();
 }
 
@@ -4184,6 +4249,25 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
                     stopPolling();
                     return;
                 }
+                const bool transientErr =
+                    rd.error == QStringLiteral("BUSY_BACKPRESSURE") ||
+                    rd.error == QStringLiteral("CANCELLED") ||
+                    rd.error.startsWith(QLatin1String("async RPC queue deadline expired"));
+                if (transientErr) {
+                    TerminalAsyncState& st = terminalAsyncStates()[this];
+                    if (st.transientReadRetries < 8) {
+                        ++st.transientReadRetries;
+                        if (st.readRetryTimer && !st.readRetryTimer->isActive()) {
+                            st.readRetryTimer->start(25);
+                        }
+                        return;
+                    }
+                    st.transientReadRetries = 0;
+                    if (st.readRetryTimer) st.readRetryTimer->stop();
+                    needsReconcile_ = true;
+                    reconcileOrRespawnShell();
+                    return;
+                }
                 detachJobWakeNotifier();
                 stopPolling();
                 jobRunning_ = false;
@@ -4196,6 +4280,7 @@ void TerminalDiagnosticsController::drainJobAndCheckExit() {
                 jobStatusLabel_->setText(QStringLiteral("Read Error: ") + rd.error);
                 return;
             }
+            terminalAsyncStates()[this].transientReadRetries = 0;
             ++ptyReadCalls_;
             const uint64_t ptyChunkBytes = static_cast<uint64_t>(rd.rawData.size());
             ptyBytesReceived_ += ptyChunkBytes;
