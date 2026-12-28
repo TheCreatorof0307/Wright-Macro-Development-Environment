@@ -18,13 +18,14 @@ jobs:
 
   package-release:
     needs: [frontier-gate]
-    runs-on: self-hosted
-    timeout-minutes: 60
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
     permissions:
       contents: write
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_BUILD_JOBS: "2"
+      CARGO_JOBS: "2"
 
     steps:
       - uses: actions/checkout@v4
@@ -32,11 +33,27 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install required C/C++ linker (hosted runner only)
-        if: runner.environment == 'github-hosted'
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Install system build dependencies
+        # Same system-library set as frontier-ci.yml (Ubuntu 26.04 carries
+        # openssl 3.5+, liburing 2.x, tree-sitter 0.22+, libblake3, libgit2).
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang llvm lld \
+            liburing-dev libtree-sitter-dev libblake3-dev libzstd-dev \
+            libgit2-dev libssl-dev libsqlite3-dev
+
+      - name: Verify system build dependencies
+        run: |
+          for p in liburing tree-sitter libblake3 libzstd libgit2 openssl; do
+            pkg-config --modversion "$p" || { echo "::error::missing '$p'"; exit 1; }
+          done
+          command -v lld >/dev/null && command -v /usr/bin/clang >/dev/null
 
       - uses: actions/setup-python@v5
         with:
@@ -52,6 +69,10 @@ jobs:
               exit 1
               ;;
           esac
+
+      - name: Warm cargo registry
+        continue-on-error: true
+        run: cargo fetch --locked
 
       - name: Build release binaries
         run: cargo build --release --workspace -j 2

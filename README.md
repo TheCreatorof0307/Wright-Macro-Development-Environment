@@ -1353,9 +1353,9 @@ spawns one for the socket.
 
 ## CI/CD and releases
 
-- `.github/workflows/frontier-ci.yml` runs the same gate on a self-hosted
-  runner (it verifies the six system libraries first and fails with the
-  exact missing package).
+- `.github/workflows/frontier-ci.yml` runs the same gate on a GitHub-hosted
+  Ubuntu 26.04 runner (it installs the six system libraries, then verifies
+  them first and fails with the exact missing package).
 - `release.yml` runs on `v*` tags: the tag must match `VERSION`; it runs
   the gate, builds release binaries, packages a deterministic tarball with
   `SHA256SUMS` and `provenance.json`, verifies the bundle and publishes the

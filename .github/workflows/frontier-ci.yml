@@ -1,13 +1,13 @@
 name: Frontier CI
 
-# Mirrors the local offline gate (scripts/ci_gate.sh) on a
-# self-hosted runner. The gate is the single source of truth for stage
+# Mirrors the local offline gate (scripts/ci_gate.sh) on a GitHub-hosted
+# Ubuntu 26.04 runner. The gate is the single source of truth for stage
 # selection and receipts.
 #
-# The runner must carry the system libraries wright-kerneld's build script
+# The runner carries the system libraries wright-kerneld's build script
 # requires (see README.md, "System dependencies"): liburing >= 2.0,
 # tree-sitter >= 0.22, libblake3 >= 1.5, libzstd >= 1.5, libgit2 >= 1.7,
-# openssl >= 3.5, plus lld. The "Verify system build dependencies" step
+# openssl >= 3.5, clang + lld. The "Verify system build dependencies" step
 # fails fast with the exact missing package instead of a build-script panic.
 
 on:
@@ -16,6 +16,7 @@ on:
     branches: [master, main, shipping]
   pull_request:
     branches: [master, main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,7 +27,7 @@ concurrency:
 
 jobs:
   frontier-gate:
-    runs-on: self-hosted
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     env:
       # Do not inherit a target-dir override from the runner's shell profile;
@@ -48,16 +49,23 @@ jobs:
         with:
           workspaces: ". -> target"
 
-      - name: Install required C/C++ linker (hosted runner only)
-        # .cargo/config.toml sets -C link-arg=-fuse-ld=lld.
-        if: runner.environment == 'github-hosted'
+      - name: Install system build dependencies
+        # liburing, tree-sitter, libblake3, libzstd, libgit2 and openssl 3.5+
+        # are all in Ubuntu 26.04 (resolute) main/universe; install the -dev
+        # headers that pkg-config needs plus the clang/lld toolchain that
+        # build.rs pins by absolute path (/usr/bin/clang, -fuse-ld=lld).
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang llvm lld \
+            liburing-dev libtree-sitter-dev libblake3-dev libzstd-dev \
+            libgit2-dev libssl-dev libsqlite3-dev
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build \
+            qt6-base-dev qt6-tools-dev libqt6svg6-dev || true
 
-      - name: Verify system build dependencies (self-hosted)
+      - name: Verify system build dependencies
         # Fails with the exact missing package instead of a build.rs panic.
-        if: runner.environment == 'self-hosted'
         run: |
           fail=0
           for p in liburing tree-sitter libblake3 libzstd libgit2 openssl; do
@@ -69,20 +77,12 @@ jobs:
             fi
           done
           command -v lld >/dev/null || { echo "::error::missing linker 'lld'"; fail=1; }
+          command -v /usr/bin/clang >/dev/null || { echo "::error::missing /usr/bin/clang"; fail=1; }
           exit "$fail"
 
-      - name: Install Qt6 UI dependencies (hosted runner only, best effort)
-        # The C++20 Qt6 UI is optional for the gate: the smoke stage records an
-        # explicit SKIP when wright-ui cannot be built on this runner.
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-        run: |
-          sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build qt6-base-dev qt6-tools-dev libqt6svg6-dev libblake3-dev
-
       - name: Warm cargo registry
-        # On an air-gapped self-hosted runner the registry cache is already
-        # populated; an offline fetch succeeds when nothing is missing.
+        # The runner has network access; fetch the pinned Cargo.lock graph
+        # before the offline gate runs.
         continue-on-error: true
         run: cargo fetch --locked
 
