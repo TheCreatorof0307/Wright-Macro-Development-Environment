@@ -95,5 +95,5 @@ jobs:
             echo "::warning::Qt6 >= 6.12 or blake3 headers unavailable on this runner; the gate will SKIP the Qt UI smoke stage"
           fi
 
-      - name: Frontier CI gate (offline, capped, receipted)
-        run: ./scripts/ci_gate.sh
+      - name: Frontier CI gate (online GitHub runner, capped, receipted)
+        run: ./scripts/ci_gate.sh --online

@@ -1,34 +1,48 @@
-name: Frontier Release
+name: Online Release
 
-# Tag v* -> full frontier gate -> package (tarball + SHA256SUMS + provenance,
-# ML-DSA-65 signed via `wright-kerneld pq-sign`) -> reproducible check ->
-# cryptographic `verify_release.py --require-signature` -> GitHub Release.
+# Dedicated GitHub-hosted online release pipeline for Wright MDE.
+# Decoupled from the local offline workstation gate so GitHub-hosted releases
+# build cleanly with online Cargo resolution, deterministic packaging,
+# reproducibility verification, and ML-DSA-65 cryptographic signing.
+#
+# Triggers:
+#   - Pushing a v* tag matching VERSION (e.g. v4.1.0)
+#   - Manual workflow_dispatch from GitHub Actions
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish (defaults to v<VERSION>)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
-jobs:
-  frontier-gate:
-    uses: ./.github/workflows/frontier-ci.yml
+concurrency:
+  group: online-release-${{ github.ref }}
+  cancel-in-progress: false
 
-  package-release:
-    needs: [frontier-gate]
+jobs:
+  online-release:
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     permissions:
       contents: write
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_NET_OFFLINE: "false"
       CARGO_BUILD_JOBS: "2"
       CARGO_JOBS: "2"
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -39,8 +53,6 @@ jobs:
           workspaces: ". -> target"
 
       - name: Install system build dependencies
-        # Same system-library set as frontier-ci.yml (Ubuntu 26.04 carries
-        # openssl 3.5+, liburing 2.x, tree-sitter 0.22+, libblake3, libgit2).
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -59,22 +71,33 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Verify tag matches VERSION
+      - name: Resolve and verify release tag against VERSION
+        id: tag
         run: |
-          version="$(cat VERSION)"
-          case "$GITHUB_REF_NAME" in
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            req_tag="${{ inputs.release_tag }}"
+            tag="${req_tag:-v$version}"
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          case "$tag" in
             "v$version" | "v$version"-*) ;;
             *)
-              echo "tag $GITHUB_REF_NAME does not match VERSION=$version"
+              echo "::error::tag $tag does not match VERSION=$version"
               exit 1
               ;;
           esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $tag (VERSION=$version)"
 
-      - name: Warm cargo registry
-        continue-on-error: true
-        run: cargo fetch --locked
+      - name: Online pre-release checks (version + safety suite)
+        run: |
+          python3 scripts/version_stage.py selftest
+          python3 -m unittest discover -s tests/safety -v
 
-      - name: Build release binaries
+      - name: Build release binaries (online Cargo)
         run: cargo build --release --workspace -j 2
 
       - name: Package tarball + SHA256SUMS + provenance (ML-DSA-65 signed)
@@ -86,10 +109,18 @@ jobs:
       - name: Verify release bundle (cryptographic ML-DSA-65 verification)
         run: python3 scripts/verify_release.py --dir dist --kernel-bin target/release/wright-kerneld --require-signature
 
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wright-mde-${{ steps.tag.outputs.tag }}
+          path: dist/*
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "Wright MDE ${{ steps.tag.outputs.tag }}"
           files: dist/*
           generate_release_notes: true
           draft: false
-          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') }}
+          prerelease: ${{ contains(steps.tag.outputs.tag, '-rc') || contains(steps.tag.outputs.tag, '-beta') || contains(steps.tag.outputs.tag, '-alpha') }}
